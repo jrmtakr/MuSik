@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Lightweight, thread-safe ring buffer of per-track Song ID, Lyrics selection, and Timing Alignment
 /// diagnostics stored in Application Support (invisible in Files) for one-tap export in Settings.
@@ -105,6 +106,42 @@ final class SyncDiagnosticsService: @unchecked Sendable {
         let snapshot = entries
         lock.unlock()
         saveSnapshot(snapshot)
+        // Mirror every update to the device log so a USB log capture shows Song ID / lyrics / sync decisions live.
+        Self.logger.notice("\(Self.logSummary(for: entry), privacy: .public)")
+    }
+
+    private static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "SyncDiag")
+
+    /// One compact line per update (kept under ~900 characters so the unified log never truncates it).
+    static func logSummary(for entry: TrackEntry) -> String {
+        func fmt(_ value: Double?) -> String {
+            guard let value else { return "-" }
+            return String(format: "%.2f", value)
+        }
+        var parts: [String] = ["MJRM file=\(entry.fileName)"]
+        if let title = entry.finalTitle {
+            parts.append("id=\(title) — \(entry.finalArtist ?? "?") [\(entry.finalSource ?? "?")]")
+        } else if let hint = entry.hintTitle {
+            parts.append("hint=\(hint) — \(entry.hintArtist ?? "?")")
+        }
+        if let source = entry.selectedLyricsSource {
+            parts.append("lyrics=\(source) '\(entry.selectedLyricsTitle ?? "?")' lines=\(entry.lineCount.map(String.init) ?? "-")")
+        }
+        if !entry.lyricsCandidates.isEmpty || !entry.rejectedLyricsReasons.isEmpty {
+            parts.append("candidates=\(entry.lyricsCandidates.count) rejected=\(entry.rejectedLyricsReasons.count)")
+        }
+        if let fallback = entry.lyricsFallback { parts.append("fallback=\(fallback)") }
+        if let heard = entry.heardWordCount { parts.append("heard=\(heard)") }
+        if let matched = entry.syncMatchedLines {
+            parts.append("sync=\(matched) med=\(fmt(entry.syncMedianOffsetSeconds)) p90=\(fmt(entry.syncP90OffsetSeconds)) via=\(entry.syncScoreSource ?? "?")")
+        }
+        if let note = entry.alignmentNote { parts.append("align=\(note)") }
+        if let backend = entry.playbackBackend {
+            parts.append("backend=\(backend) route=\(entry.audioOutputRoute ?? "?") lat=\(fmt(entry.outputLatencySeconds)) comp=\(fmt(entry.latencyCompensationSeconds))")
+        }
+        if let rescue = entry.transcriptionRescue { parts.append("rescue=\(rescue)") }
+        let line = parts.joined(separator: " | ")
+        return line.count > 900 ? String(line.prefix(900)) + "…" : line
     }
 
     func entry(for relativePath: String) -> TrackEntry? {

@@ -3,6 +3,7 @@ import AVFoundation
 import CoreML
 import Foundation
 import Observation
+import os
 import WhisperKit
 
 /// Observable download / readiness state of the on-device lyrics speech model, shown in Settings.
@@ -28,6 +29,8 @@ final class SpeechModelStatus {
     private init() {}
 
     var isBusy: Bool { phase == .downloading || phase == .preparing }
+
+    static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "SpeechModel")
 }
 
 /// On-device CoreML Whisper transcription engine backed by `WhisperKit`.
@@ -102,9 +105,14 @@ actor WhisperTranscriptionEngine {
     nonisolated static func publish(_ phase: SpeechModelStatus.Phase, fraction: Double? = nil, detail: String? = nil) {
         Task { @MainActor in
             let status = SpeechModelStatus.shared
+            let oldPhase = status.phase
+            let oldBucket = Int(status.fraction * 10)
             status.phase = phase
             if let fraction { status.fraction = min(1, max(0, fraction)) }
             status.detail = detail
+            if phase != oldPhase || Int(status.fraction * 10) != oldBucket {
+                SpeechModelStatus.logger.notice("MJRM speechModel=\(String(describing: phase), privacy: .public) progress=\(Int((status.fraction * 100).rounded()), privacy: .public)% \(detail ?? "", privacy: .public)")
+            }
         }
     }
 
