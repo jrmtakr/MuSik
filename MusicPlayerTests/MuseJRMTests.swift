@@ -420,6 +420,40 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(entry?["playbackBackend"] as? String, "AVPlayer (player compensates latency)")
     }
 
+    // MARK: - USB Log Capture Line
+
+    func testDiagnosticsLogLineSummarizesDecisionsCompactly() {
+        var entry = SyncDiagnosticsService.TrackEntry(
+            relativePath: "Crazy my Beat.mp4",
+            updatedAtISO: "2026-11-28T21:00:00Z",
+            fileName: "Crazy my Beat.mp4"
+        )
+        entry.finalTitle = "Crazy my Beat"
+        entry.finalArtist = "CODA"
+        entry.finalSource = "YouTube Music info + Deezer"
+        entry.selectedLyricsSource = "Synced Lyrics"
+        entry.selectedLyricsTitle = "Crazy my Beat"
+        entry.lineCount = 35
+        entry.syncMatchedLines = "31/35"
+        entry.syncMedianOffsetSeconds = -0.12
+        entry.syncP90OffsetSeconds = 0.4
+        entry.syncScoreSource = "playback check"
+        entry.alignmentNote = "Time-synced via LRCLIB · original timing kept"
+        entry.playbackBackend = "AVPlayer (player compensates latency)"
+        entry.audioOutputRoute = "BluetoothA2DPOutput(AirPods)"
+        entry.outputLatencySeconds = 0.18
+        entry.latencyCompensationSeconds = 0
+        let line = SyncDiagnosticsService.logSummary(for: entry)
+        XCTAssertTrue(line.hasPrefix("MJRM file=Crazy my Beat.mp4"))
+        XCTAssertTrue(line.contains("id=Crazy my Beat — CODA"))
+        XCTAssertTrue(line.contains("sync=31/35 med=-0.12 p90=0.40"))
+        XCTAssertTrue(line.contains("original timing kept"))
+        XCTAssertTrue(line.contains("lat=0.18"))
+
+        entry.alignmentNote = String(repeating: "x", count: 2000)
+        XCTAssertLessThanOrEqual(SyncDiagnosticsService.logSummary(for: entry).count, 901, "Must stay under the unified-log line limit")
+    }
+
     // MARK: - Fixture Helpers
 
     private static func makeSyncedLyrics(
