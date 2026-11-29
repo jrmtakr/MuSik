@@ -812,6 +812,7 @@ private struct SpeechModelSettingsRow: View {
         .task {
             await WhisperTranscriptionEngine.shared.refreshStatus()
             await VocalSeparator.shared.refreshStatus()
+            await ForcedAligner.shared.refreshStatus()
         }
     }
 
@@ -916,6 +917,27 @@ private struct SpeechModelSettingsRow: View {
         if status.separatorPhase == .downloading {
             ProgressView(value: status.separatorFraction)
         }
+        HStack(spacing: 6) {
+            Image(systemName: status.alignerPhase == .ready ? "checkmark.circle.fill" : "text.word.spacing")
+                .foregroundStyle(status.alignerPhase == .ready ? Color.green : (status.alignerPhase == .failed ? Color.red : Color.secondary))
+            Text("Word Timing")
+            Spacer()
+            Text(alignerText)
+                .foregroundStyle(status.alignerPhase == .failed ? Color.red : Color.secondary)
+            if status.alignerPhase == .failed || ((status.alignerPhase == .notDownloaded || status.alignerPhase == .downloaded) && status.phase == .ready) {
+                Button("Try Again") {
+                    Task {
+                        await ForcedAligner.shared.downloadOnly()
+                        _ = await ForcedAligner.shared.loadedModel(retryNow: true)
+                    }
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .font(.caption)
+        if status.alignerPhase == .downloading {
+            ProgressView(value: status.alignerFraction)
+        }
         if status.allReady {
             Label("Everything's loaded", systemImage: "checkmark.seal.fill")
                 .font(.caption2)
@@ -925,6 +947,13 @@ private struct SpeechModelSettingsRow: View {
 
     private var statusText: String {
         Self.text(for: status.phase)
+    }
+
+    private var alignerText: String {
+        if status.alignerPhase == .downloading {
+            return "Downloading \(Int((status.alignerFraction * 100).rounded()))%"
+        }
+        return Self.text(for: status.alignerPhase)
     }
 
     private var separatorText: String {
