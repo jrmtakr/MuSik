@@ -82,8 +82,9 @@ struct UserQueueContentView: View {
             controlsAndNowPlayingSection
             if selectedTab == .upNext {
                 userQueueSection
-                if !continueItems.isEmpty {
-                    continuePlayingSection
+                let upcoming = continueItems
+                if !upcoming.isEmpty {
+                    continuePlayingSection(upcoming)
                 }
             } else {
                 discoverQueueSection
@@ -226,9 +227,7 @@ struct UserQueueContentView: View {
             Button {
                 AppHaptics.selection()
                 discoverQueue.switchToPersonalQueue(playNextNow: false)
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    selectedTab = .upNext
-                }
+                selectedTab = .upNext
             } label: {
                 Label(personalLabel, systemImage: "music.note.list")
                     .font(.caption2.weight(.semibold))
@@ -243,9 +242,7 @@ struct UserQueueContentView: View {
             Button {
                 AppHaptics.selection()
                 discoverQueue.switchToDiscoverQueue(playNextNow: false)
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    selectedTab = .discover
-                }
+                selectedTab = .discover
             } label: {
                 Label("Discover Queue", systemImage: "sparkles")
                     .font(.caption2.weight(.semibold))
@@ -265,9 +262,7 @@ struct UserQueueContentView: View {
         let isSelected = selectedTab == tab
         return Button {
             AppHaptics.selection()
-            withAnimation(.easeInOut(duration: 0.18)) {
-                selectedTab = tab
-            }
+            selectedTab = tab
             if tab == .discover, let current = mediaManager.currentItem {
                 discoverQueue.refreshIfNeeded(for: current, force: discoverQueue.items.isEmpty)
             }
@@ -331,9 +326,7 @@ struct UserQueueContentView: View {
 
                         Button {
                             AppHaptics.selection()
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                selectedTab = .discover
-                            }
+                            selectedTab = .discover
                             if let current = mediaManager.currentItem {
                                 discoverQueue.refreshIfNeeded(for: current, force: discoverQueue.items.isEmpty)
                             }
@@ -439,9 +432,9 @@ struct UserQueueContentView: View {
         }
     }
 
-    private var continuePlayingSection: some View {
+    private func continuePlayingSection(_ upcoming: [MediaItem]) -> some View {
         Section {
-            ForEach(continueItems.prefix(80)) { item in
+            ForEach(upcoming.prefix(80)) { item in
                 HStack(spacing: 12) {
                     Button {
                         mediaManager.play(item, inPlaylist: mediaManager.activePlaylistID)
@@ -498,6 +491,15 @@ struct UserQueueContentView: View {
 
     private var discoverQueueSection: some View {
         let visibleItems = discoverQueue.visibleItems
+        // One pass over the library for the rows that are downloaded songs, instead of one search per row.
+        let localPaths = Set(visibleItems.compactMap(\.localRelativePath))
+        var localByPath: [String: MediaItem] = [:]
+        if !localPaths.isEmpty {
+            for libraryItem in mediaManager.items where localPaths.contains(libraryItem.relativePath) {
+                if localByPath[libraryItem.relativePath] == nil { localByPath[libraryItem.relativePath] = libraryItem }
+            }
+        }
+        let localLookup = localByPath
         return Section {
             if let status = discoverQueue.statusMessage {
                 HStack(spacing: 8) {
@@ -547,7 +549,7 @@ struct UserQueueContentView: View {
                 .listRowBackground(Color.clear)
             } else {
                 ForEach(visibleItems) { item in
-                    discoverQueueRow(item)
+                    discoverQueueRow(item, localMatch: item.localRelativePath.flatMap { localLookup[$0] })
                 }
 
                 HStack {
@@ -636,11 +638,8 @@ struct UserQueueContentView: View {
         }
     }
 
-    private func discoverQueueRow(_ item: DiscoverQueueItem) -> some View {
-        let localMatch = item.localRelativePath.flatMap { path in
-            mediaManager.items.first(where: { $0.relativePath == path })
-        }
-        return HStack(spacing: 12) {
+    private func discoverQueueRow(_ item: DiscoverQueueItem, localMatch: MediaItem?) -> some View {
+        HStack(spacing: 12) {
             Button {
                 Task {
                     await discoverQueue.playItem(item)

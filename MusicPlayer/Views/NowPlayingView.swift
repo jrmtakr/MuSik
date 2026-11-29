@@ -148,7 +148,7 @@ struct NowPlayingView: View {
                         Button {
                             AppHaptics.selection()
                             lyricsService.loadLyricsIfNeeded(for: item)
-                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            withAnimation(.easeOut(duration: 0.15)) {
                                 displayMode = .lyrics
                             }
                         } label: {
@@ -159,7 +159,7 @@ struct NowPlayingView: View {
 
                     Button {
                         AppHaptics.selection()
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                        withAnimation(.easeOut(duration: 0.15)) {
                             displayMode = .messages
                         }
                     } label: {
@@ -170,7 +170,7 @@ struct NowPlayingView: View {
 
                     Button {
                         AppHaptics.selection()
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                        withAnimation(.easeOut(duration: 0.15)) {
                             displayMode = .queue
                         }
                     } label: {
@@ -585,7 +585,7 @@ struct NowPlayingView: View {
                 Button {
                     AppHaptics.selection()
                     lyricsService.loadLyricsIfNeeded(for: item)
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                    withAnimation(.easeOut(duration: 0.15)) {
                         displayMode = .lyrics
                     }
                 } label: {
@@ -816,7 +816,7 @@ struct NowPlayingView: View {
     private func compactAppleMusicHeader(item: MediaItem) -> some View {
         HStack(spacing: 12) {
             Button {
-                withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
+                withAnimation(.easeOut(duration: 0.15)) {
                     displayMode = .player
                 }
             } label: {
@@ -881,7 +881,7 @@ struct NowPlayingView: View {
                     }
 
                     Button {
-                        withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
+                        withAnimation(.easeOut(duration: 0.15)) {
                             displayMode = .player
                         }
                     } label: {
@@ -953,7 +953,7 @@ struct NowPlayingView: View {
             Button {
                 AppHaptics.selection()
                 lyricsService.loadLyricsIfNeeded(for: item)
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                withAnimation(.easeOut(duration: 0.15)) {
                     displayMode = (displayMode == .lyrics) ? .player : .lyrics
                 }
             } label: {
@@ -1003,7 +1003,7 @@ struct NowPlayingView: View {
 
             Button {
                 AppHaptics.selection()
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                withAnimation(.easeOut(duration: 0.15)) {
                     displayMode = (displayMode == .messages) ? .player : .messages
                 }
             } label: {
@@ -1029,7 +1029,7 @@ struct NowPlayingView: View {
 
             Button {
                 AppHaptics.selection()
-                withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                withAnimation(.easeOut(duration: 0.15)) {
                     displayMode = (displayMode == .queue) ? .player : .queue
                 }
             } label: {
