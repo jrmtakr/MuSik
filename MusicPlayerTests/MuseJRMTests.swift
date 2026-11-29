@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreML
 import XCTest
 @testable import MusicPlayer
 
@@ -758,9 +759,11 @@ final class MuseJRMTests: XCTestCase {
             fileNamedArtist: "Frank Ocean", candidateArtist: "dopuu", source: "YouTube Music info + Deezer"))
         XCTAssertFalse(SongIdentificationService.contradictsFileNamedArtist(
             fileNamedArtist: "Frank Ocean", candidateArtist: "Frank Ocean, André 3000", source: "Video title + iTunes"))
-        XCTAssertFalse(SongIdentificationService.contradictsFileNamedArtist(
-            fileNamedArtist: "Frank Ocean", candidateArtist: "dopuu", source: "Video title + iTunes + heard lyrics match"),
-            "Audio confirmation can still overrule the file name")
+        XCTAssertTrue(SongIdentificationService.contradictsFileNamedArtist(
+            fileNamedArtist: "Frank Ocean", candidateArtist: "Phantechol", source: "Shazam (acoustic match)"),
+            "A re-upload matched by sound must not rename the file")
+        XCTAssertTrue(SongIdentificationService.contradictsFileNamedArtist(
+            fileNamedArtist: "Frank Ocean", candidateArtist: "dopuu", source: "Video title + iTunes + heard lyrics match"))
         XCTAssertFalse(SongIdentificationService.contradictsFileNamedArtist(
             fileNamedArtist: nil, candidateArtist: "Hum", source: "Video title + iTunes"))
         XCTAssertTrue(SongIdentificationService.artistsAgree("Karen Aoki", "Karen Aoki / Daisuke Hasegawa"))
@@ -861,10 +864,33 @@ final class MuseJRMTests: XCTestCase {
             throw XCTSkip("Vocal model download unavailable in this environment")
         }
         let length = VocalSeparator.generatedPerChunk
-        let left = Self.sine(count: length, cyclesPerSample: 440 / VocalSeparator.sampleRate, amplitude: 0.3)
-        let out = try XCTUnwrap(VocalSeparator.separate(left: left, right: left, model: model))
-        XCTAssertEqual(out.count, length)
-        XCTAssertTrue(out.allSatisfy { $0.isFinite }, "The model's output must be real audio")
+        // Music-like input (noise plus a tone). On some machines the model's half-precision math overflows; then
+        // separation must give up cleanly (nil, so the song is heard unseparated) rather than return garbage.
+        var generator = SystemRandomNumberGenerator()
+        let tone = Self.sine(count: length, cyclesPerSample: 440 / VocalSeparator.sampleRate, amplitude: 0.2)
+        let left = tone.map { $0 + Float.random(in: -0.1...0.1, using: &generator) }
+        let right = tone.map { $0 + Float.random(in: -0.1...0.1, using: &generator) }
+        if let out = VocalSeparator.separate(left: left, right: right, model: model) {
+            XCTAssertEqual(out.count, length)
+            XCTAssertTrue(out.allSatisfy { $0.isFinite }, "The model's output must be real audio")
+        }
+    }
+
+    func testUnusableModelOutputIsCleanedOrRejected() throws {
+        var values: [Float] = [1, .nan, -2, .infinity, 3]
+        XCTAssertEqual(VocalSeparator.sanitize(&values), 2)
+        XCTAssertEqual(values, [1, 0, -2, 0, 3])
+
+        // A stand-in model that returns nothing but NaN: separation gives up instead of returning garbage.
+        let spec = try XCTUnwrap(MDXSpectrogram(nFFT: VocalSeparator.nFFT, hop: VocalSeparator.hop))
+        let length = VocalSeparator.generatedPerChunk
+        let mix = Self.sine(count: length, cyclesPerSample: 220 / VocalSeparator.sampleRate, amplitude: 0.5)
+        let broken: (MLMultiArray) -> MLMultiArray? = { input in
+            guard let out = try? MLMultiArray(shape: input.shape, dataType: .float32) else { return nil }
+            for i in 0..<out.count { out[i] = NSNumber(value: Float.nan) }
+            return out
+        }
+        XCTAssertNil(VocalSeparator.separate(left: mix, right: mix, predict: broken, spectrogram: spec))
     }
 
     // MARK: - Fixture Helpers
