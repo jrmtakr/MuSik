@@ -769,13 +769,62 @@ actor WhisperTranscriptionEngine {
         )
     }
 
-    /// Order the chips are tried in. Once the model has been set up for the Neural Engine, that loads in seconds,
-    /// so it goes first. Before that, with the app open, the graphics chip goes first so lyrics work within about a
-    /// minute while the slow Neural Engine setup runs afterwards. The graphics chip is skipped in the background,
-    /// where iOS doesn't allow it.
-    static func chipOrder(inBackground: Bool, neuralAlreadySetUp: Bool) -> [ChipTier] {
-        if inBackground { return [.neuralEngine, .processor] }
-        return neuralAlreadySetUp ? [.neuralEngine, .graphics, .processor] : [.graphics, .neuralEngine, .processor]
+    /// Order the chips are tried in: the Neural Engine, then the processor, which always works. The graphics chip
+    /// isn't used for the big model: setting it up there needs more memory than iOS allows and the app was closed.
+    /// Any chip whose setup closed the app before is skipped, so a crash can never repeat on every launch. (If
+    /// every chip did, the smaller model is used so lyrics still work.)
+    static func chipOrder(crashed: Set<ChipTier>) -> [ChipTier] {
+        [ChipTier.neuralEngine, .processor].filter { !crashed.contains($0) }
+    }
+
+    // MARK: Crash guard
+    //
+    // Before a setup starts, the chip is written down; it's cleared when the setup returns. If it's still written
+    // down at the next launch, that setup was cut short. Closing the app by hand mid-setup looks the same, so a
+    // chip is only skipped from then on after it was cut short twice.
+
+    private static let launchID = UUID().uuidString
+
+    private static func pendingKey(_ folder: String) -> String {
+        "musejrm.whisper.pendingSetup." + URL(fileURLWithPath: folder).lastPathComponent
+    }
+
+    private static func crashedKey(_ folder: String) -> String {
+        "musejrm.whisper.crashedChips." + URL(fileURLWithPath: folder).lastPathComponent
+    }
+
+    /// Chips whose setup was cut short twice for this model (each entry in the stored list is one time).
+    static func crashedChips(folder: String) -> Set<ChipTier> {
+        let defaults = UserDefaults.standard
+        var history = defaults.array(forKey: crashedKey(folder)) as? [Int] ?? []
+        if let pending = defaults.string(forKey: pendingKey(folder)) {
+            let parts = pending.split(separator: "|")
+            if parts.count == 2, String(parts[1]) != launchID, let raw = Int(parts[0]), let tier = ChipTier(rawValue: raw) {
+                history.append(raw)
+                defaults.set(history, forKey: crashedKey(folder))
+                defaults.removeObject(forKey: pendingKey(folder))
+                DebugLogBuffer.shared.append("MJRM speechModel previous setup was cut short chip=\(tier.name) times=\(history.filter { $0 == raw }.count)")
+            }
+        }
+        return skippedChips(history: history)
+    }
+
+    /// A chip is skipped once its setup was cut short twice.
+    static func skippedChips(history: [Int]) -> Set<ChipTier> {
+        Set(history.compactMap(ChipTier.init(rawValue:)).filter { tier in history.filter { $0 == tier.rawValue }.count >= 2 })
+    }
+
+    /// Sets up the model on one chip, unless that chip's setup closed the app before.
+    private static func loadGuarded(folder: String, tier: ChipTier) async -> WhisperKit? {
+        guard !crashedChips(folder: folder).contains(tier) else { return nil }
+        let defaults = UserDefaults.standard
+        defaults.set("\(tier.rawValue)|\(launchID)", forKey: pendingKey(folder))
+        defaults.synchronize()
+        DebugLogBuffer.shared.append("MJRM speechModel setup chip=\(tier.name)")
+        let kit = await loadKitWithTimeout(config: config(folder: folder, compute: tier.options), timeoutSeconds: tier.setupTimeoutSeconds)
+        defaults.removeObject(forKey: pendingKey(folder))
+        if kit != nil, tier == .neuralEngine { markNeuralSetUp(folder: folder) }
+        return kit
     }
 
     private static func neuralSetUpKey(_ folder: String) -> String {
@@ -790,19 +839,11 @@ actor WhisperTranscriptionEngine {
         UserDefaults.standard.set(true, forKey: neuralSetUpKey(folder))
     }
 
-    @MainActor
-    private static var appIsInBackground: Bool {
-        UIApplication.shared.applicationState == .background
-    }
-
     /// Loads the model in `folder` on the fastest chip that works, so the model always ends up loaded.
     private static func loadOnBestChip(folder: String) async -> (kit: WhisperKit, tier: ChipTier)? {
-        let inBackground = await appIsInBackground
-        for tier in chipOrder(inBackground: inBackground, neuralAlreadySetUp: neuralAlreadySetUp(folder: folder)) {
+        for tier in chipOrder(crashed: crashedChips(folder: folder)) {
             guard !Task.isCancelled else { return nil }
-            DebugLogBuffer.shared.append("MJRM speechModel setup chip=\(tier.name)")
-            if let kit = await loadKitWithTimeout(config: config(folder: folder, compute: tier.options), timeoutSeconds: tier.setupTimeoutSeconds) {
-                if tier == .neuralEngine { markNeuralSetUp(folder: folder) }
+            if let kit = await loadGuarded(folder: folder, tier: tier) {
                 return (kit, tier)
             }
         }
@@ -857,9 +898,7 @@ actor WhisperTranscriptionEngine {
         let attempt: (kit: WhisperKit, tier: ChipTier)?
         if onPrimary {
             let neural = ChipTier.neuralEngine
-            if let kit = await Self.loadKitWithTimeout(config: Self.config(folder: folder, compute: neural.options),
-                                                       timeoutSeconds: neural.setupTimeoutSeconds) {
-                Self.markNeuralSetUp(folder: folder)
+            if let kit = await Self.loadGuarded(folder: folder, tier: neural) {
                 attempt = (kit, neural)
             } else {
                 attempt = nil
