@@ -212,15 +212,15 @@ final class ModelKeeper {
         var copied = 0
         for name in folders {
             let sourceRoot = from.appendingPathComponent(name, isDirectory: true)
-            guard fm.fileExists(atPath: sourceRoot.path),
-                  let walker = fm.enumerator(at: sourceRoot, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else {
+            // Paths relative to the folder (so "/var" vs "/private/var" spellings of the same place don't matter).
+            guard fm.fileExists(atPath: sourceRoot.path), let walker = fm.enumerator(atPath: sourceRoot.path) else {
                 continue
             }
             let destRoot = to.appendingPathComponent(name, isDirectory: true)
-            let prefix = sourceRoot.standardizedFileURL.path
-            for case let file as URL in walker {
-                guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-                let relative = String(file.standardizedFileURL.path.dropFirst(prefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            for case let relative as String in walker {
+                let file = sourceRoot.appendingPathComponent(relative)
+                var isDirectory: ObjCBool = false
+                guard fm.fileExists(atPath: file.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
                 guard !relative.isEmpty, !relative.hasSuffix(".partial") else { continue }
                 let dest = destRoot.appendingPathComponent(relative)
                 let sourceSize = (try? fm.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value
