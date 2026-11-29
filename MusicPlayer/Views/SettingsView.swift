@@ -740,6 +740,12 @@ private struct AppIconsPickerView: View {
 /// Download status, progress bar and manual download button for the on-device lyrics speech model.
 private struct SpeechModelSettingsRow: View {
     private var status: SpeechModelStatus { SpeechModelStatus.shared }
+    private var keeper: ModelKeeper { ModelKeeper.shared }
+
+    private enum FolderPurpose { case save, restore }
+    @State private var folderPurpose: FolderPurpose = .save
+    @State private var showFolderPicker = false
+    @State private var confirmStopKeeping = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -765,10 +771,7 @@ private struct SpeechModelSettingsRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else if status.phase == .preparing {
-                ProgressView()
-                Text("Setting up on this device. This can take a minute the first time.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                setupProgressView
             }
 
             if status.phase == .failed, let detail = status.detail {
@@ -785,11 +788,110 @@ private struct SpeechModelSettingsRow: View {
                           systemImage: "arrow.down.circle")
                 }
             }
+
+            keepModelsSection
         }
         .padding(.vertical, 2)
+        .fileImporter(isPresented: $showFolderPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+            guard case .success(let urls) = result, let url = urls.first else { return }
+            let purpose = folderPurpose
+            Task {
+                if purpose == .save {
+                    await keeper.keep(in: url)
+                } else if await keeper.restore(from: url) {
+                    await WhisperTranscriptionEngine.shared.downloadNow()
+                }
+            }
+        }
+        .confirmationDialog("Stop keeping the models?", isPresented: $confirmStopKeeping, titleVisibility: .visible) {
+            Button("Delete Saved Copy", role: .destructive) { keeper.stopKeeping() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The saved copy is deleted. After deleting the app, the models will download again.")
+        }
         .task {
             await WhisperTranscriptionEngine.shared.refreshStatus()
             await VocalSeparator.shared.refreshStatus()
+        }
+    }
+
+    /// Estimated progress for the one-time setup on the Neural Engine. iOS gives no real progress for this step, so
+    /// the bar follows how long the last setup on this phone took.
+    private var setupProgressView: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            let started = status.preparingStartedAt ?? context.date
+            let elapsed = max(0, context.date.timeIntervalSince(started))
+            let expected = status.expectedSetupSeconds
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: SpeechModelStatus.setupProgress(elapsed: elapsed, expected: expected))
+                Text(Self.setupText(elapsed: elapsed, expected: expected))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        }
+    }
+
+    private static func setupText(elapsed: Double, expected: Double) -> String {
+        let elapsedText = "\(Int(elapsed) / 60):" + String(format: "%02d", Int(elapsed) % 60)
+        let left = expected - elapsed
+        if left > 60 {
+            return "Setting up for this iPhone, one time only · about \(Int((left / 60).rounded(.up))) min left (\(elapsedText) so far). Keep the app open."
+        } else if left > 0 {
+            return "Setting up for this iPhone, one time only · almost done (\(elapsedText) so far). Keep the app open."
+        }
+        return "Setting up for this iPhone, one time only · taking a bit longer than last time (\(elapsedText) so far). Keep the app open."
+    }
+
+    /// Keeps a copy of the models in a folder outside the app, so deleting and reinstalling skips the download.
+    @ViewBuilder
+    private var keepModelsSection: some View {
+        Toggle(isOn: Binding(
+            get: { keeper.keepEnabled },
+            set: { on in
+                if on {
+                    folderPurpose = .save
+                    showFolderPicker = true
+                } else {
+                    confirmStopKeeping = true
+                }
+            }
+        )) {
+            Label("Keep Models After Deleting App", systemImage: "externaldrive.badge.checkmark")
+        }
+        .font(.caption)
+        .disabled(keeper.activity == .saving || keeper.activity == .restoring)
+        Group {
+            if keeper.keepEnabled {
+                Text("Saved copy: \(keeper.savedLocation ?? "the \(ModelKeeper.copyFolderName) folder") in the Files app. After reinstalling, it's copied back instead of downloaded. Don't delete that folder.")
+            } else {
+                Text("Turn on, then in the picker tap Browse › On My iPhone › Downloads and tap Open. A \(ModelKeeper.copyFolderName) folder is saved there so reinstalling skips the download.")
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(.secondary)
+        if status.phase != .ready {
+            Button {
+                folderPurpose = .restore
+                showFolderPicker = true
+            } label: {
+                Label("Restore Saved Models", systemImage: "arrow.uturn.backward.circle")
+            }
+            .font(.caption)
+            .buttonStyle(.borderless)
+            .disabled(keeper.activity == .saving || keeper.activity == .restoring)
+        }
+        switch keeper.activity {
+        case .saving:
+            ProgressView("Saving a copy…").font(.caption2)
+        case .restoring:
+            ProgressView("Restoring saved models…").font(.caption2)
+        case .done(let message):
+            Text(message).font(.caption2).foregroundStyle(.green)
+        case .failed(let message):
+            Text(message).font(.caption2).foregroundStyle(.red)
+        case .idle:
+            EmptyView()
         }
     }
 
