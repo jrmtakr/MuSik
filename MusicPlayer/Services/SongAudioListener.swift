@@ -205,9 +205,16 @@ enum SongAudioListener {
             promptHint: promptHint,
             onProgress: onProgress
         ) {
-            let heardWords = summary.words.map {
-                HeardWord(token: $0.token, rawText: $0.rawText, time: $0.startTime, endTime: $0.endTime)
-            }
+            // Drop the speech model's non-lyric output before anything uses it: "[Music]" labels, repetition loops
+            // ("hhhhhhyhhhh", "వారినికికికి…"), phonetic symbols, and anything "heard" after the song ends.
+            let heardWords = filterTranscriptJunk(
+                summary.words.map {
+                    HeardWord(token: $0.token, rawText: $0.rawText, time: $0.startTime, endTime: $0.endTime)
+                },
+                title: titleHint,
+                artist: artistHint,
+                audioDuration: summary.durationSeconds
+            )
             let meaningfulCount = heardWords.filter { $0.token.count >= 3 && !stopWords.contains($0.token) }.count
             let wpm = Double(heardWords.count) / max(0.5, summary.durationSeconds / 60.0)
             let isInst = titleIsInstrumental
@@ -438,6 +445,201 @@ enum SongAudioListener {
         let absSorted = offsets.map { abs($0) }.sorted()
         let p90 = absSorted[min(absSorted.count - 1, Int((Double(absSorted.count) * 0.9).rounded(.up)) - 1)]
         return SyncAccuracyReport(matchedLines: offsets.count, totalLines: lines.count, medianOffsetSeconds: median, p90AbsOffsetSeconds: p90)
+    }
+
+    /// Scripts that the speech model hallucinates on beats/instrumentals but that essentially never appear in this
+    /// library; a word in one of them is dropped unless the song's own title or artist uses that script.
+    private static let rarelySungScriptRanges: [ClosedRange<UInt32>] = [
+        0x0530...0x058F, // Armenian
+        0x0700...0x074F, // Syriac
+        0x0780...0x07BF, // Thaana
+        0x0980...0x09FF, // Bengali
+        0x0A00...0x0A7F, // Gurmukhi
+        0x0A80...0x0AFF, // Gujarati
+        0x0B00...0x0B7F, // Oriya
+        0x0B80...0x0BFF, // Tamil
+        0x0C00...0x0C7F, // Telugu
+        0x0C80...0x0CFF, // Kannada
+        0x0D00...0x0D7F, // Malayalam
+        0x0D80...0x0DFF, // Sinhala
+        0x0E80...0x0EFF, // Lao
+        0x0F00...0x0FFF, // Tibetan
+        0x1000...0x109F, // Myanmar
+        0x10A0...0x10FF, // Georgian
+        0x1200...0x137F, // Ethiopic
+        0x1780...0x17FF  // Khmer
+    ]
+
+    private static let annotationKeywords = [
+        "music", "musica", "musique", "musik", "applause", "laugh", "instrumental", "singing", "humming", "inaudible", "silence",
+        "cheer", "upbeat", "beat", "piano", "guitar", "bass", "drum", "sigh", "breath", "noise", "static", "blank"
+    ]
+
+    /// True for a single transcript "word" that can't be a lyric: phonetic symbols, a repetition loop,
+    /// a lone consonant, or a rarely-sung script the song's title/artist doesn't use.
+    nonisolated static func isJunkTranscriptToken(_ raw: String, context: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Broken characters (shown as "?" boxes) come from the speech model splitting a symbol mid-byte.
+        if trimmed.unicodeScalars.contains(where: { $0.value == 0xFFFD }) { return true }
+        let scalars = trimmed.unicodeScalars.filter { CharacterSet.letters.contains($0) || CharacterSet.decimalDigits.contains($0) }
+        guard !scalars.isEmpty else { return true }
+        if trimmed.unicodeScalars.contains(where: { (0x0250...0x02FF).contains($0.value) }) {
+            return true
+        }
+        let letters = scalars.filter { CharacterSet.letters.contains($0) }
+        if !letters.isEmpty {
+            let contextScalars = context.unicodeScalars.map(\.value)
+            let rareCount = letters.filter { s in rarelySungScriptRanges.contains { $0.contains(s.value) } }.count
+            if rareCount * 2 >= letters.count {
+                let contextUsesScript = contextScalars.contains { v in
+                    rarelySungScriptRanges.contains { range in
+                        range.contains(v) && letters.contains(where: { range.contains($0.value) })
+                    }
+                }
+                if !contextUsesScript { return true }
+            }
+        }
+        let norm = Array(normalizeToken(trimmed))
+        if norm.count == 1, let only = norm.first, only.isLetter, only.isASCII, !"aiouy".contains(only) {
+            return true
+        }
+        if !norm.isEmpty, norm.allSatisfy({ $0 == "h" }) {
+            return true
+        }
+        if norm.count >= 8 {
+            var counts: [Character: Int] = [:]
+            for ch in norm { counts[ch, default: 0] += 1 }
+            if let top = counts.values.max(), Double(top) / Double(norm.count) >= 0.6 {
+                return true
+            }
+        }
+        if norm.count >= 10,
+           String(norm).range(of: #"(.{1,4})\1{4,}"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    /// Removes non-lyric speech-model output from a transcript (see `isJunkTranscriptToken`), plus bracketed
+    /// labels like "[Music]" / "*music*" / "(upbeat music)" and any word timed after the end of the audio.
+    nonisolated static func filterTranscriptJunk(
+        _ words: [HeardWord],
+        title: String?,
+        artist: String?,
+        audioDuration: Double?
+    ) -> [HeardWord] {
+        let context = [title ?? "", artist ?? ""].joined(separator: " ")
+        var out: [HeardWord] = []
+        var closing: Character?
+        var parenSpan: [HeardWord] = []
+        for word in words.sorted(by: { $0.time < $1.time }) {
+            let raw = (word.rawText.isEmpty ? word.token : word.rawText).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let close = closing {
+                if close == ")" { parenSpan.append(word) }
+                if raw.contains(close) {
+                    closing = nil
+                    if close == ")" {
+                        out.append(contentsOf: keptParenthesizedWords(parenSpan, context: context))
+                        parenSpan = []
+                    }
+                }
+                continue
+            }
+            if let audioDuration, audioDuration > 0, word.time > audioDuration + 0.5 { continue }
+            if raw.hasPrefix("[") {
+                if !raw.contains("]") { closing = "]" }
+                continue
+            }
+            if raw.hasPrefix("*") && raw.count > 1 {
+                if !raw.dropFirst().contains("*") { closing = "*" }
+                continue
+            }
+            if raw.hasPrefix("(") {
+                if raw.contains(")") {
+                    out.append(contentsOf: keptParenthesizedWords([word], context: context))
+                } else {
+                    closing = ")"
+                    parenSpan = [word]
+                }
+                continue
+            }
+            let withoutNotes = raw.replacingOccurrences(of: "♪", with: "").replacingOccurrences(of: "♫", with: "")
+            if withoutNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            if isJunkTranscriptToken(withoutNotes, context: context) { continue }
+            out.append(word)
+        }
+        if closing == ")" {
+            out.append(contentsOf: keptParenthesizedWords(parenSpan, context: context))
+        }
+        return dropPromptEchoes(dropStrayCJKWords(out, context: context), title: title, artist: artist)
+    }
+
+    /// The song's title and artist are given to the speech model as a hint. Over a beat with no singing it can
+    /// repeat that hint back ("Wings of Sunshine Wink Wins of sun Wings (Feat" on an instrumental). When hint words
+    /// make up a large share of everything heard, they are echoes rather than lyrics and are removed.
+    nonisolated static func dropPromptEchoes(_ words: [HeardWord], title: String?, artist: String?) -> [HeardWord] {
+        var hintVocab = Set(tokens([title ?? "", artist ?? ""].joined(separator: " ")).filter { $0.count >= 3 && !stopWords.contains($0) })
+        guard !hintVocab.isEmpty, words.count >= 4 else { return words }
+        hintVocab.formUnion(["feat", "featuring", "featured", "prod", "topic"])
+        func isEcho(_ w: HeardWord) -> Bool {
+            let tok = normalizeToken(w.rawText.isEmpty ? w.token : w.rawText).lowercased()
+            guard tok.count >= 3 else { return false }
+            return hintVocab.contains { v in v == tok || (v.count >= 4 && v.prefix(3) == tok.prefix(3)) }
+        }
+        let echoCount = words.filter(isEcho).count
+        guard Double(echoCount) / Double(words.count) >= 0.4 else { return words }
+        let fillers: Set<String> = ["of", "the", "a", "an", "and", "x", "by"]
+        return words.filter { w in
+            if isEcho(w) { return false }
+            let tok = normalizeToken(w.rawText.isEmpty ? w.token : w.rawText).lowercased()
+            return !fillers.contains(tok)
+        }
+    }
+
+    private nonisolated static func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { s in
+            let v = s.value
+            return (0x3040...0x30FF).contains(v) || (0x3400...0x9FFF).contains(v) || (0xAC00...0xD7AF).contains(v)
+                || (0x1100...0x11FF).contains(v) || (0xF900...0xFAFF).contains(v)
+        }
+    }
+
+    /// On an English song the speech model sometimes "hears" a sung sample or choir as Chinese names
+    /// ("王龍李博李博李玉" on Son in the Red Hat). When the song's title/artist use no CJK script and most heard
+    /// words are Latin, those stray CJK words are dropped. K-pop/J-pop keep theirs: their words are mostly CJK.
+    nonisolated static func dropStrayCJKWords(_ words: [HeardWord], context: String) -> [HeardWord] {
+        guard !containsCJK(context), !words.isEmpty else { return words }
+        let cjkCount = words.filter { containsCJK($0.rawText.isEmpty ? $0.token : $0.rawText) }.count
+        guard cjkCount > 0, Double(words.count - cjkCount) / Double(words.count) >= 0.7 else { return words }
+        return words.filter { !containsCJK($0.rawText.isEmpty ? $0.token : $0.rawText) }
+    }
+
+    private nonisolated static func keptParenthesizedWords(_ span: [HeardWord], context: String) -> [HeardWord] {
+        let joined = span.map { $0.rawText.isEmpty ? $0.token : $0.rawText }.joined(separator: " ")
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US"))
+        if annotationKeywords.contains(where: { joined.contains($0) }) { return [] }
+        return span.filter { w in
+            let cleaned = (w.rawText.isEmpty ? w.token : w.rawText).trimmingCharacters(in: CharacterSet(charactersIn: "() "))
+            return !isJunkTranscriptToken(cleaned, context: context)
+        }
+    }
+
+    /// True when transcript-built lyrics contain lines from the speech model's non-lyric output, so a cached copy
+    /// must be rebuilt rather than kept.
+    nonisolated static func lyricsContainTranscriptJunk(_ lyrics: ResolvedTrackLyrics) -> Bool {
+        // Only lyrics the app built from its own listening; real published lyrics may legitimately contain
+        // "[Chorus]" or a single letter and must never be refetched forever.
+        let label = lyrics.sourceLabel
+        guard label == "Vocal Adlibs & Instrumental" || label == "Full-Song Lyrics" else { return false }
+        let context = "\(lyrics.trackTitle) \(lyrics.artistName)"
+        for line in lyrics.lines where !line.isInstrumentalBreak {
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { continue }
+            if text.contains("[") || text.contains("♪") { return true }
+            let parts = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            if parts.contains(where: { isJunkTranscriptToken($0, context: context) }) { return true }
+        }
+        return false
     }
 
     static func listen(
@@ -852,6 +1054,15 @@ enum SongAudioListener {
         versionAlignmentConfidence(heard: heard, lyrics: lyrics).verdict
     }
 
+    /// `verdict` on a background thread; callers on the main thread use this so playback controls stay responsive.
+    static func verdictOffMain(heard: [HeardWord], lyrics: ResolvedTrackLyrics) async -> ListeningVerdict {
+        await Task.detached(priority: Task.currentPriority) { Self.verdict(heard: heard, lyrics: lyrics) }.value
+    }
+
+    static func hasOrderedPhraseMatchOffMain(heard: [HeardWord], lyrics: ResolvedTrackLyrics) async -> Bool {
+        await Task.detached(priority: Task.currentPriority) { Self.hasOrderedPhraseMatch(heard: heard, lyrics: lyrics) }.value
+    }
+
     /// Returns true when `heard` shares a real ordered phrase or >= 3 monotonic lyric anchors (prevents bag-of-words mislabels).
     static func hasOrderedPhraseMatch(heard: [HeardWord], lyrics: ResolvedTrackLyrics) -> Bool {
         guard heard.count >= 6, !lyrics.lines.isEmpty else { return false }
@@ -1216,10 +1427,15 @@ enum SongAudioListener {
         } else {
             working = alignPlainLyricsIntoRealTimeSync(lyrics: working, heard: heard, curve: curve)
         }
-        working = reconcileLyricsWithAudio(in: working, heard: heard, curve: curve)
+        // Lyrics published for this exact recording are never rewritten from what the speech model heard:
+        // on fast or mumbled verses (Young Thug "Hot") it hears almost nothing and replaced real lines with
+        // junk like "A (e) A (e)". Only instrumental breaks are added for them.
+        if !durationLocked {
+            working = reconcileLyricsWithAudio(in: working, heard: heard, curve: curve)
+        }
         working = refinePerLineVocalOnsets(in: working, curve: curve, maxShiftSeconds: durationLocked ? 0.2 : nil)
         working = withRealTimeWordTimings(in: working, heard: heard, curve: curve)
-        working = insertSpokenDialogueAndBreaks(in: working, heard: heard, curve: curve)
+        working = insertSpokenDialogueAndBreaks(in: working, heard: durationLocked ? nil : heard, curve: curve)
         if durationLocked, !(working.attributionText ?? "").contains(durationLockedNote) {
             working = ResolvedTrackLyrics(
                 cacheKey: working.cacheKey,
@@ -1719,6 +1935,8 @@ enum SongAudioListener {
     /// Reconciles online synced lines against actual heard vocals and the harmonic singing envelope
     /// so phantom alternate-version intros/ad-libs are removed, swapped verses are replaced with
     /// what this audio actually sings, and unambiguous censored masks reflect heard vocals.
+    static let versionReplacementMaxGlobalOverlap = 0.35
+
     private static func reconcileLyricsWithAudio(
         in lyrics: ResolvedTrackLyrics,
         heard: [HeardWord]?,
@@ -2049,7 +2267,10 @@ enum SongAudioListener {
                 let spanOverlap = spanMeaningful.isEmpty ? 0.0 :
                     Double(spanMeaningful.filter { sw in runVocab.contains(where: { tokensMatch($0, sw.token) }) }.count) / Double(spanMeaningful.count)
 
-                if spanHeard.count >= 12 && spanMeaningful.count >= 6 && spanOverlap < 0.12 {
+                // When most of the song matches these lyrics, an unmatched stretch is a verse the speech model
+                // couldn't make out, not a different version, so the real lines stay.
+                if spanHeard.count >= 12 && spanMeaningful.count >= 6 && spanOverlap < 0.12
+                    && globalLyricOverlap < Self.versionReplacementMaxGlobalOverlap {
                     let synthesized = buildSyncedLines(
                         from: spanHeard,
                         totalDuration: totalDuration,
