@@ -777,6 +777,26 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(kept.map(\.rawText), words)
     }
 
+    // MARK: - Speech Model Always Loads (tries each chip in turn)
+
+    func testSpeechModelTriesEveryChipAndNeverGivesUp() {
+        typealias Tier = WhisperTranscriptionEngine.ChipTier
+        // First setup with the app open: graphics chip first so lyrics work within a minute, then the rest.
+        XCTAssertEqual(WhisperTranscriptionEngine.chipOrder(inBackground: false, neuralAlreadySetUp: false),
+                       [Tier.graphics, .neuralEngine, .processor])
+        // Already set up for the Neural Engine: that loads in seconds, so it goes first.
+        XCTAssertEqual(WhisperTranscriptionEngine.chipOrder(inBackground: false, neuralAlreadySetUp: true).first, .neuralEngine)
+        // In the background the graphics chip isn't allowed, but the processor always is.
+        XCTAssertEqual(WhisperTranscriptionEngine.chipOrder(inBackground: true, neuralAlreadySetUp: false),
+                       [Tier.neuralEngine, .processor])
+        for background in [false, true] {
+            for setUp in [false, true] {
+                XCTAssertEqual(WhisperTranscriptionEngine.chipOrder(inBackground: background, neuralAlreadySetUp: setUp).last,
+                               .processor, "The processor is always the last resort")
+            }
+        }
+    }
+
     // MARK: - Vocal Separation
 
     func testSpectrogramRoundTripIsExact() throws {
