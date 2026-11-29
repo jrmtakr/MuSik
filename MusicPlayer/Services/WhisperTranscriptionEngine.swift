@@ -732,13 +732,13 @@ actor WhisperTranscriptionEngine {
             switch self {
             case .neuralEngine:
                 return ModelComputeOptions(melCompute: .cpuAndNeuralEngine, audioEncoderCompute: .cpuAndNeuralEngine,
-                                           textDecoderCompute: .cpuAndNeuralEngine, prefillCompute: .cpuOnly)
+                                           textDecoderCompute: .cpuAndNeuralEngine)
             case .graphics:
                 return ModelComputeOptions(melCompute: .cpuAndGPU, audioEncoderCompute: .cpuAndGPU,
-                                           textDecoderCompute: .cpuAndGPU, prefillCompute: .cpuOnly)
+                                           textDecoderCompute: .cpuAndGPU)
             case .processor:
                 return ModelComputeOptions(melCompute: .cpuOnly, audioEncoderCompute: .cpuOnly,
-                                           textDecoderCompute: .cpuOnly, prefillCompute: .cpuOnly)
+                                           textDecoderCompute: .cpuOnly)
             }
         }
 
