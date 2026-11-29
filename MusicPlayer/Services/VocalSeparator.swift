@@ -249,7 +249,8 @@ actor VocalSeparator {
             }
             Self.publish(.preparing, fraction: 1)
             let config = MLModelConfiguration()
-            config.computeUnits = .all
+            // Not the graphics chip: iOS blocks it in the background, and songs are separated on the home screen too.
+            config.computeUnits = .cpuAndNeuralEngine
             return try? MLModel(contentsOf: Self.compiledURL, configuration: config)
         }
         loadTask = task
