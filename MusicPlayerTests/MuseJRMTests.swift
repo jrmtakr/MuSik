@@ -795,6 +795,104 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(WhisperTranscriptionEngine.skippedChips(history: [0, 2, 0]), [.neuralEngine])
     }
 
+    // MARK: - Lyrics Don't Start in a Silent Intro
+
+    func testIntroWithNoSingingIsDetected() {
+        func w(_ t: Double) -> HeardWord {
+            HeardWord(token: "word", rawText: "word", time: t, endTime: t + 0.3)
+        }
+        // Vocals start at 34 s: lines placed before that would sit in the instrumental intro.
+        XCTAssertTrue(SongAudioListener.nothingSungBefore(35, heard: [34, 35, 36].map(w)))
+        XCTAssertTrue(SongAudioListener.nothingSungBefore(35, heard: [12, 34, 35].map(w)), "A stray word doesn't count")
+        XCTAssertFalse(SongAudioListener.nothingSungBefore(35, heard: [10, 14, 18, 22, 35].map(w)))
+    }
+
+    func testLyricsMoveOnlyWhenTheSingingAgreesOnOneDelay() {
+        // American Wedding: lines about 3.3 s late throughout.
+        let late = [-3.4, -3.2, -3.3, -3.5, -3.1, -3.3, -3.6, -3.2, -3.4, 9.0]
+        XCTAssertEqual(SongAudioListener.consistentShift(late) ?? 0, -3.3, accuracy: 0.11)
+        // Already lined up: nothing to fix.
+        XCTAssertNil(SongAudioListener.consistentShift([0.1, -0.1, 0.0, 0.2, -0.2, 0.1, 0.0, -0.1]))
+        // Lines disagree (some early, some late): no single shift.
+        XCTAssertNil(SongAudioListener.consistentShift([-4, 3, -2, 5, -6, 1, 4, -3, 2]))
+        // Too few matches to trust.
+        XCTAssertNil(SongAudioListener.consistentShift([-3, -3, -3]))
+    }
+
+    // MARK: - Uncensored Lyrics
+
+    func testMaskedWordsAreWrittenOut() {
+        XCTAssertEqual(SongAudioListener.uncensored("what the f**k is this"), "what the fuck is this")
+        XCTAssertEqual(SongAudioListener.uncensored("Sh*t, b!tch, f***in' n***as"), "Shit, bitch, fuckin' niggas")
+        XCTAssertEqual(SongAudioListener.uncensored("F***ING LOUD"), "FUCKING LOUD")
+        XCTAssertEqual(SongAudioListener.uncensored("kick a** and d*mn"), "kick ass and damn")
+        // Normal punctuation and names with symbols are left alone.
+        XCTAssertEqual(SongAudioListener.uncensored("Hey! A$AP and Ke$ha, damn!!"), "Hey! A$AP and Ke$ha, damn!!")
+        XCTAssertEqual(SongAudioListener.uncensored("no stars here"), "no stars here")
+    }
+
+    // MARK: - One Listen Per Song
+
+    func testWholeSongTranscriptServesShorterRequests() {
+        typealias Engine = WhisperTranscriptionEngine
+        let words = [3.0, 90.0, 179.0, 200.0].map {
+            Engine.TranscribedWord(rawText: "w", token: "w", startTime: $0, endTime: $0 + 0.4)
+        }
+        let whole = Engine.TranscriptionSummary(words: words, detectedLanguage: "en", avgNoSpeechProb: 0.1, durationSeconds: 245)
+        let start = Engine.trimmed(whole, to: 180)
+        XCTAssertEqual(start.words.map(\.startTime), [3, 90, 179])
+        XCTAssertEqual(start.durationSeconds, 180)
+        XCTAssertEqual(Engine.trimmed(whole, to: 900).words.count, 4, "Asking for more than the song returns all of it")
+    }
+
+    // MARK: - Setup Progress Estimate
+
+    func testSetupProgressGrowsButNeverClaimsDone() {
+        XCTAssertEqual(SpeechModelStatus.setupProgress(elapsed: 0, expected: 400), 0)
+        XCTAssertEqual(SpeechModelStatus.setupProgress(elapsed: 200, expected: 400), 0.5, accuracy: 0.001)
+        let late = SpeechModelStatus.setupProgress(elapsed: 800, expected: 400)
+        XCTAssertGreaterThan(late, 0.9)
+        XCTAssertLessThan(late, 1.0, "Never shows done before setup really finishes")
+        XCTAssertGreaterThan(SpeechModelStatus.setupProgress(elapsed: 900, expected: 400), late, "Keeps moving")
+    }
+
+    // MARK: - Keep Models After Deleting the App
+
+    func testSavedModelCopyRoundTripsAndOnlyCopiesWhatChanged() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("keeper-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let app = root.appendingPathComponent("app", isDirectory: true)
+        let picked = root.appendingPathComponent("Downloads", isDirectory: true)
+        let saved = picked.appendingPathComponent(ModelKeeper.copyFolderName, isDirectory: true)
+        let weights = app.appendingPathComponent("WhisperModels/models/v/AudioEncoder.mlmodelc/weights/weight.bin")
+        let vocal = app.appendingPathComponent("VocalModels/UVR.mlmodelc/model.mil")
+        try fm.createDirectory(at: weights.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: vocal.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 7, count: 4096).write(to: weights)
+        try Data("mil".utf8).write(to: vocal)
+
+        XCTAssertEqual(ModelKeeper.mergeCopy(folders: ModelKeeper.modelFolderNames, from: app, to: saved), 2)
+        // Nothing changed: nothing is copied again.
+        XCTAssertEqual(ModelKeeper.mergeCopy(folders: ModelKeeper.modelFolderNames, from: app, to: saved), 0)
+        // The user may pick the saved folder itself or the folder holding it.
+        XCTAssertEqual(ModelKeeper.copyFolder(in: picked)?.standardizedFileURL, saved.standardizedFileURL)
+        XCTAssertEqual(ModelKeeper.copyFolder(in: saved)?.standardizedFileURL, saved.standardizedFileURL)
+        XCTAssertNil(ModelKeeper.copyFolder(in: app.appendingPathComponent("WhisperModels")))
+
+        // The Files app path shown to the user.
+        XCTAssertEqual(ModelKeeper.filesAppPath(for: URL(fileURLWithPath: "/private/var/mobile/Containers/Shared/AppGroup/X/File Provider Storage/Downloads")),
+                       "On My iPhone › Downloads › MuseJRM Models")
+        XCTAssertEqual(ModelKeeper.filesAppPath(for: URL(fileURLWithPath: "/private/var/mobile/Library/Mobile Documents/com~apple~CloudDocs")),
+                       "iCloud Drive › MuseJRM Models")
+
+        // After deleting the app (its files are gone), restoring brings everything back byte for byte.
+        try fm.removeItem(at: app)
+        XCTAssertEqual(ModelKeeper.mergeCopy(folders: ModelKeeper.modelFolderNames, from: saved, to: app), 2)
+        XCTAssertEqual(try Data(contentsOf: weights), Data(repeating: 7, count: 4096))
+        XCTAssertEqual(try Data(contentsOf: vocal), Data("mil".utf8))
+    }
+
     // MARK: - Vocal Separation
 
     func testSpectrogramRoundTripIsExact() throws {
