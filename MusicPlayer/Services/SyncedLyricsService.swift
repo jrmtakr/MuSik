@@ -161,7 +161,7 @@ struct AIRecognizedTrackInfo: Equatable, Sendable {
 @Observable
 final class SyncedLyricsService {
     static let shared = SyncedLyricsService()
-    nonisolated static let currentAlignmentVersion = 11
+    nonisolated static let currentAlignmentVersion = 12
 
     var currentLyrics: ResolvedTrackLyrics?
     var currentLoadingKey: String?
@@ -252,8 +252,10 @@ final class SyncedLyricsService {
                    !item.isHLS,
                    !disk.sourceLabel.localizedCaseInsensitiveContains("Custom") {
                     activeRefinementTask?.cancel()
-                    activeRefinementTask = Task { [weak self] in
+                    activeRefinementTask = Task(priority: .utility) { [weak self] in
                         guard let self else { return }
+                        await PlaybackStartGate.waitForPlaybackToStart()
+                        guard !Task.isCancelled else { return }
                         let summary = await SongAudioListener.listenWithSummary(
                             to: item.fileURL,
                             titleHint: item.displayTitle,
@@ -267,13 +269,11 @@ final class SyncedLyricsService {
                             guard let lang = summary.detectedLanguage?.lowercased(), !lang.isEmpty else { return false }
                             return !lang.hasPrefix("en")
                         }()
-                        let isContradicted: Bool = {
-                            guard let heard, !disk.sourceLabel.contains("Transcribed"), !isNonEnglish else { return false }
-                            if case .contradicted = SongAudioListener.verdict(heard: heard, lyrics: disk) {
-                                return true
-                            }
-                            return false
-                        }()
+                        var isContradicted = false
+                        if let heard, !disk.sourceLabel.contains("Transcribed"), !isNonEnglish,
+                           case .contradicted = await SongAudioListener.verdictOffMain(heard: heard, lyrics: disk) {
+                            isContradicted = true
+                        }
                         let isLegacyStudioCache = disk.sourceLabel.contains("Studio")
                             || disk.attributionText?.contains("Kugou") == true
                             || disk.attributionText?.contains("NetEase") == true
@@ -431,7 +431,7 @@ final class SyncedLyricsService {
                 )
 
                 if !candidates.isEmpty,
-                   var initialChosen = selectVerifiedLyrics(
+                   var initialChosen = await selectVerifiedLyrics(
                        from: candidates,
                        targetTitle: rawTitle,
                        targetArtist: rawArtist,
@@ -488,7 +488,7 @@ final class SyncedLyricsService {
                 }()
                 let englishASROnForeignTrack = isNonEnglish && (summary.detectedLanguage?.lowercased().hasPrefix("en") ?? false)
 
-                var chosen = selectVerifiedLyrics(
+                var chosen = await selectVerifiedLyrics(
                     from: candidates,
                     targetTitle: rawTitle,
                     targetArtist: rawArtist,
@@ -594,8 +594,10 @@ final class SyncedLyricsService {
         candidates: [ResolvedTrackLyrics]
     ) {
         activeRefinementTask?.cancel()
-        activeRefinementTask = Task { [weak self] in
+        activeRefinementTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
+            await PlaybackStartGate.waitForPlaybackToStart()
+            guard !Task.isCancelled else { return }
             let summary = await SongAudioListener.listenWithSummary(
                 to: item.fileURL,
                 titleHint: rawTitle,
@@ -638,6 +640,15 @@ final class SyncedLyricsService {
         if lyrics.sourceLabel.localizedCaseInsensitiveContains("Custom") { return false }
         if isDotsOnlyLyrics(lyrics) {
             return !SongAudioListener.hasInstrumentalFilenameHint(title)
+        }
+        // Before version 12, published lyrics could have whole verses swapped for speech-model guesses
+        // ("A (e) A (e)" on Hot); rebuild them once from the original lyrics.
+        if lyrics.alignmentVersion < 12 && isScorableSyncedLyrics(lyrics) {
+            return true
+        }
+        // Lines built from speech-model junk ("[Music]", "hhhhhh…", Telugu loops on an English song) must be redone.
+        if SongAudioListener.lyricsContainTranscriptJunk(lyrics) {
+            return true
         }
         let attribution = (lyrics.attributionText ?? "").lowercased()
         return attribution.contains("section-dtw") || lyrics.sourceLabel.lowercased().contains("auto-aligned")
@@ -683,8 +694,10 @@ final class SyncedLyricsService {
         return !(label.contains("full-song") || label.contains("adlib") || label.contains("instrumental") || label.contains("transcribed"))
     }
 
-    private static func recordSyncAccuracy(item: MediaItem, lyrics: ResolvedTrackLyrics, heard: [HeardWord], source: String) {
-        let report = SongAudioListener.syncAccuracyReport(lyrics: lyrics, heard: heard)
+    private static func recordSyncAccuracy(item: MediaItem, lyrics: ResolvedTrackLyrics, heard: [HeardWord], source: String) async {
+        let report = await Task.detached(priority: .utility) {
+            SongAudioListener.syncAccuracyReport(lyrics: lyrics, heard: heard)
+        }.value
         SyncDiagnosticsService.shared.updateTrack(relativePath: item.relativePath, fileName: item.fileName) { diag in
             diag.syncMatchedLines = "\(report.matchedLines)/\(report.totalLines)"
             diag.syncMedianOffsetSeconds = report.medianOffsetSeconds.map { ($0 * 100).rounded() / 100 }
@@ -715,7 +728,7 @@ final class SyncedLyricsService {
                 allowModelDownload: false
             )
             guard !Task.isCancelled, !summary.words.isEmpty else { return }
-            Self.recordSyncAccuracy(item: item, lyrics: lyrics, heard: summary.words, source: "playback check")
+            await Self.recordSyncAccuracy(item: item, lyrics: lyrics, heard: summary.words, source: "playback check")
         }
     }
 
@@ -728,8 +741,10 @@ final class SyncedLyricsService {
         vocalCurve: VocalEnvelope?
     ) {
         activeRefinementTask?.cancel()
-        activeRefinementTask = Task { [weak self] in
+        activeRefinementTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
+            await PlaybackStartGate.waitForPlaybackToStart()
+            guard !Task.isCancelled else { return }
             let summary = await Self.listenSummaryBounded(
                 to: item.fileURL,
                 titleHint: rawTitle,
@@ -750,7 +765,7 @@ final class SyncedLyricsService {
             }()
             let englishASROnForeignTrack = isNonEnglish && (summary.detectedLanguage?.lowercased().hasPrefix("en") ?? false)
 
-            guard var refined = selectVerifiedLyrics(
+            guard var refined = await selectVerifiedLyrics(
                 from: candidates,
                 targetTitle: rawTitle,
                 targetArtist: rawArtist,
@@ -904,7 +919,7 @@ final class SyncedLyricsService {
             duration: duration
         )
         guard !candidates.isEmpty else { return nil }
-        return selectVerifiedCandidateWithConfidence(
+        return await selectVerifiedCandidateOffMain(
             from: candidates,
             targetTitle: title,
             targetArtist: artist,
@@ -1376,7 +1391,8 @@ final class SyncedLyricsService {
         heard: [HeardWord]?,
         isNonEnglish: Bool,
         englishASROnForeignTrack: Bool,
-        vocalCurve: VocalEnvelope? = nil
+        vocalCurve: VocalEnvelope? = nil,
+        precomputed: [PrecomputedCandidateScore]? = nil
     ) -> (lyrics: ResolvedTrackLyrics, confirmedByAudio: Bool)? {
         guard !candidates.isEmpty else { return nil }
         let targetText = "\(targetTitle) \(targetArtist)"
@@ -1393,7 +1409,8 @@ final class SyncedLyricsService {
         var bestConfirmed = false
         var bestScore = -Double.infinity
 
-        for cand in candidates {
+        for (candIndex, cand) in candidates.enumerated() {
+            let pre = (precomputed?.count == candidates.count) ? precomputed?[candIndex] : nil
             let hasNativeWords = cand.lines.contains { $0.hasNativeWordTimings && !$0.words.isEmpty }
             var score = hasNativeWords ? 0.30 : (cand.isTimeSynced ? 0.25 : 0.0)
             let compat = Self.versionCompatibilityScore(
@@ -1410,7 +1427,7 @@ final class SyncedLyricsService {
             }
 
             if let vocalCurve, cand.isTimeSynced {
-                let acousticScore = SongAudioListener.acousticTimingScore(for: cand, curve: vocalCurve)
+                let acousticScore = pre?.acoustic ?? SongAudioListener.acousticTimingScore(for: cand, curve: vocalCurve)
                 score += acousticScore * 1.4
             }
 
@@ -1418,7 +1435,7 @@ final class SyncedLyricsService {
             var rejected = false
 
             if let heard, !heard.isEmpty {
-                let report = SongAudioListener.versionAlignmentConfidence(heard: heard, lyrics: cand)
+                let report = pre?.report ?? SongAudioListener.versionAlignmentConfidence(heard: heard, lyrics: cand)
                 let foreignMismatch = englishASROnForeignTrack || (isNonEnglish && Self.containsNonLatinScript(cand))
                 switch report.verdict {
                 case .confirmed:
@@ -1442,6 +1459,24 @@ final class SyncedLyricsService {
                 rejected = true
             }
 
+            // With no known artist, a same-titled song (file "CAN'T HURRY LOVE - rzimon" got "You Can't Hurry Love")
+            // is only used when the words heard in the audio confirm it.
+            if !artistIsKnown && !confirmed, let report = pre?.report, report.totalActiveWindows >= 2 {
+                rejected = true
+            }
+            // With no known artist, a recording of a very different length ("Stars" by Hum, 5:09, for a 1:55
+            // file) is a different song, not this one.
+            if !artistIsKnown && !confirmed, let targetDuration, let candDur = cand.expectedDurationSeconds,
+               targetDuration > 20, candDur > 20, abs(targetDuration - candDur) > 30 {
+                rejected = true
+            }
+
+            // Another song by the same artist (Datfootdive "for..." and "Do You Love Me" both got the lyrics of
+            // "She Said, ...") is never used unless the audio itself confirms those words.
+            if !confirmed && !Self.candidateTitleMatches(target: targetTitle, candidate: cand.trackTitle) {
+                rejected = true
+            }
+
             if !rejected && score > bestScore {
                 bestScore = score
                 bestCandidate = cand
@@ -1453,6 +1488,75 @@ final class SyncedLyricsService {
         return (selected, bestConfirmed)
     }
 
+    /// False when a candidate is clearly a different song title. Only judged for Latin-script titles, since a
+    /// romanized file name can legitimately match lyrics titled in Japanese, Korean or Chinese.
+    nonisolated static func candidateTitleMatches(target: String, candidate: String) -> Bool {
+        func isLatin(_ text: String) -> Bool {
+            text.unicodeScalars.allSatisfy { $0.value < 0x0250 || !CharacterSet.letters.contains($0) }
+        }
+        guard isLatin(target), isLatin(candidate) else { return true }
+        let t = SongIdentificationService.stripVersionNoise(target, keepVersionTags: false)
+        let c = SongIdentificationService.stripVersionNoise(candidate, keepVersionTags: false)
+        let tKey = normalizeComparable(t)
+        let cKey = normalizeComparable(c)
+        guard !tKey.isEmpty, !cKey.isEmpty else { return true }
+        if tKey == cKey { return true }
+        return SongIdentificationService.similarity(t, c) >= 0.5
+    }
+
+    struct PrecomputedCandidateScore: Sendable {
+        let acoustic: Double?
+        let report: SongAudioListener.VersionAlignmentReport?
+    }
+
+    /// Same as `selectVerifiedCandidateWithConfidence`, but the expensive per-candidate audio checks (comparing
+    /// hundreds of heard words against every candidate) run on a background thread. Running them on the main
+    /// thread froze playback controls for seconds at the start of long songs (Hot, Ikasuze! Positive Thinking).
+    func selectVerifiedCandidateOffMain(
+        from candidates: [ResolvedTrackLyrics],
+        targetTitle: String,
+        targetArtist: String,
+        targetDuration: Double?,
+        heard: [HeardWord]?,
+        isNonEnglish: Bool,
+        englishASROnForeignTrack: Bool,
+        vocalCurve: VocalEnvelope? = nil
+    ) async -> (lyrics: ResolvedTrackLyrics, confirmedByAudio: Bool)? {
+        guard !candidates.isEmpty else { return nil }
+        let pre = await Self.precomputeCandidateScores(candidates: candidates, heard: heard, vocalCurve: vocalCurve)
+        return selectVerifiedCandidateWithConfidence(
+            from: candidates,
+            targetTitle: targetTitle,
+            targetArtist: targetArtist,
+            targetDuration: targetDuration,
+            heard: heard,
+            isNonEnglish: isNonEnglish,
+            englishASROnForeignTrack: englishASROnForeignTrack,
+            vocalCurve: vocalCurve,
+            precomputed: pre
+        )
+    }
+
+    nonisolated static func precomputeCandidateScores(
+        candidates: [ResolvedTrackLyrics],
+        heard: [HeardWord]?,
+        vocalCurve: VocalEnvelope?
+    ) async -> [PrecomputedCandidateScore] {
+        await Task.detached(priority: Task.currentPriority) {
+            candidates.map { cand in
+                let acoustic: Double? = {
+                    guard let vocalCurve, cand.isTimeSynced else { return nil }
+                    return SongAudioListener.acousticTimingScore(for: cand, curve: vocalCurve)
+                }()
+                let report: SongAudioListener.VersionAlignmentReport? = {
+                    guard let heard, !heard.isEmpty else { return nil }
+                    return SongAudioListener.versionAlignmentConfidence(heard: heard, lyrics: cand)
+                }()
+                return PrecomputedCandidateScore(acoustic: acoustic, report: report)
+            }
+        }.value
+    }
+
     private func selectVerifiedLyrics(
         from candidates: [ResolvedTrackLyrics],
         targetTitle: String,
@@ -1462,8 +1566,8 @@ final class SyncedLyricsService {
         isNonEnglish: Bool,
         englishASROnForeignTrack: Bool,
         vocalCurve: VocalEnvelope? = nil
-    ) -> ResolvedTrackLyrics? {
-        selectVerifiedCandidateWithConfidence(
+    ) async -> ResolvedTrackLyrics? {
+        await selectVerifiedCandidateOffMain(
             from: candidates,
             targetTitle: targetTitle,
             targetArtist: targetArtist,
@@ -1532,7 +1636,7 @@ final class SyncedLyricsService {
         let langHintNonEnglish = isNonEnglish || SongAudioListener.detectLanguageContext(title: title, artist: artist.isEmpty ? nil : artist).isNonEnglish
 
         // Don't lock in clearly wrong version lyrics if the audio contradicted all candidates.
-        if var selected = selectVerifiedLyrics(
+        if var selected = await selectVerifiedLyrics(
             from: candidates,
             targetTitle: title,
             targetArtist: artist,
@@ -1676,7 +1780,7 @@ final class SyncedLyricsService {
             }
         }
         if let heard, !heard.isEmpty, Self.isScorableSyncedLyrics(stored) {
-            Self.recordSyncAccuracy(item: item, lyrics: stored, heard: heard, source: "alignment listen")
+            await Self.recordSyncAccuracy(item: item, lyrics: stored, heard: heard, source: "alignment listen")
             syncCheckedPaths.insert(item.relativePath)
         }
         autoAttemptedKeys.insert(key)
@@ -1760,7 +1864,7 @@ final class SyncedLyricsService {
             duration: duration,
             rawTitleOverride: customTitle
         )
-        return selectVerifiedLyrics(
+        return await selectVerifiedLyrics(
             from: candidates,
             targetTitle: rawTitle,
             targetArtist: rawArtist,

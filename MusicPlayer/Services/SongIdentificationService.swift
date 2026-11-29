@@ -254,9 +254,11 @@ final class SongIdentificationService {
 
     private func startWorkerIfNeeded() {
         guard worker == nil else { return }
-        worker = Task { [weak self] in
+        // Background matching runs below playback priority so a song that's starting gets the CPU first.
+        worker = Task(priority: .utility) { [weak self] in
             while true {
                 guard let self else { return }
+                await PlaybackStartGate.waitForPlaybackToStart()
                 guard !self.queue.isEmpty else {
                     self.worker = nil
                     self.pendingCount = 0
@@ -558,7 +560,11 @@ final class SongIdentificationService {
         // Fast Synced Path: when catalog/YouTube already confirmed the exact track and we already have
         // time-synced lyrics matching its harmonic vocal curve, align & finish in ~2-3s instead of running slow full-song STT.
         let modelReadyInRAM = await WhisperTranscriptionEngine.shared.isModelReadyInMemory
+        // A song found only by searching its bare title (file "STARS.mp4" -> "Stars" by Hum) is a guess: it must
+        // be confirmed by the listening pass below before its lyrics are used.
+        let isTitleOnlyGuess = Self.isTitleOnlyGuess(seedArtist: bestSeedArtist, source: song?.source)
         if let immediateSong = song,
+           !isTitleOnlyGuess,
            !titleHasInstrumentalHint,
            let prefetchedCandidates,
            !prefetchedCandidates.isEmpty,
@@ -567,7 +573,7 @@ final class SongIdentificationService {
                 Self.similarity(Self.stripVersionNoise(cand.trackTitle, keepVersionTags: false),
                                 Self.stripVersionNoise(immediateSong.title, keepVersionTags: false)) >= 0.8
             }
-            if let verified = SyncedLyricsService.shared.selectVerifiedCandidateWithConfidence(
+            if let verified = await SyncedLyricsService.shared.selectVerifiedCandidateOffMain(
                 from: titleMatched.isEmpty ? prefetchedCandidates : titleMatched,
                 targetTitle: immediateSong.title,
                 targetArtist: immediateSong.artist,
@@ -679,15 +685,32 @@ final class SongIdentificationService {
                     Self.similarity(Self.stripVersionNoise(cand.trackTitle, keepVersionTags: false),
                                     Self.stripVersionNoise(candidate.title, keepVersionTags: false)) >= 0.8
                 }
-                if let verified = SyncedLyricsService.shared.selectVerifiedCandidateWithConfidence(
-                    from: titleMatched.isEmpty ? prefetchedCandidates : titleMatched,
+                let pool = titleMatched.isEmpty ? prefetchedCandidates : titleMatched
+                let verified = await SyncedLyricsService.shared.selectVerifiedCandidateOffMain(
+                    from: pool,
                     targetTitle: candidate.title,
                     targetArtist: candidate.artist,
                     targetDuration: candidate.durationSeconds ?? request.durationSeconds,
                     heard: heard,
                     isNonEnglish: isNonEnglishTrack,
                     englishASROnForeignTrack: englishASROnForeignTrack
-                ) {
+                )
+                if isTitleOnlyGuess, !englishASROnForeignTrack, verified?.confirmedByAudio != true {
+                    var allContradicted = !pool.isEmpty
+                    for cand in pool {
+                        if case .contradicted = await SongAudioListener.verdictOffMain(heard: heard, lyrics: cand) { continue }
+                        allContradicted = false
+                        break
+                    }
+                    if allContradicted {
+                        // The audio says this is a different song with the same title; look it up by what was heard.
+                        song = nil
+                        lyricsToAlign = nil
+                    } else if let verified {
+                        lyricsToAlign = verified.lyrics
+                        song = candidate
+                    }
+                } else if let verified {
                     if verified.confirmedByAudio {
                         candidate.source += " + heard lyrics match"
                     }
@@ -700,12 +723,18 @@ final class SongIdentificationService {
                 duration: candidate.durationSeconds ?? request.durationSeconds
             ), Self.similarity(Self.stripVersionNoise(lyrics.trackTitle, keepVersionTags: false),
                                 Self.stripVersionNoise(candidate.title, keepVersionTags: false)) >= 0.8 {
-                switch SongAudioListener.verdict(heard: heard, lyrics: lyrics) {
+                switch await SongAudioListener.verdictOffMain(heard: heard, lyrics: lyrics) {
                 case .confirmed:
                     candidate.source += " + heard lyrics match"
                     lyricsToAlign = lyrics
                     song = candidate
                 case .contradicted:
+                    if isTitleOnlyGuess && !englishASROnForeignTrack {
+                        // A bare-title guess the audio disagrees with is dropped so the heard lyrics can find the song.
+                        song = nil
+                        lyricsToAlign = nil
+                        break
+                    }
                     // Keep verified catalog/playlist/title metadata (noisy ASR on beats/skits must never
                     // wipe out a real match); if foreign vocals were transcribed in English, don't block valid foreign lyrics.
                     lyricsToAlign = englishASROnForeignTrack ? lyrics : nil
@@ -764,7 +793,7 @@ final class SongIdentificationService {
             ) {
                 var acceptable = true
                 if !blockEnglishAudioGuess, let heard, !heard.isEmpty {
-                    if case .contradicted = SongAudioListener.verdict(heard: heard, lyrics: geniusHit.lyrics) {
+                    if case .contradicted = await SongAudioListener.verdictOffMain(heard: heard, lyrics: geniusHit.lyrics) {
                         acceptable = false
                     }
                 }
@@ -1181,9 +1210,9 @@ final class SongIdentificationService {
                     expectedDurationSeconds: duration,
                     lines: parsed.lines
                 )
-                guard case .confirmed(let ratio) = SongAudioListener.verdict(heard: heard, lyrics: lyrics),
+                guard case .confirmed(let ratio) = await SongAudioListener.verdictOffMain(heard: heard, lyrics: lyrics),
                       ratio >= 0.45,
-                      SongAudioListener.hasOrderedPhraseMatch(heard: heard, lyrics: lyrics) else {
+                      await SongAudioListener.hasOrderedPhraseMatchOffMain(heard: heard, lyrics: lyrics) else {
                     continue
                 }
                 // Lyrics match strongly. Pull album/cover from a catalog when one agrees.
@@ -1218,6 +1247,13 @@ final class SongIdentificationService {
             }
         }
         return nil
+    }
+
+    /// True when the only evidence for an identification is a catalog search on the file's title, with no artist
+    /// from the file, its metadata or a playlist.
+    nonisolated static func isTitleOnlyGuess(seedArtist: String, source: String?) -> Bool {
+        guard seedArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let source else { return false }
+        return source.hasPrefix("Video title") || source.hasPrefix("File name")
     }
 
     nonisolated private static func isGenericTitleHint(_ raw: String) -> Bool {

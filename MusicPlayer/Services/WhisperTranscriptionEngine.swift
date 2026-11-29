@@ -245,17 +245,66 @@ actor WhisperTranscriptionEngine {
         }
 
         onProgress?(1, totalChunks, totalSec)
-        guard let results = try? await kit.transcribe(
-            audioArray: pcm.samples,
-            decodeOptions: options,
-            callback: { progress in
-                let step = max(1, min(totalChunks, progress.windowId + 1))
-                onProgress?(step, totalChunks, totalSec)
-                return !Task.isCancelled
+        // Parallel listening: split the song into overlapping 30s slices (every part of the song is kept, nothing
+        // is skipped for being instrumental) and decode up to 4 slices at once on the Neural Engine.
+        let transcribeStarted = Date()
+        let sampleRate = WhisperKit.sampleRate
+        let slices = Self.transcriptionSlices(totalSamples: pcm.samples.count, sampleRate: sampleRate)
+        var sliceResultSets: [(results: [TranscriptionResult], offset: Double, keep: Range<Double>)] = []
+        var lockedLanguage: String?
+        if slices.count <= 1 {
+            guard let results = try? await kit.transcribe(
+                audioArray: pcm.samples,
+                decodeOptions: options,
+                callback: { progress in
+                    let step = max(1, min(totalChunks, progress.windowId + 1))
+                    onProgress?(step, totalChunks, totalSec)
+                    return !Task.isCancelled
+                }
+            ) else {
+                return nil
             }
-        ) else {
-            return nil
+            sliceResultSets = [(results, 0, 0..<Double.greatestFiniteMagnitude)]
+        } else {
+            var sliceOptions = options
+            if useAutoLang {
+                // Detect the language once on the loudest slice and use it for every slice, so a beat-only slice
+                // can't be decoded as a random language on its own.
+                let loudest = slices.max(by: { Self.rms(pcm.samples, $0.start, $0.end) < Self.rms(pcm.samples, $1.start, $1.end) })
+                if let loudest,
+                   let detected = try? await kit.detectLangauge(audioArray: Array(pcm.samples[loudest.start..<loudest.end])),
+                   let raw = detected.langProbs[detected.language] {
+                    let probability = raw <= 0 ? Double(exp(raw)) : Double(raw)
+                    if probability >= 0.6 { lockedLanguage = detected.language }
+                }
+            }
+            if let lockedLanguage {
+                sliceOptions.language = lockedLanguage
+                sliceOptions.detectLanguage = false
+            }
+            sliceOptions.concurrentWorkerCount = 4
+            let arrays = slices.map { Array(pcm.samples[$0.start..<$0.end]) }
+            let outcomes = await kit.transcribeWithResults(
+                audioArrays: arrays,
+                decodeOptions: sliceOptions,
+                callback: { progress in
+                    let step = max(1, min(totalChunks, progress.windowId + 1))
+                    onProgress?(step, totalChunks, totalSec)
+                    return !Task.isCancelled
+                }
+            )
+            for (index, outcome) in outcomes.enumerated() where index < slices.count {
+                if case .success(let results) = outcome {
+                    let slice = slices[index]
+                    sliceResultSets.append((results, Double(slice.start) / Double(sampleRate), slice.keepStart..<slice.keepEnd))
+                }
+            }
+            guard !sliceResultSets.isEmpty else { return nil }
         }
+        let elapsed = Date().timeIntervalSince(transcribeStarted)
+        let timingLine = "MJRM transcribe seconds=\(String(format: "%.1f", elapsed)) audio=\(String(format: "%.1f", totalSec)) slices=\(slices.count) lang=\(lockedLanguage ?? languageHint ?? "auto")"
+        Self.transcribeLogger.notice("\(timingLine, privacy: .public)")
+        DebugLogBuffer.shared.append(timingLine)
 
         onProgress?(totalChunks, totalChunks, totalSec)
         var words: [TranscribedWord] = []
@@ -263,7 +312,12 @@ actor WhisperTranscriptionEngine {
         var noSpeechSum = 0.0
         var noSpeechWeight = 0.0
 
-        func extractWords(from segResults: [TranscriptionResult], timeUpperBound: Double? = nil) -> (words: [TranscribedWord], langs: [String: Int], nsSum: Double, nsWeight: Double) {
+        func extractWords(
+            from segResults: [TranscriptionResult],
+            timeUpperBound: Double? = nil,
+            timeOffset: Double = 0,
+            keepRange: Range<Double>? = nil
+        ) -> (words: [TranscribedWord], langs: [String: Int], nsSum: Double, nsWeight: Double) {
             var localWords: [TranscribedWord] = []
             var localLangs: [String: Int] = [:]
             var localSum = 0.0
@@ -298,9 +352,10 @@ actor WhisperTranscriptionEngine {
                                 .trimmingCharacters(in: .whitespacesAndNewlines)
                             let parts = cleanedRaw.split(whereSeparator: { $0.isWhitespace }).map(String.init)
                             guard !parts.isEmpty else { continue }
-                            let s0 = max(0, Double(w.start))
+                            let s0 = max(0, Double(w.start)) + timeOffset
                             if let timeUpperBound, s0 >= timeUpperBound { continue }
-                            let e0 = max(s0 + 0.05, Double(w.end))
+                            if let keepRange, !keepRange.contains(s0) { continue }
+                            let e0 = max(s0 + 0.05, Double(w.end) + timeOffset)
                             let stepDur = (e0 - s0) / Double(parts.count)
                             for (idx, p) in parts.enumerated() {
                                 let tok = SongAudioListener.normalizeToken(p)
@@ -316,9 +371,10 @@ actor WhisperTranscriptionEngine {
                             .trimmingCharacters(in: .whitespacesAndNewlines)
                         let parts = cleanSeg.split(whereSeparator: { $0.isWhitespace }).map(String.init)
                         guard !parts.isEmpty else { continue }
-                        let s0 = max(0, Double(seg.start))
+                        let s0 = max(0, Double(seg.start)) + timeOffset
                         if let timeUpperBound, s0 >= timeUpperBound { continue }
-                        let e0 = max(s0 + 0.2, Double(seg.end))
+                        if let keepRange, !keepRange.contains(s0) { continue }
+                        let e0 = max(s0 + 0.2, Double(seg.end) + timeOffset)
                         let stepDur = (e0 - s0) / Double(parts.count)
                         for (idx, p) in parts.enumerated() {
                             let tok = SongAudioListener.normalizeToken(p)
@@ -333,11 +389,14 @@ actor WhisperTranscriptionEngine {
             return (localWords, localLangs, localSum, localWeight)
         }
 
-        let mainPass = extractWords(from: results)
-        words = mainPass.words
-        langCounts = mainPass.langs
-        noSpeechSum = mainPass.nsSum
-        noSpeechWeight = mainPass.nsWeight
+        for sliceSet in sliceResultSets {
+            let pass = extractWords(from: sliceSet.results, timeOffset: sliceSet.offset, keepRange: sliceSet.keep)
+            words.append(contentsOf: pass.words)
+            for (lang, count) in pass.langs { langCounts[lang, default: 0] += count }
+            noSpeechSum += pass.nsSum
+            noSpeechWeight += pass.nsWeight
+        }
+        words.sort { $0.startTime < $1.startTime }
         let dominantLang = langCounts.max(by: { $0.value < $1.value })?.key
 
         // Opening blind-spot rescue: when loud opening vocals (e.g. heavy vocoder/autotune hooks) precede a loud rap verse
@@ -385,6 +444,51 @@ actor WhisperTranscriptionEngine {
             avgNoSpeechProb: avgNoSpeech,
             durationSeconds: totalSec
         )
+    }
+
+    private static let transcribeLogger = Logger(subsystem: "com.personal.musicplayer.offline", category: "SpeechModel")
+
+    struct TranscriptionSlice: Equatable, Sendable {
+        let start: Int
+        let end: Int
+        /// Absolute seconds this slice is responsible for; overlapping edges are split at the midpoint
+        /// so a word near a boundary is kept exactly once.
+        let keepStart: Double
+        let keepEnd: Double
+    }
+
+    /// 30s windows every 29s (1s overlap). Songs of 30s or less stay a single window.
+    nonisolated static func transcriptionSlices(totalSamples: Int, sampleRate: Int) -> [TranscriptionSlice] {
+        let window = 30 * sampleRate
+        let stride = 29 * sampleRate
+        guard totalSamples > window else {
+            return [TranscriptionSlice(start: 0, end: max(0, totalSamples), keepStart: 0, keepEnd: .greatestFiniteMagnitude)]
+        }
+        var starts: [Int] = []
+        var s = 0
+        while s < totalSamples {
+            starts.append(s)
+            if s + window >= totalSamples { break }
+            s += stride
+        }
+        let sr = Double(sampleRate)
+        return starts.enumerated().map { index, start in
+            let end = min(totalSamples, start + window)
+            let keepStart = index == 0 ? 0 : (Double(start) / sr) + 0.5
+            let keepEnd = index == starts.count - 1 ? .greatestFiniteMagnitude : (Double(starts[index + 1]) / sr) + 0.5
+            return TranscriptionSlice(start: start, end: end, keepStart: keepStart, keepEnd: keepEnd)
+        }
+    }
+
+    private nonisolated static func rms(_ samples: [Float], _ start: Int, _ end: Int) -> Float {
+        guard end > start else { return 0 }
+        var sum: Float = 0
+        var i = start
+        while i < end {
+            sum += samples[i] * samples[i]
+            i += 8
+        }
+        return (sum / Float(max(1, (end - start) / 8))).squareRoot()
     }
 
     private func ensureLoaded(allowDownload: Bool) async -> WhisperKit? {

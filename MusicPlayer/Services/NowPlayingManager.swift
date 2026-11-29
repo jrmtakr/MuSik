@@ -2,6 +2,16 @@ import MediaPlayer
 import UIKit
 
 final class NowPlayingManager {
+    /// Lock-screen play/pause used to wait for the next main-thread turn, so a busy moment delayed the pause by
+    /// a second. Remote commands already arrive on the main thread, so they now act right away.
+    static func runOnMainNow(_ action: @escaping () -> Void) {
+        if Thread.isMainThread {
+            action()
+        } else {
+            DispatchQueue.main.async { action() }
+        }
+    }
+
     static func setupRemoteCommands(
         onPlay: @escaping () -> Void,
         onPause: @escaping () -> Void,
@@ -17,14 +27,14 @@ final class NowPlayingManager {
         commandCenter.playCommand.removeTarget(nil)
         commandCenter.playCommand.isEnabled = true
         commandCenter.playCommand.addTarget { _ in
-            DispatchQueue.main.async { onPlay() }
+            runOnMainNow(onPlay)
             return .success
         }
 
         commandCenter.pauseCommand.removeTarget(nil)
         commandCenter.pauseCommand.isEnabled = true
         commandCenter.pauseCommand.addTarget { _ in
-            DispatchQueue.main.async { onPause() }
+            runOnMainNow(onPause)
             return .success
         }
 
@@ -46,7 +56,7 @@ final class NowPlayingManager {
         if let onTogglePlayPause {
             commandCenter.togglePlayPauseCommand.isEnabled = true
             commandCenter.togglePlayPauseCommand.addTarget { _ in
-                DispatchQueue.main.async { onTogglePlayPause() }
+                runOnMainNow(onTogglePlayPause)
                 return .success
             }
         } else {
