@@ -718,6 +718,30 @@ final class MuseJRMTests: XCTestCase {
                        "A download finishing after a relaunch still lands in the right file")
     }
 
+    // MARK: - Discover Queue: Same Song, Different Uploads ("Great Days" regression)
+
+    func testOtherUploadsOfPlayingSongAreRecognized() {
+        let seedArtists = DiscoverQueueService.artistNameKeys("Karen Aoki / Daisuke Hasegawa")
+        let seedKeys = DiscoverQueueService.songIdentityKeys(title: "Great Days", artist: "Karen Aoki / Daisuke Hasegawa", knownArtists: seedArtists)
+        XCTAssertTrue(seedKeys.contains("great days"))
+
+        let s4m = DiscoverQueueService.songIdentityKeys(title: "Great Days - Karen Aoki [Original Lyrics]", artist: "S4M", knownArtists: seedArtists)
+        let duck = DiscoverQueueService.songIdentityKeys(title: "Great Days - Karen Aoki & Daisuke Hasegawa", artist: "Glasses Duck", knownArtists: seedArtists)
+        XCTAssertFalse(s4m.isDisjoint(with: seedKeys), "Another channel's upload of the playing song is a repeat")
+        XCTAssertFalse(duck.isDisjoint(with: seedKeys))
+        XCTAssertFalse(s4m.contains("karen aoki"), "An artist name never counts as the song")
+
+        let v2 = DiscoverQueueService.songIdentityKeys(title: "Great Days v2 - Karen Aoki", artist: "S4M", knownArtists: seedArtists)
+        XCTAssertTrue(v2.isDisjoint(with: seedKeys), "A title marked v2 is a different version and stays")
+        XCTAssertEqual(DiscoverQueueService.explicitVersionTag("Great Days (Ver. 3)"), "v3")
+        XCTAssertNil(DiscoverQueueService.explicitVersionTag("Great Days"))
+
+        let other = DiscoverQueueService.songIdentityKeys(title: "Crazy Noisy Bizarre Town - THE DU", artist: "THE DU", knownArtists: seedArtists)
+        XCTAssertTrue(other.isDisjoint(with: seedKeys), "Different songs stay")
+        let opening = DiscoverQueueService.songIdentityKeys(title: "JoJo's Bizarre Adventure | Opening 3 Full", artist: "Crunchyroll", knownArtists: seedArtists)
+        XCTAssertFalse(opening.contains { DiscoverQueueService.isGenericTitlePart($0) }, "Words like 'Opening' never identify a song")
+    }
+
     // MARK: - Fixture Helpers
 
     private static func makeSyncedLyrics(
