@@ -1238,7 +1238,13 @@ final class MediaManager {
     }
 
     var upNextItems: [MediaItem] {
-        let byPath = Dictionary(items.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+        // Read on every queue redraw: skip the library scan when nothing is queued, and only index queued songs.
+        guard !upNextPaths.isEmpty else { return [] }
+        let wanted = Set(upNextPaths)
+        var byPath: [String: MediaItem] = [:]
+        for item in items where wanted.contains(item.relativePath) && byPath[item.relativePath] == nil {
+            byPath[item.relativePath] = item
+        }
         return upNextPaths.compactMap { byPath[$0] }
     }
 

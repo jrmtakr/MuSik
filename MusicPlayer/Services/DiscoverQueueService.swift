@@ -212,12 +212,32 @@ final class DiscoverQueueService {
 
     // MARK: - Playback Tracking & Auto-Refresh
 
+    /// The queue screen reads this on every redraw; working it out compared every item's cleaned title against the
+    /// playing song from scratch each time, which made the queue buttons lag. It's now worked out once per change.
+    @ObservationIgnored private var visibleCache: (key: Int, value: [DiscoverQueueItem])?
+
     var visibleItems: [DiscoverQueueItem] {
-        items.filter { !isCurrentOrPlayed($0) }
+        var hasher = Hasher()
+        hasher.combine(items.count)
+        for item in items { hasher.combine(item.id) }
+        hasher.combine(playedHistoryIDs.count)
+        hasher.combine(playedHistoryIDs.last)
+        hasher.combine(playedNormKeys.count)
+        hasher.combine(MediaManager.shared.currentItem?.relativePath)
+        hasher.combine(lastSeedItem?.relativePath)
+        let key = hasher.finalize()
+        if let visibleCache, visibleCache.key == key { return visibleCache.value }
+        let exclusionIDs = currentExclusionIDs(including: lastSeedItem)
+        let value = items.filter { !isCurrentOrPlayed($0, exclusionIDs: exclusionIDs) }
+        visibleCache = (key, value)
+        return value
     }
 
     func isCurrentOrPlayed(_ candidate: DiscoverQueueItem) -> Bool {
-        let exclusionIDs = currentExclusionIDs(including: lastSeedItem)
+        isCurrentOrPlayed(candidate, exclusionIDs: currentExclusionIDs(including: lastSeedItem))
+    }
+
+    private func isCurrentOrPlayed(_ candidate: DiscoverQueueItem, exclusionIDs: Set<String>) -> Bool {
         if exclusionIDs.contains(candidate.id) { return true }
         if let vid = candidate.videoID, !vid.isEmpty, exclusionIDs.contains(vid) { return true }
         if let rel = candidate.localRelativePath, !rel.isEmpty, exclusionIDs.contains("local:\(rel)") { return true }
@@ -278,7 +298,7 @@ final class DiscoverQueueService {
 
         // Populate instant offline related tracks right away so UI & end-of-track transitions work immediately.
         let offlineMatches = buildLocalRelatedItems(for: item, cleanArtist: cleanMeta.artist, cleanTitle: cleanMeta.song)
-        items = offlineMatches
+        items = mergeOnline([], withOffline: offlineMatches, seedItem: item)
         isLoading = true
 
         let itemID = MediaManager.shared.sourceVideoID(for: item)
@@ -551,7 +571,20 @@ final class DiscoverQueueService {
         return item.relativePath
     }
 
+    @ObservationIgnored private var cleanedMetadataMemo: [String: (song: String, artist: String)] = [:]
+
     private func cleanedMetadata(for item: MediaItem) -> (song: String, artist: String) {
+        let memoKey = [item.relativePath, item.displayTitle, item.artist ?? "", item.fileName,
+                       MediaManager.shared.isArtistVerified(for: item) ? "1" : "0",
+                       String(ListeningWrappedService.shared.ignoredChannels.count)].joined(separator: "\u{1}")
+        if let hit = cleanedMetadataMemo[memoKey] { return hit }
+        let value = computeCleanedMetadata(for: item)
+        if cleanedMetadataMemo.count > 2000 { cleanedMetadataMemo.removeAll(keepingCapacity: true) }
+        cleanedMetadataMemo[memoKey] = value
+        return value
+    }
+
+    private func computeCleanedMetadata(for item: MediaItem) -> (song: String, artist: String) {
         let mm = MediaManager.shared
         let rawTitle = item.displayTitle
         let rawArtist = item.artist ?? ""
@@ -866,6 +899,20 @@ final class DiscoverQueueService {
         }.filter { !$0.isEmpty })
 
         var result: [DiscoverQueueItem] = []
+        // The same song as a different upload ("Great Days - Karen Aoki [Original]" by S4M, "Great Days - Karen Aoki
+        // & Daisuke Hasegawa" by Glasses Duck) only appears once, and never when that song is playing.
+        var artistNames = Set<String>()
+        for track in activeItems {
+            artistNames.formUnion(Self.artistNameKeys(cleanedMetadata(for: track).artist))
+            artistNames.formUnion(Self.artistNameKeys(track.artist ?? ""))
+        }
+        var seedSongKeys = Set<String>()
+        var acceptedSongKeys = Set<String>()
+        for track in activeItems {
+            let clean = cleanedMetadata(for: track)
+            seedSongKeys.formUnion(Self.songIdentityKeys(title: clean.song, artist: clean.artist, knownArtists: artistNames))
+            seedSongKeys.formUnion(Self.songIdentityKeys(title: track.displayTitle, artist: track.artist ?? "", knownArtists: artistNames))
+        }
 
         func appendIfUnique(_ candidate: DiscoverQueueItem) {
             if seenIDs.contains(candidate.id) { return }
@@ -887,6 +934,17 @@ final class DiscoverQueueService {
                 if !songOnly.isEmpty && activeSongOnlyKeys.contains(songOnly) {
                     return
                 }
+            }
+            let songKeys = Self.songIdentityKeys(
+                title: candidate.title,
+                artist: candidate.artist,
+                knownArtists: artistNames.union(Self.artistNameKeys(candidate.artist))
+            )
+            // Another upload of the song that's playing.
+            if !songKeys.isDisjoint(with: seedSongKeys) { return }
+            // Two uploads of the same other song: the first one stays.
+            if let key = Self.queueSongKey(title: candidate.title, artist: candidate.artist) {
+                guard acceptedSongKeys.insert(key).inserted else { return }
             }
             if let local = findCachedLocalMatch(for: candidate, in: library),
                candidate.localRelativePath == nil {
@@ -919,6 +977,93 @@ final class DiscoverQueueService {
 
     // MARK: - Non-Isolated Online YouTube Music Related Mix + Videos
 
+    /// Normalized names in an artist credit ("Karen Aoki / Daisuke Hasegawa" -> both names, and the whole credit).
+    nonisolated static func artistNameKeys(_ artist: String) -> Set<String> {
+        var keys = Set<String>()
+        let whole = ArtistDatabase.normalizeLookupKey(artist)
+        if !whole.isEmpty { keys.insert(whole) }
+        let parts = artist.replacingOccurrences(
+            of: #"\s*(/|&|,|\+|\bx\b|\bfeat\.?|\bft\.?|\band\b)\s*"#,
+            with: "|",
+            options: [.regularExpression, .caseInsensitive]
+        ).split(separator: "|")
+        for part in parts {
+            let key = ArtistDatabase.normalizeLookupKey(String(part))
+            if !key.isEmpty { keys.insert(key) }
+        }
+        return keys
+    }
+
+    /// The explicit version a title marks ("v2", "ver. 3", "version 2"), or nil.
+    nonisolated static func explicitVersionTag(_ title: String) -> String? {
+        let pattern = #"(?i)\b(?:v|ver\.?|version)\s*([2-9])\b"#
+        guard let range = title.range(of: pattern, options: .regularExpression) else { return nil }
+        let digits = title[range].filter(\.isNumber)
+        return digits.isEmpty ? nil : "v\(digits)"
+    }
+
+    /// Keys that identify which song an upload is, whatever the channel or video: the cleaned song title plus each
+    /// " - " / " | " part of the raw title that isn't an artist name. Two uploads sharing a key are the same song,
+    /// unless the title explicitly marks a different version (v2, v3).
+    nonisolated static func songIdentityKeys(title: String, artist: String, knownArtists: Set<String>) -> Set<String> {
+        var raw = Set<String>()
+        let songOnly = normalizedSongOnlyKey(title: title, artist: artist)
+        if !songOnly.isEmpty { raw.insert(songOnly) }
+        let stripped = title.replacingOccurrences(
+            of: #"\[[^\]]*\]|\([^)]*\)|【[^】]*】|「|」"#,
+            with: " ",
+            options: .regularExpression
+        )
+        let parts = stripped.replacingOccurrences(
+            of: #"\s+[-–—|]\s+|\s*[|｜]\s*"#,
+            with: "\u{1F}",
+            options: .regularExpression
+        ).split(separator: "\u{1F}")
+        for part in parts {
+            let key = ArtistDatabase.normalizeLookupKey(String(part))
+            if key.count >= 2 { raw.insert(key) }
+        }
+        let artistKeys = knownArtists.union(artistNameKeys(artist))
+        let version = explicitVersionTag(title)
+        var keys = Set<String>()
+        for key in raw where !artistKeys.contains(key) && !isGenericTitlePart(key) {
+            let base = key.replacingOccurrences(
+                of: #"\b(?:v|ver|version)\s*[2-9]\b"#,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            ).trimmingCharacters(in: .whitespaces)
+            guard !base.isEmpty else { continue }
+            keys.insert(version.map { "\(base)#\($0)" } ?? base)
+        }
+        return keys
+    }
+
+    /// Words that describe an upload rather than name a song; title parts containing them never identify a song
+    /// (two different anime openings can share "JoJo's Bizarre Adventure | Opening").
+    nonisolated static let genericTitleWords: Set<String> = [
+        "official", "video", "audio", "lyric", "lyrics", "mv", "hd", "4k", "remaster", "remastered", "opening",
+        "ending", "op", "ed", "ost", "soundtrack", "episode", "trailer", "medley", "compilation", "full", "album",
+        "playlist", "mix", "topic", "visualizer", "live", "cover", "remix", "instrumental", "karaoke", "amv"
+    ]
+
+    nonisolated static func isGenericTitlePart(_ key: String) -> Bool {
+        key.split(separator: " ").contains { genericTitleWords.contains(String($0)) }
+    }
+
+    /// Key for spotting two uploads of the same non-playing song in the queue, or nil when the title is too
+    /// generic to tell.
+    nonisolated static func queueSongKey(title: String, artist: String) -> String? {
+        let song = normalizedSongOnlyKey(title: title, artist: artist)
+        guard song.count >= 2, !isGenericTitlePart(song) else { return nil }
+        let base = song.replacingOccurrences(
+            of: #"\b(?:v|ver|version)\s*[2-9]\b"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        ).trimmingCharacters(in: .whitespaces)
+        guard !base.isEmpty else { return nil }
+        return explicitVersionTag(title).map { "\(base)#\($0)" } ?? base
+    }
+
     nonisolated private static func isPlaceholderArtist(_ artist: String) -> Bool {
         let norm = ArtistDatabase.normalizeLookupKey(artist)
         return norm.isEmpty
@@ -928,7 +1073,33 @@ final class DiscoverQueueService {
             || norm == "various artists"
     }
 
+    /// Title/artist cleanup runs many regular expressions; results are remembered so redraws don't redo them.
+    private final class KeyMemo: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [String: String] = [:]
+        func value(_ key: String, compute: () -> String) -> String {
+            lock.lock()
+            if let hit = values[key] {
+                lock.unlock()
+                return hit
+            }
+            lock.unlock()
+            let computed = compute()
+            lock.lock()
+            if values.count > 5000 { values.removeAll(keepingCapacity: true) }
+            values[key] = computed
+            lock.unlock()
+            return computed
+        }
+    }
+    nonisolated private static let songOnlyMemo = KeyMemo()
+    nonisolated private static let trackKeyMemo = KeyMemo()
+
     nonisolated private static func normalizedSongOnlyKey(title: String, artist: String) -> String {
+        songOnlyMemo.value(title + "\u{1}" + artist) { computeSongOnlyKey(title: title, artist: artist) }
+    }
+
+    nonisolated private static func computeSongOnlyKey(title: String, artist: String) -> String {
         let extracted = ArtistDatabase.extractArtists(
             rawArtistTag: isPlaceholderArtist(artist) ? nil : artist,
             rawTitle: title,
@@ -941,6 +1112,10 @@ final class DiscoverQueueService {
     }
 
     nonisolated static func normalizedTrackKey(title: String, artist: String) -> String {
+        trackKeyMemo.value(title + "\u{1}" + artist) { computeTrackKey(title: title, artist: artist) }
+    }
+
+    nonisolated private static func computeTrackKey(title: String, artist: String) -> String {
         let extracted = ArtistDatabase.extractArtists(
             rawArtistTag: isPlaceholderArtist(artist) ? nil : artist,
             rawTitle: title,
