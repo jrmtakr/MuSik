@@ -581,6 +581,15 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(MainThreadHangWatchdog.hangLine(seconds: 6, song: "-", ongoing: true).hasPrefix("MJRM hang ongoing"))
     }
 
+    func testTimeWhileAppIsPausedIsNotAFreeze() {
+        let resumedAt = Date()
+        // A ping sent before iOS paused the app and answered after it resumed is not a freeze.
+        XCTAssertFalse(MainThreadHangWatchdog.countsAsFreeze(sentAt: resumedAt.addingTimeInterval(-24.5), delay: 24.5, ignoreBefore: resumedAt))
+        // A real 3-second freeze after the app resumed is.
+        XCTAssertTrue(MainThreadHangWatchdog.countsAsFreeze(sentAt: resumedAt.addingTimeInterval(1), delay: 3, ignoreBefore: resumedAt))
+        XCTAssertFalse(MainThreadHangWatchdog.countsAsFreeze(sentAt: resumedAt.addingTimeInterval(1), delay: 0.3, ignoreBefore: resumedAt))
+    }
+
     func testBackgroundCandidateScoresMatchMainThreadScores() async {
         let lyrics = Self.makeSyncedLyrics(starts: [2, 6, 10, 14, 18], expectedDuration: 30, sourceLabel: "Synced Lyrics", attribution: nil)
         let heard = (0..<30).map { i in
@@ -740,6 +749,87 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(other.isDisjoint(with: seedKeys), "Different songs stay")
         let opening = DiscoverQueueService.songIdentityKeys(title: "JoJo's Bizarre Adventure | Opening 3 Full", artist: "Crunchyroll", knownArtists: seedArtists)
         XCTAssertFalse(opening.contains { DiscoverQueueService.isGenericTitlePart($0) }, "Words like 'Opening' never identify a song")
+    }
+
+    // MARK: - File's Own Name Wins Over Unconfirmed Guesses ("frank ocean - american wedding")
+
+    func testResultCreditedToAnotherArtistIsRejected() {
+        XCTAssertTrue(SongIdentificationService.contradictsFileNamedArtist(
+            fileNamedArtist: "Frank Ocean", candidateArtist: "dopuu", source: "YouTube Music info + Deezer"))
+        XCTAssertFalse(SongIdentificationService.contradictsFileNamedArtist(
+            fileNamedArtist: "Frank Ocean", candidateArtist: "Frank Ocean, André 3000", source: "Video title + iTunes"))
+        XCTAssertFalse(SongIdentificationService.contradictsFileNamedArtist(
+            fileNamedArtist: "Frank Ocean", candidateArtist: "dopuu", source: "Video title + iTunes + heard lyrics match"),
+            "Audio confirmation can still overrule the file name")
+        XCTAssertFalse(SongIdentificationService.contradictsFileNamedArtist(
+            fileNamedArtist: nil, candidateArtist: "Hum", source: "Video title + iTunes"))
+        XCTAssertTrue(SongIdentificationService.artistsAgree("Karen Aoki", "Karen Aoki / Daisuke Hasegawa"))
+    }
+
+    func testUnclosedBracketDoesNotSwallowTheSong() {
+        func w(_ text: String, _ t: Double) -> HeardWord {
+            HeardWord(token: SongAudioListener.normalizeToken(text), rawText: text, time: t, endTime: t + 0.3)
+        }
+        var heard = [w("[Music", 1)]
+        let words = "stay with me tonight hold me close never let go".split(separator: " ").map(String.init)
+        for (i, word) in words.enumerated() { heard.append(w(word, 10 + Double(i) * 0.5)) }
+        let kept = SongAudioListener.filterTranscriptJunk(heard, title: "test", artist: "tester", audioDuration: 60)
+        XCTAssertEqual(kept.map(\.rawText), words)
+    }
+
+    // MARK: - Vocal Separation
+
+    func testSpectrogramRoundTripIsExact() throws {
+        for size in [4096, 6144] {
+            let spec = try XCTUnwrap(MDXSpectrogram(nFFT: size, hop: 1024))
+            var generator = SystemRandomNumberGenerator()
+            let signal = (0..<(1024 * 40)).map { _ in Float.random(in: -0.5...0.5, using: &generator) }
+            let s = spec.stft(signal)
+            XCTAssertEqual(s.frames, 1 + signal.count / 1024)
+            let back = spec.istft(re: s.re, im: s.im, frames: s.frames, length: signal.count)
+            let maxError = zip(signal, back).map { abs($0 - $1) }.max() ?? 1
+            XCTAssertLessThan(maxError, 1e-3, "STFT -> iSTFT must give the signal back (n_fft \(size))")
+        }
+    }
+
+    func testSpectrogramScaleMatchesTorch() throws {
+        // torch.stft (periodic Hann, unnormalized) of a unit sine exactly on bin k has magnitude n_fft / 4.
+        let n = 6144
+        let spec = try XCTUnwrap(MDXSpectrogram(nFFT: n, hop: 1024))
+        let k = 300
+        let signal = (0..<(n * 4)).map { Float(sin(2 * Double.pi * Double(k) * Double($0) / Double(n))) }
+        let s = spec.stft(signal)
+        let t = s.frames / 2
+        let magnitude = hypot(s.re[k * s.frames + t], s.im[k * s.frames + t])
+        XCTAssertEqual(magnitude, Float(n) / 4, accuracy: Float(n) / 4 * 0.02)
+    }
+
+    func testSeparationChunkingWithPassThroughModelReturnsTheMix() throws {
+        let spec = try XCTUnwrap(MDXSpectrogram(nFFT: VocalSeparator.nFFT, hop: VocalSeparator.hop))
+        let length = Int(VocalSeparator.sampleRate * 7.3)
+        let left = (0..<length).map { Float(0.6 * sin(2 * Double.pi * 220 * Double($0) / VocalSeparator.sampleRate)) }
+        let right = (0..<length).map { Float(0.4 * sin(2 * Double.pi * 330 * Double($0) / VocalSeparator.sampleRate)) }
+        // A stand-in model that returns its input: the "vocals" are then the whole mix, so the output must equal
+        // the mono mix if chunking, trimming, packing and the half-precision conversion are all right.
+        let out = try XCTUnwrap(VocalSeparator.separate(left: left, right: right, predict: { $0 }, spectrogram: spec))
+        XCTAssertEqual(out.count, length)
+        var maxError: Float = 0
+        for i in stride(from: 0, to: length, by: 97) {
+            maxError = max(maxError, abs(out[i] - 0.5 * (left[i] + right[i])))
+        }
+        XCTAssertLessThan(maxError, 0.01)
+        XCTAssertEqual(VocalSeparator.chunkCount(forLength: length), Int((Double(length) / Double(VocalSeparator.generatedPerChunk)).rounded(.up)))
+    }
+
+    func testRealVocalModelRunsOnOneChunk() async throws {
+        guard let model = await VocalSeparator.shared.loadedModel() else {
+            throw XCTSkip("Vocal model download unavailable in this environment")
+        }
+        let length = VocalSeparator.generatedPerChunk
+        let left = (0..<length).map { Float(0.3 * sin(2 * Double.pi * 440 * Double($0) / VocalSeparator.sampleRate)) }
+        let out = try XCTUnwrap(VocalSeparator.separate(left: left, right: left, model: model))
+        XCTAssertEqual(out.count, length)
+        XCTAssertTrue(out.allSatisfy { $0.isFinite }, "The model's output must be real audio")
     }
 
     // MARK: - Fixture Helpers
