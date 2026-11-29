@@ -787,7 +787,8 @@ final class MuseJRMTests: XCTestCase {
             let s = spec.stft(signal)
             XCTAssertEqual(s.frames, 1 + signal.count / 1024)
             let back = spec.istft(re: s.re, im: s.im, frames: s.frames, length: signal.count)
-            let maxError = zip(signal, back).map { abs($0 - $1) }.max() ?? 1
+            var maxError: Float = 0
+            for (a, b) in zip(signal, back) { maxError = max(maxError, abs(a - b)) }
             XCTAssertLessThan(maxError, 1e-3, "STFT -> iSTFT must give the signal back (n_fft \(size))")
         }
     }
@@ -797,28 +798,42 @@ final class MuseJRMTests: XCTestCase {
         let n = 6144
         let spec = try XCTUnwrap(MDXSpectrogram(nFFT: n, hop: 1024))
         let k = 300
-        let signal = (0..<(n * 4)).map { Float(sin(2 * Double.pi * Double(k) * Double($0) / Double(n))) }
+        let signal = Self.sine(count: n * 4, cyclesPerSample: Double(k) / Double(n), amplitude: 1)
         let s = spec.stft(signal)
         let t = s.frames / 2
-        let magnitude = hypot(s.re[k * s.frames + t], s.im[k * s.frames + t])
-        XCTAssertEqual(magnitude, Float(n) / 4, accuracy: Float(n) / 4 * 0.02)
+        let index = k * s.frames + t
+        let magnitude: Float = hypot(s.re[index], s.im[index])
+        let expected: Float = Float(n) / 4
+        XCTAssertEqual(magnitude, expected, accuracy: expected * 0.02)
     }
 
     func testSeparationChunkingWithPassThroughModelReturnsTheMix() throws {
         let spec = try XCTUnwrap(MDXSpectrogram(nFFT: VocalSeparator.nFFT, hop: VocalSeparator.hop))
         let length = Int(VocalSeparator.sampleRate * 7.3)
-        let left = (0..<length).map { Float(0.6 * sin(2 * Double.pi * 220 * Double($0) / VocalSeparator.sampleRate)) }
-        let right = (0..<length).map { Float(0.4 * sin(2 * Double.pi * 330 * Double($0) / VocalSeparator.sampleRate)) }
+        let left = Self.sine(count: length, cyclesPerSample: 220 / VocalSeparator.sampleRate, amplitude: 0.6)
+        let right = Self.sine(count: length, cyclesPerSample: 330 / VocalSeparator.sampleRate, amplitude: 0.4)
         // A stand-in model that returns its input: the "vocals" are then the whole mix, so the output must equal
         // the mono mix if chunking, trimming, packing and the half-precision conversion are all right.
         let out = try XCTUnwrap(VocalSeparator.separate(left: left, right: right, predict: { $0 }, spectrogram: spec))
         XCTAssertEqual(out.count, length)
         var maxError: Float = 0
         for i in stride(from: 0, to: length, by: 97) {
-            maxError = max(maxError, abs(out[i] - 0.5 * (left[i] + right[i])))
+            let mono: Float = 0.5 * (left[i] + right[i])
+            let diff: Float = abs(out[i] - mono)
+            maxError = max(maxError, diff)
         }
         XCTAssertLessThan(maxError, 0.01)
-        XCTAssertEqual(VocalSeparator.chunkCount(forLength: length), Int((Double(length) / Double(VocalSeparator.generatedPerChunk)).rounded(.up)))
+        let expectedChunks: Double = (Double(length) / Double(VocalSeparator.generatedPerChunk)).rounded(.up)
+        XCTAssertEqual(VocalSeparator.chunkCount(forLength: length), Int(expectedChunks))
+    }
+
+    private static func sine(count: Int, cyclesPerSample: Double, amplitude: Double) -> [Float] {
+        var out = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let phase: Double = 2 * Double.pi * cyclesPerSample * Double(i)
+            out[i] = Float(amplitude * sin(phase))
+        }
+        return out
     }
 
     func testRealVocalModelRunsOnOneChunk() async throws {
@@ -826,7 +841,7 @@ final class MuseJRMTests: XCTestCase {
             throw XCTSkip("Vocal model download unavailable in this environment")
         }
         let length = VocalSeparator.generatedPerChunk
-        let left = (0..<length).map { Float(0.3 * sin(2 * Double.pi * 440 * Double($0) / VocalSeparator.sampleRate)) }
+        let left = Self.sine(count: length, cyclesPerSample: 440 / VocalSeparator.sampleRate, amplitude: 0.3)
         let out = try XCTUnwrap(VocalSeparator.separate(left: left, right: left, model: model))
         XCTAssertEqual(out.count, length)
         XCTAssertTrue(out.allSatisfy { $0.isFinite }, "The model's output must be real audio")
