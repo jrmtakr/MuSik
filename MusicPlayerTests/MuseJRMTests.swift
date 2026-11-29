@@ -694,6 +694,30 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(SongAudioListener.dropPromptEchoes(heard, title: "Ikasuze! Positive Thinking", artist: "Pearl Brothers").count, raw.count)
     }
 
+    // MARK: - Speech Model Background Download
+
+    func testBackgroundDownloadPlanSkipsFinishedFilesAndMapsPaths() {
+        let base = URL(fileURLWithPath: "/tmp/WhisperModels", isDirectory: true)
+        let listing = [
+            SpeechModelBackgroundDownloader.RemoteFile(type: "directory", path: "openai_whisper-small/AudioEncoder.mlmodelc", size: nil),
+            SpeechModelBackgroundDownloader.RemoteFile(type: "file", path: "openai_whisper-small/AudioEncoder.mlmodelc/weights/weight.bin", size: 1000),
+            SpeechModelBackgroundDownloader.RemoteFile(type: "file", path: "openai_whisper-small/config.json", size: 20),
+            SpeechModelBackgroundDownloader.RemoteFile(type: "file", path: "openai_whisper-base/config.json", size: 20)
+        ]
+        let folder = SpeechModelBackgroundDownloader.variantFolder(base: base, variant: "openai_whisper-small")
+        let configURL = folder.appendingPathComponent("config.json")
+        let plan = SpeechModelBackgroundDownloader.plan(listing: listing, variant: "openai_whisper-small", base: base) { url in
+            url == configURL ? 20 : nil
+        }
+        XCTAssertEqual(plan.map(\.remotePath), ["openai_whisper-small/AudioEncoder.mlmodelc/weights/weight.bin"], "Finished files and other models are skipped")
+        XCTAssertEqual(plan.first?.destination.path, "/tmp/WhisperModels/models/argmaxinc/whisperkit-coreml/openai_whisper-small/AudioEncoder.mlmodelc/weights/weight.bin")
+
+        let remote = SpeechModelBackgroundDownloader.remoteURL(for: "openai_whisper-small/AudioEncoder.mlmodelc/weights/weight.bin")!
+        XCTAssertEqual(remote.absoluteString, "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/main/openai_whisper-small/AudioEncoder.mlmodelc/weights/weight.bin")
+        XCTAssertEqual(SpeechModelBackgroundDownloader.destination(forRemoteURL: remote, base: base), plan.first?.destination,
+                       "A download finishing after a relaunch still lands in the right file")
+    }
+
     // MARK: - Fixture Helpers
 
     private static func makeSyncedLyrics(
