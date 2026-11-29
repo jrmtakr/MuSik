@@ -1469,6 +1469,7 @@ enum SongAudioListener {
         //    Only on the background pass (with what was heard), so lyrics still show right away when a song starts.
         if heard != nil, let timed = await ForcedAligner.shared.align(working, fileURL: fileURL) {
             var result = insertSpokenDialogueAndBreaks(in: timed, heard: nil, curve: curve)
+            result = await addingHeldEnding(to: result, fileURL: fileURL, heard: heard)
             result.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
             return result
         }
@@ -1496,11 +1497,120 @@ enum SongAudioListener {
                 lines: working.lines
             )
         }
+        if heard != nil {
+            working = await addingHeldEnding(to: working, fileURL: fileURL, heard: heard)
+        }
         working.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
         return working
     }
 
     static let durationLockedNote = "original timing kept"
+
+    // MARK: Held note at the end ("Great Days")
+
+    /// Published lyrics often stop before a long note sung at the very end. When the separated vocals keep going
+    /// after the last line, the last word is held through it, or (after a pause) a line for the note is added, so
+    /// the lyrics keep following the singing to the end.
+    static func addingHeldEnding(to lyrics: ResolvedTrackLyrics, fileURL: URL, heard: [HeardWord]?) async -> ResolvedTrackLyrics {
+        guard lyrics.isTimeSynced,
+              let lastIndex = lyrics.lines.lastIndex(where: { !$0.isInstrumentalBreak && !$0.isSpokenDialogue }),
+              let duration = try? await AVURLAsset(url: fileURL).load(.duration).seconds,
+              duration.isFinite, duration > 10,
+              let vocals = await VocalSeparator.shared.vocals16k(from: fileURL, maxSeconds: duration + 1) else {
+            return lyrics
+        }
+        let frameSeconds = 0.05
+        let rms = loudness(of: vocals, sampleRate: 16_000, frameSeconds: frameSeconds)
+        let last = lyrics.lines[lastIndex]
+        let lastWordEnd = last.words.last?.endTime ?? last.endTime
+        guard let note = heldEnding(rms: rms, frameSeconds: frameSeconds, after: lastWordEnd) else { return lyrics }
+        var lines = lyrics.lines.filter { !($0.isInstrumentalBreak && $0.startTime >= lastWordEnd) }
+        guard let index = lines.lastIndex(where: { $0.id == last.id }) else { return lyrics }
+        if note.start <= lastWordEnd + 1.0 {
+            // The last word is held: stretch it (and its line) to the end of the note.
+            var line = lines[index]
+            if var word = line.words.last {
+                word = LyricWordTiming(id: word.id, text: word.text, startTime: word.startTime, endTime: note.end,
+                                       hasTrailingSpace: word.hasTrailingSpace)
+                line.words[line.words.count - 1] = word
+            }
+            line.endTime = max(line.endTime, note.end)
+            lines[index] = line
+        } else {
+            // A separate note after a pause: show what was heard there, or mark it as a held note.
+            let words = (heard ?? []).filter { $0.time >= note.start - 0.5 && $0.time < note.end }.map(\.rawText)
+            let text = words.isEmpty ? "(high note)" : words.joined(separator: " ")
+            lines.append(SyncedLyricLine(
+                startTime: note.start,
+                endTime: note.end,
+                text: text,
+                words: [LyricWordTiming(text: text, startTime: note.start, endTime: note.end, hasTrailingSpace: false)],
+                hasNativeWordTimings: true
+            ))
+        }
+        DebugLogBuffer.shared.append(String(format: "MJRM held ending %.1f-%.1fs after last word at %.1fs",
+                                            note.start, note.end, lastWordEnd))
+        return ResolvedTrackLyrics(
+            cacheKey: lyrics.cacheKey,
+            trackTitle: lyrics.trackTitle,
+            artistName: lyrics.artistName,
+            isTimeSynced: true,
+            sourceLabel: lyrics.sourceLabel,
+            attributionText: lyrics.attributionText,
+            syncedOffsetSeconds: lyrics.syncedOffsetSeconds,
+            tempoScale: lyrics.tempoScale,
+            expectedDurationSeconds: lyrics.expectedDurationSeconds,
+            alignmentVersion: lyrics.alignmentVersion,
+            lines: lines
+        )
+    }
+
+    /// Loudness (RMS) of each `frameSeconds` slice.
+    nonisolated static func loudness(of samples: [Float], sampleRate: Int, frameSeconds: Double) -> [Float] {
+        let size = max(1, Int(Double(sampleRate) * frameSeconds))
+        var out: [Float] = []
+        out.reserveCapacity(samples.count / size + 1)
+        var i = 0
+        while i < samples.count {
+            let end = min(samples.count, i + size)
+            var sum: Float = 0
+            for k in i..<end { sum += samples[k] * samples[k] }
+            out.append((sum / Float(end - i)).squareRoot())
+            i = end
+        }
+        return out
+    }
+
+    /// The last stretch of singing at least 2 s long that starts after `after` (dips under 0.3 s don't break it).
+    /// "Singing" is louder than a tenth of the song's typical vocal loudness. Nil when there is none.
+    nonisolated static func heldEnding(rms: [Float], frameSeconds: Double, after: Double) -> (start: Double, end: Double)? {
+        guard !rms.isEmpty else { return nil }
+        let sorted = rms.sorted()
+        let loud = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.9))]
+        guard loud > 1e-5 else { return nil }
+        let threshold = loud * 0.1
+        let firstFrame = max(0, Int((after - 0.5) / frameSeconds))
+        guard firstFrame < rms.count else { return nil }
+        let maxGap = Int(0.3 / frameSeconds)
+        let minFrames = Int((2.0 / frameSeconds).rounded())
+        var best: (start: Int, end: Int)?
+        var runStart: Int?
+        var lastActive = -1
+        // Keeps the latest run that is long enough.
+        func close() {
+            if let s = runStart, lastActive >= s, lastActive - s + 1 >= minFrames { best = (s, lastActive) }
+        }
+        for f in firstFrame..<rms.count where rms[f] > threshold {
+            if runStart == nil || f - lastActive > maxGap + 1 {
+                close()
+                runStart = f
+            }
+            lastActive = f
+        }
+        close()
+        guard let run = best else { return nil }
+        return (Double(run.start) * frameSeconds, Double(run.end + 1) * frameSeconds)
+    }
 
     // MARK: Uncensored lyrics
 
