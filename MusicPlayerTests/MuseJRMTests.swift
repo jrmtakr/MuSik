@@ -784,20 +784,15 @@ final class MuseJRMTests: XCTestCase {
 
     func testSpeechModelTriesEveryChipAndNeverGivesUp() {
         typealias Tier = WhisperTranscriptionEngine.ChipTier
-        // First setup with the app open: graphics chip first so lyrics work within a minute, then the rest.
-        XCTAssertEqual(WhisperTranscriptionEngine.chipOrder(inBackground: false, neuralAlreadySetUp: false),
-                       [Tier.graphics, .neuralEngine, .processor])
-        // Already set up for the Neural Engine: that loads in seconds, so it goes first.
-        XCTAssertEqual(WhisperTranscriptionEngine.chipOrder(inBackground: false, neuralAlreadySetUp: true).first, .neuralEngine)
-        // In the background the graphics chip isn't allowed, but the processor always is.
-        XCTAssertEqual(WhisperTranscriptionEngine.chipOrder(inBackground: true, neuralAlreadySetUp: false),
-                       [Tier.neuralEngine, .processor])
-        for background in [false, true] {
-            for setUp in [false, true] {
-                XCTAssertEqual(WhisperTranscriptionEngine.chipOrder(inBackground: background, neuralAlreadySetUp: setUp).last,
-                               .processor, "The processor is always the last resort")
-            }
-        }
+        // Neural Engine first, then the processor. The graphics chip closed the app (too much memory), so it's out.
+        XCTAssertEqual(WhisperTranscriptionEngine.chipOrder(crashed: []), [Tier.neuralEngine, .processor])
+        XCTAssertFalse(WhisperTranscriptionEngine.chipOrder(crashed: []).contains(.graphics))
+        // A chip whose setup closed the app before is never tried again, so the app can't crash on every launch.
+        XCTAssertEqual(WhisperTranscriptionEngine.chipOrder(crashed: [.neuralEngine]), [Tier.processor])
+        XCTAssertEqual(WhisperTranscriptionEngine.chipOrder(crashed: [.neuralEngine, .processor]), [])
+        // Cut short once (maybe the app was just closed by hand) is retried; twice means it really crashes.
+        XCTAssertEqual(WhisperTranscriptionEngine.skippedChips(history: [0]), [])
+        XCTAssertEqual(WhisperTranscriptionEngine.skippedChips(history: [0, 2, 0]), [.neuralEngine])
     }
 
     // MARK: - Vocal Separation
