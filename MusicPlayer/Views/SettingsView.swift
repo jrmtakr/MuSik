@@ -751,6 +751,14 @@ private struct SpeechModelSettingsRow: View {
                     .foregroundStyle(status.phase == .failed ? Color.red : Color.secondary)
             }
 
+            if status.phase == .ready && status.upgradeInProgress {
+                Text("Lyrics already work. Finishing a faster setup in the background.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            separatorRow
+
             if status.phase == .downloading {
                 ProgressView(value: status.fraction)
                 Text("Downloading… \(Int((status.fraction * 100).rounded()))%")
@@ -781,11 +789,51 @@ private struct SpeechModelSettingsRow: View {
         .padding(.vertical, 2)
         .task {
             await WhisperTranscriptionEngine.shared.refreshStatus()
+            await VocalSeparator.shared.refreshStatus()
+        }
+    }
+
+    /// The vocal separator (downloaded with the speech model) on its own line, so it's clear when both are loaded.
+    @ViewBuilder
+    private var separatorRow: some View {
+        HStack(spacing: 6) {
+            Image(systemName: status.separatorPhase == .ready ? "checkmark.circle.fill" : "music.mic")
+                .foregroundStyle(status.separatorPhase == .ready ? Color.green : (status.separatorPhase == .failed ? Color.red : Color.secondary))
+            Text("Vocal Separator")
+            Spacer()
+            Text(separatorText)
+                .foregroundStyle(status.separatorPhase == .failed ? Color.red : Color.secondary)
+            if status.separatorPhase == .failed || (status.separatorPhase == .notDownloaded && status.phase == .ready) {
+                Button("Try Again") {
+                    Task { _ = await VocalSeparator.shared.loadedModel(retryNow: true) }
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .font(.caption)
+        if status.separatorPhase == .downloading {
+            ProgressView(value: status.separatorFraction)
+        }
+        if status.allReady {
+            Label("Everything's loaded", systemImage: "checkmark.seal.fill")
+                .font(.caption2)
+                .foregroundStyle(.green)
         }
     }
 
     private var statusText: String {
-        switch status.phase {
+        Self.text(for: status.phase)
+    }
+
+    private var separatorText: String {
+        if status.separatorPhase == .downloading {
+            return "Downloading \(Int((status.separatorFraction * 100).rounded()))%"
+        }
+        return Self.text(for: status.separatorPhase)
+    }
+
+    private static func text(for phase: SpeechModelStatus.Phase) -> String {
+        switch phase {
         case .notDownloaded: return "Not downloaded"
         case .downloading: return "Downloading"
         case .preparing: return "Setting up"
