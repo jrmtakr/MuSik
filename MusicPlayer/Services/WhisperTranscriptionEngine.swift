@@ -543,17 +543,25 @@ actor WhisperTranscriptionEngine {
                 for variant in [Self.primaryVariantName, Self.fallbackVariantName] {
                     guard !Task.isCancelled else { break }
                     Self.publish(.downloading, fraction: 0)
-                    let folder: URL?
-                    do {
-                        folder = try await WhisperKit.download(
-                            variant: variant,
-                            downloadBase: Self.modelsBaseURL,
-                            progressCallback: { progress in
-                                Self.publish(.downloading, fraction: progress.fractionCompleted)
-                            }
-                        )
-                    } catch {
-                        folder = nil
+                    var folder: URL?
+                    // Background download first: all files at once, and it keeps going on the home screen.
+                    folder = await SpeechModelBackgroundDownloader.shared.download(
+                        variant: variant,
+                        base: Self.modelsBaseURL,
+                        progress: { fraction in Self.publish(.downloading, fraction: fraction) }
+                    )
+                    if folder == nil {
+                        do {
+                            folder = try await WhisperKit.download(
+                                variant: variant,
+                                downloadBase: Self.modelsBaseURL,
+                                progressCallback: { progress in
+                                    Self.publish(.downloading, fraction: progress.fractionCompleted)
+                                }
+                            )
+                        } catch {
+                            folder = nil
+                        }
                     }
                     guard let folder else { continue }
                     Self.publish(.preparing, fraction: 1)
