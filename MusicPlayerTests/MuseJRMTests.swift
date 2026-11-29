@@ -853,6 +853,24 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(timed.lines.allSatisfy(\.hasNativeWordTimings))
     }
 
+    // MARK: - Held Note at the End
+
+    func testLongNoteAfterTheLastLineIsFound() throws {
+        // 50 ms frames: singing until 10 s, silence, then a 4 s note from 12 s to 16 s, then a short breath at 18 s.
+        var rms = [Float](repeating: 0, count: 400)
+        for f in 0..<200 { rms[f] = 0.5 }
+        for f in 240..<320 { rms[f] = f % 9 == 0 ? 0.01 : 0.4 }   // tiny dips don't break the note
+        for f in 360..<366 { rms[f] = 0.4 }
+        let note = try XCTUnwrap(SongAudioListener.heldEnding(rms: rms, frameSeconds: 0.05, after: 10))
+        XCTAssertEqual(note.start, 12, accuracy: 0.06)
+        XCTAssertEqual(note.end, 16, accuracy: 0.06)
+        // Nothing long enough after 17 s.
+        XCTAssertNil(SongAudioListener.heldEnding(rms: rms, frameSeconds: 0.05, after: 17))
+        let loud = SongAudioListener.loudness(of: [3, 4, 3, 4], sampleRate: 4, frameSeconds: 0.5)
+        XCTAssertEqual(loud.count, 2)
+        XCTAssertEqual(loud[0], 3.5355, accuracy: 0.001)
+    }
+
     // MARK: - Lyrics Don't Start in a Silent Intro
 
     func testIntroWithNoSingingIsDetected() {
