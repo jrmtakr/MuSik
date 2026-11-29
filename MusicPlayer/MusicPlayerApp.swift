@@ -4,6 +4,7 @@ import Photos
 import Speech
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
@@ -116,10 +117,32 @@ struct MusicPlayerApp: App {
 
     @State private var showPlayerSheet = false
     @State private var quickLookTarget: QuickLookTarget?
+    @State private var showModelRestorePicker = false
+    @State private var modelRestorePromptAnswered = false
 
     var body: some Scene {
         WindowGroup {
             ContentView(showPlayerSheet: $showPlayerSheet, quickLookTarget: $quickLookTarget)
+                // After a reinstall: a copy of the models was saved outside the app, so offer it instead of a download.
+                .alert("Saved Models Found", isPresented: Binding(
+                    get: { ModelKeeper.shared.waitingForRestore && !modelRestorePromptAnswered },
+                    set: { if !$0 { modelRestorePromptAnswered = true } }
+                )) {
+                    Button("Restore") { showModelRestorePicker = true }
+                    Button("Download Instead") {
+                        Task { await WhisperTranscriptionEngine.shared.downloadNow() }
+                    }
+                } message: {
+                    Text("You saved a copy of the lyrics models. Tap Restore, then in the picker open \(ModelKeeper.shared.savedLocation ?? "On My iPhone › Downloads › \(ModelKeeper.copyFolderName)") and tap Open. It takes seconds instead of a new download.")
+                }
+                .fileImporter(isPresented: $showModelRestorePicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+                    guard case .success(let urls) = result, let url = urls.first else { return }
+                    Task {
+                        if await ModelKeeper.shared.restore(from: url) {
+                            await WhisperTranscriptionEngine.shared.downloadNow()
+                        }
+                    }
+                }
                 .environment(mediaManager)
                 .environment(wifiServer)
                 .environment(sleepTimer)
