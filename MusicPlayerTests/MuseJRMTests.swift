@@ -454,6 +454,37 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertLessThanOrEqual(SyncDiagnosticsService.logSummary(for: entry).count, 901, "Must stay under the unified-log line limit")
     }
 
+    // MARK: - Wi-Fi Debug Log Buffer
+
+    func testDebugLogBufferReturnsOnlyNewLinesSinceLastPoll() {
+        let buffer = DebugLogBuffer.shared
+        let start = buffer.lines(since: Int.max).lastSeq
+        buffer.append("MJRM test line one")
+        buffer.append("MJRM test line two")
+        let first = buffer.lines(since: start)
+        // The host app may log its own lines concurrently, so only count this test's lines.
+        func ours(_ text: String) -> [Substring] { text.split(separator: "\n").filter { $0.contains("MJRM test line") } }
+        XCTAssertGreaterThanOrEqual(first.lastSeq, start + 2)
+        XCTAssertEqual(ours(first.text).count, 2)
+        XCTAssertTrue(ours(first.text).first?.hasSuffix("MJRM test line one") ?? false)
+
+        buffer.append("MJRM test line three")
+        let second = buffer.lines(since: first.lastSeq)
+        XCTAssertEqual(ours(second.text).count, 1, "Lines already polled must not repeat")
+        XCTAssertTrue(ours(second.text).first?.hasSuffix("MJRM test line three") ?? false)
+        XCTAssertTrue(ours(buffer.lines(since: second.lastSeq).text).isEmpty)
+    }
+
+    func testDiagnosticsUpdatesAppearInDebugLog() {
+        let start = DebugLogBuffer.shared.lines(since: Int.max).lastSeq
+        SyncDiagnosticsService.shared.updateTrack(relativePath: "__xctest__/debuglog.mp4", fileName: "debuglog.mp4") { diag in
+            diag.lyricsFallback = "Instrumental"
+        }
+        let new = DebugLogBuffer.shared.lines(since: start).text
+        XCTAssertTrue(new.contains("MJRM file=debuglog.mp4"))
+        XCTAssertTrue(new.contains("fallback=Instrumental"))
+    }
+
     // MARK: - Fixture Helpers
 
     private static func makeSyncedLyrics(
