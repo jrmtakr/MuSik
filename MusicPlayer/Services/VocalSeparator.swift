@@ -1,0 +1,471 @@
+import Accelerate
+import AVFoundation
+import CoreML
+import Foundation
+import os
+
+/// Short-time Fourier transform matching `torch.stft`/`torch.istft` (periodic Hann window, `center=True` with
+/// reflect padding, unnormalized), which is what the vocal-separation model was trained with.
+final class MDXSpectrogram: @unchecked Sendable {
+    let nFFT: Int
+    let hop: Int
+    let window: [Float]
+    private let forward: OpaquePointer
+    private let inverse: OpaquePointer
+
+    /// Any length vDSP's real DFT supports (f·2ⁿ with f in 1, 3, 5, 15), e.g. 4096 or 6144.
+    init?(nFFT: Int = 4096, hop: Int = 1024) {
+        guard nFFT >= 32, nFFT % 2 == 0,
+              let forward = vDSP_DFT_zrop_CreateSetup(nil, vDSP_Length(nFFT), .FORWARD),
+              let inverse = vDSP_DFT_zrop_CreateSetup(nil, vDSP_Length(nFFT), .INVERSE) else {
+            return nil
+        }
+        self.nFFT = nFFT
+        self.hop = hop
+        self.forward = forward
+        self.inverse = inverse
+        self.window = (0..<nFFT).map { 0.5 - 0.5 * cos(2 * Float.pi * Float($0) / Float(nFFT)) }
+    }
+
+    deinit {
+        vDSP_DFT_DestroySetup(forward)
+        vDSP_DFT_DestroySetup(inverse)
+    }
+
+    var bins: Int { nFFT / 2 + 1 }
+
+    func frameCount(forLength length: Int) -> Int {
+        1 + length / hop
+    }
+
+    /// Returns real and imaginary parts laid out `[bin * frames + frame]` for bins 0...nFFT/2.
+    func stft(_ x: [Float]) -> (re: [Float], im: [Float], frames: Int) {
+        let pad = nFFT / 2
+        let padded = Self.reflectPad(x, pad: pad)
+        let frames = 1 + (padded.count - nFFT) / hop
+        let half = nFFT / 2
+        var re = [Float](repeating: 0, count: bins * frames)
+        var im = [Float](repeating: 0, count: bins * frames)
+        var frame = [Float](repeating: 0, count: nFFT)
+        var evens = [Float](repeating: 0, count: half)
+        var odds = [Float](repeating: 0, count: half)
+        var real = [Float](repeating: 0, count: half)
+        var imag = [Float](repeating: 0, count: half)
+        for t in 0..<frames {
+            let start = t * hop
+            padded.withUnsafeBufferPointer { src in
+                vDSP_vmul(src.baseAddress! + start, 1, window, 1, &frame, 1, vDSP_Length(nFFT))
+            }
+            evens.withUnsafeMutableBufferPointer { ep in
+                odds.withUnsafeMutableBufferPointer { op in
+                    var split = DSPSplitComplex(realp: ep.baseAddress!, imagp: op.baseAddress!)
+                    frame.withUnsafeBufferPointer { fp in
+                        fp.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: half) {
+                            vDSP_ctoz($0, 2, &split, 1, vDSP_Length(half))
+                        }
+                    }
+                }
+            }
+            vDSP_DFT_Execute(forward, evens, odds, &real, &imag)
+            // vDSP's real FFT is scaled by 2 and packs the Nyquist bin into imag[0].
+            re[t] = real[0] * 0.5
+            im[t] = 0
+            re[half * frames + t] = imag[0] * 0.5
+            im[half * frames + t] = 0
+            for k in 1..<half {
+                re[k * frames + t] = real[k] * 0.5
+                im[k * frames + t] = imag[k] * 0.5
+            }
+        }
+        return (re, im, frames)
+    }
+
+    /// Inverse of `stft`, returning exactly `length` samples.
+    func istft(re: [Float], im: [Float], frames: Int, length: Int) -> [Float] {
+        let pad = nFFT / 2
+        let half = nFFT / 2
+        let total = nFFT + hop * (frames - 1)
+        var output = [Float](repeating: 0, count: total)
+        var envelope = [Float](repeating: 0, count: total)
+        var windowSquared = [Float](repeating: 0, count: nFFT)
+        vDSP_vsq(window, 1, &windowSquared, 1, vDSP_Length(nFFT))
+        var real = [Float](repeating: 0, count: half)
+        var imag = [Float](repeating: 0, count: half)
+        var evens = [Float](repeating: 0, count: half)
+        var odds = [Float](repeating: 0, count: half)
+        var frame = [Float](repeating: 0, count: nFFT)
+        var scale = 1 / Float(nFFT)
+        for t in 0..<frames {
+            real[0] = re[t]
+            imag[0] = re[half * frames + t]
+            for k in 1..<half {
+                real[k] = re[k * frames + t]
+                imag[k] = im[k * frames + t]
+            }
+            vDSP_DFT_Execute(inverse, real, imag, &evens, &odds)
+            evens.withUnsafeMutableBufferPointer { ep in
+                odds.withUnsafeMutableBufferPointer { op in
+                    var split = DSPSplitComplex(realp: ep.baseAddress!, imagp: op.baseAddress!)
+                    frame.withUnsafeMutableBufferPointer { fp in
+                        fp.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: half) {
+                            vDSP_ztoc(&split, 1, $0, 2, vDSP_Length(half))
+                        }
+                    }
+                }
+            }
+            frame.withUnsafeMutableBufferPointer { fp in
+                let p = fp.baseAddress!
+                vDSP_vsmul(p, 1, &scale, p, 1, vDSP_Length(nFFT))
+                vDSP_vmul(p, 1, window, 1, p, 1, vDSP_Length(nFFT))
+            }
+            let start = t * hop
+            output.withUnsafeMutableBufferPointer { op in
+                vDSP_vadd(op.baseAddress! + start, 1, frame, 1, op.baseAddress! + start, 1, vDSP_Length(nFFT))
+            }
+            envelope.withUnsafeMutableBufferPointer { ep in
+                vDSP_vadd(ep.baseAddress! + start, 1, windowSquared, 1, ep.baseAddress! + start, 1, vDSP_Length(nFFT))
+            }
+        }
+        var result = [Float](repeating: 0, count: length)
+        for i in 0..<length {
+            let j = i + pad
+            guard j < total else { break }
+            let e = envelope[j]
+            result[i] = e > 1e-8 ? output[j] / e : 0
+        }
+        return result
+    }
+
+    static func reflectPad(_ x: [Float], pad: Int) -> [Float] {
+        let n = x.count
+        guard n > 1 else { return [Float](repeating: x.first ?? 0, count: n + 2 * pad) }
+        var out = [Float](repeating: 0, count: n + 2 * pad)
+        for i in 0..<pad {
+            out[pad - 1 - i] = x[min(n - 1, i + 1)]
+            out[pad + n + i] = x[max(0, n - 2 - i)]
+        }
+        for i in 0..<n { out[pad + i] = x[i] }
+        return out
+    }
+}
+
+/// Pulls the singing out of a song before the speech model listens, using an on-device model (UVR MDX-Net Voc FT,
+/// the most accurate vocal model of the set, MIT licensed, about 33 MB, downloaded once). Beats, bass and effects
+/// that the speech model used to "hear" as words are mostly removed, so transcription and lyric timing are cleaner.
+actor VocalSeparator {
+    static let shared = VocalSeparator()
+
+    static let sampleRate: Double = 44_100
+    static let nFFT = 6144
+    static let hop = 1024
+    static let dimF = 3072
+    static let dimT = 256
+    static let chunkSize = hop * (dimT - 1)
+    static let trim = nFFT / 2
+    static var generatedPerChunk: Int { chunkSize - 2 * trim }
+
+    private static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "VocalSeparator")
+    private static let repoBase = "https://huggingface.co/gyoom/UVR-MDX-CoreML/resolve/main/UVR-MDX-NET-Voc_FT.mlpackage/"
+    private static let packageFiles = [
+        "Manifest.json",
+        "Data/com.apple.CoreML/model.mlmodel",
+        "Data/com.apple.CoreML/weights/weight.bin"
+    ]
+
+    private var model: MLModel?
+    private var loadTask: Task<MLModel?, Never>?
+    private var lastFailure: Date?
+
+    static var modelsFolder: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("VocalModels", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static var packageURL: URL { modelsFolder.appendingPathComponent("UVR-MDX-NET-Voc_FT.mlpackage", isDirectory: true) }
+    private static var compiledURL: URL { modelsFolder.appendingPathComponent("UVR-MDX-NET-Voc_FT.mlmodelc", isDirectory: true) }
+
+    /// Downloads (once) and loads the separation model. Returns nil when it isn't available; callers then use the
+    /// unseparated audio exactly as before.
+    func loadedModel(allowDownload: Bool = true) async -> MLModel? {
+        if let model { return model }
+        if let loadTask { return await loadTask.value }
+        if let lastFailure, Date().timeIntervalSince(lastFailure) < 300 { return nil }
+        let task = Task<MLModel?, Never> {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: Self.compiledURL.path) {
+                guard allowDownload, await Self.downloadPackage() else { return nil }
+                guard let compiled = try? await MLModel.compileModel(at: Self.packageURL) else { return nil }
+                try? fm.removeItem(at: Self.compiledURL)
+                do {
+                    try fm.moveItem(at: compiled, to: Self.compiledURL)
+                } catch {
+                    return nil
+                }
+                try? fm.removeItem(at: Self.packageURL)
+            }
+            let config = MLModelConfiguration()
+            config.computeUnits = .all
+            return try? MLModel(contentsOf: Self.compiledURL, configuration: config)
+        }
+        loadTask = task
+        let loaded = await task.value
+        loadTask = nil
+        if let loaded {
+            model = loaded
+        } else {
+            lastFailure = Date()
+        }
+        return loaded
+    }
+
+    private static func downloadPackage() async -> Bool {
+        let fm = FileManager.default
+        for file in packageFiles {
+            let dest = packageURL.appendingPathComponent(file)
+            if fm.fileExists(atPath: dest.path) { continue }
+            guard let url = URL(string: repoBase + file),
+                  let fetched = try? await URLSession.shared.download(from: url),
+                  (fetched.1 as? HTTPURLResponse)?.statusCode == 200 else {
+                return false
+            }
+            let temp = fetched.0
+            do {
+                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                try fm.moveItem(at: temp, to: dest)
+            } catch {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Longest stretch separated at once; longer files (mixes, full albums) are listened to unseparated to keep
+    /// memory low.
+    static let maxSeparatedSeconds: Double = 8 * 60
+
+    /// The vocals of `fileURL` (first `maxSeconds`), mono at 16 kHz for the speech model, or nil if separation
+    /// isn't available.
+    func vocals16k(from fileURL: URL, maxSeconds: Double) async -> [Float]? {
+        guard let model = await loadedModel() else { return nil }
+        let duration = (try? await AVURLAsset(url: fileURL).load(.duration).seconds) ?? 0
+        guard duration.isFinite, duration > 0, min(duration, maxSeconds) <= Self.maxSeparatedSeconds else { return nil }
+        let started = Date()
+        guard let stereo = await Self.readStereo44k(from: fileURL, maxSeconds: maxSeconds), stereo.left.count > Self.nFFT else {
+            return nil
+        }
+        let vocals = await Task.detached(priority: Task.currentPriority) {
+            Self.separate(left: stereo.left, right: stereo.right, model: model)
+        }.value
+        guard let vocals else { return nil }
+        let resampled = Self.resample(vocals, from: Self.sampleRate, to: 16_000)
+        let line = String(format: "MJRM separate seconds=%.1f audio=%.1f file=%@",
+                          Date().timeIntervalSince(started), Double(stereo.left.count) / Self.sampleRate,
+                          fileURL.lastPathComponent)
+        Self.logger.notice("\(line, privacy: .public)")
+        DebugLogBuffer.shared.append(line)
+        return resampled
+    }
+
+    /// Number of model runs needed for `length` samples (each run covers `generatedPerChunk` new samples).
+    static func chunkCount(forLength length: Int) -> Int {
+        max(1, Int((Double(length) / Double(generatedPerChunk)).rounded(.up)))
+    }
+
+    /// Runs the model over the song in chunks the way UVR does: each chunk is padded by `trim` samples on both
+    /// sides and only its middle is kept, so chunk edges don't click. Returns mono vocals at 44.1 kHz.
+    static func separate(left: [Float], right: [Float], model: MLModel) -> [Float]? {
+        guard let spectrogram = MDXSpectrogram(nFFT: nFFT, hop: hop) else { return nil }
+        let predict: (MLMultiArray) -> MLMultiArray? = { input in
+            guard let provider = try? MLDictionaryFeatureProvider(dictionary: ["input": input]),
+                  let result = try? model.prediction(from: provider),
+                  let output = result.featureValue(for: "output")?.multiArrayValue else { return nil }
+            return output
+        }
+        return separate(left: left, right: right, predict: predict, spectrogram: spectrogram)
+    }
+
+    /// The chunking and packing, with the model passed in so it can be tested with a stand-in.
+    static func separate(
+        left: [Float],
+        right: [Float],
+        predict: (MLMultiArray) -> MLMultiArray?,
+        spectrogram: MDXSpectrogram
+    ) -> [Float]? {
+        let length = min(left.count, right.count)
+        guard length > 0 else { return nil }
+        var peak: Float = 0
+        vDSP_maxmgv(left, 1, &peak, vDSP_Length(length))
+        var peakR: Float = 0
+        vDSP_maxmgv(right, 1, &peakR, vDSP_Length(length))
+        peak = max(peak, peakR)
+        let gain: Float = peak > 1e-6 ? 1 / peak : 1
+
+        let chunks = chunkCount(forLength: length)
+        // Chunk c covers song samples [c·generated − trim, c·generated − trim + chunkSize); outside the song is silence.
+        func segment(_ source: [Float], start: Int) -> [Float] {
+            var seg = [Float](repeating: 0, count: chunkSize)
+            let from = max(0, start)
+            let to = min(length, start + chunkSize)
+            if to > from {
+                for i in from..<to { seg[i - start] = source[i] * gain }
+            }
+            return seg
+        }
+
+        var vocals: [Float] = []
+        vocals.reserveCapacity(chunks * generatedPerChunk)
+        let planeCount = dimF * dimT
+        guard let input = try? MLMultiArray(shape: [1, 4, NSNumber(value: dimF), NSNumber(value: dimT)], dataType: .float16) else {
+            return nil
+        }
+        var planes = [Float](repeating: 0, count: 4 * planeCount)
+        for c in 0..<chunks {
+            let start = c * generatedPerChunk - trim
+            let segL = segment(left, start: start)
+            let segR = segment(right, start: start)
+            let specL = spectrogram.stft(segL)
+            let specR = spectrogram.stft(segR)
+            guard specL.frames == dimT, specR.frames == dimT else { return nil }
+            // Planes [L_re, L_im, R_re, R_im], each [bin][frame]; the Nyquist bin is dropped.
+            for (plane, source) in [specL.re, specL.im, specR.re, specR.im].enumerated() {
+                source.withUnsafeBufferPointer { sp in
+                    planes.withUnsafeMutableBufferPointer { pp in
+                        (pp.baseAddress! + plane * planeCount).update(from: sp.baseAddress!, count: planeCount)
+                    }
+                }
+            }
+            guard writeFloat16(planes, into: input),
+                  let output = predict(input),
+                  let values = readFloats(output, count: 4 * planeCount) else {
+                return nil
+            }
+            let bins = spectrogram.bins
+            func stemPlane(_ index: Int) -> [Float] {
+                var full = [Float](repeating: 0, count: bins * dimT)
+                for i in 0..<planeCount { full[i] = values[index * planeCount + i] }
+                return full
+            }
+            let outL = spectrogram.istft(re: stemPlane(0), im: stemPlane(1), frames: dimT, length: chunkSize)
+            let outR = spectrogram.istft(re: stemPlane(2), im: stemPlane(3), frames: dimT, length: chunkSize)
+            for i in trim..<(chunkSize - trim) {
+                vocals.append(0.5 * (outL[i] + outR[i]) / gain)
+            }
+        }
+        return Array(vocals.prefix(length))
+    }
+
+    /// Writes floats into a half-precision MLMultiArray without needing Swift's Float16 type (unavailable on
+    /// Intel simulators).
+    static func writeFloat16(_ values: [Float], into array: MLMultiArray) -> Bool {
+        guard array.dataType == .float16, array.count == values.count else { return false }
+        var values = values
+        return values.withUnsafeMutableBufferPointer { src in
+            var source = vImage_Buffer(data: src.baseAddress!, height: 1, width: vImagePixelCount(src.count),
+                                       rowBytes: src.count * MemoryLayout<Float>.size)
+            var dest = vImage_Buffer(data: array.dataPointer, height: 1, width: vImagePixelCount(src.count),
+                                     rowBytes: src.count * 2)
+            return vImageConvert_PlanarFtoPlanar16F(&source, &dest, 0) == kvImageNoError
+        }
+    }
+
+    /// Reads a float16 or float32 MLMultiArray as floats.
+    static func readFloats(_ array: MLMultiArray, count: Int) -> [Float]? {
+        guard array.count >= count else { return nil }
+        var out = [Float](repeating: 0, count: count)
+        switch array.dataType {
+        case .float32:
+            let src = array.dataPointer.bindMemory(to: Float.self, capacity: count)
+            out.withUnsafeMutableBufferPointer { $0.baseAddress!.update(from: src, count: count) }
+            return out
+        case .float16:
+            let ok = out.withUnsafeMutableBufferPointer { dst -> Bool in
+                var source = vImage_Buffer(data: array.dataPointer, height: 1, width: vImagePixelCount(count),
+                                           rowBytes: count * 2)
+                var dest = vImage_Buffer(data: dst.baseAddress!, height: 1, width: vImagePixelCount(count),
+                                         rowBytes: count * MemoryLayout<Float>.size)
+                return vImageConvert_Planar16FtoPlanarF(&source, &dest, 0) == kvImageNoError
+            }
+            return ok ? out : nil
+        default:
+            for i in 0..<count { out[i] = array[i].floatValue }
+            return out
+        }
+    }
+
+    /// Linear-interpolation resampling; plenty for speech recognition at 16 kHz.
+    static func resample(_ x: [Float], from: Double, to: Double) -> [Float] {
+        guard !x.isEmpty, from > 0, to > 0, from != to else { return x }
+        let outCount = Int(Double(x.count) * to / from)
+        guard outCount > 0 else { return [] }
+        // Low-pass first when downsampling so high frequencies don't fold back as noise.
+        var filtered = x
+        if to < from {
+            let taps = 9
+            let kernel = [Float](repeating: 1 / Float(taps), count: taps)
+            var smoothed = [Float](repeating: 0, count: x.count)
+            let padded = [Float](repeating: 0, count: taps / 2) + x + [Float](repeating: 0, count: taps / 2)
+            vDSP_conv(padded, 1, kernel, 1, &smoothed, 1, vDSP_Length(x.count), vDSP_Length(taps))
+            filtered = smoothed
+        }
+        var out = [Float](repeating: 0, count: outCount)
+        let step = from / to
+        for i in 0..<outCount {
+            let pos = Double(i) * step
+            let j = Int(pos)
+            let frac = Float(pos - Double(j))
+            let a = filtered[min(j, filtered.count - 1)]
+            let b = filtered[min(j + 1, filtered.count - 1)]
+            out[i] = a + (b - a) * frac
+        }
+        return out
+    }
+
+    /// Decodes the file to stereo floats at 44.1 kHz.
+    static func readStereo44k(from url: URL, maxSeconds: Double) async -> (left: [Float], right: [Float])? {
+        let asset = AVURLAsset(url: url)
+        guard let tracks = try? await asset.loadTracks(withMediaType: .audio), let track = tracks.first else {
+            return nil
+        }
+        return await Task.detached(priority: .utility) {
+            guard let reader = try? AVAssetReader(asset: asset) else { return nil }
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: Self.sampleRate,
+                AVNumberOfChannelsKey: 2,
+                AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+            output.alwaysCopiesSampleData = false
+            guard reader.canAdd(output) else { return nil }
+            reader.add(output)
+            guard reader.startReading() else { return nil }
+            let maxFrames = Int(Self.sampleRate * maxSeconds)
+            var left: [Float] = []
+            var right: [Float] = []
+            while reader.status == .reading, left.count < maxFrames {
+                guard let sb = output.copyNextSampleBuffer(), let bb = CMSampleBufferGetDataBuffer(sb) else { break }
+                var totalLen = 0
+                var pointer: UnsafeMutablePointer<Int8>?
+                if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen,
+                                               dataPointerOut: &pointer) == noErr, let ptr = pointer {
+                    let frameCount = min(totalLen / (2 * MemoryLayout<Float>.size), maxFrames - left.count)
+                    ptr.withMemoryRebound(to: Float.self, capacity: frameCount * 2) { fp in
+                        for i in 0..<frameCount {
+                            left.append(fp[i * 2])
+                            right.append(fp[i * 2 + 1])
+                        }
+                    }
+                }
+                CMSampleBufferInvalidate(sb)
+            }
+            reader.cancelReading()
+            return left.isEmpty ? nil : (left, right)
+        }.value
+    }
+}
