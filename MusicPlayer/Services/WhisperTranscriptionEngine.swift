@@ -3,6 +3,7 @@ import AVFoundation
 import CoreML
 import Foundation
 import Observation
+import UIKit
 import os
 import WhisperKit
 
@@ -26,9 +27,24 @@ final class SpeechModelStatus {
     var fraction: Double = 0
     var detail: String?
 
+    /// The vocal separation model, which downloads alongside the speech model and is shown under it.
+    var separatorPhase: Phase = .notDownloaded
+    /// 0...1 download progress while `separatorPhase == .downloading`.
+    var separatorFraction: Double = 0
+    /// The model works on a slower chip and the Neural Engine setup is running in the background.
+    var upgradeInProgress = false
+    /// When setting up started, so the log can say how long it took.
+    var preparingStartedAt: Date?
+
     private init() {}
 
-    var isBusy: Bool { phase == .downloading || phase == .preparing }
+    var isBusy: Bool {
+        phase == .downloading || phase == .preparing || separatorPhase == .downloading || separatorPhase == .preparing
+            || upgradeInProgress
+    }
+
+    /// Both models are loaded and lyrics listening runs at full accuracy.
+    var allReady: Bool { phase == .ready && separatorPhase == .ready }
 
     static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "SpeechModel")
 }
@@ -61,11 +77,6 @@ actor WhisperTranscriptionEngine {
     /// Time cap for loading/compiling the model on device (the download itself is not capped). The first setup of
     /// the large model on the Neural Engine can take several minutes.
     static let downloadLoadTimeoutSeconds: Double = 900
-    private static let backgroundSafeComputeOptions = ModelComputeOptions(
-        melCompute: .cpuAndNeuralEngine,
-        audioEncoderCompute: .cpuAndNeuralEngine,
-        textDecoderCompute: .cpuAndNeuralEngine
-    )
 
     private var whisperKit: WhisperKit?
     private var initTask: Task<WhisperKit?, Never>?
@@ -121,8 +132,14 @@ actor WhisperTranscriptionEngine {
                 // Start or stop keeping the app awake in the background while the model is set up.
                 BackgroundWorkCoordinator.shared.refreshBackgroundState()
             }
+            if phase == .preparing, oldPhase != .preparing { status.preparingStartedAt = Date() }
+            var took = ""
+            if phase != .preparing, oldPhase == .preparing, let started = status.preparingStartedAt {
+                took = String(format: " setupSeconds=%.0f", Date().timeIntervalSince(started))
+                status.preparingStartedAt = nil
+            }
             if phase != oldPhase || Int(status.fraction * 10) != oldBucket {
-                let line = "MJRM speechModel=\(String(describing: phase)) progress=\(Int((status.fraction * 100).rounded()))% \(detail ?? "")"
+                let line = "MJRM speechModel=\(String(describing: phase)) progress=\(Int((status.fraction * 100).rounded()))%\(took) \(detail ?? "")"
                 SpeechModelStatus.logger.notice("\(line, privacy: .public)")
                 DebugLogBuffer.shared.append(line)
             }
@@ -136,6 +153,8 @@ actor WhisperTranscriptionEngine {
         async let separator = VocalSeparator.shared.loadedModel()
         _ = await ensureLoaded(allowDownload: true)
         _ = await separator
+        // If the model ended up on a slower chip (or a stand-in loaded), keep working toward the Neural Engine.
+        await upgradeIfNeeded()
     }
 
     /// Moves any legacy `Documents/huggingface` cache created by older WhisperKit defaults out of user Documents
@@ -591,69 +610,39 @@ actor WhisperTranscriptionEngine {
 
         let task = Task<WhisperKit?, Never> {
             Self.relocateLegacyDocumentsHuggingFaceFolder()
-            var loadedKit: WhisperKit?
-            if let cachedPath {
+            var loaded: (kit: WhisperKit, tier: ChipTier)?
+            let cachedIsPrimary = cachedPath.map { URL(fileURLWithPath: $0).lastPathComponent == Self.primaryVariantName } ?? false
+
+            // 1. The big model, already on the phone: load it, trying each chip in turn so it always loads.
+            if let cachedPath, cachedIsPrimary {
                 Self.publish(.preparing, fraction: 1)
-                let cachedConfig = WhisperKitConfig(
-                    downloadBase: Self.modelsBaseURL,
-                    modelFolder: cachedPath,
-                    tokenizerFolder: Self.modelsBaseURL,
-                    computeOptions: Self.backgroundSafeComputeOptions,
-                    verbose: false,
-                    logLevel: .none,
-                    prewarm: false,
-                    load: true,
-                    download: false
-                )
-                loadedKit = await Self.loadKitWithTimeout(config: cachedConfig, timeoutSeconds: 90.0)
-                if loadedKit == nil {
-                    UserDefaults.standard.removeObject(forKey: Self.savedFolderDefaultsKey)
+                loaded = await Self.loadOnBestChip(folder: cachedPath)
+            }
+            // 2. Not on the phone yet: download it (files already there are kept), then load it the same way.
+            if loaded == nil, allowDownload, !cachedIsPrimary, let folder = await Self.downloadVariant(Self.primaryVariantName) {
+                Self.publish(.preparing, fraction: 1)
+                loaded = await Self.loadOnBestChip(folder: folder.path)
+            }
+            // 3. Only when the big model couldn't even be downloaded (no connection): use a smaller model already
+            //    on the phone, or download one, as a stand-in. The big model is tried again on the next launch.
+            if loaded == nil, let cachedPath, !cachedIsPrimary {
+                Self.publish(.preparing, fraction: 1)
+                if let kit = await Self.loadKitWithTimeout(config: Self.config(folder: cachedPath, compute: ChipTier.neuralEngine.options), timeoutSeconds: 120) {
+                    loaded = (kit, .neuralEngine)
                 }
             }
-            if loadedKit == nil, allowDownload {
-                // Download first (no time cap, with progress for Settings), then load/compile under a time cap.
-                // Previously download + compile shared one 45s cap, which could cancel the first-time download.
-                for variant in [Self.primaryVariantName] + Self.fallbackVariantNames {
+            if loaded == nil, allowDownload {
+                for variant in Self.fallbackVariantNames {
                     guard !Task.isCancelled else { break }
-                    Self.publish(.downloading, fraction: 0)
-                    var folder: URL?
-                    // Background download first: all files at once, and it keeps going on the home screen.
-                    folder = await SpeechModelBackgroundDownloader.shared.download(
-                        variant: variant,
-                        base: Self.modelsBaseURL,
-                        progress: { fraction in Self.publish(.downloading, fraction: fraction) }
-                    )
-                    if folder == nil {
-                        do {
-                            folder = try await WhisperKit.download(
-                                variant: variant,
-                                downloadBase: Self.modelsBaseURL,
-                                progressCallback: { progress in
-                                    Self.publish(.downloading, fraction: progress.fractionCompleted)
-                                }
-                            )
-                        } catch {
-                            folder = nil
-                        }
-                    }
-                    guard let folder else { continue }
+                    guard let folder = await Self.downloadVariant(variant) else { continue }
                     Self.publish(.preparing, fraction: 1)
-                    let downloadedConfig = WhisperKitConfig(
-                        downloadBase: Self.modelsBaseURL,
-                        modelFolder: folder.path,
-                        tokenizerFolder: Self.modelsBaseURL,
-                        computeOptions: Self.backgroundSafeComputeOptions,
-                        verbose: false,
-                        logLevel: .none,
-                        prewarm: false,
-                        load: true,
-                        download: false
-                    )
-                    loadedKit = await Self.loadKitWithTimeout(config: downloadedConfig, timeoutSeconds: Self.downloadLoadTimeoutSeconds)
-                    if loadedKit != nil { break }
+                    if let kit = await Self.loadKitWithTimeout(config: Self.config(folder: folder.path, compute: ChipTier.neuralEngine.options), timeoutSeconds: Self.downloadLoadTimeoutSeconds) {
+                        loaded = (kit, .neuralEngine)
+                        break
+                    }
                 }
             }
-            guard let kit = loadedKit else {
+            guard let loaded else {
                 if allowDownload {
                     Self.publish(.failed, detail: "Download didn't finish. Check your connection and try again.")
                 } else {
@@ -661,11 +650,13 @@ actor WhisperTranscriptionEngine {
                 }
                 return nil
             }
-            Self.publish(.ready, fraction: 1)
-            if let folderPath = kit.modelFolder?.path, !folderPath.isEmpty {
+            let variantName = loaded.kit.modelFolder?.lastPathComponent ?? "-"
+            Self.publish(.ready, fraction: 1, detail: "model=\(variantName) chip=\(loaded.tier.name)")
+            if let folderPath = loaded.kit.modelFolder?.path, !folderPath.isEmpty {
                 UserDefaults.standard.set(folderPath, forKey: Self.savedFolderDefaultsKey)
             }
-            return kit
+            self.loadedTier = loaded.tier
+            return loaded.kit
         }
 
         initTask = task
@@ -676,6 +667,10 @@ actor WhisperTranscriptionEngine {
         if let loaded {
             self.whisperKit = loaded
             self.lastFailureAt = nil
+            if loadedTier != .neuralEngine || loaded.modelFolder?.lastPathComponent != Self.primaryVariantName {
+                // Lyrics already work; start the Neural Engine setup (or the big model) now, quietly.
+                Task { await self.upgradeIfNeeded() }
+            }
         } else {
             self.lastFailureAt = Date()
         }
@@ -718,15 +713,218 @@ actor WhisperTranscriptionEngine {
         }
     }
 
+    /// Which chip the speech model runs on. The Neural Engine is fastest and works on the home screen; the graphics
+    /// chip sets up in about a minute but only works while the app is open; the processor always works, just slower.
+    enum ChipTier: Int, Sendable {
+        case neuralEngine = 0
+        case graphics = 1
+        case processor = 2
+
+        var name: String {
+            switch self {
+            case .neuralEngine: return "neural"
+            case .graphics: return "graphics"
+            case .processor: return "cpu"
+            }
+        }
+
+        var options: ModelComputeOptions {
+            switch self {
+            case .neuralEngine:
+                return ModelComputeOptions(melCompute: .cpuAndNeuralEngine, audioEncoderCompute: .cpuAndNeuralEngine,
+                                           textDecoderCompute: .cpuAndNeuralEngine, prefillCompute: .cpuOnly)
+            case .graphics:
+                return ModelComputeOptions(melCompute: .cpuAndGPU, audioEncoderCompute: .cpuAndGPU,
+                                           textDecoderCompute: .cpuAndGPU, prefillCompute: .cpuOnly)
+            case .processor:
+                return ModelComputeOptions(melCompute: .cpuOnly, audioEncoderCompute: .cpuOnly,
+                                           textDecoderCompute: .cpuOnly, prefillCompute: .cpuOnly)
+            }
+        }
+
+        /// Longest a first-time setup on this chip may take before the next chip is tried.
+        var setupTimeoutSeconds: Double {
+            switch self {
+            case .neuralEngine: return 900
+            case .graphics: return 240
+            case .processor: return 600
+            }
+        }
+    }
+
+    /// The chip the current model was loaded on.
+    private var loadedTier: ChipTier = .neuralEngine
+
+    static func config(folder: String, compute: ModelComputeOptions) -> WhisperKitConfig {
+        WhisperKitConfig(
+            downloadBase: modelsBaseURL,
+            modelFolder: folder,
+            tokenizerFolder: modelsBaseURL,
+            computeOptions: compute,
+            verbose: false,
+            logLevel: .none,
+            prewarm: false,
+            load: true,
+            download: false
+        )
+    }
+
+    /// Order the chips are tried in. Once the model has been set up for the Neural Engine, that loads in seconds,
+    /// so it goes first. Before that, with the app open, the graphics chip goes first so lyrics work within about a
+    /// minute while the slow Neural Engine setup runs afterwards. The graphics chip is skipped in the background,
+    /// where iOS doesn't allow it.
+    static func chipOrder(inBackground: Bool, neuralAlreadySetUp: Bool) -> [ChipTier] {
+        if inBackground { return [.neuralEngine, .processor] }
+        return neuralAlreadySetUp ? [.neuralEngine, .graphics, .processor] : [.graphics, .neuralEngine, .processor]
+    }
+
+    private static func neuralSetUpKey(_ folder: String) -> String {
+        "musejrm.whisper.neuralReady." + URL(fileURLWithPath: folder).lastPathComponent
+    }
+
+    static func neuralAlreadySetUp(folder: String) -> Bool {
+        UserDefaults.standard.bool(forKey: neuralSetUpKey(folder))
+    }
+
+    static func markNeuralSetUp(folder: String) {
+        UserDefaults.standard.set(true, forKey: neuralSetUpKey(folder))
+    }
+
+    @MainActor
+    private static var appIsInBackground: Bool {
+        UIApplication.shared.applicationState == .background
+    }
+
+    /// Loads the model in `folder` on the fastest chip that works, so the model always ends up loaded.
+    private static func loadOnBestChip(folder: String) async -> (kit: WhisperKit, tier: ChipTier)? {
+        let inBackground = await appIsInBackground
+        for tier in chipOrder(inBackground: inBackground, neuralAlreadySetUp: neuralAlreadySetUp(folder: folder)) {
+            guard !Task.isCancelled else { return nil }
+            DebugLogBuffer.shared.append("MJRM speechModel setup chip=\(tier.name)")
+            if let kit = await loadKitWithTimeout(config: config(folder: folder, compute: tier.options), timeoutSeconds: tier.setupTimeoutSeconds) {
+                if tier == .neuralEngine { markNeuralSetUp(folder: folder) }
+                return (kit, tier)
+            }
+        }
+        return nil
+    }
+
+    /// Downloads every file of a model (resuming what's already there). Returns its folder, or nil.
+    private static func downloadVariant(_ variant: String) async -> URL? {
+        publish(.downloading, fraction: 0)
+        if let folder = await SpeechModelBackgroundDownloader.shared.download(
+            variant: variant,
+            base: modelsBaseURL,
+            progress: { fraction in publish(.downloading, fraction: fraction) }
+        ) {
+            return folder
+        }
+        return try? await WhisperKit.download(
+            variant: variant,
+            downloadBase: modelsBaseURL,
+            progressCallback: { progress in publish(.downloading, fraction: progress.fractionCompleted) }
+        )
+    }
+
+    /// When the model is running on a slower chip, or a stand-in model is loaded, quietly try to get the big model
+    /// onto the Neural Engine and switch to it once it's ready. Safe to call often.
+    func upgradeIfNeeded() async {
+        guard let current = whisperKit, initTask == nil, !upgrading else { return }
+        let currentName = current.modelFolder?.lastPathComponent
+        let onPrimary = currentName == Self.primaryVariantName
+        guard !onPrimary || loadedTier != .neuralEngine else { return }
+        if let lastUpgradeAttempt, Date().timeIntervalSince(lastUpgradeAttempt) < 600 { return }
+        upgrading = true
+        lastUpgradeAttempt = Date()
+        await Self.setUpgradeInProgress(true)
+        defer {
+            upgrading = false
+            Task { await Self.setUpgradeInProgress(false) }
+        }
+        let folder: String
+        if onPrimary, let path = current.modelFolder?.path {
+            folder = path
+        } else if let downloaded = await Self.downloadVariant(Self.primaryVariantName) {
+            Self.publish(.ready, fraction: 1)
+            folder = downloaded.path
+        } else {
+            Self.publish(.ready, fraction: 1)
+            return
+        }
+        DebugLogBuffer.shared.append("MJRM speechModel upgrade start from=\(currentName ?? "-") chip=\(loadedTier.name)")
+        // Only a better result replaces what's loaded: the big model on the Neural Engine, or (replacing a stand-in)
+        // the big model on any chip.
+        let attempt: (kit: WhisperKit, tier: ChipTier)?
+        if onPrimary {
+            let neural = ChipTier.neuralEngine
+            if let kit = await Self.loadKitWithTimeout(config: Self.config(folder: folder, compute: neural.options),
+                                                       timeoutSeconds: neural.setupTimeoutSeconds) {
+                Self.markNeuralSetUp(folder: folder)
+                attempt = (kit, neural)
+            } else {
+                attempt = nil
+            }
+        } else {
+            attempt = await Self.loadOnBestChip(folder: folder)
+        }
+        guard let attempt else { return }
+        whisperKit = attempt.kit
+        loadedTier = attempt.tier
+        UserDefaults.standard.set(folder, forKey: Self.savedFolderDefaultsKey)
+        Self.publish(.ready, fraction: 1, detail: "model=\(Self.primaryVariantName) chip=\(attempt.tier.name) upgraded")
+        if attempt.tier != .neuralEngine {
+            // The big model replaced a stand-in but isn't on the Neural Engine yet: carry straight on with that.
+            lastUpgradeAttempt = nil
+            Task { await self.upgradeIfNeeded() }
+        }
+    }
+
+    private var upgrading = false
+    private var lastUpgradeAttempt: Date?
+
+    /// Keeps the app awake in the background while the Neural Engine setup runs, like the first setup.
+    @MainActor
+    private static func setUpgradeInProgress(_ value: Bool) {
+        let status = SpeechModelStatus.shared
+        guard status.upgradeInProgress != value else { return }
+        status.upgradeInProgress = value
+        BackgroundWorkCoordinator.shared.refreshBackgroundState()
+    }
+
+    /// e.g. "iPhone15,2", to tell which phone a setup problem happened on.
+    static var deviceModelIdentifier: String {
+        var info = utsname()
+        uname(&info)
+        return withUnsafeBytes(of: &info.machine) { raw in
+            String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+    }
+
     private static func loadKitWithTimeout(config: WhisperKitConfig, timeoutSeconds: Double) async -> WhisperKit? {
         let gate = KitTimeoutGate()
+        let started = Date()
+        let modelName = config.modelFolder.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "-"
         let loadTask = Task {
-            let kit = try? await WhisperKit(config)
-            gate.finish(kit)
+            do {
+                let kit = try await WhisperKit(config)
+                gate.finish(kit)
+            } catch {
+                // Say why setup failed (and on what phone), instead of quietly moving on to the next model.
+                let line = String(format: "MJRM speechModel load failed after %.0fs model=%@ device=%@ ram=%.1fGB error=%@",
+                                  Date().timeIntervalSince(started), modelName, Self.deviceModelIdentifier,
+                                  Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824,
+                                  String(describing: error).prefix(300).description)
+                SpeechModelStatus.logger.notice("\(line, privacy: .public)")
+                DebugLogBuffer.shared.append(line)
+                gate.finish(nil)
+            }
         }
         let timerTask = Task {
             let ns = UInt64(max(1.0, timeoutSeconds) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: ns)
+            if !Task.isCancelled {
+                DebugLogBuffer.shared.append(String(format: "MJRM speechModel load timed out after %.0fs model=%@", timeoutSeconds, modelName))
+            }
             loadTask.cancel()
             gate.finish(nil)
         }

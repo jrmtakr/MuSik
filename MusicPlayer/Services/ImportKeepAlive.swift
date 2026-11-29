@@ -268,9 +268,8 @@ final class BackgroundWorkCoordinator {
         }
         SongIdentificationService.shared.resumePendingIfNeeded()
         // Use background time iOS grants (often while charging) to finish setting up the speech model.
-        if SpeechModelStatus.shared.phase != .ready {
-            Task { await WhisperTranscriptionEngine.shared.warmUpInBackground() }
-        }
+        // Also moves the model onto the Neural Engine if it's still on a slower chip.
+        Task { await WhisperTranscriptionEngine.shared.warmUpInBackground() }
         if !hasActiveCacheOrAnalysis {
             completeBGProcessingTaskIfIdle()
         }

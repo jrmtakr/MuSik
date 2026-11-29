@@ -186,16 +186,58 @@ actor VocalSeparator {
     private static var packageURL: URL { modelsFolder.appendingPathComponent("UVR-MDX-NET-Voc_FT.mlpackage", isDirectory: true) }
     private static var compiledURL: URL { modelsFolder.appendingPathComponent("UVR-MDX-NET-Voc_FT.mlmodelc", isDirectory: true) }
 
+    /// Shows the separator's state in Settings under the speech model, and logs changes.
+    nonisolated static func publish(_ phase: SpeechModelStatus.Phase, fraction: Double? = nil) {
+        Task { @MainActor in
+            let status = SpeechModelStatus.shared
+            let oldPhase = status.separatorPhase
+            status.separatorPhase = phase
+            if let fraction { status.separatorFraction = min(1, max(0, fraction)) }
+            if phase != oldPhase {
+                BackgroundWorkCoordinator.shared.refreshBackgroundState()
+                let line = "MJRM vocalModel=\(String(describing: phase))"
+                VocalSeparator.logger.notice("\(line, privacy: .public)")
+                DebugLogBuffer.shared.append(line)
+            }
+        }
+    }
+
+    /// Download progress; ignored once the download has finished so a late update can't move the state back.
+    nonisolated static func publishProgress(_ fraction: Double) {
+        Task { @MainActor in
+            let status = SpeechModelStatus.shared
+            if status.separatorPhase == .downloading { status.separatorFraction = min(1, max(0, fraction)) }
+        }
+    }
+
+    /// Updates Settings without loading anything.
+    func refreshStatus() {
+        if model != nil {
+            Self.publish(.ready, fraction: 1)
+        } else if loadTask != nil {
+            return
+        } else if FileManager.default.fileExists(atPath: Self.compiledURL.path) {
+            Self.publish(.downloaded, fraction: 1)
+        } else if lastFailure != nil {
+            Self.publish(.failed)
+        } else {
+            Self.publish(.notDownloaded, fraction: 0)
+        }
+    }
+
     /// Downloads (once) and loads the separation model. Returns nil when it isn't available; callers then use the
-    /// unseparated audio exactly as before.
-    func loadedModel(allowDownload: Bool = true) async -> MLModel? {
+    /// unseparated audio exactly as before. `retryNow` skips the wait after a recent failure (the Try Again button).
+    func loadedModel(allowDownload: Bool = true, retryNow: Bool = false) async -> MLModel? {
         if let model { return model }
         if let loadTask { return await loadTask.value }
-        if let lastFailure, Date().timeIntervalSince(lastFailure) < 300 { return nil }
+        if !retryNow, let lastFailure, Date().timeIntervalSince(lastFailure) < 300 { return nil }
         let task = Task<MLModel?, Never> {
             let fm = FileManager.default
             if !fm.fileExists(atPath: Self.compiledURL.path) {
-                guard allowDownload, await Self.downloadPackage() else { return nil }
+                guard allowDownload else { return nil }
+                Self.publish(.downloading, fraction: 0)
+                guard await Self.downloadPackage() else { return nil }
+                Self.publish(.preparing, fraction: 1)
                 guard let compiled = try? await MLModel.compileModel(at: Self.packageURL) else { return nil }
                 try? fm.removeItem(at: Self.compiledURL)
                 do {
@@ -205,6 +247,7 @@ actor VocalSeparator {
                 }
                 try? fm.removeItem(at: Self.packageURL)
             }
+            Self.publish(.preparing, fraction: 1)
             let config = MLModelConfiguration()
             config.computeUnits = .all
             return try? MLModel(contentsOf: Self.compiledURL, configuration: config)
@@ -214,8 +257,11 @@ actor VocalSeparator {
         loadTask = nil
         if let loaded {
             model = loaded
+            lastFailure = nil
+            Self.publish(.ready, fraction: 1)
         } else {
             lastFailure = Date()
+            Self.publish(.failed)
         }
         return loaded
     }
@@ -225,8 +271,10 @@ actor VocalSeparator {
         for file in packageFiles {
             let dest = packageURL.appendingPathComponent(file)
             if fm.fileExists(atPath: dest.path) { continue }
+            // The weights are almost all of the download, so their progress is the bar's progress.
+            let reporter = file.hasSuffix("weight.bin") ? DownloadProgressReporter(onProgress: { VocalSeparator.publishProgress($0) }) : nil
             guard let url = URL(string: repoBase + file),
-                  let fetched = try? await URLSession.shared.download(from: url),
+                  let fetched = try? await URLSession.shared.download(from: url, delegate: reporter),
                   (fetched.1 as? HTTPURLResponse)?.statusCode == 200 else {
                 return false
             }
@@ -467,5 +515,26 @@ actor VocalSeparator {
             reader.cancelReading()
             return left.isEmpty ? nil : (left, right)
         }.value
+    }
+}
+
+/// Reports a download's progress from the task URLSession creates for `download(from:delegate:)`.
+private final class DownloadProgressReporter: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let onProgress: @Sendable (Double) -> Void
+    private var observation: NSKeyValueObservation?
+    private var lastStep = -1
+
+    init(onProgress: @escaping @Sendable (Double) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        observation = task.progress.observe(\.fractionCompleted) { [weak self] progress, _ in
+            guard let self else { return }
+            let step = Int(progress.fractionCompleted * 100)
+            guard step != self.lastStep else { return }
+            self.lastStep = step
+            self.onProgress(progress.fractionCompleted)
+        }
     }
 }
