@@ -111,7 +111,9 @@ actor WhisperTranscriptionEngine {
             if let fraction { status.fraction = min(1, max(0, fraction)) }
             status.detail = detail
             if phase != oldPhase || Int(status.fraction * 10) != oldBucket {
-                SpeechModelStatus.logger.notice("MJRM speechModel=\(String(describing: phase), privacy: .public) progress=\(Int((status.fraction * 100).rounded()), privacy: .public)% \(detail ?? "", privacy: .public)")
+                let line = "MJRM speechModel=\(String(describing: phase)) progress=\(Int((status.fraction * 100).rounded()))% \(detail ?? "")"
+                SpeechModelStatus.logger.notice("\(line, privacy: .public)")
+                DebugLogBuffer.shared.append(line)
             }
         }
     }

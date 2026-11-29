@@ -364,6 +364,29 @@ private final class HTTPConnectionSession {
             return
         }
 
+        if path == "/debug" {
+            sendResponse(status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(Self.debugPageHTML.utf8))
+            return
+        }
+
+        if path == "/debug/log.txt" {
+            let since = Int(queryParam("since") ?? "") ?? 0
+            let result = DebugLogBuffer.shared.lines(since: since)
+            let body = "#seq=\(result.lastSeq)\n" + result.text
+            sendResponse(status: "200 OK", contentType: "text/plain; charset=utf-8", body: Data(body.utf8))
+            return
+        }
+
+        if path == "/debug/diagnostics.json" {
+            if let url = SyncDiagnosticsService.shared.exportDiagnosticsFileURL(),
+               let data = try? Data(contentsOf: url) {
+                sendResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            } else {
+                sendResponse(status: "500 Internal Server Error", contentType: "text/plain", body: Data("Diagnostics unavailable".utf8))
+            }
+            return
+        }
+
         if path == "/api/files" {
             let requestedDir = safeRelativePath(queryParam("dir")) ?? ""
             let payload = buildDirectoryJSON(dirRelPath: requestedDir)
@@ -558,6 +581,60 @@ private final class HTTPConnectionSession {
             sendResponse(status: "404 Not Found", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
         }
     }
+
+    /// Live debug log viewer: polls /debug/log.txt every 2 seconds and appends new lines.
+    static let debugPageHTML = """
+    <!doctype html>
+    <html>
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1" />
+      <title>MuseJRM Debug Log</title>
+      <style>
+        body { margin: 0; font: 13px/1.45 ui-monospace, Menlo, Consolas, monospace; background: #111; color: #ddd; }
+        header { position: sticky; top: 0; background: #222; padding: 8px 12px; border-bottom: 1px solid #333; }
+        header a { color: #8cf; margin-left: 12px; }
+        #log { padding: 8px 12px; white-space: pre-wrap; word-break: break-word; }
+        .line { border-bottom: 1px solid #1d1d1d; padding: 2px 0; }
+      </style>
+    </head>
+    <body>
+      <header>MuseJRM debug log <span id="status">connecting…</span>
+        <a href="/debug/log.txt">log.txt</a><a href="/debug/diagnostics.json">diagnostics.json</a></header>
+      <div id="log"></div>
+      <script>
+        let since = 0;
+        const log = document.getElementById('log');
+        const status = document.getElementById('status');
+        async function poll() {
+          try {
+            const res = await fetch('/debug/log.txt?since=' + since, { cache: 'no-store' });
+            const text = await res.text();
+            const lines = text.split('\\n');
+            const head = lines.shift() || '';
+            const seq = parseInt(head.replace('#seq=', ''), 10);
+            if (!isNaN(seq)) since = seq;
+            for (const l of lines) {
+              if (!l) continue;
+              const div = document.createElement('div');
+              div.className = 'line';
+              div.textContent = l;
+              log.appendChild(div);
+            }
+            status.textContent = '· live (' + since + ' lines)';
+            if (lines.length && (window.innerHeight + window.scrollY) >= document.body.offsetHeight - 80) {
+              window.scrollTo(0, document.body.scrollHeight);
+            }
+          } catch (e) {
+            status.textContent = '· waiting for phone…';
+          }
+          setTimeout(poll, 2000);
+        }
+        poll();
+      </script>
+    </body>
+    </html>
+    """
 
     private func sendJSON(_ obj: [String: Any]) {
         let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{\"ok\":true}".utf8)

@@ -107,7 +107,9 @@ final class SyncDiagnosticsService: @unchecked Sendable {
         lock.unlock()
         saveSnapshot(snapshot)
         // Mirror every update to the device log so a USB log capture shows Song ID / lyrics / sync decisions live.
-        Self.logger.notice("\(Self.logSummary(for: entry), privacy: .public)")
+        let summary = Self.logSummary(for: entry)
+        Self.logger.notice("\(summary, privacy: .public)")
+        DebugLogBuffer.shared.append(summary)
     }
 
     private static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "SyncDiag")
@@ -201,5 +203,42 @@ final class SyncDiagnosticsService: @unchecked Sendable {
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
             try? data.write(to: url, options: [.atomic])
         }
+    }
+}
+
+/// In-memory ring buffer of recent "MJRM ..." debug lines, served over the Wi-Fi Transfer server at /debug
+/// so the log can be watched live from a computer on the same network (no USB or drivers needed).
+final class DebugLogBuffer: @unchecked Sendable {
+    static let shared = DebugLogBuffer()
+
+    private let lock = NSLock()
+    private var buffer: [(seq: Int, text: String)] = []
+    private var nextSeq = 1
+    private let maxLines = 3000
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
+
+    func append(_ text: String) {
+        let stamped = "\(Self.timeFormatter.string(from: Date())) \(text)"
+        lock.lock()
+        buffer.append((nextSeq, stamped))
+        nextSeq += 1
+        if buffer.count > maxLines {
+            buffer.removeFirst(buffer.count - maxLines)
+        }
+        lock.unlock()
+    }
+
+    /// Lines newer than `since` (sequence number) plus the latest sequence number to poll from next.
+    func lines(since: Int) -> (text: String, lastSeq: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        let newer = buffer.filter { $0.seq > since }.map { $0.text }
+        return (newer.joined(separator: "\n"), nextSeq - 1)
     }
 }
