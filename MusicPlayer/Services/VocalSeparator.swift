@@ -300,7 +300,49 @@ actor VocalSeparator {
     func vocals16k(from fileURL: URL, maxSeconds: Double) async -> [Float]? {
         guard let model = await loadedModel() else { return nil }
         let duration = (try? await AVURLAsset(url: fileURL).load(.duration).seconds) ?? 0
-        guard duration.isFinite, duration > 0, min(duration, maxSeconds) <= Self.maxSeparatedSeconds else { return nil }
+        guard duration.isFinite, duration > 0 else { return nil }
+        let wanted = max(0, Int(maxSeconds * 16_000))
+        // A song is listened to several times (identifying it, checking lyrics, timing words), often at once. Separate
+        // the whole song a single time and hand every caller the part it asked for.
+        if duration <= Self.maxSeparatedSeconds, let key = Self.cacheKey(for: fileURL) {
+            if let cached = recentVocals[key] {
+                recentVocals[key]?.usedAt = Date()
+                return Array(cached.vocals.prefix(wanted))
+            }
+            let task: Task<[Float]?, Never>
+            if let running = inFlight[key] {
+                task = running
+            } else {
+                task = Task { await self.separateNow(fileURL: fileURL, maxSeconds: duration + 1, model: model) }
+                inFlight[key] = task
+            }
+            let vocals = await task.value
+            inFlight[key] = nil
+            guard let vocals else { return nil }
+            if recentVocals[key] == nil {
+                if recentVocals.count >= 2, let oldest = recentVocals.min(by: { $0.value.usedAt < $1.value.usedAt })?.key {
+                    recentVocals[oldest] = nil
+                }
+                recentVocals[key] = (vocals, Date())
+            }
+            return Array(vocals.prefix(wanted))
+        }
+        guard min(duration, maxSeconds) <= Self.maxSeparatedSeconds else { return nil }
+        return await separateNow(fileURL: fileURL, maxSeconds: maxSeconds, model: model)
+    }
+
+    /// Separated vocals of the last couple of songs (16 kHz mono, about 15 MB for a 4-minute song), kept in memory only.
+    private var recentVocals: [String: (vocals: [Float], usedAt: Date)] = [:]
+    private var inFlight: [String: Task<[Float]?, Never>] = [:]
+
+    static func cacheKey(for url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(url.path)|\(size)|\(Int(modified))"
+    }
+
+    private func separateNow(fileURL: URL, maxSeconds: Double, model: MLModel) async -> [Float]? {
         let started = Date()
         guard let stereo = await Self.readStereo44k(from: fileURL, maxSeconds: maxSeconds), stereo.left.count > Self.nFFT else {
             return nil
@@ -371,6 +413,8 @@ actor VocalSeparator {
             return nil
         }
         var planes = [Float](repeating: 0, count: 4 * planeCount)
+        var badValues = 0
+        var totalValues = 0
         for c in 0..<chunks {
             let start = c * generatedPerChunk - trim
             let segL = segment(left, start: start)
@@ -388,9 +432,13 @@ actor VocalSeparator {
             }
             guard writeFloat16(planes, into: input),
                   let output = predict(input),
-                  let values = readFloats(output, count: 4 * planeCount) else {
+                  var values = readFloats(output, count: 4 * planeCount) else {
                 return nil
             }
+            // Half-precision math can overflow on some chips; such values are dropped (treated as silence), and if
+            // too many are bad the song is listened to unseparated instead of as garbage.
+            badValues += sanitize(&values)
+            totalValues += values.count
             let bins = spectrogram.bins
             func stemPlane(_ index: Int) -> [Float] {
                 var full = [Float](repeating: 0, count: bins * dimT)
@@ -403,7 +451,25 @@ actor VocalSeparator {
                 vocals.append(0.5 * (outL[i] + outR[i]) / gain)
             }
         }
+        if totalValues > 0, Double(badValues) / Double(totalValues) > maxBadFraction {
+            DebugLogBuffer.shared.append(String(format: "MJRM separate unusable bad=%.1f%%", 100 * Double(badValues) / Double(totalValues)))
+            return nil
+        }
         return Array(vocals.prefix(length))
+    }
+
+    /// More than this share of unusable model output means separation didn't work for this song.
+    static let maxBadFraction = 0.2
+
+    /// Replaces NaN and infinite values with 0 and returns how many there were.
+    @discardableResult
+    static func sanitize(_ values: inout [Float]) -> Int {
+        var bad = 0
+        for i in values.indices where !values[i].isFinite {
+            values[i] = 0
+            bad += 1
+        }
+        return bad
     }
 
     /// Writes floats into a half-precision MLMultiArray without needing Swift's Float16 type (unavailable on

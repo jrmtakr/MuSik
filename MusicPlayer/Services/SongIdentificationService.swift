@@ -1249,12 +1249,11 @@ final class SongIdentificationService {
         return nil
     }
 
-    /// True when the file's name credits an artist and the identified song is credited to a different one, without
-    /// the audio confirming it (an acoustic fingerprint or matching heard lyrics).
+    /// True when the file's name credits an artist and the identified song is credited to a different one. Even an
+    /// acoustic match or matching lyrics don't overrule the file's name: a re-upload ("American Wedding" by
+    /// Phantechol, a fan channel) sounds and reads exactly like the original, so the file keeps its own name.
     nonisolated static func contradictsFileNamedArtist(fileNamedArtist: String?, candidateArtist: String, source: String) -> Bool {
         guard let named = fileNamedArtist?.trimmingCharacters(in: .whitespacesAndNewlines), !named.isEmpty else { return false }
-        let lowerSource = source.lowercased()
-        if lowerSource.contains("heard lyrics match") || lowerSource.contains("acoustic") { return false }
         return !artistsAgree(named, candidateArtist)
     }
 
