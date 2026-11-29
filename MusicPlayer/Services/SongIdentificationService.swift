@@ -1249,6 +1249,35 @@ final class SongIdentificationService {
         return nil
     }
 
+    /// True when the file's name credits an artist and the identified song is credited to a different one, without
+    /// the audio confirming it (an acoustic fingerprint or matching heard lyrics).
+    nonisolated static func contradictsFileNamedArtist(fileNamedArtist: String?, candidateArtist: String, source: String) -> Bool {
+        guard let named = fileNamedArtist?.trimmingCharacters(in: .whitespacesAndNewlines), !named.isEmpty else { return false }
+        let lowerSource = source.lowercased()
+        if lowerSource.contains("heard lyrics match") || lowerSource.contains("acoustic") { return false }
+        return !artistsAgree(named, candidateArtist)
+    }
+
+    /// Whether two artist credits name at least one of the same artists ("Frank Ocean" vs "Frank Ocean, André 3000").
+    nonisolated static func artistsAgree(_ a: String, _ b: String) -> Bool {
+        let split: (String) -> [String] = { credit in
+            credit.replacingOccurrences(
+                of: #"\s*(/|&|,|\+|\bx\b|\bfeat\.?|\bft\.?|\band\b|\bwith\b)\s*"#,
+                with: "|",
+                options: [.regularExpression, .caseInsensitive]
+            ).split(separator: "|").map { normalize(String($0)).joined(separator: " ") }.filter { !$0.isEmpty }
+        }
+        let left = split(a)
+        let right = split(b)
+        guard !left.isEmpty, !right.isEmpty else { return true }
+        for x in left {
+            for y in right where x == y || similarity(x, y) >= 0.8 {
+                return true
+            }
+        }
+        return false
+    }
+
     /// True when the only evidence for an identification is a catalog search on the file's title, with no artist
     /// from the file, its metadata or a playlist.
     nonisolated static func isTitleOnlyGuess(seedArtist: String, source: String?) -> Bool {
@@ -1286,6 +1315,18 @@ final class SongIdentificationService {
         relativePath: String,
         bareFileTitle: String
     ) -> Bool {
+        // The file's own name credits an artist ("frank ocean - american wedding"). A result credited to someone
+        // else ("american wedding (Hotel California)" by dopuu) is another upload or a remix, so it's only taken
+        // when the audio itself confirmed it; otherwise the file keeps its own title and artist.
+        let fileNamedArtist = ArtistDatabase.parseTrackHints(
+            rawTitle: bareFileTitle,
+            rawArtistTag: nil,
+            fileName: bareFileTitle,
+            ignoredChannels: ListeningWrappedService.shared.ignoredChannels
+        ).artistHint
+        if Self.contradictsFileNamedArtist(fileNamedArtist: fileNamedArtist, candidateArtist: candidate.artist, source: candidate.source) {
+            return false
+        }
         let cleanCand = Self.stripVersionNoise(candidate.title, keepVersionTags: false)
         let candTitleNorm = Self.normalize(cleanCand)
         let candArtistNorm = Self.normalize(candidate.artist)

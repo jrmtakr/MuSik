@@ -126,6 +126,9 @@ final class BackgroundWorkCoordinator {
             || SongIdentificationService.shared.hasPendingWork
             || WholeSongAIService.shared.activeTrackPath != nil
             || MediaManager.shared.convertingItemID != nil
+            // Downloading or preparing the speech model: keep the app awake so preparing (about 2 minutes) can
+            // finish on the home screen instead of waiting for the app to be opened again.
+            || SpeechModelStatus.shared.isBusy
     }
 
     func registerBackgroundTasks() {
@@ -264,6 +267,10 @@ final class BackgroundWorkCoordinator {
             }
         }
         SongIdentificationService.shared.resumePendingIfNeeded()
+        // Use background time iOS grants (often while charging) to finish setting up the speech model.
+        if SpeechModelStatus.shared.phase != .ready {
+            Task { await WhisperTranscriptionEngine.shared.warmUpInBackground() }
+        }
         if !hasActiveCacheOrAnalysis {
             completeBGProcessingTaskIfIdle()
         }

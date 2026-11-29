@@ -53,11 +53,14 @@ actor WhisperTranscriptionEngine {
         let durationSeconds: Double
     }
 
-    private static let primaryVariantName = "openai_whisper-small"
-    private static let fallbackVariantName = "openai_whisper-base"
-    private static let savedFolderDefaultsKey = "musejrm.whisper.modelFolder.v2"
-    /// Time cap for loading/compiling the model on device (the download itself is not capped).
-    static let downloadLoadTimeoutSeconds: Double = 300
+    /// Whisper large-v3 turbo (compressed, 632 MB): far more accurate on sung and rapped lyrics than small. If it
+    /// can't load on this phone, small and then base are used instead.
+    static let primaryVariantName = "openai_whisper-large-v3-v20240930_turbo_632MB"
+    static let fallbackVariantNames = ["openai_whisper-small", "openai_whisper-base"]
+    private static let savedFolderDefaultsKey = "musejrm.whisper.modelFolder.v3"
+    /// Time cap for loading/compiling the model on device (the download itself is not capped). The first setup of
+    /// the large model on the Neural Engine can take several minutes.
+    static let downloadLoadTimeoutSeconds: Double = 900
     private static let backgroundSafeComputeOptions = ModelComputeOptions(
         melCompute: .cpuAndNeuralEngine,
         audioEncoderCompute: .cpuAndNeuralEngine,
@@ -86,7 +89,11 @@ actor WhisperTranscriptionEngine {
     @discardableResult
     func downloadNow() async -> Bool {
         lastFailureAt = nil
-        return await ensureLoaded(allowDownload: true) != nil
+        // Both models download at the same time.
+        async let separator = VocalSeparator.shared.loadedModel()
+        let loaded = await ensureLoaded(allowDownload: true) != nil
+        _ = await separator
+        return loaded
     }
 
     /// Re-publishes the current state for the Settings screen without starting any download.
@@ -110,6 +117,10 @@ actor WhisperTranscriptionEngine {
             status.phase = phase
             if let fraction { status.fraction = min(1, max(0, fraction)) }
             status.detail = detail
+            if phase != oldPhase {
+                // Start or stop keeping the app awake in the background while the model is set up.
+                BackgroundWorkCoordinator.shared.refreshBackgroundState()
+            }
             if phase != oldPhase || Int(status.fraction * 10) != oldBucket {
                 let line = "MJRM speechModel=\(String(describing: phase)) progress=\(Int((status.fraction * 100).rounded()))% \(detail ?? "")"
                 SpeechModelStatus.logger.notice("\(line, privacy: .public)")
@@ -121,7 +132,10 @@ actor WhisperTranscriptionEngine {
     /// Warms up or downloads the local Whisper CoreML model silently in background after app launch.
     func warmUpInBackground() async {
         Self.relocateLegacyDocumentsHuggingFaceFolder()
+        // The vocal separation model (about 33 MB) downloads alongside the speech model, so both are ready together.
+        async let separator = VocalSeparator.shared.loadedModel()
         _ = await ensureLoaded(allowDownload: true)
+        _ = await separator
     }
 
     /// Moves any legacy `Documents/huggingface` cache created by older WhisperKit defaults out of user Documents
@@ -198,6 +212,56 @@ actor WhisperTranscriptionEngine {
         promptHint: String? = nil,
         onProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
     ) async -> TranscriptionSummary? {
+        // The same song is often listened to twice in a row (identifying it, then checking lyric timing while it
+        // plays). Reuse the recent result instead of running separation and the speech model again.
+        let cacheKey = Self.transcriptCacheKey(for: fileURL)
+        // Reusable when it already covered the whole song, or at least as much as is asked for now.
+        if let cacheKey, let cached = recentTranscripts[cacheKey],
+           cached.wholeSong || cached.coveredSeconds >= maxSeconds - 0.5 {
+            if cached.coveredSeconds <= maxSeconds + 0.5 { return cached.summary }
+            let words = cached.summary.words.filter { $0.startTime < maxSeconds }
+            return TranscriptionSummary(
+                words: words,
+                detectedLanguage: cached.summary.detectedLanguage,
+                avgNoSpeechProb: cached.summary.avgNoSpeechProb,
+                durationSeconds: min(maxSeconds, cached.summary.durationSeconds)
+            )
+        }
+        let fresh = await transcribeUncached(
+            fileURL: fileURL,
+            maxSeconds: maxSeconds,
+            allowDownload: allowDownload,
+            languageHint: languageHint,
+            promptHint: promptHint,
+            onProgress: onProgress
+        )
+        if let cacheKey, let fresh {
+            if recentTranscripts.count >= 6, let oldest = recentTranscripts.min(by: { $0.value.storedAt < $1.value.storedAt })?.key {
+                recentTranscripts[oldest] = nil
+            }
+            let wholeSong = fresh.durationSeconds < maxSeconds - 0.5
+            recentTranscripts[cacheKey] = (fresh, fresh.durationSeconds, wholeSong, Date())
+        }
+        return fresh
+    }
+
+    private var recentTranscripts: [String: (summary: TranscriptionSummary, coveredSeconds: Double, wholeSong: Bool, storedAt: Date)] = [:]
+
+    private static func transcriptCacheKey(for url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(url.path)|\(size)|\(Int(modified))"
+    }
+
+    private func transcribeUncached(
+        fileURL: URL,
+        maxSeconds: Double,
+        allowDownload: Bool,
+        languageHint: String?,
+        promptHint: String?,
+        onProgress: (@Sendable (Int, Int, Double) -> Void)?
+    ) async -> TranscriptionSummary? {
         guard let prepared = SongAudioListener.prepareReadableAudioFile(for: fileURL) else {
             return nil
         }
@@ -210,9 +274,18 @@ actor WhisperTranscriptionEngine {
         guard let kit = await ensureLoaded(allowDownload: allowDownload) else {
             return nil
         }
-        guard let pcm = await Self.extract16kVocalEnhancedPCM(from: prepared.url, maxSeconds: maxSeconds),
-              !pcm.samples.isEmpty else {
-            return nil
+        // Listen to the singing alone when the vocal separation model is available; otherwise the full mix with
+        // the existing voice-band enhancement, exactly as before.
+        let pcm: (samples: [Float], durationSeconds: Double)
+        if let vocals = await VocalSeparator.shared.vocals16k(from: prepared.url, maxSeconds: maxSeconds),
+           vocals.count > WhisperKit.sampleRate * 2 {
+            pcm = (vocals, Double(vocals.count) / Double(WhisperKit.sampleRate))
+        } else {
+            guard let mixed = await Self.extract16kVocalEnhancedPCM(from: prepared.url, maxSeconds: maxSeconds),
+                  !mixed.samples.isEmpty else {
+                return nil
+            }
+            pcm = mixed
         }
 
         let totalSec = pcm.durationSeconds
@@ -532,7 +605,7 @@ actor WhisperTranscriptionEngine {
                     load: true,
                     download: false
                 )
-                loadedKit = await Self.loadKitWithTimeout(config: cachedConfig, timeoutSeconds: 18.0)
+                loadedKit = await Self.loadKitWithTimeout(config: cachedConfig, timeoutSeconds: 90.0)
                 if loadedKit == nil {
                     UserDefaults.standard.removeObject(forKey: Self.savedFolderDefaultsKey)
                 }
@@ -540,7 +613,7 @@ actor WhisperTranscriptionEngine {
             if loadedKit == nil, allowDownload {
                 // Download first (no time cap, with progress for Settings), then load/compile under a time cap.
                 // Previously download + compile shared one 45s cap, which could cancel the first-time download.
-                for variant in [Self.primaryVariantName, Self.fallbackVariantName] {
+                for variant in [Self.primaryVariantName] + Self.fallbackVariantNames {
                     guard !Task.isCancelled else { break }
                     Self.publish(.downloading, fraction: 0)
                     var folder: URL?

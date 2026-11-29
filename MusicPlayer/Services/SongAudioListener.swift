@@ -215,6 +215,8 @@ enum SongAudioListener {
                 artist: artistHint,
                 audioDuration: summary.durationSeconds
             )
+            let countLine = "MJRM heard raw=\(summary.words.count) kept=\(heardWords.count) lang=\(summary.detectedLanguage ?? "-") file=\(fileURL.lastPathComponent)"
+            DebugLogBuffer.shared.append(countLine)
             let meaningfulCount = heardWords.filter { $0.token.count >= 3 && !stopWords.contains($0.token) }.count
             let wpm = Double(heardWords.count) / max(0.5, summary.durationSeconds / 60.0)
             let isInst = titleIsInstrumental
@@ -532,9 +534,21 @@ enum SongAudioListener {
         var out: [HeardWord] = []
         var closing: Character?
         var parenSpan: [HeardWord] = []
+        var spanStart = 0.0
+        var spanCount = 0
         for word in words.sorted(by: { $0.time < $1.time }) {
             let raw = (word.rawText.isEmpty ? word.token : word.rawText).trimmingCharacters(in: .whitespacesAndNewlines)
+            // A bracket the speech model opened but never closed ("[Music" with no "]") must not swallow the rest
+            // of the song: a label ends after a few words or a few seconds.
+            if let close = closing, spanCount >= 8 || word.time - spanStart > 4 {
+                if close == ")" {
+                    out.append(contentsOf: keptParenthesizedWords(parenSpan, context: context))
+                    parenSpan = []
+                }
+                closing = nil
+            }
             if let close = closing {
+                spanCount += 1
                 if close == ")" { parenSpan.append(word) }
                 if raw.contains(close) {
                     closing = nil
@@ -547,11 +561,11 @@ enum SongAudioListener {
             }
             if let audioDuration, audioDuration > 0, word.time > audioDuration + 0.5 { continue }
             if raw.hasPrefix("[") {
-                if !raw.contains("]") { closing = "]" }
+                if !raw.contains("]") { closing = "]"; spanStart = word.time; spanCount = 1 }
                 continue
             }
             if raw.hasPrefix("*") && raw.count > 1 {
-                if !raw.dropFirst().contains("*") { closing = "*" }
+                if !raw.dropFirst().contains("*") { closing = "*"; spanStart = word.time; spanCount = 1 }
                 continue
             }
             if raw.hasPrefix("(") {
@@ -560,6 +574,8 @@ enum SongAudioListener {
                 } else {
                     closing = ")"
                     parenSpan = [word]
+                    spanStart = word.time
+                    spanCount = 1
                 }
                 continue
             }
