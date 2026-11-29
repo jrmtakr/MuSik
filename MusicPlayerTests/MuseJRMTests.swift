@@ -795,6 +795,64 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(WhisperTranscriptionEngine.skippedChips(history: [0, 2, 0]), [.neuralEngine])
     }
 
+    // MARK: - Word Timing Model (forced alignment)
+
+    func testAlignerLettersWorkInAnyScript() {
+        XCTAssertEqual(ForcedAligner.tokens(for: "Hello,"), [15, 3, 12, 12, 5])
+        XCTAssertEqual(ForcedAligner.tokens(for: "Café"), [20, 1, 24, 3])
+        XCTAssertEqual(ForcedAligner.tokens(for: "don’t"), [13, 5, 4, 25, 7])
+        XCTAssertFalse(ForcedAligner.tokens(for: "こんにちは").isEmpty, "Japanese is romanized before aligning")
+        XCTAssertFalse(ForcedAligner.tokens(for: "사랑").isEmpty, "Korean is romanized before aligning")
+        XCTAssertTrue(ForcedAligner.tokens(for: "♪ 2").isEmpty)
+    }
+
+    func testAlignerWindowsCoverTheWholeSong() {
+        XCTAssertEqual(ForcedAligner.windowStarts(sampleCount: 30 * 16_000), [0])
+        XCTAssertEqual(ForcedAligner.windowStarts(sampleCount: 120 * 16_000), [0, 800_000, 1_600_000])
+        // Each window gives only its middle; the frame at 57 s comes from the second window, 107 s from the third.
+        let stitched = ForcedAligner.stitchEmissions(sampleCount: 120 * 16_000) { start in
+            [Float](repeating: Float(start / 800_000), count: ForcedAligner.framesPerWindow * ForcedAligner.classes)
+        }
+        let s = try? XCTUnwrap(stitched)
+        XCTAssertEqual(s?.frames, 6000)
+        XCTAssertEqual(s?.values[500 * ForcedAligner.classes], 0)
+        XCTAssertEqual(s?.values[2850 * ForcedAligner.classes], 1)
+        XCTAssertEqual(s?.values[5350 * ForcedAligner.classes], 2)
+    }
+
+    func testAlignerFindsWhenEachLetterIsSung() throws {
+        let classes = ForcedAligner.classes
+        let frames = 12
+        var emissions = [Float](repeating: -10, count: frames * classes)
+        for t in 0..<frames { emissions[t * classes] = -0.1 }
+        // "a" sung at frame 3, "i" at frame 8; silence otherwise.
+        emissions[3 * classes] = -5; emissions[3 * classes + 1] = -0.05
+        emissions[8 * classes] = -5; emissions[8 * classes + 2] = -0.05
+        let path = try XCTUnwrap(ForcedAligner.alignTokens([1, 2], emissions: emissions, frames: frames, classes: classes))
+        XCTAssertEqual(path.frames, [3, 8])
+        XCTAssertGreaterThan(path.averageLogProb, -1)
+        XCTAssertNil(ForcedAligner.alignTokens([1, 2, 3], emissions: emissions, frames: 2, classes: classes), "More letters than frames")
+    }
+
+    func testAlignedTimesReplaceLineAndWordTimes() {
+        let lyrics = ResolvedTrackLyrics(
+            cacheKey: "k", trackTitle: "t", artistName: "a", isTimeSynced: false, sourceLabel: "Lyrics",
+            attributionText: nil, syncedOffsetSeconds: 0,
+            lines: [SyncedLyricLine(startTime: 0, endTime: 0, text: "ai ai"), SyncedLyricLine(startTime: 0, endTime: 0, text: "i")]
+        )
+        let words = ForcedAligner.wordsToAlign(lyrics.lines)
+        XCTAssertEqual(words.map(\.tokens), [[1, 2], [1, 2], [2]])
+        // Letter frames: line 1 at 1.00-1.10 s and 2.00-2.10 s, line 2 at 10.00 s.
+        let timed = ForcedAligner.applyTimings(to: lyrics, words: words, tokenFrames: [50, 55, 100, 105, 500])
+        XCTAssertTrue(timed.isTimeSynced)
+        XCTAssertEqual(timed.lines.count, 2)
+        XCTAssertEqual(timed.lines[0].startTime, 1.0, accuracy: 0.001)
+        XCTAssertEqual(timed.lines[0].words.map(\.startTime), [1.0, 2.0])
+        XCTAssertEqual(timed.lines[0].endTime, 3.62, accuracy: 0.01, "Ends at most 1.5 s after its last word")
+        XCTAssertEqual(timed.lines[1].startTime, 10.0, accuracy: 0.001)
+        XCTAssertTrue(timed.lines.allSatisfy(\.hasNativeWordTimings))
+    }
+
     // MARK: - Lyrics Don't Start in a Silent Intro
 
     func testIntroWithNoSingingIsDetected() {
