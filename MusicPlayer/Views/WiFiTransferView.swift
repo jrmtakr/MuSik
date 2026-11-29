@@ -66,6 +66,11 @@ struct WiFiTransferView: View {
                                 .font(.title3.monospaced().weight(.semibold))
                                 .textSelection(.enabled)
 
+                            Text("Debug log: \(wifiServer.serverAddress)/debug")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+
                             HStack(spacing: 12) {
                                 Button {
                                     UIPasteboard.general.string = wifiServer.serverAddress
