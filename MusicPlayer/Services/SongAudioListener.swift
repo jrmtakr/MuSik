@@ -1464,6 +1464,14 @@ enum SongAudioListener {
         } else {
             working = alignPlainLyricsIntoRealTimeSync(lyrics: working, heard: heard, curve: curve)
         }
+        // 3. Word timing model: line every lyric word up with the separated singing itself. When it fits, its times
+        //    replace the estimates above (instrumental breaks are then added back for the gaps).
+        //    Only on the background pass (with what was heard), so lyrics still show right away when a song starts.
+        if heard != nil, let timed = await ForcedAligner.shared.align(working, fileURL: fileURL) {
+            var result = insertSpokenDialogueAndBreaks(in: timed, heard: nil, curve: curve)
+            result.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
+            return result
+        }
         // Lyrics published for this exact recording are never rewritten from what the speech model heard:
         // on fast or mumbled verses (Young Thug "Hot") it hears almost nothing and replaced real lines with
         // junk like "A (e) A (e)". Only instrumental breaks are added for them.

@@ -29,7 +29,7 @@ final class ModelKeeper {
 
     nonisolated static let copyFolderName = "MuseJRM Models"
     /// The app's own model folders (both in Application Support) that are saved and restored.
-    nonisolated static let modelFolderNames = ["WhisperModels", "VocalModels"]
+    nonisolated static let modelFolderNames = ["WhisperModels", "VocalModels", "AlignerModels"]
 
     nonisolated private static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "ModelKeeper")
     private static let keepKey = "modelCopyKept"

@@ -31,6 +31,10 @@ final class SpeechModelStatus {
     var separatorPhase: Phase = .notDownloaded
     /// 0...1 download progress while `separatorPhase == .downloading`.
     var separatorFraction: Double = 0
+    /// The word timing model (lines lyrics up with the singing), downloaded with the other two.
+    var alignerPhase: Phase = .notDownloaded
+    /// 0...1 download progress while `alignerPhase == .downloading`.
+    var alignerFraction: Double = 0
     /// The model works on a slower chip and the Neural Engine setup is running in the background.
     var upgradeInProgress = false
     /// When setting up started, so the log can say how long it took and Settings can show progress.
@@ -64,11 +68,11 @@ final class SpeechModelStatus {
 
     var isBusy: Bool {
         phase == .downloading || phase == .preparing || separatorPhase == .downloading || separatorPhase == .preparing
-            || upgradeInProgress
+            || alignerPhase == .downloading || alignerPhase == .preparing || upgradeInProgress
     }
 
     /// Both models are loaded and lyrics listening runs at full accuracy.
-    var allReady: Bool { phase == .ready && separatorPhase == .ready }
+    var allReady: Bool { phase == .ready && separatorPhase == .ready && alignerPhase == .ready }
 
     static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "SpeechModel")
 }
@@ -131,10 +135,14 @@ actor WhisperTranscriptionEngine {
     func downloadNow() async -> Bool {
         lastFailureAt = nil
         await ModelKeeper.shared.skipRestore()
-        // Both models download at the same time.
+        // All models download at the same time.
         async let separator = VocalSeparator.shared.loadedModel()
+        async let alignerFiles: Void = ForcedAligner.shared.downloadOnly()
         let loaded = await ensureLoaded(allowDownload: true) != nil
         _ = await separator
+        await alignerFiles
+        // Set up one big model at a time: two Neural Engine setups together can run out of memory.
+        _ = await ForcedAligner.shared.loadedModel()
         return loaded
     }
 
@@ -190,8 +198,13 @@ actor WhisperTranscriptionEngine {
         }
         // The vocal separation model (about 33 MB) downloads alongside the speech model, so both are ready together.
         async let separator = VocalSeparator.shared.loadedModel()
+        // The word timing model (about 630 MB) downloads at the same time too, and is set up once the speech model
+        // is ready: two Neural Engine setups together can run out of memory.
+        async let alignerFiles: Void = ForcedAligner.shared.downloadOnly()
         _ = await ensureLoaded(allowDownload: true)
         _ = await separator
+        await alignerFiles
+        _ = await ForcedAligner.shared.loadedModel()
         // Keep the saved copy up to date with what's now on the phone.
         await ModelKeeper.shared.refreshSavedCopy()
         // If the model ended up on a slower chip (or a stand-in loaded), keep working toward the Neural Engine.

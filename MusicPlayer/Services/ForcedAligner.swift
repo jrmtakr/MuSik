@@ -1,0 +1,475 @@
+import AVFoundation
+import CoreML
+import Foundation
+import os
+
+/// Word timing model: lines the lyrics up with the singing itself. Instead of writing down what it hears and matching
+/// that to the lyrics, it is given the lyrics and the separated vocals and finds when each letter is sung (CTC forced
+/// alignment, Meta MMS aligner, 1,000+ languages through romanization; CC-BY-NC, fine for this personal app).
+/// About 630 MB, downloaded once next to the speech model.
+actor ForcedAligner {
+    static let shared = ForcedAligner()
+
+    // Model contract (chordai/mms-fa-aligner-coreml): 60 s of 16 kHz mono in, log-probabilities out, one frame per
+    // 20 ms over 28 labels (blank, then letters and an apostrophe).
+    static let sampleRate = 16_000
+    static let windowSamples = 960_000
+    static let framesPerWindow = 2_999
+    static let classes = 28
+    static let frameSeconds = 0.02
+    /// Windows overlap by 10 s and only their middle is kept, so words at a window edge are never cut.
+    static let hopSeconds = 50.0
+    static let edgeSeconds = 5.0
+    static let blank = 0
+    /// Label numbers, as listed in the model's mms_fa_dict.json.
+    static let labels: [Character: Int] = [
+        "a": 1, "i": 2, "e": 3, "n": 4, "o": 5, "u": 6, "t": 7, "s": 8, "r": 9, "m": 10, "k": 11, "l": 12, "d": 13,
+        "g": 14, "h": 15, "y": 16, "b": 17, "p": 18, "w": 19, "c": 20, "v": 21, "j": 22, "z": 23, "f": 24, "'": 25,
+        "q": 26, "x": 27
+    ]
+
+    private static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "ForcedAligner")
+    private static let repoBase = "https://huggingface.co/chordai/mms-fa-aligner-coreml/resolve/main/mms_fa_aligner.mlpackage/"
+    private static let packageFiles: [(path: String, bytes: Int64)] = [
+        ("Manifest.json", 617),
+        ("Data/com.apple.CoreML/model.mlmodel", 302_515),
+        ("Data/com.apple.CoreML/weights/weight.bin", 630_959_608)
+    ]
+
+    static var modelsFolder: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AlignerModels", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static var packageURL: URL { modelsFolder.appendingPathComponent("mms_fa_aligner.mlpackage", isDirectory: true) }
+    private static var compiledURL: URL { modelsFolder.appendingPathComponent("mms_fa_aligner.mlmodelc", isDirectory: true) }
+
+    private var model: MLModel?
+    private var loadTask: Task<MLModel?, Never>?
+    private var lastFailure: Date?
+    private var recent: [String: ResolvedTrackLyrics] = [:]
+    private var recentOrder: [String] = []
+
+    // MARK: Status shown in Settings
+
+    nonisolated static func publish(_ phase: SpeechModelStatus.Phase, fraction: Double? = nil) {
+        Task { @MainActor in
+            let status = SpeechModelStatus.shared
+            let oldPhase = status.alignerPhase
+            status.alignerPhase = phase
+            if let fraction { status.alignerFraction = min(1, max(0, fraction)) }
+            if phase != oldPhase {
+                BackgroundWorkCoordinator.shared.refreshBackgroundState()
+                ForcedAligner.log("MJRM alignModel=\(String(describing: phase))")
+            }
+        }
+    }
+
+    nonisolated static func publishProgress(_ fraction: Double) {
+        Task { @MainActor in
+            let status = SpeechModelStatus.shared
+            if status.alignerPhase == .downloading { status.alignerFraction = min(1, max(0, fraction)) }
+        }
+    }
+
+    func refreshStatus() {
+        if model != nil {
+            Self.publish(.ready, fraction: 1)
+        } else if loadTask != nil {
+            return
+        } else if FileManager.default.fileExists(atPath: Self.compiledURL.path) {
+            Self.publish(.downloaded, fraction: 1)
+        } else if lastFailure != nil {
+            Self.publish(.failed)
+        } else {
+            Self.publish(.notDownloaded, fraction: 0)
+        }
+    }
+
+    // MARK: Loading
+
+    /// Setting the model up is recorded before it starts and cleared after; if it's still recorded at the next
+    /// launch, setup closed the app. After two such times the model is left off so the app can't crash on launch.
+    private static let pendingKey = "musejrm.aligner.pendingSetup"
+    private static let crashCountKey = "musejrm.aligner.cutShortCount"
+    private static let launchID = UUID().uuidString
+
+    private static func setupKeepsFailing() -> Bool {
+        let defaults = UserDefaults.standard
+        if let pending = defaults.string(forKey: pendingKey), pending != launchID {
+            defaults.set(defaults.integer(forKey: crashCountKey) + 1, forKey: crashCountKey)
+            defaults.removeObject(forKey: pendingKey)
+            log("MJRM alignModel previous setup was cut short times=\(defaults.integer(forKey: crashCountKey))")
+        }
+        return defaults.integer(forKey: crashCountKey) >= 2
+    }
+
+    /// Downloads (once) and loads the model. Nil when it isn't available; lyric timing then works as before.
+    func loadedModel(allowDownload: Bool = true, retryNow: Bool = false) async -> MLModel? {
+        if let model { return model }
+        if let loadTask { return await loadTask.value }
+        if !retryNow, let lastFailure, Date().timeIntervalSince(lastFailure) < 300 { return nil }
+        if retryNow { UserDefaults.standard.removeObject(forKey: Self.crashCountKey) }
+        guard !Self.setupKeepsFailing() else {
+            Self.publish(.failed)
+            return nil
+        }
+        let task = Task<MLModel?, Never> {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: Self.compiledURL.path) {
+                guard allowDownload else { return nil }
+                Self.publish(.downloading, fraction: 0)
+                guard await Self.downloadPackage() else { return nil }
+                Self.publish(.preparing, fraction: 1)
+                guard let compiled = try? await MLModel.compileModel(at: Self.packageURL) else { return nil }
+                try? fm.removeItem(at: Self.compiledURL)
+                do {
+                    try fm.moveItem(at: compiled, to: Self.compiledURL)
+                } catch {
+                    return nil
+                }
+                try? fm.removeItem(at: Self.packageURL)
+            }
+            Self.publish(.preparing, fraction: 1)
+            let defaults = UserDefaults.standard
+            defaults.set(Self.launchID, forKey: Self.pendingKey)
+            defaults.synchronize()
+            let config = MLModelConfiguration()
+            // Not the graphics chip: iOS blocks it in the background, and songs are timed on the home screen too.
+            config.computeUnits = .cpuAndNeuralEngine
+            let loaded = try? MLModel(contentsOf: Self.compiledURL, configuration: config)
+            defaults.removeObject(forKey: Self.pendingKey)
+            return loaded
+        }
+        loadTask = task
+        let loaded = await task.value
+        loadTask = nil
+        if let loaded {
+            model = loaded
+            lastFailure = nil
+            UserDefaults.standard.removeObject(forKey: Self.crashCountKey)
+            Self.publish(.ready, fraction: 1)
+        } else {
+            lastFailure = Date()
+            Self.publish(.failed)
+        }
+        return loaded
+    }
+
+    /// Downloads the model's files without setting it up, so the download can run alongside the speech model's while
+    /// the memory-heavy setup waits until the speech model is ready.
+    func downloadOnly() async {
+        guard model == nil, loadTask == nil, !FileManager.default.fileExists(atPath: Self.compiledURL.path) else { return }
+        Self.publish(.downloading, fraction: 0)
+        if await Self.downloadPackage() {
+            Self.publish(.downloaded, fraction: 1)
+        } else {
+            lastFailure = Date()
+            Self.publish(.failed)
+        }
+    }
+
+    private static func downloadPackage() async -> Bool {
+        let fm = FileManager.default
+        let total = Double(packageFiles.reduce(0) { $0 + $1.bytes })
+        var done = 0.0
+        for file in packageFiles {
+            let dest = packageURL.appendingPathComponent(file.path)
+            if let size = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value, size == file.bytes {
+                done += Double(file.bytes)
+                continue
+            }
+            let before = done
+            let bytes = Double(file.bytes)
+            let reporter = DownloadProgressReporter(onProgress: { ForcedAligner.publishProgress((before + bytes * $0) / total) })
+            guard let url = URL(string: repoBase + file.path),
+                  let fetched = try? await URLSession.shared.download(from: url, delegate: reporter),
+                  (fetched.1 as? HTTPURLResponse)?.statusCode == 200 else {
+                return false
+            }
+            do {
+                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                try fm.moveItem(at: fetched.0, to: dest)
+            } catch {
+                return false
+            }
+            done += bytes
+            publishProgress(done / total)
+        }
+        return true
+    }
+
+    // MARK: Aligning
+
+    /// The lyrics with every line and word timed to where it's sung in `fileURL`, or nil when the model isn't
+    /// available or the lyrics don't fit the singing well enough to trust.
+    func align(_ lyrics: ResolvedTrackLyrics, fileURL: URL) async -> ResolvedTrackLyrics? {
+        let lines = lyrics.lines.filter { !$0.isInstrumentalBreak && !$0.isSpokenDialogue }
+        guard !lines.isEmpty, FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        let key = (VocalSeparator.cacheKey(for: fileURL) ?? fileURL.path) + "|" + String(lines.map(\.text).joined(separator: "\n").hashValue)
+        if let done = recent[key] { return done }
+        guard let model = await loadedModel(allowDownload: false) else { return nil }
+        let duration = (try? await AVURLAsset(url: fileURL).load(.duration).seconds) ?? 0
+        guard duration.isFinite, duration > 5, duration <= VocalSeparator.maxSeparatedSeconds else { return nil }
+        guard let vocals = await VocalSeparator.shared.vocals16k(from: fileURL, maxSeconds: duration + 1),
+              vocals.count > Self.sampleRate * 2 else { return nil }
+        let started = Date()
+
+        let words = Self.wordsToAlign(lines)
+        let tokens = words.flatMap(\.tokens)
+        guard !tokens.isEmpty else { return nil }
+        let result = await Task.detached(priority: Task.currentPriority) { () -> (frames: [Int], score: Double, emissionFrames: Int)? in
+            guard let stitched = Self.emissions(for: vocals, model: model),
+                  let path = Self.alignTokens(tokens, emissions: stitched.values, frames: stitched.frames, classes: Self.classes) else {
+                return nil
+            }
+            return (path.frames, path.averageLogProb, stitched.frames)
+        }.value
+        guard let result else {
+            Self.log("MJRM align failed file=\(fileURL.lastPathComponent)")
+            return nil
+        }
+        let line = String(format: "MJRM align seconds=%.1f words=%ld letters=%ld avgLogP=%.2f file=%@",
+                          Date().timeIntervalSince(started), words.count, tokens.count, result.score, fileURL.lastPathComponent)
+        Self.log(line)
+        // Lyrics that don't belong to this song (or a different version) fit poorly; keep the old timing then.
+        guard result.score > Self.minimumAverageLogProb else { return nil }
+        let aligned = Self.applyTimings(to: lyrics, words: words, tokenFrames: result.frames)
+        recent[key] = aligned
+        recentOrder.append(key)
+        if recentOrder.count > 6 { recent[recentOrder.removeFirst()] = nil }
+        return aligned
+    }
+
+    /// Below this average log-probability per letter, the lyrics don't match the singing well enough to use.
+    static let minimumAverageLogProb = -6.0
+
+    // MARK: Pure steps (tested)
+
+    struct AlignWord: Equatable {
+        let line: Int
+        let index: Int
+        let tokens: [Int]
+    }
+
+    /// Letters the model knows, for one word in any script: converted to Latin letters, accents removed, lowercased.
+    nonisolated static func tokens(for word: String) -> [Int] {
+        let latin = word.applyingTransform(.toLatin, reverse: false) ?? word
+        let plain = (latin.applyingTransform(.stripDiacritics, reverse: false) ?? latin).lowercased()
+        return plain.compactMap { labels[$0 == "’" ? "'" : $0] }
+    }
+
+    /// The words of each line, in order, with the letters to find. Lines keep their own word split when they have
+    /// one (karaoke lyrics), otherwise the text is split on spaces.
+    nonisolated static func wordsToAlign(_ lines: [SyncedLyricLine]) -> [AlignWord] {
+        var out: [AlignWord] = []
+        for (lineIndex, line) in lines.enumerated() {
+            let texts = line.words.isEmpty ? line.text.split(whereSeparator: \.isWhitespace).map(String.init) : line.words.map(\.text)
+            for (wordIndex, text) in texts.enumerated() {
+                out.append(AlignWord(line: lineIndex, index: wordIndex, tokens: tokens(for: text)))
+            }
+        }
+        return out
+    }
+
+    /// Start sample of each 60 s window: every 50 s, enough to cover `sampleCount`.
+    nonisolated static func windowStarts(sampleCount: Int) -> [Int] {
+        guard sampleCount > windowSamples else { return [0] }
+        let hop = Int(hopSeconds) * sampleRate
+        var starts: [Int] = []
+        var s = 0
+        while true {
+            starts.append(s)
+            if s + windowSamples >= sampleCount { break }
+            s += hop
+        }
+        return starts
+    }
+
+    /// Runs the model over the vocals window by window and stitches the middles together: one row of `classes`
+    /// log-probabilities per 20 ms frame. Nil when the model's output is unusable.
+    nonisolated static func emissions(for samples: [Float], model: MLModel) -> (values: [Float], frames: Int)? {
+        stitchEmissions(sampleCount: samples.count) { start in
+            guard let input = try? MLMultiArray(shape: [1, NSNumber(value: windowSamples)], dataType: .float32) else { return nil }
+            let pointer = input.dataPointer.bindMemory(to: Float.self, capacity: windowSamples)
+            pointer.initialize(repeating: 0, count: windowSamples)
+            let count = max(0, min(windowSamples, samples.count - start))
+            if count > 0 {
+                samples.withUnsafeBufferPointer { src in pointer.update(from: src.baseAddress! + start, count: count) }
+            }
+            guard let provider = try? MLDictionaryFeatureProvider(dictionary: ["waveform": input]),
+                  let output = try? model.prediction(from: provider),
+                  let name = output.featureNames.first,
+                  let array = output.featureValue(for: name)?.multiArrayValue else { return nil }
+            return VocalSeparator.readFloats(array, count: framesPerWindow * classes)
+        }
+    }
+
+    /// Stitches per-window model output (`run` returns `framesPerWindow × classes` values for the window starting at
+    /// a sample). Each window contributes only its middle (from 5 s in to 5 s before its end), except at the song's
+    /// start and end.
+    nonisolated static func stitchEmissions(sampleCount: Int, run: (Int) -> [Float]?) -> (values: [Float], frames: Int)? {
+        let totalSeconds = Double(sampleCount) / Double(sampleRate)
+        let frames = max(1, Int((totalSeconds / frameSeconds).rounded(.up)))
+        var values = [Float](repeating: -.infinity, count: frames * classes)
+        var filled = [Bool](repeating: false, count: frames)
+        var bad = 0
+        var total = 0
+        let starts = windowStarts(sampleCount: sampleCount)
+        for (w, start) in starts.enumerated() {
+            guard var window = run(start), window.count >= framesPerWindow * classes else { return nil }
+            bad += VocalSeparator.sanitize(&window)
+            total += window.count
+            let startSeconds = Double(start) / Double(sampleRate)
+            let keepFrom = w == 0 ? 0 : startSeconds + edgeSeconds
+            let keepTo = w == starts.count - 1 ? totalSeconds : startSeconds + Double(windowSamples) / Double(sampleRate) - edgeSeconds
+            for f in 0..<framesPerWindow {
+                let t = startSeconds + Double(f) * frameSeconds
+                guard t >= keepFrom - 1e-6, t < keepTo else { continue }
+                let g = Int((t / frameSeconds).rounded())
+                guard g < frames, !filled[g] else { continue }
+                filled[g] = true
+                for c in 0..<classes { values[g * classes + c] = window[f * classes + c] }
+            }
+        }
+        guard total > 0, Double(bad) / Double(total) <= 0.2 else { return nil }
+        // Frames no window covered (rounding at the very end) count as silence.
+        for g in 0..<frames where !filled[g] {
+            for c in 0..<classes { values[g * classes + c] = c == blank ? 0 : -30 }
+        }
+        return (values, frames)
+    }
+
+    /// CTC forced alignment: the frame where each letter is sung, in order, by the best path through the model's
+    /// log-probabilities. Each frame either stays (silence, or the same letter held) or moves on to the next letter.
+    nonisolated static func alignTokens(_ tokens: [Int], emissions: [Float], frames: Int, classes: Int) -> (frames: [Int], averageLogProb: Double)? {
+        let n = tokens.count
+        guard n > 0, frames >= n, emissions.count >= frames * classes else { return nil }
+        let negInf = -Float.greatestFiniteMagnitude
+        var previous = [Float](repeating: negInf, count: n + 1)
+        var current = [Float](repeating: negInf, count: n + 1)
+        previous[0] = 0
+        // moved[t * (n + 1) + j]: the best way to have j letters after frame t was to sing letter j in frame t.
+        var moved = [Bool](repeating: false, count: frames * (n + 1))
+        for t in 0..<frames {
+            let row = t * classes
+            let blankScore = emissions[row + blank]
+            // Only letter counts reachable by now, and still able to finish in the frames left.
+            let lowest = max(0, n - (frames - t))
+            let highest = min(n, t + 1)
+            for j in 0...n { current[j] = negInf }
+            for j in lowest...highest {
+                var best = negInf
+                var advanced = false
+                if previous[j] > negInf {
+                    let hold = j > 0 ? max(blankScore, emissions[row + tokens[j - 1]]) : blankScore
+                    best = previous[j] + hold
+                }
+                if j > 0, previous[j - 1] > negInf {
+                    let move = previous[j - 1] + emissions[row + tokens[j - 1]]
+                    if move > best {
+                        best = move
+                        advanced = true
+                    }
+                }
+                current[j] = best
+                moved[t * (n + 1) + j] = advanced
+            }
+            swap(&previous, &current)
+        }
+        guard previous[n] > negInf else { return nil }
+        // Walk back to find the frame where each letter starts.
+        var tokenFrames = [Int](repeating: 0, count: n)
+        var j = n
+        var t = frames - 1
+        var total: Double = 0
+        while t >= 0 && j > 0 {
+            if moved[t * (n + 1) + j] {
+                tokenFrames[j - 1] = t
+                total += Double(emissions[t * classes + tokens[j - 1]])
+                j -= 1
+            }
+            t -= 1
+        }
+        guard j == 0 else { return nil }
+        return (tokenFrames, total / Double(n))
+    }
+
+    /// Moves every line and word to the aligned times. Words with no letters (numbers, symbols) sit between their
+    /// neighbours; a line ends where the next one starts, at most 1.5 s after its last word.
+    nonisolated static func applyTimings(to lyrics: ResolvedTrackLyrics, words: [AlignWord], tokenFrames: [Int]) -> ResolvedTrackLyrics {
+        let songLines = lyrics.lines.filter { !$0.isInstrumentalBreak && !$0.isSpokenDialogue }
+        var starts = [Double?](repeating: nil, count: words.count)
+        var ends = [Double?](repeating: nil, count: words.count)
+        var cursor = 0
+        for (i, word) in words.enumerated() {
+            guard !word.tokens.isEmpty else { continue }
+            let first = tokenFrames[cursor]
+            let last = tokenFrames[cursor + word.tokens.count - 1]
+            starts[i] = Double(first) * frameSeconds
+            ends[i] = Double(last + 1) * frameSeconds
+            cursor += word.tokens.count
+        }
+        // Fill words without letters from their neighbours.
+        for i in words.indices where starts[i] == nil {
+            let before = (0..<i).reversed().first { ends[$0] != nil }.flatMap { ends[$0] } ?? 0
+            let after = (i + 1..<words.count).first { starts[$0] != nil }.flatMap { starts[$0] } ?? before
+            starts[i] = before
+            ends[i] = max(before, after)
+        }
+        var lines: [SyncedLyricLine] = []
+        for (lineIndex, line) in songLines.enumerated() {
+            let wordIdx = words.indices.filter { words[$0].line == lineIndex }
+            guard let firstIdx = wordIdx.first, let lastIdx = wordIdx.last,
+                  let lineStart = starts[firstIdx], let lastEnd = ends[lastIdx] else {
+                continue
+            }
+            let texts = line.words.isEmpty ? line.text.split(whereSeparator: \.isWhitespace).map(String.init) : line.words.map(\.text)
+            let timedWords = wordIdx.enumerated().map { position, i in
+                LyricWordTiming(
+                    id: position < line.words.count ? line.words[position].id : UUID(),
+                    text: texts[position],
+                    startTime: starts[i] ?? lineStart,
+                    endTime: max(starts[i] ?? lineStart, ends[i] ?? lastEnd),
+                    hasTrailingSpace: position < line.words.count ? line.words[position].hasTrailingSpace : true
+                )
+            }
+            lines.append(SyncedLyricLine(
+                id: line.id,
+                startTime: lineStart,
+                endTime: lastEnd,
+                text: line.text,
+                words: timedWords,
+                isInstrumentalBreak: false,
+                hasNativeWordTimings: true,
+                isSpokenDialogue: false
+            ))
+        }
+        for i in lines.indices.dropLast() {
+            let lastWordEnd = lines[i].endTime
+            let next = lines[i + 1].startTime
+            lines[i].endTime = max(lastWordEnd, min(next, lastWordEnd + 1.5))
+        }
+        return ResolvedTrackLyrics(
+            cacheKey: lyrics.cacheKey,
+            trackTitle: lyrics.trackTitle,
+            artistName: lyrics.artistName,
+            isTimeSynced: true,
+            sourceLabel: lyrics.sourceLabel,
+            attributionText: (lyrics.attributionText ?? "Lyrics") + " · word timing model",
+            syncedOffsetSeconds: 0,
+            tempoScale: 1.0,
+            expectedDurationSeconds: lyrics.expectedDurationSeconds,
+            alignmentVersion: lyrics.alignmentVersion,
+            lines: lines
+        )
+    }
+
+    nonisolated static func log(_ line: String) {
+        logger.notice("\(line, privacy: .public)")
+        DebugLogBuffer.shared.append(line)
+    }
+}

@@ -586,7 +586,7 @@ actor VocalSeparator {
 }
 
 /// Reports a download's progress from the task URLSession creates for `download(from:delegate:)`.
-private final class DownloadProgressReporter: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class DownloadProgressReporter: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let onProgress: @Sendable (Double) -> Void
     private var observation: NSKeyValueObservation?
     private var lastStep = -1
