@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
         MainThreadHangWatchdog.shared.start()
+        SpeechModelBackgroundDownloader.shared.reconnect()
         SystemActionRouter.registerHomeQuickActions()
         PlaylistImportManager.shared.registerBackgroundTasks()
         BackgroundWorkCoordinator.shared.registerBackgroundTasks()
@@ -28,6 +29,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     ) {
         if identifier == PlaylistImportManager.backgroundSessionIdentifier {
             PlaylistImportManager.shared.handleBackgroundSessionEvents(completionHandler: completionHandler)
+        } else if identifier == SpeechModelBackgroundDownloader.sessionIdentifier {
+            SpeechModelBackgroundDownloader.shared.backgroundEventsCompletionHandler = completionHandler
+            SpeechModelBackgroundDownloader.shared.reconnect()
         } else {
             completionHandler()
         }
