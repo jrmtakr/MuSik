@@ -485,6 +485,215 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(new.contains("fallback=Instrumental"))
     }
 
+    // MARK: - Speech Model Junk Filter (datfootdive "stay" screen recording regression)
+
+    func testTranscriptJunkFromStayRecordingIsDropped() {
+        func w(_ text: String, _ t: Double) -> HeardWord {
+            HeardWord(token: SongAudioListener.normalizeToken(text), rawText: text, time: t, endTime: t + 0.4)
+        }
+        let heard = [
+            w("[Music]", 2.36),
+            w("[music]", 21.9),
+            w("hhhhhhhhhhhhhhhhhhhhhhhyhhhhhhhhh", 30.0),
+            w("ɛʰ", 34.0), w("h", 34.4), w("t", 34.8), w("hhhhhhyhhhhhhhhhhhh,", 35.0), w("hh", 35.6),
+            w("వారినికికికికికికికికికికికికికనికనికనికనిక", 58.34),
+            w("yeah", 40.0), w("stay", 40.5), w("with", 40.9), w("me", 41.2),
+            w("(upbeat", 50.0), w("music)", 50.4),
+            w("(yeah)", 52.0),
+            w("[Music]", 88.44),
+            w("stay", 88.9)
+        ]
+        let kept = SongAudioListener.filterTranscriptJunk(heard, title: "stay", artist: "datfootdive - Topic", audioDuration: 71.6)
+        XCTAssertEqual(kept.map { $0.rawText }, ["yeah", "stay", "with", "me", "(yeah)"])
+    }
+
+    func testJunkFilterKeepsRealLyricsAndMatchingScripts() {
+        XCTAssertFalse(SongAudioListener.isJunkTranscriptToken("I", context: "stay"))
+        XCTAssertFalse(SongAudioListener.isJunkTranscriptToken("ooh", context: "stay"))
+        XCTAssertFalse(SongAudioListener.isJunkTranscriptToken("yeahhh", context: "stay"))
+        XCTAssertFalse(SongAudioListener.isJunkTranscriptToken("たまんねーぜッ", context: "Crazy my Beat Coda"))
+        XCTAssertFalse(SongAudioListener.isJunkTranscriptToken("사랑해", context: "Super Shy NewJeans"))
+        XCTAssertFalse(SongAudioListener.isJunkTranscriptToken("2", context: "stay"))
+        // A Telugu word is fine when the song itself is Telugu.
+        XCTAssertFalse(SongAudioListener.isJunkTranscriptToken("ప్రేమ", context: "ప్రేమ పాట"))
+        XCTAssertTrue(SongAudioListener.isJunkTranscriptToken("ప్రేమ", context: "stay datfootdive"))
+        XCTAssertTrue(SongAudioListener.isJunkTranscriptToken("lalalalalala", context: "stay"))
+        XCTAssertTrue(SongAudioListener.isJunkTranscriptToken("...", context: "stay"))
+    }
+
+    func testCachedJunkTranscriptLyricsAreRebuilt() {
+        let junk = ResolvedTrackLyrics(
+            cacheKey: "stay",
+            trackTitle: "stay",
+            artistName: "Datfootdive",
+            isTimeSynced: true,
+            sourceLabel: "Vocal Adlibs & Instrumental",
+            attributionText: "Synced vocal phrases & instrumental breaks",
+            syncedOffsetSeconds: 0,
+            expectedDurationSeconds: 72,
+            lines: [
+                SyncedLyricLine(startTime: 2.36, endTime: 2.81, text: "[Music]", words: [], isInstrumentalBreak: false),
+                SyncedLyricLine(startTime: 5, endTime: 20, text: "", words: [], isInstrumentalBreak: true),
+                SyncedLyricLine(startTime: 58.34, endTime: 58.79, text: "వారినికికికికికికికిక", words: [], isInstrumentalBreak: false)
+            ]
+        )
+        XCTAssertTrue(SongAudioListener.lyricsContainTranscriptJunk(junk))
+        XCTAssertTrue(SyncedLyricsService.cachedLyricsNeedFreshCandidates(junk, title: "stay"))
+
+        let clean = ResolvedTrackLyrics(
+            cacheKey: "stay2",
+            trackTitle: "stay",
+            artistName: "Datfootdive",
+            isTimeSynced: true,
+            sourceLabel: "Vocal Adlibs & Instrumental",
+            attributionText: nil,
+            syncedOffsetSeconds: 0,
+            expectedDurationSeconds: 72,
+            lines: [SyncedLyricLine(startTime: 40, endTime: 41.6, text: "yeah stay with me", words: [], isInstrumentalBreak: false)]
+        )
+        XCTAssertFalse(SongAudioListener.lyricsContainTranscriptJunk(clean))
+
+        let published = Self.makeSyncedLyrics(starts: [1, 5], expectedDuration: 72, sourceLabel: "LRCLIB", attribution: nil)
+        XCTAssertFalse(SongAudioListener.lyricsContainTranscriptJunk(published), "Downloaded lyrics are never treated as junk")
+    }
+
+    // MARK: - Parallel Listening Slices
+
+    func testTranscriptionSlicesCoverWholeSongWithSingleOwnership() {
+        let sr = 16000
+        XCTAssertEqual(WhisperTranscriptionEngine.transcriptionSlices(totalSamples: 25 * sr, sampleRate: sr).count, 1)
+        let slices = WhisperTranscriptionEngine.transcriptionSlices(totalSamples: 71 * sr + 8000, sampleRate: sr)
+        XCTAssertEqual(slices.count, 3)
+        XCTAssertEqual(slices.first?.start, 0)
+        XCTAssertEqual(slices.last?.end, 71 * sr + 8000, "Every sample is listened to; nothing is skipped")
+        for (a, b) in zip(slices, slices.dropFirst()) {
+            XCTAssertLessThan(b.start, a.end, "Neighbouring slices overlap")
+            XCTAssertEqual(a.keepEnd, b.keepStart, accuracy: 0.0001, "Each moment belongs to exactly one slice")
+        }
+        XCTAssertEqual(slices.first?.keepStart, 0)
+    }
+
+    // MARK: - Freeze Tracing & Background Scoring
+
+    func testHangLineFormat() {
+        XCTAssertEqual(MainThreadHangWatchdog.hangLine(seconds: 2.345, song: "Hot (feat. Gunna) - Young Thug.webm", ongoing: false),
+                       "MJRM hang seconds=2.3 song=Hot (feat. Gunna) - Young Thug.webm")
+        XCTAssertTrue(MainThreadHangWatchdog.hangLine(seconds: 6, song: "-", ongoing: true).hasPrefix("MJRM hang ongoing"))
+    }
+
+    func testBackgroundCandidateScoresMatchMainThreadScores() async {
+        let lyrics = Self.makeSyncedLyrics(starts: [2, 6, 10, 14, 18], expectedDuration: 30, sourceLabel: "Synced Lyrics", attribution: nil)
+        let heard = (0..<30).map { i in
+            HeardWord(token: "fixture", rawText: "fixture", time: Double(i), endTime: Double(i) + 0.4)
+        }
+        let pre = await SyncedLyricsService.precomputeCandidateScores(candidates: [lyrics, lyrics], heard: heard, vocalCurve: nil)
+        XCTAssertEqual(pre.count, 2)
+        let direct = SongAudioListener.versionAlignmentConfidence(heard: heard, lyrics: lyrics)
+        XCTAssertEqual(pre[0].report?.globalMatchRatio, direct.globalMatchRatio)
+        XCTAssertNil(pre[0].acoustic, "No vocal curve means no acoustic score")
+        let offMain = await SongAudioListener.verdictOffMain(heard: heard, lyrics: lyrics)
+        XCTAssertEqual(offMain, SongAudioListener.verdict(heard: heard, lyrics: lyrics))
+    }
+
+    // MARK: - Published Lyrics Are Never Replaced By Guesses (Young Thug "Hot" regression)
+
+    func testDurationMatchedLyricsKeepEveryLineWhenVerseIsUnintelligible() async throws {
+        let bursts: [(Double, Double)] = [(2, 5.5), (6, 9.5), (10, 13.5), (14, 17.5), (18, 21.5), (22, 25.5), (26, 29.5), (30, 33.5)]
+        let wavURL = try Self.writeVocalFixture(duration: 40.0, vocalBursts: bursts)
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+        let curve = await SongAudioListener.extractVocalCurve(for: wavURL)
+        let original = Self.makeSyncedLyrics(
+            starts: bursts.map { $0.0 },
+            lineLength: 3.4,
+            expectedDuration: 40.2,
+            sourceLabel: "Synced Lyrics",
+            attribution: "Time-synced via LRCLIB"
+        )
+        // What the speech model "heard" over a mumbled verse: nothing that matches the real words.
+        var heard: [HeardWord] = []
+        var t = 2.0
+        while t < 34 {
+            heard.append(HeardWord(token: "a", rawText: "A", time: t, endTime: t + 0.2))
+            heard.append(HeardWord(token: "e", rawText: "(e)", time: t + 0.25, endTime: t + 0.45))
+            heard.append(HeardWord(token: "cash", rawText: "cash", time: t + 0.5, endTime: t + 0.8))
+            t += 1.0
+        }
+        let aligned = await SongAudioListener.autoAlign(lyrics: original, heard: heard, fileURL: wavURL, precomputedCurve: curve)
+        let texts = aligned.lines.filter { !$0.isInstrumentalBreak }.map(\.text)
+        XCTAssertEqual(texts, original.lines.map(\.text), "Real lyric lines must survive, with no heard-word lines added")
+    }
+
+    func testOldAlignedPublishedLyricsAreRebuiltOnce() {
+        var old = Self.makeSyncedLyrics(starts: [1, 5, 9, 13], expectedDuration: 193, sourceLabel: "Synced Lyrics", attribution: "Time-synced via LRCLIB · original timing kept")
+        old.alignmentVersion = 11
+        XCTAssertTrue(SyncedLyricsService.cachedLyricsNeedFreshCandidates(old, title: "Hot"))
+        old.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
+        XCTAssertFalse(SyncedLyricsService.cachedLyricsNeedFreshCandidates(old, title: "Hot"))
+    }
+
+    // MARK: - Smooth Lyrics Clock
+
+    func testLyricsClockEasesSmallDriftAndSnapsOnJumps() {
+        XCTAssertEqual(LyricsClock.anchor(predicted: 10.00, reported: 10.05), 10.01, accuracy: 0.0001)
+        XCTAssertEqual(LyricsClock.anchor(predicted: 10.00, reported: 9.96), 9.992, accuracy: 0.0001)
+        XCTAssertEqual(LyricsClock.anchor(predicted: 10.00, reported: 42.0), 42.0, "A seek is applied at once")
+    }
+
+    // MARK: - Same-Artist Wrong Song (Datfootdive "for..." / "Do You Love Me" regression)
+
+    func testCandidateFromAnotherSongTitleIsRejected() {
+        let wrong = "She Said, \"Don't Make Others Suffer for Your Personal Hatred.\""
+        XCTAssertFalse(SyncedLyricsService.candidateTitleMatches(target: "for...", candidate: wrong))
+        XCTAssertFalse(SyncedLyricsService.candidateTitleMatches(target: "Do You Love Me", candidate: wrong))
+        XCTAssertTrue(SyncedLyricsService.candidateTitleMatches(target: "Hot (feat. Gunna)", candidate: "Hot"))
+        XCTAssertTrue(SyncedLyricsService.candidateTitleMatches(target: "Photograph", candidate: "Photograph"))
+        XCTAssertTrue(SyncedLyricsService.candidateTitleMatches(target: "Ikasuze! Positive Thinking", candidate: "Ikasuze! Positive Thinking"))
+        XCTAssertTrue(SyncedLyricsService.candidateTitleMatches(target: "Crazy my Beat", candidate: "クレイジーマイビート"), "Different scripts are left to the audio check")
+    }
+
+    // MARK: - Wrong-Script Hallucinations (Son in the Red Hat / couldn't even look in my eyes)
+
+    func testStrayChineseAndBrokenGlyphsDroppedOnEnglishSong() {
+        func w(_ text: String, _ t: Double) -> HeardWord {
+            HeardWord(token: SongAudioListener.normalizeToken(text), rawText: text, time: t, endTime: t + 0.3)
+        }
+        var heard = [w("[Música]", 1), w("王龍李博李博李玉", 20), w("黎", 22), w("ཀམཨོ\u{FFFD}", 24), w("(Música)", 26)]
+        let english = "That girl helping me with my homework her and I were so pure".split(separator: " ")
+        for (i, word) in english.enumerated() { heard.append(w(String(word), 70 + Double(i) * 0.4)) }
+        let kept = SongAudioListener.filterTranscriptJunk(heard, title: "Son in the Red Hat", artist: "Jimothy", audioDuration: 400)
+        XCTAssertEqual(kept.map(\.rawText), english.map(String.init))
+
+        // A Korean song keeps its Korean words.
+        let korean = [w("사랑해", 5), w("baby", 6), w("너를", 7)]
+        XCTAssertEqual(SongAudioListener.filterTranscriptJunk(korean, title: "Babe", artist: "HyunA", audioDuration: 200).count, 3)
+    }
+
+    func testTitleOnlyGuessDetection() {
+        XCTAssertTrue(SongIdentificationService.isTitleOnlyGuess(seedArtist: "", source: "Video title + iTunes"))
+        XCTAssertFalse(SongIdentificationService.isTitleOnlyGuess(seedArtist: "Ye", source: "Video title + iTunes"))
+        XCTAssertFalse(SongIdentificationService.isTitleOnlyGuess(seedArtist: "", source: "Spotify playlist + iTunes"))
+    }
+
+    // MARK: - Speech Hint Echoes On Instrumentals ("Magic of the Funk - Wings of Sunshine")
+
+    func testTitleEchoesOnInstrumentalAreRemoved() {
+        let raw = ["Wink", "of", "Sunshine", "Wings", "(Featured)", "Wings", "Wins", "of", "sunshine", "Precious",
+                   "Wings", "of", "Sunshine", "Wink", "Wins", "of", "sun", "Wings"]
+        let heard = raw.enumerated().map { i, t in
+            HeardWord(token: SongAudioListener.normalizeToken(t), rawText: t, time: Double(i) * 0.4, endTime: Double(i) * 0.4 + 0.3)
+        }
+        let kept = SongAudioListener.dropPromptEchoes(heard, title: "Magic of the Funk (feat. Steve Dolfin)", artist: "Wings of Sunshine")
+        XCTAssertEqual(kept.map(\.rawText), ["Precious"])
+    }
+
+    func testSongThatSingsItsTitleKeepsIt() {
+        let raw = "I keep on positive thinking every day because the sky is wide and the night is long and we are alive".split(separator: " ").map(String.init)
+        let heard = raw.enumerated().map { i, t in
+            HeardWord(token: SongAudioListener.normalizeToken(t), rawText: t, time: Double(i) * 0.4, endTime: Double(i) * 0.4 + 0.3)
+        }
+        XCTAssertEqual(SongAudioListener.dropPromptEchoes(heard, title: "Ikasuze! Positive Thinking", artist: "Pearl Brothers").count, raw.count)
+    }
+
     // MARK: - Fixture Helpers
 
     private static func makeSyncedLyrics(
@@ -584,7 +793,7 @@ final class MuseJRMTests: XCTestCase {
             XCTAssertNotNil(entry)
             XCTAssertEqual(entry?["lyricsFallback"] as? String, "Instrumental")
             XCTAssertEqual(entry?["heardWordCount"] as? Int, 0)
-            XCTAssertEqual(obj?["alignmentVersion"] as? Int, 11)
+            XCTAssertEqual(obj?["alignmentVersion"] as? Int, SyncedLyricsService.currentAlignmentVersion)
             try? FileManager.default.removeItem(at: exportedURL)
         }
     }
