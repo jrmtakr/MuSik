@@ -51,7 +51,16 @@ final class MediaManager {
     var customMetadataByPath: [String: CustomTrackMetadata] = [:]
     @ObservationIgnored private var didUserClearQueueThisSession = false
 
-    var currentItem: MediaItem?
+    var currentItem: MediaItem? {
+        didSet {
+            guard let item = currentItem, item.id != oldValue?.id else { return }
+            // Find lyrics and check their timing as soon as a song starts, even when it was started from the lock
+            // screen, a widget or the home screen and no lyrics screen is open to ask for them.
+            Task { @MainActor in
+                SyncedLyricsService.shared.loadLyricsIfNeeded(for: item)
+            }
+        }
+    }
     var isPlaying = false
     var currentTime: Double = 0
     var duration: Double = 0
@@ -95,6 +104,8 @@ final class MediaManager {
     @ObservationIgnored private var crossfadeTriggeredForCurrentTrack = false
 
     @ObservationIgnored var externalQueueNextHandler: (() -> Bool)?
+    @ObservationIgnored private var lastEndedItemID: UUID?
+    @ObservationIgnored private var lastEndedAt = Date.distantPast
     @ObservationIgnored var externalQueuePreviousHandler: (() -> Bool)?
     @ObservationIgnored private let docsURL = MediaItem.documentsDirectory
     private var timeObserverToken: Any?
@@ -915,6 +926,17 @@ final class MediaManager {
         Task { @MainActor in DiscoverQueueService.shared.handleNowPlayingChanged(to: virtualItem, fromDiscoverQueue: fromDiscoverQueue) }
     }
 
+    /// A streamed song finished saving to the library while it plays: from now on it's that saved song (Last Played,
+    /// lyrics and timing analysis use the file), and the stream simply keeps playing.
+    func adoptSavedCopy(_ saved: MediaItem, forRemotePath remotePath: String) {
+        guard currentItem?.relativePath == remotePath else { return }
+        if thumbnails[saved.relativePath] == nil, let art = thumbnails[remotePath] {
+            thumbnails[saved.relativePath] = art
+        }
+        currentItem = saved
+        updateNowPlayingInfo(for: saved)
+    }
+
     private func playWithFFmpegEngine(url: URL, item: MediaItem, headers: [String: String]?) {
         cleanupObservers()
         player?.pause()
@@ -1497,6 +1519,7 @@ final class MediaManager {
     }
 
     private func playFallbackActiveQueue(fromQueueOnly: Bool) {
+        DebugLogBuffer.shared.append("MJRM next: falling back to the library order")
         let queue = activeQueue
         guard !queue.isEmpty else { return }
 
@@ -3488,6 +3511,15 @@ final class MediaManager {
     }
 
     private func handlePlaybackEnded() {
+        // The same song can report "ended" twice (player and stream engine); act on it once.
+        let endedID = currentItem?.id
+        if let endedID, endedID == lastEndedItemID, Date().timeIntervalSince(lastEndedAt) < 3 { return }
+        lastEndedItemID = endedID
+        lastEndedAt = Date()
+        DebugLogBuffer.shared.append(String(format: "MJRM ended %@ at=%.1f/%.1f discover=%@ upNext=%ld",
+                                            currentItem?.displayTitle ?? "-", currentTime, duration,
+                                            DiscoverQueueService.isPlayingFromDiscoverQueueSync ? "yes" : "no",
+                                            upNextPaths.count))
         ListeningWrappedService.shared.endSession(didFinishTrack: true)
         if repeatMode == .one {
             seek(to: 0)

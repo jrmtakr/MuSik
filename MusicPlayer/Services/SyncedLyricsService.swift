@@ -161,7 +161,7 @@ struct AIRecognizedTrackInfo: Equatable, Sendable {
 @Observable
 final class SyncedLyricsService {
     static let shared = SyncedLyricsService()
-    nonisolated static let currentAlignmentVersion = 12
+    nonisolated static let currentAlignmentVersion = 13
 
     var currentLyrics: ResolvedTrackLyrics?
     var currentLoadingKey: String?
@@ -468,12 +468,16 @@ final class SyncedLyricsService {
                 }
 
                 // Fallback when no candidate immediately matched or zero candidates exist: bounded audio transcription.
+                // With the speech model loaded, separating the vocals and listening to the whole song takes about
+                // 20-40 seconds; 20 seconds used to cut it off just before the words arrived (so it "heard nothing"
+                // and the whole song was listened to again).
+                let modelLoaded = await WhisperTranscriptionEngine.shared.isModelReadyInMemory
                 let summary = await Self.listenSummaryBounded(
                     to: item.fileURL,
                     titleHint: rawTitle,
                     artistHint: rawArtist.isEmpty ? nil : rawArtist,
                     maxSeconds: 180,
-                    timeoutSeconds: 20.0
+                    timeoutSeconds: modelLoaded ? 60.0 : 20.0
                 )
                 guard !Task.isCancelled, self.activeFetchToken == fetchToken else { return }
 

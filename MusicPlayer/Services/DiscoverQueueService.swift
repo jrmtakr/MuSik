@@ -465,6 +465,18 @@ final class DiscoverQueueService {
             durationSeconds: discoverItem.durationSeconds ?? resolved?.durationSeconds,
             fromDiscoverQueue: true
         )
+        // Save a copy in the background without stopping the stream: the song then shows up in Last Played, and its
+        // lyrics and timing are analysed from the saved file (a stream can't be analysed).
+        let remotePath = "__remote__/\(stream.url.absoluteString)"
+        let fallbacks = candidateStreams.filter { $0.url != stream.url }
+        Task { @MainActor in
+            guard let saved = await WebMediaDownloader.shared.downloadGroupTrackOffline(
+                stream,
+                fallbackStreams: fallbacks,
+                sourceVideoID: videoID
+            ) else { return }
+            MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath)
+        }
         return true
     }
 
@@ -478,6 +490,17 @@ final class DiscoverQueueService {
 
     @discardableResult
     func playNextAutoDiscover(after item: MediaItem?) async -> Bool {
+        // Another start is already finding a stream (two "song ended" signals can arrive together). Wait for it
+        // instead of reporting failure: that failure made the player fall back to a library song for a few seconds
+        // before the Discover song took over.
+        if isResolvingPlayback {
+            DebugLogBuffer.shared.append("MJRM discover next: already starting a song, waiting")
+            let deadline = Date().addingTimeInterval(20)
+            while isResolvingPlayback && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            return true
+        }
         enterDiscoverPlaybackMode(preservingPlaylistID: MediaManager.shared.activePlaylistID)
         if visibleItems.isEmpty {
             if isLoading {
@@ -493,9 +516,12 @@ final class DiscoverQueueService {
 
         for candidate in Array(visibleItems.prefix(4)) {
             if await playItem(candidate) {
+                DebugLogBuffer.shared.append("MJRM discover next: playing \(candidate.title)")
                 return true
             }
+            DebugLogBuffer.shared.append("MJRM discover next: couldn't play \(candidate.title)")
         }
+        DebugLogBuffer.shared.append("MJRM discover next: nothing playable")
         return false
     }
 

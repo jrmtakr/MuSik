@@ -1337,20 +1337,28 @@ final class TrendingArtistsService {
             artworkURL: song.artworkURL,
             durationSeconds: song.durationSeconds ?? resolved.durationSeconds
         )
+        // Save a copy in the background, the way tapping a YouTube video does, without stopping the stream: the
+        // song then shows up in Last Played, and its lyrics and timing are analysed from the saved file.
+        let remotePath = "__remote__/\(stream.url.absoluteString)"
+        Task { @MainActor in
+            guard let saved = await self.cacheTrendingSongOffline(song, downloader: WebMediaDownloader.shared, showsProgress: false) else { return }
+            MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath)
+        }
         return true
     }
 
     @MainActor
-    func cacheTrendingSongOffline(_ song: TrendingSongItem, downloader: WebMediaDownloader) async -> MediaItem? {
-        resolvingSongID = song.id
+    func cacheTrendingSongOffline(_ song: TrendingSongItem, downloader: WebMediaDownloader, showsProgress: Bool = true) async -> MediaItem? {
+        // A quiet background save (while the song already plays) doesn't show the loading spinner on the song.
+        if showsProgress { resolvingSongID = song.id }
         defer {
-            if resolvingSongID == song.id {
+            if showsProgress, resolvingSongID == song.id {
                 resolvingSongID = nil
             }
         }
         guard let resolved = await resolvePlayableTrendingStream(for: song),
               !resolved.streams.isEmpty else {
-            MediaManager.shared.errorMessage = "Could not cache \"\(song.title)\"."
+            if showsProgress { MediaManager.shared.errorMessage = "Could not cache \"\(song.title)\"." }
             return nil
         }
         let videoStreams = resolved.streams.filter { !$0.isAudio }
