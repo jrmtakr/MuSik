@@ -174,7 +174,7 @@ struct AppleMusicLyricsView: View {
                 if let lyrics = lyricsService.currentLyrics,
                    lyrics.cacheKey == expectedKey,
                    !lyrics.lines.isEmpty {
-                    TimelineView(.animation(minimumInterval: mediaManager.isPlaying ? (1.0 / 30.0) : 0.25)) { timeline in
+                    TimelineView(.animation(minimumInterval: mediaManager.isPlaying ? (1.0 / 60.0) : 0.25)) { timeline in
                         let effectiveTime = interpolatedPlaybackTime(
                             at: timeline.date,
                             offset: lyrics.syncedOffsetSeconds,
@@ -680,8 +680,17 @@ struct AppleMusicLyricsView: View {
         if Date() < pinnedSeekExpiresAt && reported < pinnedSeekRawTarget - 0.08 {
             return
         }
-        lastSyncWallTime = .now
-        lastSyncPlaybackTime = reported
+        let now = Date()
+        if explicitTime != nil, mediaManager.isPlaying, now >= pinnedSeekExpiresAt {
+            // Player time reports arrive a few ms early or late; snapping to each one made the highlight jitter.
+            // Follow the running clock and ease toward the report instead, snapping only on a real jump.
+            let dt = max(0, min(0.25, now.timeIntervalSince(lastSyncWallTime)))
+            let predicted = lastSyncPlaybackTime + dt * Double(mediaManager.playbackRate)
+            lastSyncPlaybackTime = LyricsClock.anchor(predicted: predicted, reported: reported)
+        } else {
+            lastSyncPlaybackTime = reported
+        }
+        lastSyncWallTime = now
     }
 
     private func interpolatedPlaybackTime(at now: Date, offset: Double, tempoScale: Double = 1.0) -> Double {
@@ -798,5 +807,18 @@ struct AppleMusicLyricsView: View {
                 if copiedBannerText == text { copiedBannerText = nil }
             }
         }
+    }
+}
+
+
+/// Keeps the lyrics clock moving smoothly between the player's time reports.
+enum LyricsClock {
+    /// Drift larger than this is a seek, stall or real slip and is applied at once.
+    static let snapThresholdSeconds = 0.15
+
+    static func anchor(predicted: Double, reported: Double) -> Double {
+        let drift = reported - predicted
+        if abs(drift) >= snapThresholdSeconds { return reported }
+        return predicted + drift * 0.2
     }
 }
