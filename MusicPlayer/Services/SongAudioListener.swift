@@ -1065,6 +1065,11 @@ enum SongAudioListener {
         )
     }
 
+    /// True when no words were heard before `fileTime` (allowing a couple of stray words a few seconds early).
+    static func nothingSungBefore(_ fileTime: Double, heard: [HeardWord]) -> Bool {
+        heard.filter { $0.time < fileTime - 3.0 }.count <= 2
+    }
+
     /// Compares what was heard with the lyrics of the proposed song.
     static func verdict(heard: [HeardWord], lyrics: ResolvedTrackLyrics) -> ListeningVerdict {
         versionAlignmentConfidence(heard: heard, lyrics: lyrics).verdict
@@ -1193,10 +1198,15 @@ enum SongAudioListener {
             intervalSplits.append(splitLyricTime)
         }
 
+        // Lines before the first anchor normally keep their own timing when it's far off (they may be a section this
+        // file doesn't have). But when nothing at all was sung before that anchor, early lines would sit in the
+        // instrumental intro ("Luv(sic.) pt3" showed the first verse ~16 s early), so they move with the anchor.
+        let firstDeltaAll = anchors[0].fileTime - anchors[0].lyricTime
+        let introHasNoSinging = Self.nothingSungBefore(anchors[0].fileTime, heard: heard)
         func map(_ t: Double) -> Double {
             if t <= anchors[0].lyricTime {
-                let firstDelta = anchors[0].fileTime - anchors[0].lyricTime
-                if preserveUncoveredSections && abs(firstDelta) > 4.0 {
+                let firstDelta = firstDeltaAll
+                if preserveUncoveredSections && abs(firstDelta) > 4.0 && !(firstDelta > 0 && introHasNoSinging) {
                     return t
                 }
                 return t + firstDelta
@@ -1422,7 +1432,9 @@ enum SongAudioListener {
         let audioDuration = curve.map { Double($0.envelope.count) * $0.frameDurationSeconds }
         let durationLocked = isDurationMatchedSyncedLyrics(lyrics, audioDuration: audioDuration)
 
-        var working = stripCreditHeaderLines(from: lyrics)
+        // Lyrics always show the words as sung: masked words from lyric sites or the speech model ("f**k") are
+        // written out.
+        var working = uncensoredLyrics(stripCreditHeaderLines(from: lyrics))
         if working.isTimeSynced {
             // 1. Run acoustic / Section-DTW alignment first using harmonic singing envelope
             //    so skits/intros/breaks are locked across sections even when ASR missed parts of the song.
@@ -1430,6 +1442,15 @@ enum SongAudioListener {
             let acousticallyAligned = alignAcousticallyInternal(lyrics: working, curve: curve, durationLocked: durationLocked)
             let hadSectionDTW = acousticallyAligned.attributionText?.contains("section-DTW") == true
             working = acousticallyAligned
+
+            // 1b. Lyrics for this recording can still be off by the same few seconds throughout (a copy with a longer
+            //     intro). When the words heard in the separated vocals agree on one delay, move every line by it.
+            if durationLocked, let heard {
+                let deltas = alignmentAnchors(heard: heard, lines: working.lines).map { $0.fileTime - $0.lyricTime }
+                if let shift = consistentShift(deltas) {
+                    working = shiftedLyrics(working, by: shift)
+                }
+            }
 
             // 2. Refine individual lines using >= 4 ordered multi-section heard anchors without clobbering uncovered sections.
             if !durationLocked, let heard, let sttRefined = alignWithAnchors(
@@ -1472,6 +1493,130 @@ enum SongAudioListener {
     }
 
     static let durationLockedNote = "original timing kept"
+
+    // MARK: Uncensored lyrics
+
+    /// Words lyric sites and captions commonly mask, most common first (so "s***" reads "shit").
+    private static let maskableWords = [
+        "fuck", "fucking", "fuckin", "fucked", "fucker", "fuckers", "fucks", "motherfucker", "motherfuckers",
+        "motherfuckin", "motherfucking", "shit", "shits", "shitty", "bullshit", "bitch", "bitches", "bitchin",
+        "nigga", "niggas", "ass", "asses", "asshole", "damn", "goddamn", "hell", "dick", "dicks", "pussy", "hoe",
+        "hoes", "whore", "cunt", "cock", "piss", "pissed", "slut", "sluts", "titties", "tits"
+    ]
+
+    /// Writes out a masked word ("f**k", "sh*t", "b!tch", "n***as") when exactly one common explicit word fits its
+    /// length and visible letters. Anything else is left as it is.
+    nonisolated static func uncensored(_ text: String) -> String {
+        guard text.contains("*") || text.contains("#") || text.contains("!") || text.contains("@") || text.contains("$") else {
+            return text
+        }
+        let pattern = #"(?<![A-Za-z*#@$!])[A-Za-z]*[A-Za-z][*#@$!]+[A-Za-z*#@$!]*(?![A-Za-z*#@$!])|(?<![A-Za-z*#@$!])[A-Za-z][*#@$!]+(?![A-Za-z*#@$!])"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let ns = text as NSString
+        var result = text
+        for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let masked = ns.substring(with: match.range)
+            // Needs a real mask (at least one *, or a symbol standing in for a letter between letters).
+            guard masked.contains("*") || masked.dropFirst().dropLast().contains(where: { "#@$!".contains($0) }) else { continue }
+            let chars = Array(masked.lowercased())
+            let fits = maskableWords.filter { word in
+                let w = Array(word)
+                guard w.count == chars.count else { return false }
+                for (c, l) in zip(chars, w) where c.isLetter && c != l { return false }
+                return true
+            }
+            guard let word = fits.first else { continue }
+            var replacement = word
+            if masked.first?.isUppercase == true {
+                replacement = masked.allSatisfy({ !$0.isLetter || $0.isUppercase }) && masked.filter(\.isLetter).count > 1
+                    ? word.uppercased() : word.prefix(1).uppercased() + word.dropFirst()
+            }
+            if let range = Range(match.range, in: result) {
+                result.replaceSubrange(range, with: replacement)
+            }
+        }
+        return result
+    }
+
+    /// The same lyrics with every masked word written out, in the line text and in each timed word.
+    nonisolated static func uncensoredLyrics(_ lyrics: ResolvedTrackLyrics) -> ResolvedTrackLyrics {
+        guard lyrics.lines.contains(where: { uncensored($0.text) != $0.text }) else { return lyrics }
+        let lines = lyrics.lines.map { line in
+            SyncedLyricLine(
+                id: line.id,
+                startTime: line.startTime,
+                endTime: line.endTime,
+                text: uncensored(line.text),
+                words: line.words.map {
+                    LyricWordTiming(id: $0.id, text: uncensored($0.text), startTime: $0.startTime,
+                                    endTime: $0.endTime, hasTrailingSpace: $0.hasTrailingSpace)
+                },
+                isInstrumentalBreak: line.isInstrumentalBreak,
+                hasNativeWordTimings: line.hasNativeWordTimings,
+                isSpokenDialogue: line.isSpokenDialogue
+            )
+        }
+        return ResolvedTrackLyrics(
+            cacheKey: lyrics.cacheKey,
+            trackTitle: lyrics.trackTitle,
+            artistName: lyrics.artistName,
+            isTimeSynced: lyrics.isTimeSynced,
+            sourceLabel: lyrics.sourceLabel,
+            attributionText: lyrics.attributionText,
+            syncedOffsetSeconds: lyrics.syncedOffsetSeconds,
+            tempoScale: lyrics.tempoScale,
+            expectedDurationSeconds: lyrics.expectedDurationSeconds,
+            alignmentVersion: lyrics.alignmentVersion,
+            lines: lines
+        )
+    }
+
+    /// One delay that most heard anchors agree on, or nil. Needs at least 8 anchors, at most 0.8 s typical
+    /// disagreement, and a delay worth fixing (0.4-8 s); otherwise the lyrics are left as they are.
+    nonisolated static func consistentShift(_ deltas: [Double]) -> Double? {
+        guard deltas.count >= 8 else { return nil }
+        let sorted = deltas.sorted()
+        let median = sorted[sorted.count / 2]
+        let spread = deltas.map { abs($0 - median) }.sorted()
+        let typicalDisagreement = spread[spread.count / 2]
+        let agreeing = spread.filter { $0 <= 1.5 }.count
+        guard typicalDisagreement <= 0.8,
+              Double(agreeing) >= Double(deltas.count) * 0.6,
+              abs(median) >= 0.4, abs(median) <= 8 else { return nil }
+        return median
+    }
+
+    /// Every line and word moved by `shift` seconds.
+    static func shiftedLyrics(_ lyrics: ResolvedTrackLyrics, by shift: Double) -> ResolvedTrackLyrics {
+        let lines = lyrics.lines.map { line in
+            SyncedLyricLine(
+                id: line.id,
+                startTime: max(0, line.startTime + shift),
+                endTime: max(0, line.endTime + shift),
+                text: line.text,
+                words: line.words.map {
+                    LyricWordTiming(id: $0.id, text: $0.text, startTime: max(0, $0.startTime + shift),
+                                    endTime: max(0, $0.endTime + shift), hasTrailingSpace: $0.hasTrailingSpace)
+                },
+                isInstrumentalBreak: line.isInstrumentalBreak,
+                hasNativeWordTimings: line.hasNativeWordTimings,
+                isSpokenDialogue: line.isSpokenDialogue
+            )
+        }
+        return ResolvedTrackLyrics(
+            cacheKey: lyrics.cacheKey,
+            trackTitle: lyrics.trackTitle,
+            artistName: lyrics.artistName,
+            isTimeSynced: lyrics.isTimeSynced,
+            sourceLabel: lyrics.sourceLabel,
+            attributionText: (lyrics.attributionText ?? "LRCLIB") + String(format: " · shifted %+.1fs to match the singing", shift),
+            syncedOffsetSeconds: lyrics.syncedOffsetSeconds,
+            tempoScale: lyrics.tempoScale,
+            expectedDurationSeconds: lyrics.expectedDurationSeconds,
+            alignmentVersion: lyrics.alignmentVersion,
+            lines: lines
+        )
+    }
 
     /// True when time-synced lyrics were published for the same cut as this audio (|duration delta| <= 1.5s)
     /// and have not already been re-timed by us. Such timestamps are trusted instead of re-warped.
@@ -2373,7 +2518,7 @@ enum SongAudioListener {
 
         guard !lines.isEmpty else { return nil }
         let isSparseAdlib = words.count < 12
-        return ResolvedTrackLyrics(
+        return uncensoredLyrics(ResolvedTrackLyrics(
             cacheKey: cacheKey,
             trackTitle: trackTitle,
             artistName: artistName.isEmpty ? "Unknown Artist" : artistName,
@@ -2384,7 +2529,7 @@ enum SongAudioListener {
             tempoScale: 1.0,
             expectedDurationSeconds: totalDur,
             lines: lines
-        )
+        ))
     }
 
     static func buildInstrumentalLyricsIfNeeded(

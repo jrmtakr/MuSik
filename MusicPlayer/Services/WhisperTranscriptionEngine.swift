@@ -33,8 +33,32 @@ final class SpeechModelStatus {
     var separatorFraction: Double = 0
     /// The model works on a slower chip and the Neural Engine setup is running in the background.
     var upgradeInProgress = false
-    /// When setting up started, so the log can say how long it took.
+    /// When setting up started, so the log can say how long it took and Settings can show progress.
     var preparingStartedAt: Date?
+
+    /// How long a full first-time setup is expected to take: the last one measured on this phone (kept in the
+    /// keychain so it survives reinstalling), or 7 minutes before there's a measurement.
+    var expectedSetupSeconds: Double {
+        KeychainStore.data(Self.setupTimeKey).flatMap { Double(String(decoding: $0, as: UTF8.self)) } ?? 420
+    }
+
+    private static let setupTimeKey = "speechSetupSeconds"
+
+    /// Only full setups count (quick reloads of an already set-up model take seconds and would skew the estimate).
+    static func rememberSetupTime(_ seconds: Double) {
+        guard seconds >= 60 else { return }
+        KeychainStore.set(Data(String(Int(seconds)).utf8), for: setupTimeKey)
+    }
+
+    /// Progress estimate for a setup that started at `started`: grows with elapsed time against the expected
+    /// duration, but never claims to be done (iOS doesn't report real progress for this step).
+    nonisolated static func setupProgress(elapsed: Double, expected: Double) -> Double {
+        guard expected > 0, elapsed > 0 else { return 0 }
+        let linear = elapsed / expected
+        if linear <= 0.9 { return linear }
+        // Past 90%, slow down and approach 99% so the bar keeps moving if it runs long.
+        return min(0.99, 0.9 + 0.09 * (1 - exp(-(linear - 0.9) * 3)))
+    }
 
     private init() {}
 
@@ -87,6 +111,12 @@ actor WhisperTranscriptionEngine {
         whisperKit != nil
     }
 
+    /// The big model's largest file is on the phone (from a download or a restored copy).
+    static var primaryModelOnPhone: Bool {
+        let folder = SpeechModelBackgroundDownloader.variantFolder(base: modelsBaseURL, variant: primaryVariantName)
+        return FileManager.default.fileExists(atPath: folder.appendingPathComponent("AudioEncoder.mlmodelc/weights/weight.bin").path)
+    }
+
     private static var modelsBaseURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("WhisperModels", isDirectory: true)
@@ -100,6 +130,7 @@ actor WhisperTranscriptionEngine {
     @discardableResult
     func downloadNow() async -> Bool {
         lastFailureAt = nil
+        await ModelKeeper.shared.skipRestore()
         // Both models download at the same time.
         async let separator = VocalSeparator.shared.loadedModel()
         let loaded = await ensureLoaded(allowDownload: true) != nil
@@ -135,8 +166,10 @@ actor WhisperTranscriptionEngine {
             if phase == .preparing, oldPhase != .preparing { status.preparingStartedAt = Date() }
             var took = ""
             if phase != .preparing, oldPhase == .preparing, let started = status.preparingStartedAt {
-                took = String(format: " setupSeconds=%.0f", Date().timeIntervalSince(started))
+                let seconds = Date().timeIntervalSince(started)
+                took = String(format: " setupSeconds=%.0f", seconds)
                 status.preparingStartedAt = nil
+                if phase == .ready { SpeechModelStatus.rememberSetupTime(seconds) }
             }
             if phase != oldPhase || Int(status.fraction * 10) != oldBucket {
                 let line = "MJRM speechModel=\(String(describing: phase)) progress=\(Int((status.fraction * 100).rounded()))%\(took) \(detail ?? "")"
@@ -149,10 +182,18 @@ actor WhisperTranscriptionEngine {
     /// Warms up or downloads the local Whisper CoreML model silently in background after app launch.
     func warmUpInBackground() async {
         Self.relocateLegacyDocumentsHuggingFaceFolder()
+        // A copy saved outside the app (Settings › Keep Models) is copied back in first, so nothing is downloaded. If
+        // it can't be reached on its own, wait for the user to point at it rather than download again.
+        if whisperKit == nil, await ModelKeeper.shared.prepareAtLaunch(modelOnPhone: Self.primaryModelOnPhone) {
+            Self.publish(.notDownloaded, fraction: 0)
+            return
+        }
         // The vocal separation model (about 33 MB) downloads alongside the speech model, so both are ready together.
         async let separator = VocalSeparator.shared.loadedModel()
         _ = await ensureLoaded(allowDownload: true)
         _ = await separator
+        // Keep the saved copy up to date with what's now on the phone.
+        await ModelKeeper.shared.refreshSavedCopy()
         // If the model ended up on a slower chip (or a stand-in loaded), keep working toward the Neural Engine.
         await upgradeIfNeeded()
     }
@@ -237,31 +278,57 @@ actor WhisperTranscriptionEngine {
         // Reusable when it already covered the whole song, or at least as much as is asked for now.
         if let cacheKey, let cached = recentTranscripts[cacheKey],
            cached.wholeSong || cached.coveredSeconds >= maxSeconds - 0.5 {
-            if cached.coveredSeconds <= maxSeconds + 0.5 { return cached.summary }
-            let words = cached.summary.words.filter { $0.startTime < maxSeconds }
-            return TranscriptionSummary(
-                words: words,
-                detectedLanguage: cached.summary.detectedLanguage,
-                avgNoSpeechProb: cached.summary.avgNoSpeechProb,
-                durationSeconds: min(maxSeconds, cached.summary.durationSeconds)
+            return Self.trimmed(cached.summary, to: maxSeconds)
+        }
+        // Several steps ask for the same song at about the same time (identifying it, choosing lyrics, timing
+        // words). One already listening to enough of it is shared instead of starting the speech model again.
+        if let cacheKey, let running = inFlightTranscripts[cacheKey], running.seconds >= maxSeconds - 0.5 {
+            guard let summary = await running.task.value else { return nil }
+            return Self.trimmed(summary, to: maxSeconds)
+        }
+        // Listen to the whole song once (when it isn't very long), even if only the start was asked for: the rest
+        // is asked for moments later anyway, and listening once is much faster than listening two or three times.
+        var runSeconds = maxSeconds
+        if let duration = try? await AVURLAsset(url: fileURL).load(.duration).seconds,
+           duration.isFinite, duration > maxSeconds, duration <= VocalSeparator.maxSeparatedSeconds {
+            runSeconds = duration + 1
+        }
+        let task = Task {
+            await self.transcribeUncached(
+                fileURL: fileURL,
+                maxSeconds: runSeconds,
+                allowDownload: allowDownload,
+                languageHint: languageHint,
+                promptHint: promptHint,
+                onProgress: onProgress
             )
         }
-        let fresh = await transcribeUncached(
-            fileURL: fileURL,
-            maxSeconds: maxSeconds,
-            allowDownload: allowDownload,
-            languageHint: languageHint,
-            promptHint: promptHint,
-            onProgress: onProgress
-        )
-        if let cacheKey, let fresh {
-            if recentTranscripts.count >= 6, let oldest = recentTranscripts.min(by: { $0.value.storedAt < $1.value.storedAt })?.key {
-                recentTranscripts[oldest] = nil
+        if let cacheKey { inFlightTranscripts[cacheKey] = (runSeconds, task) }
+        let fresh = await task.value
+        if let cacheKey {
+            inFlightTranscripts[cacheKey] = nil
+            if let fresh {
+                if recentTranscripts.count >= 6, let oldest = recentTranscripts.min(by: { $0.value.storedAt < $1.value.storedAt })?.key {
+                    recentTranscripts[oldest] = nil
+                }
+                let wholeSong = fresh.durationSeconds < runSeconds - 0.5
+                recentTranscripts[cacheKey] = (fresh, fresh.durationSeconds, wholeSong, Date())
             }
-            let wholeSong = fresh.durationSeconds < maxSeconds - 0.5
-            recentTranscripts[cacheKey] = (fresh, fresh.durationSeconds, wholeSong, Date())
         }
-        return fresh
+        return fresh.map { Self.trimmed($0, to: maxSeconds) }
+    }
+
+    private var inFlightTranscripts: [String: (seconds: Double, task: Task<TranscriptionSummary?, Never>)] = [:]
+
+    /// Only the words in the first `maxSeconds`.
+    static func trimmed(_ summary: TranscriptionSummary, to maxSeconds: Double) -> TranscriptionSummary {
+        guard summary.durationSeconds > maxSeconds + 0.5 else { return summary }
+        return TranscriptionSummary(
+            words: summary.words.filter { $0.startTime < maxSeconds },
+            detectedLanguage: summary.detectedLanguage,
+            avgNoSpeechProb: summary.avgNoSpeechProb,
+            durationSeconds: maxSeconds
+        )
     }
 
     private var recentTranscripts: [String: (summary: TranscriptionSummary, coveredSeconds: Double, wholeSong: Bool, storedAt: Date)] = [:]
@@ -583,8 +650,11 @@ actor WhisperTranscriptionEngine {
         return (sum / Float(max(1, (end - start) / 8))).squareRoot()
     }
 
-    private func ensureLoaded(allowDownload: Bool) async -> WhisperKit? {
+    private func ensureLoaded(allowDownload requestedDownload: Bool) async -> WhisperKit? {
         if let whisperKit { return whisperKit }
+        // While a saved copy is waiting to be restored, nothing downloads on its own.
+        let waiting = await ModelKeeper.shared.waitingForRestore
+        let allowDownload = requestedDownload && !waiting
         if let existingTask = initTask {
             if !allowDownload && initTaskIsNetworkDownload {
                 return nil
@@ -967,7 +1037,7 @@ actor WhisperTranscriptionEngine {
             loadTask.cancel()
             gate.finish(nil)
         }
-        return await withTaskCancellationHandler {
+        let result = await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<WhisperKit?, Never>) in
                 gate.wait(cont)
             }
@@ -976,6 +1046,9 @@ actor WhisperTranscriptionEngine {
             loadTask.cancel()
             gate.finish(nil)
         }
+        // Finished in time: stop the timer, which otherwise reported a time-out 15 minutes after a good load.
+        timerTask.cancel()
+        return result
     }
 
     /// Extracts 16 kHz PCM and applies stereo Mid-Side Wiener center-vocal enhancement + sub-120 Hz attenuation
