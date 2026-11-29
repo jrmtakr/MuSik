@@ -1780,7 +1780,7 @@ final class SyncedLyricsService {
             }
         }
         if let heard, !heard.isEmpty, Self.isScorableSyncedLyrics(stored) {
-            await Self.recordSyncAccuracy(item: item, lyrics: stored, heard: heard, source: "alignment listen")
+            Task(priority: .utility) { await Self.recordSyncAccuracy(item: item, lyrics: stored, heard: heard, source: "alignment listen") }
             syncCheckedPaths.insert(item.relativePath)
         }
         autoAttemptedKeys.insert(key)
