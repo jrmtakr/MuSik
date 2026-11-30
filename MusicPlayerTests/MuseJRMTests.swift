@@ -1572,4 +1572,41 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertNil(none.medianAbsoluteError)
     }
 
+
+    // MARK: - Lyrics keep following when the aligner struggles
+
+    func testYouTubeSearchAsksForOfficialAudio() {
+        XCTAssertEqual(SearchEngineOption.officialAudioQuery("espresso"), "espresso official audio")
+        XCTAssertEqual(SearchEngineOption.officialAudioQuery("  Sabrina Carpenter Espresso "), "Sabrina Carpenter Espresso official audio")
+        XCTAssertEqual(SearchEngineOption.officialAudioQuery("espresso music video"), "espresso music video", "Asked for a video")
+        XCTAssertEqual(SearchEngineOption.officialAudioQuery("espresso remix"), "espresso remix")
+        XCTAssertEqual(SearchEngineOption.officialAudioQuery("espresso official audio"), "espresso official audio")
+        XCTAssertEqual(SearchEngineOption.officialAudioQuery(""), "")
+    }
+
+    func testHeardLinesAgreeingOnOneDelayConfirmTheTiming() {
+        let onTime = [0.1, -0.2, 0.05, 0.3, 0.0, -0.1, 0.2, 0.15, -0.05, 0.1]
+        XCTAssertEqual(SongAudioListener.agreedDelay(onTime) ?? 99, 0.1, accuracy: 0.11, "A delay of zero counts")
+        let late = onTime.map { $0 + 3 }
+        XCTAssertEqual(SongAudioListener.agreedDelay(late) ?? 99, 3.1, accuracy: 0.11)
+        XCTAssertNil(SongAudioListener.agreedDelay([0, 4, -3, 7, 1, -6, 2, 9, -2, 5]), "Heard lines disagree")
+        XCTAssertNil(SongAudioListener.agreedDelay([0.1, 0.2, 0.1]), "Too few lines heard")
+        XCTAssertNil(SongAudioListener.agreedDelay(onTime.map { $0 + 12 }), "More than 8 s off is another cut")
+    }
+
+    func testAWeaklyHeardLineIsStillPlacedNotLeftOut() throws {
+        // Line 2 is sung but hard to hear (its letters score about -5, as in a loud mix): it's placed, not skipped.
+        let classes = ForcedAligner.classes
+        let frames = 30
+        var emissions = [Float](repeating: -15, count: frames * classes)
+        for t in 0..<frames { emissions[t * classes] = -0.1 }
+        func sing(_ t: Int, _ letter: Int, _ score: Float) { emissions[t * classes] = -8; emissions[t * classes + letter] = score }
+        sing(5, 1, -0.05); sing(6, 2, -0.05); sing(12, 3, -5); sing(13, 4, -5); sing(20, 5, -0.05); sing(21, 6, -0.05)
+        let path = try XCTUnwrap(ForcedAligner.alignTokensSkippingLines(
+            [1, 2, 3, 4, 5, 6], lineRanges: [0..<2, 2..<4, 4..<6], emissions: emissions, frames: frames, classes: classes
+        ))
+        XCTAssertEqual(path.skippedLines, [])
+        XCTAssertEqual(path.frames, [5, 6, 12, 13, 20, 21])
+    }
+
 }
