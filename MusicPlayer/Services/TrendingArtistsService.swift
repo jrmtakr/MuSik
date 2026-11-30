@@ -1244,7 +1244,9 @@ final class TrendingArtistsService {
     // MARK: - Combined TikTok + YouTube Trending Songs Feed
 
     func refreshTrendingSongsIfNeeded(force: Bool = false) async {
+        // A list still holding songs from the old playlist source ("tt:") is replaced right away.
         if !force, let songs = state.trendingSongs, !songs.isEmpty,
+           !songs.contains(where: { $0.id.hasPrefix("tt:") }),
            let refreshed = state.lastSongsRefreshedAt,
            Date().timeIntervalSince(refreshed) < 4 * 3600 {
             return
@@ -1257,7 +1259,9 @@ final class TrendingArtistsService {
         let year = Calendar.current.component(.year, from: .now)
         async let ytExploreTask = Self.fetchYouTubeExploreTrendingSongs()
         async let ytSearchTask = Self.fetchYouTubeOfficialMVTrending(year: year)
-        async let ttPlaylistsTask = Self.fetchTikTokTrendingSongTracks(year: year)
+        // Apple Music's daily most-played chart, newer releases only. (User-made "TikTok Viral Hits" playlists
+        // were often old lists renamed, so 2024 songs kept showing up as trending.)
+        async let ttPlaylistsTask = Self.fetchAppleRecentHitSongs()
         async let deezerChartTask = Self.fetchDeezerTopTrendingSongs()
 
         let ytExplore = await ytExploreTask
@@ -1594,6 +1598,44 @@ final class TrendingArtistsService {
                 durationSeconds: hit.durationSeconds
             )
         }
+    }
+
+    /// Songs on Apple Music's US most-played chart today that came out in the last 9 months.
+    private static func fetchAppleRecentHitSongs(now: Date = .now) async -> [TrendingSongItem] {
+        guard let url = URL(string: "https://rss.marketingtools.apple.com/api/v2/us/music/most-played/100/songs.json"),
+              let json = await getJSON(url: url) as? [String: Any],
+              let feed = json["feed"] as? [String: Any],
+              let results = feed["results"] as? [[String: Any]] else {
+            return []
+        }
+        return results.compactMap { row -> TrendingSongItem? in
+            guard let title = row["name"] as? String, !title.isEmpty,
+                  let artist = row["artistName"] as? String, !artist.isEmpty,
+                  isRecentRelease(row["releaseDate"] as? String, now: now) else { return nil }
+            let art = (row["artworkUrl100"] as? String)?.replacingOccurrences(of: "100x100bb", with: "600x600bb")
+            let id = (row["id"] as? String) ?? "\(title)|\(artist)"
+            return TrendingSongItem(
+                id: "am:\(id)",
+                title: title,
+                artist: artist,
+                videoID: nil,
+                artworkURLString: art,
+                platform: .tiktok,
+                durationSeconds: nil
+            )
+        }
+    }
+
+    /// True for a "yyyy-MM-dd" release date within `maxDays` before `now` (an unknown date doesn't count as recent).
+    static func isRecentRelease(_ dateString: String?, now: Date, maxDays: Int = 270) -> Bool {
+        guard let dateString, dateString.count >= 10 else { return false }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyy-MM-dd"
+        guard let date = formatter.date(from: String(dateString.prefix(10))) else { return false }
+        let days = now.timeIntervalSince(date) / 86_400
+        return days >= -7 && days <= Double(maxDays)
     }
 
     private static func fetchTikTokTrendingSongTracks(year: Int) async -> [TrendingSongItem] {
