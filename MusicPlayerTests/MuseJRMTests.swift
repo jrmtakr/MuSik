@@ -1095,6 +1095,18 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(SongIdentificationService.backgroundRestSeconds, 10)
     }
 
+    func testBackgroundSaveOnCellularTakesOnlyAudio() {
+        // (name, isAudio): the stream that's playing is index 1.
+        let streams = [("video720", false), ("audio128", true), ("video360", false), ("audio64", true)]
+        let wifi = NetworkStatus.saveOrder(streams, playing: 1, isAudio: { $0.1 }, cellular: false).map { $0.0 }
+        XCTAssertEqual(wifi, ["audio128", "video720", "video360", "audio64"], "On Wi-Fi the playing stream is saved first")
+        let cell = NetworkStatus.saveOrder(streams, playing: 0, isAudio: { $0.1 }, cellular: true).map { $0.0 }
+        XCTAssertEqual(cell, ["audio128", "audio64"], "On cellular no video is downloaded")
+        XCTAssertEqual(NetworkStatus.saveOrder(streams, playing: nil, isAudio: { $0.1 }, cellular: false).map { $0.0 },
+                       ["video720", "audio128", "video360", "audio64"])
+        XCTAssertGreaterThanOrEqual(NetworkStatus.cellularSaveDelaySeconds, 10)
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
