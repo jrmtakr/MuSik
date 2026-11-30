@@ -267,6 +267,7 @@ final class SongIdentificationService {
                 // Songs in the library that aren't playing are analyzed only while the phone is cool and not in Low
                 // Power Mode, with a rest between songs: working through a whole library nonstop on the Neural
                 // Engine made the phone run hot. The playing song never waits.
+                self.movePlayingSongToFront()
                 if self.queue.first?.relativePath != MediaManager.shared.currentItem?.relativePath {
                     await self.waitUntilBackgroundWorkIsAllowed()
                 }
@@ -293,11 +294,15 @@ final class SongIdentificationService {
     /// How long the Neural Engine rests after analyzing a library song that isn't playing.
     nonisolated static let backgroundRestSeconds = 20
 
-    /// Library songs that aren't playing are analyzed only on a cool phone (thermal state nominal) outside Low
-    /// Power Mode.
+    /// Library songs that aren't playing are analyzed only when the phone isn't hot (thermal state nominal or fair;
+    /// "fair" is normal while the phone is in use, and waiting for "nominal" left songs queued for good) and outside
+    /// Low Power Mode.
     nonisolated static func backgroundWorkAllowed(thermal: ProcessInfo.ThermalState, lowPower: Bool) -> Bool {
-        !lowPower && thermal == .nominal
+        !lowPower && (thermal == .nominal || thermal == .fair)
     }
+
+    /// True while library analysis waits for the phone to cool down (or Low Power Mode to end).
+    private(set) var isPausedForHeat = false
 
     /// True when the next song waiting is the one playing, which goes ahead right away.
     private var playingSongIsNext: Bool {
@@ -305,17 +310,30 @@ final class SongIdentificationService {
         return next.relativePath == MediaManager.shared.currentItem?.relativePath
     }
 
+    /// The song that's playing goes to the front of the queue (a song tapped in Discover was left behind the
+    /// library songs waiting for a cool phone, so its analysis never progressed).
+    private func movePlayingSongToFront() {
+        guard let playing = MediaManager.shared.currentItem?.relativePath,
+              let idx = queue.firstIndex(where: { $0.relativePath == playing }), idx > 0 else { return }
+        let playingRequest = queue.remove(at: idx)
+        queue.insert(playingRequest, at: 0)
+    }
+
     private func waitUntilBackgroundWorkIsAllowed() async {
         var logged = false
+        movePlayingSongToFront()
         while !playingSongIsNext,
               !Self.backgroundWorkAllowed(thermal: ProcessInfo.processInfo.thermalState,
                                           lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
             if !logged {
-                DebugLogBuffer.shared.append("MJRM library analysis paused: phone warm or Low Power Mode")
+                DebugLogBuffer.shared.append("MJRM library analysis paused: phone hot or Low Power Mode")
                 logged = true
+                isPausedForHeat = true
             }
             try? await Task.sleep(nanoseconds: 5_000_000_000)
+            movePlayingSongToFront()
         }
+        isPausedForHeat = false
         if logged { DebugLogBuffer.shared.append("MJRM library analysis resumed") }
     }
 
@@ -344,7 +362,7 @@ final class SongIdentificationService {
             return step
         }
         if isBlockedPendingAI(item) {
-            return "Queued for full-song matching..."
+            return isPausedForHeat ? "Waiting for the phone to cool down..." : "Queued for full-song matching..."
         }
         return nil
     }

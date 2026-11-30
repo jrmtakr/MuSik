@@ -969,6 +969,8 @@ final class MediaManager {
         }
         currentItem = saved
         updateNowPlayingInfo(for: saved)
+        // The saved song is analyzed before library songs waiting in the background.
+        SongIdentificationService.shared.prioritize(saved)
     }
 
     private func playWithFFmpegEngine(url: URL, item: MediaItem, headers: [String: String]?) {

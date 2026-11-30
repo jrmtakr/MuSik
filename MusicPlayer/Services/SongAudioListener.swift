@@ -1480,11 +1480,9 @@ enum SongAudioListener {
         // 3. Word timing model: line every lyric word up with the separated singing itself. When it fits, its times
         //    replace the estimates above (instrumental breaks are then added back for the gaps).
         //    Only on the background pass (with what was heard), so lyrics still show right away when a song starts.
-        //    The word timing model places lines well relative to each other; where the speech model heard the lines
-        //    sets the absolute time (All I Want for Christmas Is You came out 2.9 s early with a good fit).
         if let heard, let aligned = await ForcedAligner.shared.alignWithFit(working, fileURL: fileURL),
-           let timed = calibratedToHeard(aligned.lyrics, heard: heard)
-            ?? (alignerAgreesWithHeard(aligned.lyrics, heard: heard, fit: aligned.fit) ? aligned.lyrics : nil) {
+           alignerAgreesWithHeard(aligned.lyrics, heard: heard, fit: aligned.fit) {
+            let timed = aligned.lyrics
             var result = insertSpokenDialogueAndBreaks(in: timed, heard: nil, curve: curve)
             result = await addingHeldEnding(to: result, fileURL: fileURL, heard: heard)
             result.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
@@ -1544,6 +1542,7 @@ enum SongAudioListener {
 
     static let untimedNote = "timing comes after the song is listened to"
     static let heardAlignedLabel = "aligned to this file"
+    static let heardDelayWorthMoving = 4.0
 
     /// Published timing confirmed by the speech model: lines sung once, as heard, agree on one delay (at most 8 s,
     /// typical disagreement under 0.8 s) from across the song. The lyrics moved by that delay, or nil.
@@ -1560,24 +1559,10 @@ enum SongAudioListener {
             return nil
         }
         DebugLogBuffer.shared.append(String(format: "MJRM heard check: %ld lines agree on %+.2fs", anchors.count, delay))
-        return abs(delay) < 0.2 ? lyrics : shiftedLyrics(lyrics, by: delay)
-    }
-
-    /// The word timing model's lines moved onto where the speech model heard them, when 8+ heard lines agree on
-    /// one delay (unchanged when that delay is under 0.3 s). nil when the heard lines don't agree on one delay.
-    static func calibratedToHeard(_ timed: ResolvedTrackLyrics, heard: [HeardWord]) -> ResolvedTrackLyrics? {
-        let once = linesSungOnce(timed.lines)
-        let items = timed.lines.enumerated()
-            .filter { once.contains($0.offset) && !$0.element.isInstrumentalBreak }
-            .map { (pos: $0.element.startTime, text: $0.element.text, origIndex: $0.offset) }
-        let anchors = collectMultiPeakAnchors(heard: heard, items: items, minScore: 0.6)
-        guard let delay = agreedDelay(anchors.map { $0.fileTime - $0.pos }) else { return nil }
-        guard abs(delay) >= 0.3 else {
-            DebugLogBuffer.shared.append(String(format: "MJRM align matches heard lines (%ld, %+.2fs)", anchors.count, delay))
-            return timed
-        }
-        DebugLogBuffer.shared.append(String(format: "MJRM align moved %+.2fs onto %ld heard lines", delay, anchors.count))
-        return shiftedLyrics(timed, by: delay)
+        // The speech model's word times can run a few seconds off on music (Underneath the Tree: 3.3 s late while
+        // the word timing model and the published timing agreed), so only a bigger delay, like a music video's
+        // longer intro, moves the published lines.
+        return abs(delay) < Self.heardDelayWorthMoving ? lyrics : shiftedLyrics(lyrics, by: delay)
     }
 
     /// The delay most heard lines agree on: 8+ lines, typical disagreement at most 0.8 s, 60% within 1.5 s, and at
