@@ -952,6 +952,10 @@ private struct SpeechModelSettingsRow: View {
         if status.alignerPhase == .downloading {
             return "Downloading \(Int((status.alignerFraction * 100).rounded()))%"
         }
+        // Its files are on the phone; it sets up once the speech model is done ("Downloaded" read as still downloading).
+        if status.alignerPhase == .downloaded && status.phase != .ready {
+            return "On this iPhone · sets up after the Speech Model"
+        }
         return Self.text(for: status.alignerPhase)
     }
 
