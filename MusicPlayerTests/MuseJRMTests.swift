@@ -834,6 +834,34 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertNil(ForcedAligner.alignTokens([1, 2, 3], emissions: emissions, frames: 2, classes: classes), "More letters than frames")
     }
 
+    func testALineThatIsNotSungIsLeftOutInsteadOfDraggingOthers() throws {
+        // Three lines of two letters: lines 1 and 3 are sung, line 2 (letters "e", "n") isn't in this version.
+        let classes = ForcedAligner.classes
+        let frames = 30
+        var emissions = [Float](repeating: -15, count: frames * classes)
+        for t in 0..<frames { emissions[t * classes] = -0.1 }
+        func sing(_ t: Int, _ letter: Int) { emissions[t * classes] = -8; emissions[t * classes + letter] = -0.05 }
+        sing(10, 1); sing(11, 2); sing(20, 5); sing(21, 6)
+        let path = try XCTUnwrap(ForcedAligner.alignTokensSkippingLines(
+            [1, 2, 3, 4, 5, 6], lineRanges: [0..<2, 2..<4, 4..<6], emissions: emissions, frames: frames, classes: classes
+        ))
+        XCTAssertEqual(path.frames, [10, 11, -1, -1, 20, 21])
+        XCTAssertEqual(path.skippedLines, [1])
+        XCTAssertGreaterThan(path.averageLogProb, -1, "Only placed letters count toward the fit")
+
+        let lyrics = ResolvedTrackLyrics(
+            cacheKey: "k", trackTitle: "t", artistName: "a", isTimeSynced: false, sourceLabel: "Lyrics",
+            attributionText: nil, syncedOffsetSeconds: 0,
+            lines: [SyncedLyricLine(startTime: 0, endTime: 0, text: "ai"), SyncedLyricLine(startTime: 0, endTime: 0, text: "en"),
+                    SyncedLyricLine(startTime: 0, endTime: 0, text: "ou")]
+        )
+        let words = ForcedAligner.wordsToAlign(lyrics.lines)
+        XCTAssertEqual(ForcedAligner.letterRanges(of: words), [0..<2, 2..<4, 4..<6])
+        let timed = ForcedAligner.applyTimings(to: lyrics, words: words, tokenFrames: path.frames)
+        XCTAssertEqual(timed.lines.map(\.text), ["ai", "ou"], "The line that isn't sung isn't shown")
+        XCTAssertEqual(timed.lines[1].startTime, 0.4, accuracy: 0.001)
+    }
+
     func testAlignedTimesReplaceLineAndWordTimes() {
         let lyrics = ResolvedTrackLyrics(
             cacheKey: "k", trackTitle: "t", artistName: "a", isTimeSynced: false, sourceLabel: "Lyrics",
