@@ -213,6 +213,16 @@ final class AppSettings {
     var keepImportingWhenLocked: Bool {
         didSet { UserDefaults.standard.set(keepImportingWhenLocked, forKey: Keys.keepImportingWhenLocked) }
     }
+    /// Songs found on YouTube (Discover, Trending, imports) play the album version instead of the music video when
+    /// one exists. Music videos often add intros and skits that published lyric timing doesn't account for.
+    var officialAudioForYouTubeSearch: Bool {
+        didSet { UserDefaults.standard.set(officialAudioForYouTubeSearch, forKey: Keys.officialAudioForYouTubeSearch) }
+    }
+
+    /// Readable from any thread (searches run off the main actor). On unless turned off in Settings.
+    static var prefersOfficialAudio: Bool {
+        (UserDefaults.standard.object(forKey: Keys.officialAudioForYouTubeSearch) as? Bool) ?? true
+    }
 
     static var isCrossfadeEnabled: Bool {
         UserDefaults.standard.bool(forKey: Keys.crossfadeEnabled)
@@ -295,6 +305,7 @@ final class AppSettings {
         static let autoAISyncLyrics = "musicplayer.lyrics.autoAISync"
         static let autoIdentifyImportedSongs = "musicplayer.import.autoIdentify"
         static let keepImportingWhenLocked = "musicplayer.import.keepAliveWhenLocked"
+        static let officialAudioForYouTubeSearch = "musicplayer.youtube.officialAudio"
     }
 
     private static var themeAssetsDirectory: URL {
@@ -377,6 +388,7 @@ final class AppSettings {
         self.autoAISyncLyrics = defaults.bool(forKey: Keys.autoAISyncLyrics)
         self.autoIdentifyImportedSongs = (defaults.object(forKey: Keys.autoIdentifyImportedSongs) as? Bool) ?? true
         self.keepImportingWhenLocked = (defaults.object(forKey: Keys.keepImportingWhenLocked) as? Bool) ?? true
+        self.officialAudioForYouTubeSearch = (defaults.object(forKey: Keys.officialAudioForYouTubeSearch) as? Bool) ?? true
 
         if FileManager.default.fileExists(atPath: Self.customIconFileURL.path),
            let img = UIImage(contentsOfFile: Self.customIconFileURL.path) {
