@@ -1456,4 +1456,91 @@ final class MuseJRMTests: XCTestCase {
             try? FileManager.default.removeItem(at: exportedURL)
         }
     }
+
+    // MARK: - Official audio for YouTube search
+
+    func testOfficialAudioSettingIsOnUnlessTurnedOff() {
+        let key = "musicplayer.youtube.officialAudio"
+        let saved = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(saved, forKey: key) }
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertTrue(AppSettings.prefersOfficialAudio)
+        UserDefaults.standard.set(false, forKey: key)
+        XCTAssertFalse(AppSettings.prefersOfficialAudio)
+    }
+
+    func testOfficialAudioPicksTheAlbumSongNotAnotherVersion() {
+        typealias Hit = (videoID: String, title: String, artist: String, durationSeconds: Double?)
+        let results: [Hit] = [
+            ("sped", "Espresso (Sped Up)", "Sabrina Carpenter", 150),
+            ("cover", "Espresso", "Acoustic Covers Band", 170),
+            ("live", "Espresso (Live)", "Sabrina Carpenter", 190),
+            ("album", "Espresso", "Sabrina Carpenter", 175),
+        ]
+        let pick = PlaylistURLImporter.bestOfficialAudio(among: results, title: "Espresso (Official Video)", artist: "Sabrina Carpenter")
+        XCTAssertEqual(pick?.videoID, "album")
+        XCTAssertEqual(pick?.durationSeconds, 175)
+
+        // A remix is picked only when that's what the title asks for.
+        let remix = PlaylistURLImporter.bestOfficialAudio(
+            among: [("r", "Espresso (Remix)", "Sabrina Carpenter", 200)], title: "Espresso Remix", artist: "Sabrina Carpenter"
+        )
+        XCTAssertEqual(remix?.videoID, "r")
+        XCTAssertNil(PlaylistURLImporter.bestOfficialAudio(
+            among: [("r", "Espresso (Remix)", "Sabrina Carpenter", 200)], title: "Espresso", artist: "Sabrina Carpenter"
+        ))
+
+        // Features in the title and a duet credit still match the same song.
+        let duet = PlaylistURLImporter.bestOfficialAudio(
+            among: [("d", "Die With A Smile", "Lady Gaga & Bruno Mars", 252)], title: "Die With A Smile feat. Bruno Mars", artist: "Lady Gaga"
+        )
+        XCTAssertEqual(duet?.videoID, "d")
+        XCTAssertNil(PlaylistURLImporter.bestOfficialAudio(
+            among: [("x", "Another Song", "Lady Gaga", 200)], title: "Die With A Smile", artist: "Lady Gaga"
+        ))
+    }
+
+    func testYouTubeMusicSongResultsAreRead() throws {
+        let json = """
+        {"contents":[{"musicResponsiveListItemRenderer":{
+          "overlay":{"musicItemThumbnailOverlayRenderer":{"content":{"musicPlayButtonRenderer":{"playNavigationEndpoint":{"watchEndpoint":{"videoId":"abc123"}}}}}},
+          "flexColumns":[
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Espresso"}]}}},
+            {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Sabrina Carpenter"},{"text":" • "},{"text":"Espresso"},{"text":" • "},{"text":"2:55"}]}}}
+          ]}}]}
+        """
+        let root = try JSONSerialization.jsonObject(with: Data(json.utf8))
+        var seen = Set<String>()
+        let items = PlaylistURLImporter.remixListItems(in: root, limit: 5, skipping: &seen)
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items.first?.videoID, "abc123")
+        XCTAssertEqual(items.first?.title, "Espresso")
+        XCTAssertEqual(items.first?.artist, "Sabrina Carpenter")
+        XCTAssertEqual(items.first?.durationSeconds, 175)
+        XCTAssertTrue(PlaylistURLImporter.remixListItems(in: root, limit: 5, skipping: &seen).isEmpty, "Already-seen ids are skipped")
+    }
+
+    func testDiscoverRadioKeepsTheAlbumSongOverItsMusicVideo() {
+        func panel(_ id: String, _ type: String) -> [String: Any] {
+            ["videoId": id, "navigationEndpoint": ["watchEndpoint": ["watchEndpointMusicSupportedConfigs": [
+                "watchEndpointMusicConfig": ["musicVideoType": type]]]]]
+        }
+        let wrapper: [String: Any] = [
+            "primaryRenderer": ["playlistPanelVideoRenderer": panel("mv", "MUSIC_VIDEO_TYPE_OMV")],
+            "counterpart": [["counterpartRenderer": ["playlistPanelVideoRenderer": panel("song", "MUSIC_VIDEO_TYPE_ATV")]]]
+        ]
+        XCTAssertEqual(DiscoverQueueService.panelChoice(fromWrapper: wrapper, prefersOfficialAudio: true)?["videoId"] as? String, "song")
+        XCTAssertEqual(DiscoverQueueService.panelChoice(fromWrapper: wrapper, prefersOfficialAudio: false)?["videoId"] as? String, "mv")
+        let videoOnly: [String: Any] = ["primaryRenderer": ["playlistPanelVideoRenderer": panel("mv", "MUSIC_VIDEO_TYPE_OMV")]]
+        XCTAssertEqual(DiscoverQueueService.panelChoice(fromWrapper: videoOnly, prefersOfficialAudio: true)?["videoId"] as? String, "mv",
+                       "A song with only a video still plays")
+
+        func item(_ id: String, _ kind: DiscoverQueueItem.MediaKind) -> DiscoverQueueItem {
+            DiscoverQueueItem(id: id, videoID: id, title: id, artist: "a", album: nil, artworkURL: nil, durationSeconds: nil,
+                              durationText: nil, kind: kind, localRelativePath: nil, relationReason: "r")
+        }
+        let ordered = DiscoverQueueService.songsBeforeVideos([item("v1", .video), item("s1", .song), item("v2", .video), item("s2", .song)])
+        XCTAssertEqual(ordered.map(\.id), ["s1", "s2", "v1", "v2"])
+    }
+
 }
