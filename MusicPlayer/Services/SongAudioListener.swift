@@ -1448,7 +1448,7 @@ enum SongAudioListener {
 
         // Lyrics always show the words as sung: masked words from lyric sites or the speech model ("f**k") are
         // written out.
-        var working = uncensoredLyrics(stripCreditHeaderLines(from: lyrics))
+        var working = restoringExplicitWords(uncensoredLyrics(stripCreditHeaderLines(from: lyrics)), heard: heard)
         if working.isTimeSynced {
             // 1. Run acoustic / Section-DTW alignment first using harmonic singing envelope
             //    so skits/intros/breaks are locked across sections even when ASR missed parts of the song.
@@ -1701,6 +1701,82 @@ enum SongAudioListener {
             alignmentVersion: lyrics.alignmentVersion,
             lines: lines
         )
+    }
+
+    /// Radio-edit words lyric sites use in place of the real one ("give a damn" for "give a fuck" in Espresso), with
+    /// the explicit words that can stand behind each.
+    nonisolated static let cleanStandIns: [String: [String]] = [
+        "damn": ["fuck"], "damns": ["fucks"], "dang": ["damn"], "darn": ["damn"], "heck": ["hell"],
+        "freaking": ["fucking"], "freakin": ["fuckin", "fucking"], "fricking": ["fucking"], "frickin": ["fuckin", "fucking"],
+        "effing": ["fucking"], "flipping": ["fucking"], "flippin": ["fuckin", "fucking"], "shoot": ["shit"],
+        "crap": ["shit"], "screwed": ["fucked"]
+    ]
+
+    /// The words as sung: a radio-edit stand-in in a line is replaced by the explicit word when the speech model
+    /// heard that word during the line (and the line doesn't already have it). Lines with nothing heard stay as
+    /// published.
+    nonisolated static func restoringExplicitWords(_ lyrics: ResolvedTrackLyrics, heard: [HeardWord]?) -> ResolvedTrackLyrics {
+        guard let heard, !heard.isEmpty else { return lyrics }
+        var changed = false
+        let lines = lyrics.lines.map { line -> SyncedLyricLine in
+            guard !line.isInstrumentalBreak else { return line }
+            let lineTokens = tokens(line.text)
+            guard lineTokens.contains(where: { cleanStandIns[$0] != nil }) else { return line }
+            let windowStart = line.startTime - 3
+            let windowEnd = max(line.endTime, line.startTime + 2) + 3
+            let heardHere = heard.filter { $0.time >= windowStart && $0.time <= windowEnd }.map(\.token)
+            var swaps: [String: String] = [:]
+            for token in Set(lineTokens) {
+                guard let explicit = cleanStandIns[token] else { continue }
+                if let word = explicit.first(where: { heardHere.contains($0) && !lineTokens.contains($0) }) {
+                    swaps[token] = word
+                }
+            }
+            guard !swaps.isEmpty else { return line }
+            changed = true
+            return SyncedLyricLine(
+                id: line.id,
+                startTime: line.startTime,
+                endTime: line.endTime,
+                text: replacingWords(in: line.text, swaps),
+                words: line.words.map {
+                    LyricWordTiming(id: $0.id, text: replacingWords(in: $0.text, swaps), startTime: $0.startTime,
+                                    endTime: $0.endTime, hasTrailingSpace: $0.hasTrailingSpace)
+                },
+                isInstrumentalBreak: line.isInstrumentalBreak,
+                hasNativeWordTimings: line.hasNativeWordTimings,
+                isSpokenDialogue: line.isSpokenDialogue
+            )
+        }
+        guard changed else { return lyrics }
+        return ResolvedTrackLyrics(
+            cacheKey: lyrics.cacheKey,
+            trackTitle: lyrics.trackTitle,
+            artistName: lyrics.artistName,
+            isTimeSynced: lyrics.isTimeSynced,
+            sourceLabel: lyrics.sourceLabel,
+            attributionText: lyrics.attributionText,
+            syncedOffsetSeconds: lyrics.syncedOffsetSeconds,
+            tempoScale: lyrics.tempoScale,
+            expectedDurationSeconds: lyrics.expectedDurationSeconds,
+            alignmentVersion: lyrics.alignmentVersion,
+            lines: lines
+        )
+    }
+
+    /// `text` with whole words swapped (matched without case), keeping a capital first letter.
+    nonisolated static func replacingWords(in text: String, _ swaps: [String: String]) -> String {
+        var result = text
+        for (from, to) in swaps {
+            guard let regex = try? NSRegularExpression(pattern: "(?i)\\b" + NSRegularExpression.escapedPattern(for: from) + "\\b") else { continue }
+            let ns = result as NSString
+            for match in regex.matches(in: result, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let original = ns.substring(with: match.range)
+                let replacement = original.first?.isUppercase == true ? to.prefix(1).uppercased() + to.dropFirst() : to
+                if let range = Range(match.range, in: result) { result.replaceSubrange(range, with: replacement) }
+            }
+        }
+        return result
     }
 
     /// `lyrics` moved by the one delay that heard lines sung only once agree on, when those lines come from across
