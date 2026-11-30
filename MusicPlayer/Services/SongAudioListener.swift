@@ -1324,13 +1324,27 @@ enum SongAudioListener {
         return false
     }
 
+    /// A "Song - Artist" title card some lyric sites put first ("Luvpt3 - Nujabes"), which isn't sung.
+    nonisolated static func isTitleHeaderLine(_ text: String, artist: String) -> Bool {
+        let parts = text.components(separatedBy: " - ")
+        guard parts.count == 2 else { return false }
+        let artistKey = tokens(artist).joined()
+        guard !artistKey.isEmpty else { return false }
+        return parts.contains { part in
+            let key = tokens(part).joined()
+            return !key.isEmpty && (key == artistKey || artistKey.contains(key) && key.count >= 4)
+        }
+    }
+
     private static func stripCreditHeaderLines(from lyrics: ResolvedTrackLyrics) -> ResolvedTrackLyrics {
         guard lyrics.isTimeSynced, !lyrics.lines.isEmpty else { return lyrics }
         var vocalIdx = 0
         let filtered = lyrics.lines.filter { line in
             if line.isInstrumentalBreak { return true }
             defer { vocalIdx += 1 }
-            return !isCreditOrHeaderLine(line.text, isIntroRegion: vocalIdx < 4 || line.startTime < 35.0)
+            let intro = vocalIdx < 4 || line.startTime < 35.0
+            if intro, isTitleHeaderLine(line.text, artist: lyrics.artistName) { return false }
+            return !isCreditOrHeaderLine(line.text, isIntroRegion: intro)
         }
         guard filtered.count != lyrics.lines.count else { return lyrics }
         return ResolvedTrackLyrics(
