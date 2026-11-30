@@ -489,6 +489,11 @@ actor VocalSeparator {
     /// Reads a float16 or float32 MLMultiArray as floats.
     static func readFloats(_ array: MLMultiArray, count: Int) -> [Float]? {
         guard array.count >= count else { return nil }
+        // The Neural Engine pads rows in memory (28 letter scores per frame stored 32 apart), so the values are
+        // only in order when the strides say there's no padding; otherwise each row is read where it really is.
+        if !hasPackedLayout(shape: array.shape.map(\.intValue), strides: array.strides.map(\.intValue)) {
+            return readPaddedFloats(array, count: count)
+        }
         var out = [Float](repeating: 0, count: count)
         switch array.dataType {
         case .float32:
@@ -508,6 +513,71 @@ actor VocalSeparator {
             for i in 0..<count { out[i] = array[i].floatValue }
             return out
         }
+    }
+
+    /// True when the values sit one after another in row-major order, with no gaps.
+    nonisolated static func hasPackedLayout(shape: [Int], strides: [Int]) -> Bool {
+        guard shape.count == strides.count else { return false }
+        var expected = 1
+        for d in stride(from: shape.count - 1, through: 0, by: -1) {
+            if shape[d] > 1 && strides[d] != expected { return false }
+            expected *= shape[d]
+        }
+        return true
+    }
+
+    /// Memory position (in elements) of each row's first value, for rows along the last dimension.
+    nonisolated static func rowOffsets(shape: [Int], strides: [Int]) -> [Int] {
+        guard let rowLength = shape.last, rowLength > 0 else { return [] }
+        let rows = shape.reduce(1, *) / rowLength
+        return (0..<rows).map { row in
+            var rest = row
+            var offset = 0
+            for d in stride(from: shape.count - 2, through: 0, by: -1) {
+                offset += (rest % shape[d]) * strides[d]
+                rest /= shape[d]
+            }
+            return offset
+        }
+    }
+
+    private static func readPaddedFloats(_ array: MLMultiArray, count: Int) -> [Float]? {
+        let shape = array.shape.map(\.intValue)
+        let strides = array.strides.map(\.intValue)
+        guard let rowLength = shape.last, rowLength > 0, strides.last == 1 else {
+            // Unusual layout: read value by value.
+            var out = [Float](repeating: 0, count: count)
+            for i in 0..<count { out[i] = array[i].floatValue }
+            return out
+        }
+        let offsets = rowOffsets(shape: shape, strides: strides)
+        var out = [Float](repeating: 0, count: offsets.count * rowLength)
+        let elementSize: Int
+        switch array.dataType {
+        case .float32: elementSize = 4
+        case .float16: elementSize = 2
+        default:
+            var fallback = [Float](repeating: 0, count: count)
+            for i in 0..<count { fallback[i] = array[i].floatValue }
+            return fallback
+        }
+        let ok = out.withUnsafeMutableBufferPointer { dst -> Bool in
+            for (row, offset) in offsets.enumerated() {
+                let src = array.dataPointer.advanced(by: offset * elementSize)
+                let target = dst.baseAddress! + row * rowLength
+                if elementSize == 4 {
+                    target.update(from: src.bindMemory(to: Float.self, capacity: rowLength), count: rowLength)
+                } else {
+                    var source = vImage_Buffer(data: src, height: 1, width: vImagePixelCount(rowLength), rowBytes: rowLength * 2)
+                    var dest = vImage_Buffer(data: target, height: 1, width: vImagePixelCount(rowLength),
+                                             rowBytes: rowLength * MemoryLayout<Float>.size)
+                    guard vImageConvert_Planar16FtoPlanarF(&source, &dest, 0) == kvImageNoError else { return false }
+                }
+            }
+            return true
+        }
+        guard ok, out.count >= count else { return nil }
+        return Array(out.prefix(count))
     }
 
     /// Linear-interpolation resampling; plenty for speech recognition at 16 kHz.
