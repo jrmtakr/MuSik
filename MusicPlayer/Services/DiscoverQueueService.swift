@@ -282,9 +282,17 @@ final class DiscoverQueueService {
         }
     }
 
+    /// Playing a song from the Discover queue (or its saved copy taking over from the stream) keeps the same queue;
+    /// it used to be rebuilt around every song tapped in it.
+    nonisolated static func keepsQueue(force: Bool, playingFromDiscover: Bool, sameSeed: Bool, hasItems: Bool) -> Bool {
+        guard !force, hasItems else { return false }
+        return sameSeed || playingFromDiscover
+    }
+
     func refreshIfNeeded(for item: MediaItem, force: Bool = false) {
         let key = trackKey(for: item)
-        if !force && seedKey == key && (!items.isEmpty || isLoading) {
+        if Self.keepsQueue(force: force, playingFromDiscover: isPlayingFromDiscoverQueue, sameSeed: seedKey == key,
+                           hasItems: !items.isEmpty || isLoading) {
             return
         }
 
