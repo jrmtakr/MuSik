@@ -641,8 +641,9 @@ struct UserQueueContentView: View {
     private func discoverQueueRow(_ item: DiscoverQueueItem, localMatch: MediaItem?) -> some View {
         HStack(spacing: 12) {
             Button {
+                AppHaptics.selection()
                 Task {
-                    await discoverQueue.playItem(item)
+                    await discoverQueue.playItem(item, userTapped: true)
                 }
             } label: {
                 HStack(spacing: 12) {
@@ -725,12 +726,14 @@ struct UserQueueContentView: View {
                             .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.55) : .secondary)
                     }
                 }
+                // The whole row plays the song, including the empty space between the title and the time.
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
             Menu {
                 Button {
-                    Task { await discoverQueue.playItem(item) }
+                    Task { await discoverQueue.playItem(item, userTapped: true) }
                 } label: {
                     Label("Play Now", systemImage: "play.fill")
                 }
