@@ -148,12 +148,22 @@ final class MuseJRMTests: XCTestCase {
             ]
         )
 
-        // Timing is never guessed from loudness: lyrics for another cut, before the models have listened, show
-        // without timing (they used to be pulled onto the loud parts, which put lines early or late).
+        // Timing is never guessed from loudness: lyrics for another cut, before the models have listened, keep
+        // their published timing so they follow and can be tapped (they used to be pulled onto the loud parts,
+        // which put lines early or late). The models replace it once they've listened.
         let aligned = await SongAudioListener.autoAlign(lyrics: lateLyrics, heard: nil, fileURL: wavURL, precomputedCurve: curve)
-        XCTAssertFalse(aligned.isTimeSynced, "No guessed timing before the models listen")
-        XCTAssertEqual(aligned.lines.map(\.text), lateLyrics.lines.map(\.text), "Every line still shows")
-        XCTAssertTrue((aligned.attributionText ?? "").contains(SongAudioListener.untimedNote))
+        XCTAssertTrue(aligned.isTimeSynced, "Lyrics follow the song right away")
+        XCTAssertEqual(aligned.lines.filter { !$0.isInstrumentalBreak }.map(\.text), lateLyrics.lines.map(\.text), "Every line still shows")
+        XCTAssertEqual(aligned.lines.filter { !$0.isInstrumentalBreak }.map(\.startTime), [5.3, 13.3], "Published timing, not moved by guesses")
+
+        // Lyrics with no timing at all stay plain until the models have listened.
+        let plain = ResolvedTrackLyrics(
+            cacheKey: "test-fixture-plain", trackTitle: "Fixture Song", artistName: "Fixture Artist", isTimeSynced: false,
+            sourceLabel: "Lyrics", attributionText: nil, syncedOffsetSeconds: 0, lines: lateLyrics.lines
+        )
+        let untimed = await SongAudioListener.autoAlign(lyrics: plain, heard: nil, fileURL: wavURL, precomputedCurve: curve)
+        XCTAssertFalse(untimed.isTimeSynced)
+        XCTAssertTrue((untimed.attributionText ?? "").contains(SongAudioListener.untimedNote))
     }
 
     // MARK: - Duration-Matched LRC Keeps Original Timing (Coda "Crazy my Beat" regression)
@@ -1117,7 +1127,7 @@ final class MuseJRMTests: XCTestCase {
 
     func testLibraryIsOnlyAnalyzedInTheBackgroundOnACoolPhone() {
         XCTAssertTrue(SongIdentificationService.backgroundWorkAllowed(thermal: .nominal, lowPower: false))
-        XCTAssertFalse(SongIdentificationService.backgroundWorkAllowed(thermal: .fair, lowPower: false), "Warm phone: wait")
+        XCTAssertTrue(SongIdentificationService.backgroundWorkAllowed(thermal: .fair, lowPower: false), "Normal in-use warmth: go ahead")
         XCTAssertFalse(SongIdentificationService.backgroundWorkAllowed(thermal: .serious, lowPower: false))
         XCTAssertFalse(SongIdentificationService.backgroundWorkAllowed(thermal: .nominal, lowPower: true), "Low Power Mode: wait")
         XCTAssertGreaterThanOrEqual(SongIdentificationService.backgroundRestSeconds, 10)
@@ -1607,6 +1617,32 @@ final class MuseJRMTests: XCTestCase {
         ))
         XCTAssertEqual(path.skippedLines, [])
         XCTAssertEqual(path.frames, [5, 6, 12, 13, 20, 21])
+    }
+
+
+    func testCellularSaveStartsOnceThePlayingSongHasAHeadStart() {
+        XCTAssertFalse(NetworkStatus.saveMayStart(bufferedAhead: 3))
+        XCTAssertTrue(NetworkStatus.saveMayStart(bufferedAhead: 25))
+        XCTAssertLessThanOrEqual(NetworkStatus.cellularSaveDelaySeconds, 15, "Never waits longer than before")
+    }
+
+
+    func testTappingADiscoverSongKeepsTheSameQueue() {
+        XCTAssertTrue(DiscoverQueueService.keepsQueue(force: false, playingFromDiscover: true, sameSeed: false, hasItems: true),
+                      "A song from the queue doesn't rebuild the queue")
+        XCTAssertTrue(DiscoverQueueService.keepsQueue(force: false, playingFromDiscover: false, sameSeed: true, hasItems: true))
+        XCTAssertFalse(DiscoverQueueService.keepsQueue(force: false, playingFromDiscover: false, sameSeed: false, hasItems: true),
+                       "A song played from elsewhere gets a new queue")
+        XCTAssertFalse(DiscoverQueueService.keepsQueue(force: false, playingFromDiscover: true, sameSeed: false, hasItems: false),
+                       "An empty queue is filled")
+        XCTAssertFalse(DiscoverQueueService.keepsQueue(force: true, playingFromDiscover: true, sameSeed: true, hasItems: true))
+    }
+
+
+    func testLyricAnalysisWaitsForTheSongToGetGoing() {
+        XCTAssertFalse(PlaybackStartGate.hasSettled(isPlaying: true, currentTime: 0.5), "Song just started: playing comes first")
+        XCTAssertTrue(PlaybackStartGate.hasSettled(isPlaying: true, currentTime: 4.5))
+        XCTAssertTrue(PlaybackStartGate.hasSettled(isPlaying: false, currentTime: 0), "Paused: nothing to wait for")
     }
 
 }
