@@ -377,6 +377,23 @@ private final class HTTPConnectionSession {
             return
         }
 
+        if path == "/debug/accuracy/start" || path == "/debug/accuracy/stop" || path == "/debug/accuracy.txt" {
+            let action = path
+            let limit = min(50, max(1, Int(queryParam("limit") ?? "") ?? 20))
+            Task {
+                if action == "/debug/accuracy/start" {
+                    await LyricAccuracyTest.shared.start(limit: limit)
+                } else if action == "/debug/accuracy/stop" {
+                    await LyricAccuracyTest.shared.stop()
+                }
+                let text = await LyricAccuracyTest.shared.reportText
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.sendResponse(status: "200 OK", contentType: "text/plain; charset=utf-8", body: Data(text.utf8))
+                }
+            }
+            return
+        }
+
         if path == "/debug/diagnostics.json" {
             if let url = SyncDiagnosticsService.shared.exportDiagnosticsFileURL(),
                let data = try? Data(contentsOf: url) {
@@ -600,7 +617,8 @@ private final class HTTPConnectionSession {
     </head>
     <body>
       <header>MuseJRM debug log <span id="status">connecting…</span>
-        <a href="/debug/log.txt">log.txt</a><a href="/debug/diagnostics.json">diagnostics.json</a></header>
+        <a href="/debug/log.txt">log.txt</a><a href="/debug/diagnostics.json">diagnostics.json</a>
+        <a href="/debug/accuracy/start">Run lyric accuracy test</a><a href="/debug/accuracy.txt">accuracy results</a></header>
       <div id="log"></div>
       <script>
         let since = 0;
