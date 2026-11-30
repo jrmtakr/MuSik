@@ -1117,6 +1117,47 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(TrendingArtistsService.isRecentRelease("soon", now: now))
     }
 
+    func testRepeatedSkipsWhileAStreamLoadsAreFoldedIntoOne() {
+        let now = Date()
+        XCTAssertFalse(MediaManager.seekShouldWait(loadingSince: nil, now: now), "Nothing loading: seek right away")
+        XCTAssertTrue(MediaManager.seekShouldWait(loadingSince: now.addingTimeInterval(-0.5), now: now),
+                      "A seek still loading: the new spot waits its turn")
+        XCTAssertFalse(MediaManager.seekShouldWait(loadingSince: now.addingTimeInterval(-5), now: now),
+                       "A seek stuck past the limit never blocks the next one")
+    }
+
+    func testWordTimingInputIsScaledLikeTheModelsTrainingAudio() {
+        var samples: [Float] = (0..<1600).map { 0.01 * sin(Float($0) * 0.3) + 0.002 }
+        samples.withUnsafeMutableBufferPointer { ForcedAligner.normalize($0.baseAddress!, count: $0.count) }
+        let mean = samples.reduce(0, +) / Float(samples.count)
+        let variance = samples.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Float(samples.count)
+        XCTAssertEqual(mean, 0, accuracy: 1e-3)
+        XCTAssertEqual(variance, 1, accuracy: 1e-2)
+        var silence = [Float](repeating: 0, count: 100)
+        silence.withUnsafeMutableBufferPointer { ForcedAligner.normalize($0.baseAddress!, count: $0.count) }
+        XCTAssertEqual(silence, [Float](repeating: 0, count: 100), "Silence isn't blown up")
+    }
+
+    func testAWellFittingWordTimingIsNotOverruledByTheSpeechModel() {
+        // Every heard line 4.8 s off (the speech model's own times), but the word timing fit is good: keep it.
+        func line(_ t: Double, _ text: String) -> SyncedLyricLine { SyncedLyricLine(startTime: t, endTime: t + 3, text: text) }
+        let texts = ["river flows slowly home", "candle burns brightly tonight", "mountain rises quietly above",
+                     "silver shines softly here", "morning breaks early again", "window opens widely now"]
+        let lines = texts.enumerated().map { line(10 + Double($0.offset) * 20, $0.element) }
+        var heard: [HeardWord] = []
+        for (k, text) in texts.enumerated() {
+            for (j, w) in text.split(separator: " ").enumerated() {
+                let t = 5.2 + Double(k) * 20 + Double(j) * 0.6
+                heard.append(HeardWord(token: String(w), rawText: String(w), time: t, endTime: t + 0.4))
+            }
+        }
+        let timed = ResolvedTrackLyrics(cacheKey: "k", trackTitle: "T", artistName: "A", isTimeSynced: true,
+                                        sourceLabel: "Synced Lyrics", attributionText: nil, syncedOffsetSeconds: 0,
+                                        expectedDurationSeconds: 140, lines: lines)
+        XCTAssertFalse(SongAudioListener.alignerAgreesWithHeard(timed, heard: heard, fit: -4.6), "Weak fit: the check decides")
+        XCTAssertTrue(SongAudioListener.alignerAgreesWithHeard(timed, heard: heard, fit: -2.0), "Strong fit: trusted")
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
