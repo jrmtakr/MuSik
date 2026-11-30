@@ -2804,6 +2804,17 @@ enum SongAudioListener {
         )
     }
 
+    /// Lyrics written out by the speech model, checked line by line by the word timing model: lines it can't find in
+    /// the singing (misheard or made up) are dropped and the rest get its word timing. Unchanged when the word timing
+    /// model isn't available or the check fails.
+    static func recheckedWithWordTiming(_ transcribed: ResolvedTrackLyrics, fileURL: URL) async -> ResolvedTrackLyrics {
+        guard let checked = await ForcedAligner.shared.align(transcribed, fileURL: fileURL) else { return transcribed }
+        let before = transcribed.lines.filter { !$0.isInstrumentalBreak }.count
+        let after = checked.lines.count
+        DebugLogBuffer.shared.append("MJRM transcribed lines checked kept=\(after) of \(before)")
+        return insertSpokenDialogueAndBreaks(in: checked, heard: nil, curve: nil)
+    }
+
     /// Heard words with runaway repeats cut down: the same word more than 4 times in a row, or the same 2-6 word
     /// phrase more than twice in a row, as the speech model does when it gets stuck.
     nonisolated static func withoutRepeatLoops(_ words: [HeardWord]) -> [HeardWord] {

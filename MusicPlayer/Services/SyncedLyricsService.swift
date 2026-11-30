@@ -513,13 +513,15 @@ final class SyncedLyricsService {
                     chosen = matched
                 } else if let heard, !heard.isEmpty, !englishASROnForeignTrack {
                     let split = splitArtistAndSong(rawTitle: rawTitle, rawArtist: rawArtist)
-                    chosen = SongAudioListener.buildSyncedLyricsFromHeard(
+                    if let transcribed = SongAudioListener.buildSyncedLyricsFromHeard(
                         heard,
                         trackTitle: split.song.isEmpty ? item.displayTitle : split.song,
                         artistName: split.artist.isEmpty ? (item.artist ?? "Unknown Artist") : split.artist,
                         cacheKey: key,
                         duration: item.durationSeconds
-                    )
+                    ) {
+                        chosen = await SongAudioListener.recheckedWithWordTiming(transcribed, fileURL: item.fileURL)
+                    }
                 } else if summary.isMostlyInstrumental || SongAudioListener.hasInstrumentalFilenameHint(rawTitle) {
                     let split = splitArtistAndSong(rawTitle: rawTitle, rawArtist: rawArtist)
                     chosen = SongAudioListener.buildInstrumentalLyricsIfNeeded(
@@ -1700,13 +1702,14 @@ final class SyncedLyricsService {
         }
 
         if let words = heardForFallback, !words.isEmpty, !englishASROnForeignTrack {
-            if let transcribed = SongAudioListener.buildSyncedLyricsFromHeard(
+            if let heardLines = SongAudioListener.buildSyncedLyricsFromHeard(
                 words,
                 trackTitle: trackFinalTitle,
                 artistName: trackFinalArtist,
                 cacheKey: cacheKey(for: item),
                 duration: duration ?? item.durationSeconds
             ) {
+                let transcribed = await SongAudioListener.recheckedWithWordTiming(heardLines, fileURL: item.fileURL)
                 Self.recordLyricsSelection(
                     item: item,
                     candidates: candidates,
