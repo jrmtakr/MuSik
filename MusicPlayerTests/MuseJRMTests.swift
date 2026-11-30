@@ -895,6 +895,30 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertNil(SongAudioListener.consistentShift([-3, -3, -3]))
     }
 
+    func testRepeatedHookLinesDontDecideTheDelay() {
+        // "Too Many Years": hook lines repeat, so a heard hook line can match the copy before it.
+        func line(_ t: Double, _ text: String) -> SyncedLyricLine {
+            SyncedLyricLine(startTime: t, endTime: t + 3, text: text, words: [], isInstrumentalBreak: false)
+        }
+        let lines = [
+            line(10, "Too many years I been waiting"),
+            line(17, "Too many years I been waiting"),
+            line(24, "First verse line about the block"),
+            line(30, "Oh yeah"),
+            line(36, "Second verse line about my brother"),
+            line(42, "Too many years I been waiting"),
+            SyncedLyricLine(startTime: 45, endTime: 50, text: "", words: [], isInstrumentalBreak: true)
+        ]
+        XCTAssertEqual(SongAudioListener.linesSungOnce(lines), [2, 4], "Repeated and very short lines are left out")
+    }
+
+    func testDelayNeedsMatchesFromAcrossTheSong() {
+        XCTAssertTrue(SongAudioListener.anchorsCoverSong([20, 70, 130, 200], duration: 240))
+        XCTAssertFalse(SongAudioListener.anchorsCoverSong([20, 25, 30, 35, 40, 45, 50, 55], duration: 240),
+                       "All matches in the first quarter (one hook) aren't enough")
+        XCTAssertFalse(SongAudioListener.anchorsCoverSong([20, 200], duration: 0))
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
