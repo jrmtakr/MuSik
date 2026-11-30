@@ -162,9 +162,32 @@ struct AIRecognizedTrackInfo: Equatable, Sendable {
 final class SyncedLyricsService {
     static let shared = SyncedLyricsService()
     nonisolated static let currentAlignmentVersion = 18
+    /// Lyrics shown before the models finished timing them; they're timed again the next time the song plays.
+    nonisolated static let pendingAlignmentVersion = currentAlignmentVersion - 1
+
+    private func beginRefinement(_ key: String) {
+        refiningKey = key
+        finalizingKey = key
+    }
+
+    /// The models are done with `key` (or were stopped for another song). When they finished, the lyrics are final:
+    /// kept as they are if nothing better was found, and not timed again on the next play.
+    private func finishRefinement(_ key: String, completed: Bool) {
+        if refiningKey == key { refiningKey = nil }
+        if completed, var lyrics = memoryCache[key], lyrics.alignmentVersion < Self.currentAlignmentVersion {
+            lyrics.alignmentVersion = Self.currentAlignmentVersion
+            memoryCache[key] = lyrics
+            saveToDisk(lyrics)
+            if currentLyrics?.cacheKey == key { currentLyrics = lyrics }
+        }
+        if completed, finalizingKey == key { finalizingKey = nil }
+    }
 
     var currentLyrics: ResolvedTrackLyrics?
     var currentLoadingKey: String?
+    /// Lyrics for this key are still being timed by the models; they're shown only once that's done.
+    var finalizingKey: String?
+    @ObservationIgnored private var refiningKey: String?
     var lastError: String?
     var isAIRecognizing: Bool = false
     var aiStatusMessage: String?
@@ -235,7 +258,7 @@ final class SyncedLyricsService {
                 lastRecognizedTrackInfo = nil
             }
             if currentLoadingKey == key && activeFetchTask != nil { return }
-            if let inMem = memoryCache[key] {
+            if let inMem = memoryCache[key], inMem.alignmentVersion >= Self.currentAlignmentVersion {
                 currentLoadingKey = nil
                 currentLyrics = inMem
                 lastError = nil
@@ -247,13 +270,19 @@ final class SyncedLyricsService {
                 memoryCache[key] = disk
                 currentLyrics = disk
                 lastError = nil
+                if disk.alignmentVersion < Self.currentAlignmentVersion, item.relativePath.hasPrefix("__remote__/") {
+                    // A stream can't be timed; its lyrics show once the saved copy has been.
+                    finalizingKey = key
+                }
                 if disk.alignmentVersion < Self.currentAlignmentVersion,
                    !item.relativePath.hasPrefix("__remote__/"),
                    !item.isHLS,
                    !disk.sourceLabel.localizedCaseInsensitiveContains("Custom") {
                     activeRefinementTask?.cancel()
+                    beginRefinement(key)
                     activeRefinementTask = Task(priority: .utility) { [weak self] in
                         guard let self else { return }
+                        defer { self.finishRefinement(key, completed: !Task.isCancelled) }
                         await PlaybackStartGate.waitForPlaybackToStart()
                         guard !Task.isCancelled else { return }
                         let summary = await SongAudioListener.listenWithSummary(
@@ -327,6 +356,9 @@ final class SyncedLyricsService {
             currentLyrics = nil
         }
 
+        // Lyrics found now are shown only after the models have timed them (or right away when nothing is
+        // left to time).
+        finalizingKey = key
         activeFetchTask = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -334,6 +366,10 @@ final class SyncedLyricsService {
                     self.activeFetchTask = nil
                     if self.currentLoadingKey == key {
                         self.currentLoadingKey = nil
+                    }
+                    // Nothing left for the models to do (and not a stream waiting for its saved copy).
+                    if self.refiningKey != key, !item.relativePath.hasPrefix("__remote__/"), self.finalizingKey == key {
+                        self.finalizingKey = nil
                     }
                 }
             }
@@ -386,7 +422,8 @@ final class SyncedLyricsService {
                         )
                         guard !Task.isCancelled, self.activeFetchToken == fetchToken else { return }
                     }
-                    alignedOffline.alignmentVersion = Self.currentAlignmentVersion
+                    // Not final until the models have listened (timed again on the next play if they didn't finish).
+                    alignedOffline.alignmentVersion = Self.pendingAlignmentVersion
                     memoryCache[key] = alignedOffline
                     saveToDisk(alignedOffline)
                     currentLyrics = alignedOffline
@@ -448,7 +485,8 @@ final class SyncedLyricsService {
                         precomputedCurve: vocalCurve
                     )
                     guard !Task.isCancelled, self.activeFetchToken == fetchToken else { return }
-                    initialChosen.alignmentVersion = Self.currentAlignmentVersion
+                    // Not final until the models have listened (timed again on the next play if they didn't finish).
+                    initialChosen.alignmentVersion = Self.pendingAlignmentVersion
                     memoryCache[key] = initialChosen
                     saveToDisk(initialChosen)
                     currentLyrics = initialChosen
@@ -600,8 +638,11 @@ final class SyncedLyricsService {
         candidates: [ResolvedTrackLyrics]
     ) {
         activeRefinementTask?.cancel()
+        let refineKey = cacheKey(for: item)
+        beginRefinement(refineKey)
         activeRefinementTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
+            defer { self.finishRefinement(refineKey, completed: !Task.isCancelled) }
             await PlaybackStartGate.waitForPlaybackToStart()
             guard !Task.isCancelled else { return }
             let summary = await SongAudioListener.listenWithSummary(
@@ -747,8 +788,10 @@ final class SyncedLyricsService {
         vocalCurve: VocalEnvelope?
     ) {
         activeRefinementTask?.cancel()
+        beginRefinement(key)
         activeRefinementTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
+            defer { self.finishRefinement(key, completed: !Task.isCancelled) }
             await PlaybackStartGate.waitForPlaybackToStart()
             guard !Task.isCancelled else { return }
             let summary = await Self.listenSummaryBounded(

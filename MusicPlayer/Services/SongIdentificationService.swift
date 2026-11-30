@@ -294,11 +294,10 @@ final class SongIdentificationService {
     /// How long the Neural Engine rests after analyzing a library song that isn't playing.
     nonisolated static let backgroundRestSeconds = 20
 
-    /// Library songs that aren't playing are analyzed only when the phone isn't hot (thermal state nominal or fair;
-    /// "fair" is normal while the phone is in use, and waiting for "nominal" left songs queued for good) and outside
-    /// Low Power Mode.
+    /// Library songs that aren't playing are analyzed only on a cool phone (thermal state nominal) outside Low
+    /// Power Mode, to keep the phone cool. The song that's playing never waits (it's moved to the front).
     nonisolated static func backgroundWorkAllowed(thermal: ProcessInfo.ThermalState, lowPower: Bool) -> Bool {
-        !lowPower && (thermal == .nominal || thermal == .fair)
+        !lowPower && thermal == .nominal
     }
 
     /// True while library analysis waits for the phone to cool down (or Low Power Mode to end).
