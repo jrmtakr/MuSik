@@ -674,7 +674,13 @@ final class SongIdentificationService {
             guard let lang = listenSummary.detectedLanguage?.lowercased(), !lang.isEmpty else { return false }
             return !lang.hasPrefix("en")
         }()
-        let blockEnglishAudioGuess = listenSummary.isMostlyInstrumental || titleHasInstrumentalHint || isNonEnglishTrack
+        // A title or video in another language ("【Persona5】Take your heart【AMV】") doesn't stop a search by the words
+        // heard when the singing itself is clearly English.
+        let heardEnglishSinging = Self.heardIsClearlyEnglish(
+            detectedLanguage: listenSummary.detectedLanguage, wordCount: listenSummary.words.count
+        )
+        let blockEnglishAudioGuess = listenSummary.isMostlyInstrumental || titleHasInstrumentalHint
+            || (isNonEnglishTrack && !heardEnglishSinging)
         let englishASROnForeignTrack = isNonEnglishTrack
             && (listenSummary.detectedLanguage?.lowercased().hasPrefix("en") ?? false)
         var lyricsToAlign: ResolvedTrackLyrics?
@@ -1233,6 +1239,24 @@ final class SongIdentificationService {
         return nil
     }
 
+    /// True when the transcript is long enough and its language was detected as English.
+    nonisolated static func heardIsClearlyEnglish(detectedLanguage: String?, wordCount: Int) -> Bool {
+        guard let lang = detectedLanguage?.lowercased(), lang.hasPrefix("en") else { return false }
+        return wordCount >= 60
+    }
+
+    /// Fan-made uploads whose name is not the song's title (AMVs, edits, lyric translations, nightcore).
+    nonisolated static func isFanUploadTitle(_ title: String) -> Bool {
+        let lower = title.lowercased()
+        let markers = ["amv", "gmv", "mad", "edit", "【", "「", "歌詞", "lyrics", "translate", "nightcore", "fan made",
+                       "fanmade", "tribute", "mashup", "sub español", "vostfr", "legendado", "letra"]
+        return markers.contains { marker in
+            marker.unicodeScalars.allSatisfy(\.isASCII)
+                ? lower.range(of: "\\b" + NSRegularExpression.escapedPattern(for: marker) + "\\b", options: .regularExpression) != nil
+                : lower.contains(marker)
+        }
+    }
+
     nonisolated private static func splitTrailingCatalogArtist(_ rawTitle: String) -> (title: String, artist: String)? {
         let noParen = stripVersionNoise(rawTitle, keepVersionTags: false)
         let tokens = noParen.split(separator: " ").map(String.init)
@@ -1365,7 +1389,9 @@ final class SongIdentificationService {
                 || lowerSrc.contains("genius")
                 || lowerSrc.contains("lyrics search")
                 || (lowerSrc.contains("shazam") && !lowerSrc.contains("acoustic"))
-            if isWeakTextGuess && titleMatch < 0.45 {
+            // A fan upload's own name ("Take your heart AMV" for "Life Will Change") isn't the song's title, so a
+            // song found by the words heard in it may have a different name.
+            if isWeakTextGuess && titleMatch < 0.45 && !Self.isFanUploadTitle(bareFileTitle) {
                 return false
             }
 
