@@ -245,21 +245,34 @@ actor ForcedAligner {
         let words = Self.wordsToAlign(lines)
         let tokens = words.flatMap(\.tokens)
         guard !tokens.isEmpty else { return nil }
-        let result = await Task.detached(priority: Task.currentPriority) { () -> (frames: [Int], score: Double, emissionFrames: Int)? in
+        let result = await Task.detached(priority: Task.currentPriority) { () -> (frames: [Int], score: Double, emissionFrames: Int, skipped: Int)? in
             guard let stitched = Self.emissions(for: vocals, model: model),
-                  let path = Self.alignTokens(tokens, emissions: stitched.values, frames: stitched.frames, classes: Self.classes) else {
+                  let path = Self.alignTokensSkippingLines(
+                      tokens,
+                      lineRanges: Self.letterRanges(of: words),
+                      emissions: stitched.values,
+                      frames: stitched.frames,
+                      classes: Self.classes
+                  ) else {
                 return nil
             }
-            return (path.frames, path.averageLogProb, stitched.frames)
+            return (path.frames, path.averageLogProb, stitched.frames, path.skippedLines.count)
         }.value
         guard let result else {
             Self.log("MJRM align failed file=\(fileURL.lastPathComponent)")
             return nil
         }
-        let line = String(format: "MJRM align seconds=%.1f words=%ld letters=%ld avgLogP=%.2f file=%@",
-                          Date().timeIntervalSince(started), words.count, tokens.count, result.score, fileURL.lastPathComponent)
+        let line = String(format: "MJRM align seconds=%.1f words=%ld letters=%ld avgLogP=%.2f skippedLines=%ld file=%@",
+                          Date().timeIntervalSince(started), words.count, tokens.count, result.score, result.skipped,
+                          fileURL.lastPathComponent)
         Self.log(line)
         // Lyrics that don't belong to this song (or a different version) fit poorly; keep the old timing then.
+        // Most lines not found in the singing: these lyrics are for another song or a very different version.
+        let lineCount = Set(words.map(\.line)).count
+        guard Double(result.skipped) <= Double(lineCount) * Self.maximumSkippedLineShare else {
+            Self.log("MJRM align not used: \(result.skipped) of \(lineCount) lines not found in the singing")
+            return nil
+        }
         guard result.score > Self.minimumAverageLogProb else {
             Self.log(String(format: "MJRM align not used: fit %.2f below %.2f", result.score, Self.minimumAverageLogProb))
             return nil
@@ -273,6 +286,27 @@ actor ForcedAligner {
         recentOrder.append(key)
         if recentOrder.count > 6 { recent[recentOrder.removeFirst()] = nil }
         return (aligned, result.score)
+    }
+
+    /// More than this share of lines left out means the lyrics don't belong to this recording.
+    static let maximumSkippedLineShare = 0.35
+
+    /// The letters of each lyric line, as ranges into the flattened letter list.
+    nonisolated static func letterRanges(of words: [AlignWord]) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        var cursor = 0
+        var lineStart = 0
+        var currentLine: Int?
+        for word in words {
+            if word.line != currentLine {
+                if currentLine != nil { ranges.append(lineStart..<cursor) }
+                currentLine = word.line
+                lineStart = cursor
+            }
+            cursor += word.tokens.count
+        }
+        if currentLine != nil { ranges.append(lineStart..<cursor) }
+        return ranges
     }
 
     /// Below this average log-probability per letter, the lyrics don't match the singing well enough to use.
@@ -449,6 +483,88 @@ actor ForcedAligner {
         return (tokenFrames, total / Double(n))
     }
 
+    /// Log-probability cost per letter of leaving a line out. A line whose letters fit the singing worse than this
+    /// (on average) isn't sung in this version (a radio edit, a shorter cut) and is skipped instead of dragging the
+    /// lines around it out of place.
+    static let skipCostPerLetter: Float = 4.5
+
+    /// Like `alignTokens`, but whole lines (letters `lineRanges[k]`) may be left out at a cost. Skipped letters get
+    /// frame -1. The fit averages only the letters that were placed.
+    nonisolated static func alignTokensSkippingLines(
+        _ tokens: [Int],
+        lineRanges: [Range<Int>],
+        emissions: [Float],
+        frames: Int,
+        classes: Int
+    ) -> (frames: [Int], averageLogProb: Double, skippedLines: [Int])? {
+        let n = tokens.count
+        guard n > 0, frames > 0, emissions.count >= frames * classes else { return nil }
+        let ranges = lineRanges.filter { !$0.isEmpty }
+        let negInf = -Float.greatestFiniteMagnitude
+        var previous = [Float](repeating: negInf, count: n + 1)
+        var current = [Float](repeating: negInf, count: n + 1)
+        previous[0] = 0
+        var moved = [Bool](repeating: false, count: frames * (n + 1))
+        // skipped[t * lines + k]: at frame t, reaching the end of line k came from leaving line k out.
+        var skipped = [Bool](repeating: false, count: frames * max(1, ranges.count))
+        for t in 0..<frames {
+            let row = t * classes
+            let blankScore = emissions[row + blank]
+            for j in 0...n { current[j] = negInf }
+            for j in 0...n {
+                var best = negInf
+                var advanced = false
+                if previous[j] > negInf {
+                    let hold = j > 0 ? max(blankScore, emissions[row + tokens[j - 1]]) : blankScore
+                    best = previous[j] + hold
+                }
+                if j > 0, previous[j - 1] > negInf {
+                    let move = previous[j - 1] + emissions[row + tokens[j - 1]]
+                    if move > best {
+                        best = move
+                        advanced = true
+                    }
+                }
+                current[j] = best
+                moved[t * (n + 1) + j] = advanced
+            }
+            for (k, range) in ranges.enumerated() {
+                let start = current[range.lowerBound]
+                guard start > negInf else { continue }
+                let viaSkip = start - skipCostPerLetter * Float(range.count)
+                if viaSkip > current[range.upperBound] {
+                    current[range.upperBound] = viaSkip
+                    skipped[t * ranges.count + k] = true
+                }
+            }
+            swap(&previous, &current)
+        }
+        guard previous[n] > negInf else { return nil }
+        var tokenFrames = [Int](repeating: -1, count: n)
+        var skippedLines: [Int] = []
+        var j = n
+        var t = frames - 1
+        var total: Double = 0
+        var placed = 0
+        while j > 0 {
+            guard t >= 0 else { return nil }
+            if let k = ranges.firstIndex(where: { $0.upperBound == j }), skipped[t * ranges.count + k] {
+                skippedLines.append(k)
+                j = ranges[k].lowerBound
+                continue
+            }
+            if moved[t * (n + 1) + j] {
+                tokenFrames[j - 1] = t
+                total += Double(emissions[t * classes + tokens[j - 1]])
+                placed += 1
+                j -= 1
+            }
+            t -= 1
+        }
+        guard placed > 0 else { return nil }
+        return (tokenFrames, total / Double(placed), skippedLines.sorted())
+    }
+
     /// Moves every line and word to the aligned times. Words with no letters (numbers, symbols) sit between their
     /// neighbours; a line ends where the next one starts, at most 1.5 s after its last word.
     nonisolated static func applyTimings(to lyrics: ResolvedTrackLyrics, words: [AlignWord], tokenFrames: [Int]) -> ResolvedTrackLyrics {
@@ -456,13 +572,19 @@ actor ForcedAligner {
         var starts = [Double?](repeating: nil, count: words.count)
         var ends = [Double?](repeating: nil, count: words.count)
         var cursor = 0
+        // Lines the model left out (not sung in this version) have no placed letters at all; they aren't shown.
+        var placedLines = Set<Int>()
+        var linesWithLetters = Set<Int>()
         for (i, word) in words.enumerated() {
             guard !word.tokens.isEmpty else { continue }
+            linesWithLetters.insert(word.line)
             let first = tokenFrames[cursor]
             let last = tokenFrames[cursor + word.tokens.count - 1]
+            cursor += word.tokens.count
+            guard first >= 0, last >= 0 else { continue }
+            placedLines.insert(word.line)
             starts[i] = Double(first) * frameSeconds
             ends[i] = Double(last + 1) * frameSeconds
-            cursor += word.tokens.count
         }
         // Fill words without letters from their neighbours.
         for i in words.indices where starts[i] == nil {
@@ -473,6 +595,7 @@ actor ForcedAligner {
         }
         var lines: [SyncedLyricLine] = []
         for (lineIndex, line) in songLines.enumerated() {
+            if linesWithLetters.contains(lineIndex) && !placedLines.contains(lineIndex) { continue }
             let wordIdx = words.indices.filter { words[$0].line == lineIndex }
             guard let firstIdx = wordIdx.first, let lastIdx = wordIdx.last,
                   let lineStart = starts[firstIdx], let lastEnd = ends[lastIdx] else {
