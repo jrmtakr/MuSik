@@ -743,8 +743,6 @@ private struct SpeechModelSettingsRow: View {
     private var keeper: ModelKeeper { ModelKeeper.shared }
 
     private enum FolderPurpose { case save, restore }
-    @State private var folderPurpose: FolderPurpose = .save
-    @State private var showFolderPicker = false
     @State private var confirmStopKeeping = false
 
     var body: some View {
@@ -792,17 +790,6 @@ private struct SpeechModelSettingsRow: View {
             keepModelsSection
         }
         .padding(.vertical, 2)
-        .fileImporter(isPresented: $showFolderPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
-            guard case .success(let urls) = result, let url = urls.first else { return }
-            let purpose = folderPurpose
-            Task {
-                if purpose == .save {
-                    await keeper.keep(in: url)
-                } else if await keeper.restore(from: url) {
-                    await WhisperTranscriptionEngine.shared.downloadNow()
-                }
-            }
-        }
         .confirmationDialog("Stop keeping the models?", isPresented: $confirmStopKeeping, titleVisibility: .visible) {
             Button("Delete Saved Copy", role: .destructive) { keeper.stopKeeping() }
             Button("Cancel", role: .cancel) {}
@@ -844,6 +831,20 @@ private struct SpeechModelSettingsRow: View {
         return "Setting up for this iPhone, one time only · taking a bit longer than last time (\(elapsedText) so far). Keep the app open."
     }
 
+    /// Asks for a folder, then saves the models there or restores them from it.
+    private func pickFolder(_ purpose: FolderPurpose) {
+        FolderPicker.present { url in
+            guard let url else { return }
+            Task {
+                if purpose == .save {
+                    await keeper.keep(in: url)
+                } else if await keeper.restore(from: url) {
+                    await WhisperTranscriptionEngine.shared.downloadNow()
+                }
+            }
+        }
+    }
+
     /// Keeps a copy of the models in a folder outside the app, so deleting and reinstalling skips the download.
     @ViewBuilder
     private var keepModelsSection: some View {
@@ -851,8 +852,7 @@ private struct SpeechModelSettingsRow: View {
             get: { keeper.keepEnabled },
             set: { on in
                 if on {
-                    folderPurpose = .save
-                    showFolderPicker = true
+                    pickFolder(.save)
                 } else {
                     confirmStopKeeping = true
                 }
@@ -873,8 +873,7 @@ private struct SpeechModelSettingsRow: View {
         .foregroundStyle(.secondary)
         if status.phase != .ready {
             Button {
-                folderPurpose = .restore
-                showFolderPicker = true
+                pickFolder(.restore)
             } label: {
                 Label("Restore Saved Models", systemImage: "arrow.uturn.backward.circle")
             }
