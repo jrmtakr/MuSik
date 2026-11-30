@@ -126,6 +126,7 @@ final class DiscoverQueueService {
     var seedArtist: String = ""
     var isLoading: Bool = false
     var isResolvingPlayback: Bool = false
+    @ObservationIgnored private var playRequestGeneration = 0
     var activePlayingID: String?
     var statusMessage: String?
 
@@ -408,14 +409,20 @@ final class DiscoverQueueService {
     // MARK: - Playback & Auto-Play
 
     @discardableResult
-    func playItem(_ discoverItem: DiscoverQueueItem) async -> Bool {
-        guard !isResolvingPlayback else { return false }
+    /// `userTapped`: a song tapped in the queue takes over from one still being started (a second tap used to be
+    /// ignored while the first song's stream was being found, which felt unresponsive).
+    func playItem(_ discoverItem: DiscoverQueueItem, userTapped: Bool = false) async -> Bool {
+        guard userTapped || !isResolvingPlayback else { return false }
+        playRequestGeneration += 1
+        let generation = playRequestGeneration
         isResolvingPlayback = true
         activePlayingID = discoverItem.id
         statusMessage = "Starting \(discoverItem.title)..."
         defer {
-            isResolvingPlayback = false
-            statusMessage = nil
+            if generation == playRequestGeneration {
+                isResolvingPlayback = false
+                statusMessage = nil
+            }
         }
 
         recordPlayedDiscoverItem(discoverItem)
@@ -451,6 +458,8 @@ final class DiscoverQueueService {
                 durationHint: discoverItem.durationSeconds
             )
         }
+        // A newer tap took over while this stream was being found.
+        guard generation == playRequestGeneration else { return false }
         guard let candidateStreams = resolved?.streams, !candidateStreams.isEmpty else {
             return false
         }

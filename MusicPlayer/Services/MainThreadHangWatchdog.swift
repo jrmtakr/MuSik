@@ -128,13 +128,25 @@ final class MainThreadHangWatchdog: @unchecked Sendable {
 /// starting made playback sit at 0:00 for several seconds ("couldn't even look in my eyes"). Analysis steps wait
 /// here until the new song is actually playing, for at most a few seconds.
 @MainActor
+/// Lyric analysis (vocal separation, the speech model, word timing) waits for the song to get going first, so
+/// starting a song and saving it always come before the heavy work.
 enum PlaybackStartGate {
-    static func waitForPlaybackToStart(maxSeconds: Double = 8) async {
+    /// Seconds of the song that play before analysis starts.
+    static let settleSeconds = 4.0
+
+    static func waitForPlaybackToStart(maxSeconds: Double = 12) async {
         let deadline = Date().addingTimeInterval(maxSeconds)
+        // Give a song that was just tapped a moment to begin, so "not playing yet" isn't taken as "paused".
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
         while Date() < deadline {
             let manager = MediaManager.shared
-            if !manager.isPlaying || manager.currentTime > 0.3 { return }
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            if hasSettled(isPlaying: manager.isPlaying, currentTime: manager.currentTime) { return }
+            try? await Task.sleep(nanoseconds: 250_000_000)
         }
+    }
+
+    /// Paused (nothing to wait for), or a few seconds into the song.
+    static func hasSettled(isPlaying: Bool, currentTime: Double) -> Bool {
+        !isPlaying || currentTime >= settleSeconds
     }
 }
