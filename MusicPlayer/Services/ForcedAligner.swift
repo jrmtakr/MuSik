@@ -245,6 +245,7 @@ actor ForcedAligner {
         let words = Self.wordsToAlign(lines)
         let tokens = words.flatMap(\.tokens)
         guard !tokens.isEmpty else { return nil }
+        let lineCount = Set(words.map(\.line)).count
         let result = await Task.detached(priority: Task.currentPriority) { () -> (frames: [Int], score: Double, emissionFrames: Int, skipped: Int)? in
             guard let stitched = Self.emissions(for: vocals, model: model),
                   let path = Self.alignTokensSkippingLines(
@@ -255,6 +256,13 @@ actor ForcedAligner {
                       classes: Self.classes
                   ) else {
                 return nil
+            }
+            // Too many lines left out usually means the lines were hard to hear (a loud mix, a music video's
+            // sound effects), not that they aren't sung: place every line instead.
+            if Double(path.skippedLines.count) > Double(lineCount) * Self.maximumSkippedLineShare,
+               let every = Self.alignTokens(tokens, emissions: stitched.values, frames: stitched.frames, classes: Self.classes) {
+                Self.log("MJRM align placing every line: \(path.skippedLines.count) of \(lineCount) would have been left out")
+                return (every.frames, every.averageLogProb, stitched.frames, 0)
             }
             return (path.frames, path.averageLogProb, stitched.frames, path.skippedLines.count)
         }.value
@@ -268,7 +276,6 @@ actor ForcedAligner {
         Self.log(line)
         // Lyrics that don't belong to this song (or a different version) fit poorly; keep the old timing then.
         // Most lines not found in the singing: these lyrics are for another song or a very different version.
-        let lineCount = Set(words.map(\.line)).count
         guard Double(result.skipped) <= Double(lineCount) * Self.maximumSkippedLineShare else {
             Self.log("MJRM align not used: \(result.skipped) of \(lineCount) lines not found in the singing")
             return nil
@@ -486,7 +493,9 @@ actor ForcedAligner {
     /// Log-probability cost per letter of leaving a line out. A line whose letters fit the singing worse than this
     /// (on average) isn't sung in this version (a radio edit, a shorter cut) and is skipped instead of dragging the
     /// lines around it out of place.
-    static let skipCostPerLetter: Float = 4.5
+    /// Sung letters in a loud mix often score -3 to -6 each, so the cost sits well above that: only lines with
+    /// no trace in the singing are left out (4.5 left out 28 of 72 Espresso lines that were sung).
+    static let skipCostPerLetter: Float = 9.0
 
     /// Like `alignTokens`, but whole lines (letters `lineRanges[k]`) may be left out at a cost. Skipped letters get
     /// frame -1. The fit averages only the letters that were placed.

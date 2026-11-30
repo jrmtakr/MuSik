@@ -1280,7 +1280,7 @@ enum SongAudioListener {
             trackTitle: lyrics.trackTitle,
             artistName: lyrics.artistName,
             isTimeSynced: true,
-            sourceLabel: "Synced Lyrics · aligned to this file",
+            sourceLabel: "Synced Lyrics · \(heardAlignedLabel)",
             attributionText: (lyrics.attributionText ?? "LRCLIB") + " · re-timed across gaps (\(anchors.count) anchors)",
             syncedOffsetSeconds: 0,
             tempoScale: 1.0,
@@ -1453,7 +1453,8 @@ enum SongAudioListener {
         // Timing only ever comes from the models (word timing model, speech model) or from lyrics published for this
         // exact recording, never from guesses off the music's loudness: section stretching and onset snapping put
         // lines early or late (Espresso, Flower In A Hurricane).
-        var timedByModel = false
+        // Lyrics already re-timed from where the speech model heard each line count as model timing.
+        var timedByModel = working.isTimeSynced && working.sourceLabel.contains(Self.heardAlignedLabel)
         if working.isTimeSynced {
             // 1. Lyrics for this recording can be off by the same few seconds throughout (a copy with a longer
             //    intro). When the words heard agree on one delay, move every line by it. Only lines sung once count,
@@ -1489,7 +1490,15 @@ enum SongAudioListener {
         }
         // Neither published timing for this recording nor model timing yet: show the words without timing until
         // the models have listened (never guessed times).
+        // Last check before showing untimed lyrics: the speech model's heard lines agreeing on one delay across
+        // the song (another upload of the same recording) confirm the published timing, moved by that delay.
+        if !durationLocked && !timedByModel, working.isTimeSynced, let heard,
+           let confirmed = heardConfirmedTiming(working, heard: heard, audioDuration: audioDuration) {
+            working = confirmed
+            timedByModel = true
+        }
         if !durationLocked && !timedByModel {
+            DebugLogBuffer.shared.append("MJRM lyrics untimed: no model timing yet (heard=\(heard?.count ?? 0) synced=\(working.isTimeSynced))")
             return untimedUntilModelsListen(working)
         }
         // Lyrics published for this exact recording are never rewritten from what the speech model heard:
@@ -1523,6 +1532,38 @@ enum SongAudioListener {
     }
 
     static let untimedNote = "timing comes after the song is listened to"
+    static let heardAlignedLabel = "aligned to this file"
+
+    /// Published timing confirmed by the speech model: lines sung once, as heard, agree on one delay (at most 8 s,
+    /// typical disagreement under 0.8 s) from across the song. The lyrics moved by that delay, or nil.
+    static func heardConfirmedTiming(_ lyrics: ResolvedTrackLyrics, heard: [HeardWord], audioDuration: Double?) -> ResolvedTrackLyrics? {
+        let once = linesSungOnce(lyrics.lines)
+        let items = lyrics.lines.enumerated()
+            .filter { once.contains($0.offset) }
+            .map { (pos: $0.element.startTime, text: $0.element.text, origIndex: $0.offset) }
+        let anchors = collectMultiPeakAnchors(heard: heard, items: items, minScore: 0.6)
+        let duration = audioDuration ?? (lyrics.lines.last?.endTime ?? 0)
+        guard let delay = agreedDelay(anchors.map { $0.fileTime - $0.pos }),
+              anchorsCoverSong(anchors.map { $0.fileTime }, duration: duration) else {
+            DebugLogBuffer.shared.append("MJRM heard check: \(anchors.count) lines heard, no agreed delay")
+            return nil
+        }
+        DebugLogBuffer.shared.append(String(format: "MJRM heard check: %ld lines agree on %+.2fs", anchors.count, delay))
+        return abs(delay) < 0.2 ? lyrics : shiftedLyrics(lyrics, by: delay)
+    }
+
+    /// The delay most heard lines agree on: 8+ lines, typical disagreement at most 0.8 s, 60% within 1.5 s, and at
+    /// most 8 s. Unlike `consistentShift`, a delay of zero counts (the timing is already right).
+    nonisolated static func agreedDelay(_ deltas: [Double]) -> Double? {
+        guard deltas.count >= 8 else { return nil }
+        let sorted = deltas.sorted()
+        let median = sorted[sorted.count / 2]
+        let spread = deltas.map { abs($0 - median) }.sorted()
+        guard spread[spread.count / 2] <= 0.8,
+              Double(spread.filter { $0 <= 1.5 }.count) >= Double(deltas.count) * 0.6,
+              abs(median) <= 8 else { return nil }
+        return median
+    }
 
     /// The lyrics as plain text (no line timing) until the models have timed them.
     static func untimedUntilModelsListen(_ lyrics: ResolvedTrackLyrics) -> ResolvedTrackLyrics {
