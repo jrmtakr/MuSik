@@ -4760,18 +4760,26 @@ enum SongAudioListener {
                 var lineCursor = 0
                 var orderedHits = 0
                 var firstHit: Int?
+                var firstOrdered: (heardIndex: Int, lineIndex: Int)?
                 for j in i..<end {
                     let tok = heard[j].token
                     if needed.contains(tok) {
-                        if firstHit == nil { firstHit = j }
                         if !stopWords.contains(tok) && tok.count >= 3 { nonStopHits += 1 }
                         hits.insert(tok)
                         if lineCursor < lineTokens.count,
                            let relIdx = lineTokens[lineCursor...].firstIndex(of: tok) {
+                            if firstOrdered == nil { firstOrdered = (j, relIdx) }
                             orderedHits += 1
                             lineCursor = relIdx + 1
                         }
                     }
+                }
+                // The match is timed from where the line itself starts being sung: its first or second word,
+                // followed by the line's next word. Timing it from the first shared word anywhere ("the", "I" at
+                // the end of the line before) put matches about 4.8 s early (Benzi Box, Espresso).
+                if let first = firstOrdered,
+                   Self.startsLine(heard: heard, at: first.heardIndex, lineTokens: lineTokens, lineIndex: first.lineIndex) {
+                    firstHit = first.heardIndex
                 }
                 let bagScore = Double(hits.count) / Double(needed.count)
                 let ordScore = Double(orderedHits) / Double(lineTokens.count)
@@ -4822,6 +4830,15 @@ enum SongAudioListener {
             idx = previous[idx]
         }
         return chain.reversed()
+    }
+
+    /// True when the heard word at `index` is the line's word at `lineIndex` (one of its first two) and the next
+    /// heard word is the line's next word, so the line really starts being sung there.
+    nonisolated static func startsLine(heard: [HeardWord], at index: Int, lineTokens: [String], lineIndex: Int) -> Bool {
+        guard lineIndex <= 1, index < heard.count, heard[index].token == lineTokens[lineIndex] else { return false }
+        guard lineIndex + 1 < lineTokens.count else { return true }
+        guard index + 1 < heard.count else { return false }
+        return heard[index + 1].token == lineTokens[lineIndex + 1]
     }
 
     /// Finds lyric lines that were clearly heard, and when. Supports repeated choruses via multi-peak matching and

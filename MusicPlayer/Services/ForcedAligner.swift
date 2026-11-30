@@ -215,12 +215,21 @@ actor ForcedAligner {
             Self.log("MJRM align skipped: model not ready file=\(fileURL.lastPathComponent)")
             return nil
         }
-        let duration = (try? await AVURLAsset(url: fileURL).load(.duration).seconds) ?? 0
+        // .webm and other files iOS can't open are turned into a readable copy first, the same way the speech
+        // model hears them (they used to be skipped as "length 0s").
+        guard let readable = SongAudioListener.prepareReadableAudioFile(for: fileURL) else {
+            Self.log("MJRM align skipped: unreadable file=\(fileURL.lastPathComponent)")
+            return nil
+        }
+        defer {
+            if let cleanup = readable.cleanupURL { try? FileManager.default.removeItem(at: cleanup) }
+        }
+        let duration = (try? await AVURLAsset(url: readable.url).load(.duration).seconds) ?? 0
         guard duration.isFinite, duration > 5, duration <= VocalSeparator.maxSeparatedSeconds else {
             Self.log(String(format: "MJRM align skipped: length %.0fs file=%@", duration, fileURL.lastPathComponent))
             return nil
         }
-        guard let vocals = await VocalSeparator.shared.vocals16k(from: fileURL, maxSeconds: duration + 1),
+        guard let vocals = await VocalSeparator.shared.vocals16k(from: readable.url, maxSeconds: duration + 1),
               vocals.count > Self.sampleRate * 2 else {
             Self.log("MJRM align skipped: no separated vocals file=\(fileURL.lastPathComponent)")
             return nil
