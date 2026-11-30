@@ -1031,6 +1031,25 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(DiscoverQueueService.prefetchIsFresh(now.addingTimeInterval(-25 * 60), now: now))
     }
 
+    func testModelOutputWithPaddedRowsIsReadInOrder() throws {
+        // Neural Engine layout: 3 frames of 28 scores, each row stored 32 values apart.
+        let frames = 3, classes = 28, rowStride = 32
+        let buffer = UnsafeMutablePointer<Float>.allocate(capacity: frames * rowStride)
+        buffer.initialize(repeating: -99, count: frames * rowStride)
+        for f in 0..<frames { for c in 0..<classes { buffer[f * rowStride + c] = Float(f * 100 + c) } }
+        let array = try MLMultiArray(dataPointer: buffer, shape: [1, NSNumber(value: frames), NSNumber(value: classes)],
+                                     dataType: .float32, strides: [NSNumber(value: frames * rowStride), NSNumber(value: rowStride), 1],
+                                     deallocator: { $0.deallocate() })
+        XCTAssertFalse(VocalSeparator.hasPackedLayout(shape: [1, 3, 28], strides: [96, 32, 1]))
+        XCTAssertTrue(VocalSeparator.hasPackedLayout(shape: [1, 3, 28], strides: [84, 28, 1]))
+        let values = try XCTUnwrap(VocalSeparator.readFloats(array, count: frames * classes))
+        XCTAssertEqual(values[0], 0)
+        XCTAssertEqual(values[27], 27)
+        XCTAssertEqual(values[28], 100, "Frame 1 starts right after frame 0's 28 scores")
+        XCTAssertEqual(values[2 * 28 + 5], 205)
+        XCTAssertFalse(values.contains(-99), "Padding is never read")
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
