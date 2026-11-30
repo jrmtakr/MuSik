@@ -926,6 +926,25 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(SongAudioListener.isTitleHeaderLine("Left - right - left", artist: "Nujabes"))
     }
 
+    func testRadioEditWordIsReplacedWhenTheRealWordWasHeard() {
+        // Espresso: the lyric sites had "My give-a-damns are on vacation", the singer says "fucks".
+        let lyrics = ResolvedTrackLyrics(
+            cacheKey: "espresso", trackTitle: "Espresso", artistName: "Sabrina Carpenter", isTimeSynced: true,
+            sourceLabel: "Synced Lyrics", attributionText: nil, syncedOffsetSeconds: 0, tempoScale: 1,
+            expectedDurationSeconds: 175, alignmentVersion: 1,
+            lines: [
+                SyncedLyricLine(startTime: 40, endTime: 43, text: "My give-a-damns are on vacation"),
+                SyncedLyricLine(startTime: 90, endTime: 93, text: "Damn, I didn't know")
+            ]
+        )
+        func h(_ token: String, _ t: Double) -> HeardWord { HeardWord(token: token, rawText: token, time: t, endTime: t + 0.3) }
+        let heard = [h("my", 40.1), h("give", 40.4), h("a", 40.6), h("fucks", 40.8), h("are", 41.2), h("damn", 90.2)]
+        let fixed = SongAudioListener.restoringExplicitWords(lyrics, heard: heard)
+        XCTAssertEqual(fixed.lines[0].text, "My give-a-fucks are on vacation")
+        XCTAssertEqual(fixed.lines[1].text, "Damn, I didn't know", "Left alone when the clean word is what was sung")
+        XCTAssertEqual(SongAudioListener.restoringExplicitWords(lyrics, heard: nil).lines[0].text, lyrics.lines[0].text)
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
