@@ -1362,7 +1362,7 @@ final class TrendingArtistsService {
             // cellular the save waits for the stream to get going and then takes only the audio.
             let cellular = NetworkStatus.shared.isOnCellular
             if cellular {
-                try? await Task.sleep(nanoseconds: NetworkStatus.cellularSaveDelaySeconds * 1_000_000_000)
+                await NetworkStatus.waitForPlaybackHeadStart()
             }
             guard let saved = await self.cacheTrendingSongOffline(
                 song, downloader: WebMediaDownloader.shared, showsProgress: false,

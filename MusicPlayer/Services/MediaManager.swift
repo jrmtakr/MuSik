@@ -98,6 +98,20 @@ final class MediaManager {
 
     let equalizerPlayer = EqualizerAudioPlayer()
     private(set) var player: AVPlayer?
+
+    /// Seconds of the playing stream already loaded ahead of the playhead (0 when unknown, e.g. the FFmpeg player).
+    var bufferedAheadSeconds: Double {
+        guard let item = player?.currentItem else { return 0 }
+        let now = item.currentTime().seconds
+        guard now.isFinite else { return 0 }
+        for value in item.loadedTimeRanges {
+            let range = value.timeRangeValue
+            let start = range.start.seconds
+            let end = (range.start + range.duration).seconds
+            if start.isFinite, end.isFinite, now >= start - 0.5, now <= end { return max(0, end - now) }
+        }
+        return 0
+    }
     private(set) var ffmpegPlayer: KSMEPlayer?
     private(set) var isUsingFFmpegBackend = false
     private(set) var isUsingEqualizerBackend = false

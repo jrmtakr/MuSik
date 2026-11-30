@@ -27,8 +27,27 @@ final class NetworkStatus: @unchecked Sendable {
         return metered
     }
 
-    /// How long a background save waits on cellular so the stream that's playing gets the connection first.
+    /// The longest a background save waits on cellular so the stream that's playing gets the connection first.
     static let cellularSaveDelaySeconds: UInt64 = 15
+
+    /// Seconds of the playing song that must be loaded before a cellular save starts.
+    static let cellularHeadStartSeconds = 20.0
+
+    /// On cellular, waits until the playing stream has a head start (20 s loaded ahead), at most 15 s, then lets the
+    /// save begin. It used to always wait the full 15 s, which made saving on cellular much slower than on Wi-Fi.
+    @MainActor
+    static func waitForPlaybackHeadStart() async {
+        let deadline = Date().addingTimeInterval(TimeInterval(cellularSaveDelaySeconds))
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+        while Date() < deadline {
+            if saveMayStart(bufferedAhead: MediaManager.shared.bufferedAheadSeconds) { return }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+    }
+
+    static func saveMayStart(bufferedAhead: Double) -> Bool {
+        bufferedAhead >= cellularHeadStartSeconds
+    }
 
     /// The order to try streams in when saving a copy of the song that's playing. On Wi-Fi the playing stream comes
     /// first (the same file, video included). On cellular only audio streams are used, so the

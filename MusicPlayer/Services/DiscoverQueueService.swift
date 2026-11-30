@@ -482,7 +482,7 @@ final class DiscoverQueueService {
             // that's playing doesn't stall behind a full video download.
             let cellular = NetworkStatus.shared.isOnCellular
             if cellular {
-                try? await Task.sleep(nanoseconds: NetworkStatus.cellularSaveDelaySeconds * 1_000_000_000)
+                await NetworkStatus.waitForPlaybackHeadStart()
             }
             let order = NetworkStatus.saveOrder(
                 candidateStreams,
