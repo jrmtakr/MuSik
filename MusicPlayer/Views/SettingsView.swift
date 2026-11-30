@@ -186,6 +186,15 @@ struct SettingsView: View {
                 Section("Player & Tools") {
                     Toggle("Quick access to Last Playlist", isOn: $settings.quickAccessLastPlaylist)
 
+                    Toggle(isOn: $settings.officialAudioForYouTubeSearch) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Official audio for YouTube search")
+                            Text("Better for lyrics")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     Toggle(isOn: $settings.keepImportingWhenLocked) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Background Sync & Analysis Keep-Alive")
