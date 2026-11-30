@@ -1341,14 +1341,29 @@ final class TrendingArtistsService {
         // song then shows up in Last Played, and its lyrics and timing are analysed from the saved file.
         let remotePath = "__remote__/\(stream.url.absoluteString)"
         Task { @MainActor in
-            guard let saved = await self.cacheTrendingSongOffline(song, downloader: WebMediaDownloader.shared, showsProgress: false) else { return }
+            // The same upload that's playing is saved (searching again sometimes found a different video). On
+            // cellular the save waits for the stream to get going and then takes only the audio.
+            let cellular = NetworkStatus.shared.isOnCellular
+            if cellular {
+                try? await Task.sleep(nanoseconds: NetworkStatus.cellularSaveDelaySeconds * 1_000_000_000)
+            }
+            guard let saved = await self.cacheTrendingSongOffline(
+                song, downloader: WebMediaDownloader.shared, showsProgress: false,
+                alreadyResolved: resolved, cellular: cellular
+            ) else { return }
             await MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath)
         }
         return true
     }
 
     @MainActor
-    func cacheTrendingSongOffline(_ song: TrendingSongItem, downloader: WebMediaDownloader, showsProgress: Bool = true) async -> MediaItem? {
+    func cacheTrendingSongOffline(
+        _ song: TrendingSongItem,
+        downloader: WebMediaDownloader,
+        showsProgress: Bool = true,
+        alreadyResolved: YouTubeResolvedResult? = nil,
+        cellular: Bool = false
+    ) async -> MediaItem? {
         // A quiet background save (while the song already plays) doesn't show the loading spinner on the song.
         if showsProgress { resolvingSongID = song.id }
         defer {
@@ -1356,15 +1371,22 @@ final class TrendingArtistsService {
                 resolvingSongID = nil
             }
         }
-        guard let resolved = await resolvePlayableTrendingStream(for: song),
-              !resolved.streams.isEmpty else {
+        var found = alreadyResolved
+        if found == nil { found = await resolvePlayableTrendingStream(for: song) }
+        guard let resolved = found, !resolved.streams.isEmpty else {
             if showsProgress { MediaManager.shared.errorMessage = "Could not cache \"\(song.title)\"." }
             return nil
         }
         let videoStreams = resolved.streams.filter { !$0.isAudio }
-        let ordered = (song.videoID != nil && !videoStreams.isEmpty)
+        let preferred = (song.videoID != nil && !videoStreams.isEmpty)
             ? videoStreams + resolved.streams.filter(\.isAudio)
             : resolved.streams
+        let ordered = NetworkStatus.saveOrder(
+            preferred,
+            playing: nil,
+            isAudio: { $0.isAudio && !$0.isHLS },
+            cellular: cellular
+        )
         guard let primary = ordered.first else { return nil }
         let media = DetectedBrowserMedia(
             url: primary.url,

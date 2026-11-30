@@ -477,13 +477,25 @@ final class DiscoverQueueService {
         // Save a copy in the background without stopping the stream: the song then shows up in Last Played, and its
         // lyrics and timing are analysed from the saved file (a stream can't be analysed).
         let remotePath = "__remote__/\(stream.url.absoluteString)"
-        let fallbacks = candidateStreams.filter { $0.url != stream.url }
         Task { @MainActor in
-            guard let saved = await WebMediaDownloader.shared.downloadGroupTrackOffline(
-                stream,
-                fallbackStreams: fallbacks,
-                sourceVideoID: videoID
-            ) else { return }
+            // On cellular the save waits for the stream to get going and then takes only the audio, so the song
+            // that's playing doesn't stall behind a full video download.
+            let cellular = NetworkStatus.shared.isOnCellular
+            if cellular {
+                try? await Task.sleep(nanoseconds: NetworkStatus.cellularSaveDelaySeconds * 1_000_000_000)
+            }
+            let order = NetworkStatus.saveOrder(
+                candidateStreams,
+                playing: candidateStreams.firstIndex { $0.url == stream.url },
+                isAudio: { $0.isAudio && !$0.isHLS },
+                cellular: cellular
+            )
+            guard let first = order.first,
+                  let saved = await WebMediaDownloader.shared.downloadGroupTrackOffline(
+                      first,
+                      fallbackStreams: Array(order.dropFirst()),
+                      sourceVideoID: videoID
+                  ) else { return }
             await MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath)
         }
         return true
