@@ -1050,6 +1050,17 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(values.contains(-99), "Padding is never read")
     }
 
+    func testFanUploadIsIdentifiedByTheWordsSungInIt() {
+        // "【Persona5】Take your heart【AMV】" is Life Will Change: its name isn't the song's title.
+        XCTAssertTrue(SongIdentificationService.isFanUploadTitle("【Persona5】Take your heart【AMV】"))
+        XCTAssertTrue(SongIdentificationService.isFanUploadTitle("Persona 5 - Life Will Change (中英歌詞)"))
+        XCTAssertFalse(SongIdentificationService.isFanUploadTitle("Sabrina Carpenter - Espresso"))
+        XCTAssertFalse(SongIdentificationService.isFanUploadTitle("Made in the A.M."), "\"mad\" only counts as its own word")
+        XCTAssertTrue(SongIdentificationService.heardIsClearlyEnglish(detectedLanguage: "en", wordCount: 404))
+        XCTAssertFalse(SongIdentificationService.heardIsClearlyEnglish(detectedLanguage: "en", wordCount: 20))
+        XCTAssertFalse(SongIdentificationService.heardIsClearlyEnglish(detectedLanguage: "ja", wordCount: 404))
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
