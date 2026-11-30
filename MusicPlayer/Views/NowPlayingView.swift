@@ -813,6 +813,41 @@ struct NowPlayingView: View {
         .preferredColorScheme(.dark)
     }
 
+    /// The header picture: a small live video while a video plays (tap to go back to it), otherwise the artwork.
+    @ViewBuilder
+    private func compactHeaderPicture(item: MediaItem) -> some View {
+        if item.isVideo, mediaManager.isUsingFFmpegBackend, let renderView = mediaManager.ffmpegPlayer?.view {
+            miniVideoFrame { FFmpegVideoPlayerView(renderView: renderView) }
+        } else if item.isVideo, !mediaManager.isUsingFFmpegBackend, let player = mediaManager.player {
+            miniVideoFrame { MiniPlayerLayerView(player: player) }
+        } else {
+            MediaArtworkView(
+                item: item,
+                image: mediaManager.thumbnails[item.relativePath],
+                cornerRadius: 10,
+                iconSize: 20
+            )
+            .frame(width: 50, height: 50)
+        }
+    }
+
+    private func miniVideoFrame<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .allowsHitTesting(false)
+            .frame(width: 89, height: 50)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(alignment: .bottomTrailing) {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(4)
+                    .background(.black.opacity(0.6), in: Circle())
+                    .padding(4)
+            }
+            .contentShape(Rectangle())
+            .accessibilityLabel("Back to video")
+    }
+
     private func compactAppleMusicHeader(item: MediaItem) -> some View {
         HStack(spacing: 12) {
             Button {
@@ -820,14 +855,8 @@ struct NowPlayingView: View {
                     displayMode = .player
                 }
             } label: {
-                MediaArtworkView(
-                    item: item,
-                    image: mediaManager.thumbnails[item.relativePath],
-                    cornerRadius: 10,
-                    iconSize: 20
-                )
-                .frame(width: 50, height: 50)
-                .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                compactHeaderPicture(item: item)
+                    .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
             }
             .buttonStyle(.plain)
 

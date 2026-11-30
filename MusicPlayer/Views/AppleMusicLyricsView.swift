@@ -131,11 +131,8 @@ struct AppleMusicLivingBackground: View {
             )
         }
         .ignoresSafeArea()
-        .onAppear {
-            withAnimation(.easeInOut(duration: 11.0).repeatForever(autoreverses: true)) {
-                drift.toggle()
-            }
-        }
+        // Still instead of drifting forever: re-blurring three screen-sized layers every frame kept the graphics
+        // chip busy and the phone warm while lyrics were open.
         .animation(.easeInOut(duration: 0.7), value: artworkKey)
     }
 }
@@ -171,10 +168,26 @@ struct AppleMusicLyricsView: View {
             aiStatusHeaderBar
 
             ZStack(alignment: .bottom) {
-                if let lyrics = lyricsService.currentLyrics,
+                if lyricsService.finalizingKey == expectedKey {
+                    // Lyrics are shown only once the models have finished timing them.
+                    VStack(spacing: 14) {
+                        ProgressView()
+                            .tint(.white)
+                            .controlSize(.large)
+                        Text("Syncing Lyrics to This Song...")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                        Text("Lyrics appear once every line is timed")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.55))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let lyrics = lyricsService.currentLyrics,
                    lyrics.cacheKey == expectedKey,
                    !lyrics.lines.isEmpty {
-                    TimelineView(.animation(minimumInterval: mediaManager.isPlaying ? (1.0 / 60.0) : 0.25)) { timeline in
+                    // 30 redraws a second is smooth for scrolling lyrics; 60 kept the screen working twice as hard.
+                    TimelineView(.animation(minimumInterval: mediaManager.isPlaying ? (1.0 / 30.0) : 0.25)) { timeline in
                         let effectiveTime = interpolatedPlaybackTime(
                             at: timeline.date,
                             offset: lyrics.syncedOffsetSeconds,

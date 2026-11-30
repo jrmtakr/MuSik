@@ -45,6 +45,36 @@ struct PiPVideoPlayer: UIViewControllerRepresentable {
     }
 }
 
+/// A small live picture of the playing video with no controls (the lyrics header uses it so it's clear the video is
+/// still there and can be tapped to go back to it).
+struct MiniPlayerLayerView: UIViewRepresentable {
+    let player: AVPlayer
+
+    final class LayerView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+
+    func makeUIView(context: Context) -> LayerView {
+        let view = LayerView()
+        view.backgroundColor = .black
+        view.isUserInteractionEnabled = false
+        view.playerLayer.videoGravity = .resizeAspectFill
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateUIView(_ uiView: LayerView, context: Context) {
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+    }
+
+    static func dismantleUIView(_ uiView: LayerView, coordinator: ()) {
+        uiView.playerLayer.player = nil
+    }
+}
+
 struct FFmpegVideoPlayerView: UIViewRepresentable {
     let renderView: UIView?
 
