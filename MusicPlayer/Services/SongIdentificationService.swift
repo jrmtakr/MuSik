@@ -264,6 +264,13 @@ final class SongIdentificationService {
                     self.pendingCount = 0
                     return
                 }
+                // Songs in the library that aren't playing are analyzed only while the phone is cool and not in Low
+                // Power Mode, with a rest between songs: working through a whole library nonstop on the Neural
+                // Engine made the phone run hot. The playing song never waits.
+                if self.queue.first?.relativePath != MediaManager.shared.currentItem?.relativePath {
+                    await self.waitUntilBackgroundWorkIsAllowed()
+                }
+                guard !self.queue.isEmpty else { continue }
                 let request = self.queue.removeFirst()
                 self.pendingCount = self.queue.count
                 self.activePath = request.relativePath
@@ -276,7 +283,45 @@ final class SongIdentificationService {
                 self.queuedPaths.remove(request.relativePath)
                 self.lastCompletedRelativePath = request.relativePath
                 self.completedRevision &+= 1
+                if request.relativePath != MediaManager.shared.currentItem?.relativePath {
+                    await self.restBetweenBackgroundSongs()
+                }
             }
+        }
+    }
+
+    /// How long the Neural Engine rests after analyzing a library song that isn't playing.
+    nonisolated static let backgroundRestSeconds = 20
+
+    /// Library songs that aren't playing are analyzed only on a cool phone (thermal state nominal) outside Low
+    /// Power Mode.
+    nonisolated static func backgroundWorkAllowed(thermal: ProcessInfo.ThermalState, lowPower: Bool) -> Bool {
+        !lowPower && thermal == .nominal
+    }
+
+    /// True when the next song waiting is the one playing, which goes ahead right away.
+    private var playingSongIsNext: Bool {
+        guard let next = queue.first else { return false }
+        return next.relativePath == MediaManager.shared.currentItem?.relativePath
+    }
+
+    private func waitUntilBackgroundWorkIsAllowed() async {
+        var logged = false
+        while !playingSongIsNext,
+              !Self.backgroundWorkAllowed(thermal: ProcessInfo.processInfo.thermalState,
+                                          lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
+            if !logged {
+                DebugLogBuffer.shared.append("MJRM library analysis paused: phone warm or Low Power Mode")
+                logged = true
+            }
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+        }
+        if logged { DebugLogBuffer.shared.append("MJRM library analysis resumed") }
+    }
+
+    private func restBetweenBackgroundSongs() async {
+        for _ in 0..<Self.backgroundRestSeconds where !playingSongIsNext {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
     }
 
