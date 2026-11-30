@@ -335,6 +335,7 @@ final class DiscoverQueueService {
             let merged = self.mergeOnline(fetched.items, withOffline: offlineMatches, seedItem: capturedItem)
             self.items = merged
             self.isLoading = false
+            self.prefetchUpcoming()
         }
     }
 
@@ -393,6 +394,7 @@ final class DiscoverQueueService {
         items = merged
         isLoading = false
         statusMessage = nil
+        prefetchUpcoming()
     }
 
     // MARK: - Playback & Auto-Play
@@ -428,16 +430,23 @@ final class DiscoverQueueService {
             return false
         }
 
-        let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
-            for: watchURL,
-            videoID: videoID,
-            titleHint: discoverItem.title,
-            authorHint: discoverItem.artist,
-            durationHint: discoverItem.durationSeconds
-        )
+        let resolved: YouTubeResolvedResult?
+        if let ready = takePrefetched(videoID) {
+            DebugLogBuffer.shared.append("MJRM discover next: stream was ready for \(discoverItem.title)")
+            resolved = ready
+        } else {
+            resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                for: watchURL,
+                videoID: videoID,
+                titleHint: discoverItem.title,
+                authorHint: discoverItem.artist,
+                durationHint: discoverItem.durationSeconds
+            )
+        }
         guard let candidateStreams = resolved?.streams, !candidateStreams.isEmpty else {
             return false
         }
+        defer { prefetchUpcoming() }
 
         let preferVideo = discoverItem.kind == .video || (mm.currentItem?.isVideo == true)
         let videoProgressive = candidateStreams.filter { !$0.isHLS && !$0.isAudio && $0.pairedAudioURL == nil }
@@ -481,6 +490,52 @@ final class DiscoverQueueService {
     }
 
     @discardableResult
+    // MARK: Ready-to-play streams
+
+    /// Streams already looked up for the next songs, so skipping starts them right away instead of after a lookup.
+    @ObservationIgnored private var prefetchedStreams: [String: (result: YouTubeResolvedResult, at: Date)] = [:]
+    @ObservationIgnored private var prefetchTask: Task<Void, Never>?
+
+    /// Stream links stop working after a while; looked-up streams are used for this long.
+    nonisolated static let prefetchLifetime: TimeInterval = 20 * 60
+
+    nonisolated static func prefetchIsFresh(_ at: Date, now: Date = Date()) -> Bool {
+        now.timeIntervalSince(at) < prefetchLifetime
+    }
+
+    private func takePrefetched(_ videoID: String) -> YouTubeResolvedResult? {
+        guard let entry = prefetchedStreams.removeValue(forKey: videoID), Self.prefetchIsFresh(entry.at) else { return nil }
+        return entry.result
+    }
+
+    /// Looks up the streams of the next two songs in the background (songs already saved need nothing).
+    func prefetchUpcoming() {
+        prefetchedStreams = prefetchedStreams.filter { Self.prefetchIsFresh($0.value.at) }
+        let library = MediaManager.shared.items
+        let upcoming = Array(visibleItems.prefix(2)).filter {
+            guard let vid = $0.videoID, !vid.isEmpty else { return false }
+            return prefetchedStreams[vid] == nil && findCachedLocalMatch(for: $0, in: library) == nil
+        }
+        guard !upcoming.isEmpty else { return }
+        prefetchTask?.cancel()
+        prefetchTask = Task { [weak self] in
+            for item in upcoming {
+                guard !Task.isCancelled, let vid = item.videoID,
+                      let url = URL(string: "https://www.youtube.com/watch?v=\(vid)") else { continue }
+                let result = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                    for: url,
+                    videoID: vid,
+                    titleHint: item.title,
+                    authorHint: item.artist,
+                    durationHint: item.durationSeconds
+                )
+                guard let self, let result, !result.streams.isEmpty else { continue }
+                self.prefetchedStreams[vid] = (result, Date())
+                DebugLogBuffer.shared.append("MJRM discover ready: \(item.title)")
+            }
+        }
+    }
+
     func playPreviousDiscoverItem() async -> Bool {
         guard playedDiscoverStack.count >= 2 else { return false }
         _ = playedDiscoverStack.popLast()
@@ -934,6 +989,20 @@ final class DiscoverQueueService {
         }
         var seedSongKeys = Set<String>()
         var acceptedSongKeys = Set<String>()
+        // One version of each song at most: remixes, sped-up, live, covers and lyric uploads of a song that's playing,
+        // already played or already queued are left out ("the same song 6 times").
+        var takenBaseKeys = Set(activeItems.compactMap { track -> String? in
+            let clean = cleanedMetadata(for: track)
+            return Self.baseSongKey(title: clean.song, artist: clean.artist)
+        })
+        for track in activeItems {
+            if let key = Self.baseSongKey(title: track.displayTitle, artist: track.artist ?? "") { takenBaseKeys.insert(key) }
+        }
+        for norm in playedNormKeys {
+            if let song = norm.split(separator: "|").first, let key = Self.baseSongKey(normalizedSong: String(song)) {
+                takenBaseKeys.insert(key)
+            }
+        }
         for track in activeItems {
             let clean = cleanedMetadata(for: track)
             seedSongKeys.formUnion(Self.songIdentityKeys(title: clean.song, artist: clean.artist, knownArtists: artistNames))
@@ -942,6 +1011,7 @@ final class DiscoverQueueService {
 
         func appendIfUnique(_ candidate: DiscoverQueueItem) {
             if seenIDs.contains(candidate.id) { return }
+            if Self.isNotASong(candidate.title) { return }
             if let vid = candidate.videoID, !vid.isEmpty {
                 guard seenIDs.insert(vid).inserted else { return }
             }
@@ -968,6 +1038,9 @@ final class DiscoverQueueService {
             )
             // Another upload of the song that's playing.
             if !songKeys.isDisjoint(with: seedSongKeys) { return }
+            if let base = Self.baseSongKey(title: candidate.title, artist: candidate.artist) {
+                guard takenBaseKeys.insert(base).inserted else { return }
+            }
             // Two uploads of the same other song: the first one stays.
             if let key = Self.queueSongKey(title: candidate.title, artist: candidate.artist) {
                 guard acceptedSongKeys.insert(key).inserted else { return }
@@ -1088,6 +1161,55 @@ final class DiscoverQueueService {
         ).trimmingCharacters(in: .whitespaces)
         guard !base.isEmpty else { return nil }
         return explicitVersionTag(title).map { "\(base)#\($0)" } ?? base
+    }
+
+    /// Videos about a song rather than the song ("The Making of 'Nonsense' (Vevo Footnotes)", interviews, reactions).
+    nonisolated static func isNotASong(_ title: String) -> Bool {
+        let lower = title.lowercased()
+        let phrases = [
+            "making of", "footnotes", "behind the scenes", "behind-the-scenes", "interview", "reaction", "reacts",
+            "documentary", "trailer", "teaser", "breakdown of", "explained", "tutorial", "how to play", "podcast",
+            "q&a", "vlog", "unboxing", "first listen", "live stream", "livestream", "full concert", "full album"
+        ]
+        return phrases.contains { lower.contains($0) }
+    }
+
+    /// Words that only say which version or upload of a song it is.
+    nonisolated static let versionWords: Set<String> = [
+        "remix", "remixed", "rmx", "sped", "slowed", "reverb", "nightcore", "8d", "live", "cover", "acoustic",
+        "instrumental", "karaoke", "lyrics", "lyric", "official", "audio", "video", "music", "mv", "visualizer",
+        "extended", "clean", "explicit", "version", "ver", "edit", "radio", "remaster", "remastered", "hd", "4k",
+        "tiktok", "mix", "bootleg", "mashup", "unplugged", "demo", "piano", "orchestral", "speed", "daycore",
+        "v2", "v3", "v4", "feat", "ft", "prod"
+    ]
+
+    /// The song itself, whatever the version or upload ("Espresso (sped up)", "Espresso - Live", "Espresso Remix"
+    /// all give "espresso"), or nil when too little is left to tell.
+    nonisolated static func baseSongKey(title: String, artist: String) -> String? {
+        baseSongKey(normalizedSong: ArtistDatabase.normalizeLookupKey(
+            title.replacingOccurrences(of: #"\[[^\]]*\]|\([^)]*\)|【[^】]*】"#, with: " ", options: .regularExpression)
+        ), artist: artist, rawTitle: title)
+    }
+
+    nonisolated static func baseSongKey(normalizedSong: String, artist: String = "", rawTitle: String? = nil) -> String? {
+        var song = normalizedSong
+        if let rawTitle {
+            let cleaned = normalizedSongOnlyKey(title: rawTitle, artist: artist)
+            if !cleaned.isEmpty { song = cleaned }
+        }
+        let artistWords = Set(artistNameKeys(artist).flatMap { $0.split(separator: " ").map(String.init) })
+        song = song.replacingOccurrences(of: #"\bsped up\b|\bslowed down\b|\bvs\b.*$|\b(?:feat|ft|featuring|prod)\b.*$"#,
+                                         with: " ", options: .regularExpression)
+        // "Nonsense (Remix) with Coi Leray": a guest credit after a tagged title isn't part of the song's name.
+        if let rawTitle, rawTitle.contains("(") || rawTitle.contains("[") {
+            song = song.replacingOccurrences(of: #"\bwith\b.*$"#, with: " ", options: .regularExpression)
+        }
+        // "Song - Artist" uploads: keep only the part that isn't the artist.
+        let words = song.split(separator: " ").map(String.init).filter {
+            !versionWords.contains($0) && !(artistWords.contains($0) && !artistWords.isEmpty)
+        }
+        let key = words.joined(separator: " ")
+        return key.count >= 3 ? key : nil
     }
 
     nonisolated private static func isPlaceholderArtist(_ artist: String) -> Bool {

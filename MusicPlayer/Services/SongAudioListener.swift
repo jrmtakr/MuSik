@@ -2,6 +2,7 @@ import Accelerate
 import AVFoundation
 import CoreMedia
 import Foundation
+import UIKit
 @preconcurrency import Speech
 
 /// One word heard in the file by Whisper / on-device speech, with raw display text and timing span.
@@ -2776,6 +2777,47 @@ enum SongAudioListener {
 
     /// Generates time-synced lyrics directly from the whole-song AI Speech transcription when
     /// an unreleased, mostly-instrumental adlib track, or local song does not exist in any online lyrics database.
+    /// Heard words with runaway repeats cut down: the same word more than 4 times in a row, or the same 2-6 word
+    /// phrase more than twice in a row, as the speech model does when it gets stuck.
+    nonisolated static func withoutRepeatLoops(_ words: [HeardWord]) -> [HeardWord] {
+        var out: [HeardWord] = []
+        for word in words {
+            let run = out.reversed().prefix { $0.token == word.token }.count
+            if run >= 4 { continue }
+            out.append(word)
+            for size in 2...6 where out.count >= size * 3 {
+                let tail = out.suffix(size * 3).map(\.token)
+                let a = Array(tail[0..<size]), b = Array(tail[size..<(2 * size)]), c = Array(tail[(2 * size)...])
+                if a == b && b == c {
+                    out.removeLast(size)
+                    break
+                }
+            }
+        }
+        return out
+    }
+
+    /// False for a line where most words (of 2 or more, English letters only) aren't words at all. Other scripts and
+    /// short lines are always kept.
+    nonisolated static func isMostlyRealWords(_ text: String) -> Bool {
+        let words = text.split(whereSeparator: { $0.isWhitespace || $0 == "-" })
+            .map { $0.trimmingCharacters(in: .punctuationCharacters).lowercased() }
+            .filter { !$0.isEmpty }
+        guard words.count >= 2, words.allSatisfy({ $0.unicodeScalars.allSatisfy { $0.isASCII } }) else { return true }
+        let check: () -> Int = {
+            MainActor.assumeIsolated {
+                let checker = UITextChecker()
+                return words.filter { word in
+                    guard word.count > 1, word.contains(where: \.isLetter) else { return false }
+                    let range = NSRange(location: 0, length: (word as NSString).length)
+                    return checker.rangeOfMisspelledWord(in: word, range: range, startingAt: 0, wrap: false, language: "en_US").location != NSNotFound
+                }.count
+            }
+        }
+        let unknown = Thread.isMainThread ? check() : DispatchQueue.main.sync(execute: check)
+        return Double(unknown) <= Double(words.count) * 0.5
+    }
+
     static func buildSyncedLyricsFromHeard(
         _ heard: [HeardWord],
         trackTitle: String,
@@ -2796,12 +2838,14 @@ enum SongAudioListener {
         guard !words.isEmpty else { return nil }
 
         let totalDur = max(duration ?? 0, (words.last?.time ?? 0) + 4.0)
+        // The speech model sometimes loops a phrase or makes up words over the music (end of a remix); those lines
+        // are left out rather than shown as lyrics.
         let lines = buildSyncedLines(
-            from: words,
+            from: withoutRepeatLoops(words),
             totalDuration: totalDur,
             includeLeadingBreak: true,
             includeGapBreaks: true
-        )
+        ).filter { $0.isInstrumentalBreak || isMostlyRealWords($0.text) }
 
         guard !lines.isEmpty else { return nil }
         let isSparseAdlib = words.count < 12

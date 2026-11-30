@@ -361,6 +361,10 @@ actor WhisperTranscriptionEngine {
         promptHint: String?,
         onProgress: (@Sendable (Int, Int, Double) -> Void)?
     ) async -> TranscriptionSummary? {
+        // One song is listened to at a time, the playing song first: skipping through several songs used to listen
+        // to all of them at once, and the song left playing waited minutes behind the skipped ones.
+        await AnalysisGate.shared.acquire(path: fileURL.path)
+        defer { Task { await AnalysisGate.shared.release() } }
         guard let prepared = SongAudioListener.prepareReadableAudioFile(for: fileURL) else {
             return nil
         }
@@ -1255,5 +1259,42 @@ actor WhisperTranscriptionEngine {
             }
             return (out, actualDur)
         }.value
+    }
+}
+
+
+/// Lets one song be listened to (vocals separated and transcribed) at a time. When several wait, the song that is
+/// playing goes next; the others follow in the order they asked.
+actor AnalysisGate {
+    static let shared = AnalysisGate()
+
+    private var busy = false
+    private var waiters: [(path: String, resume: CheckedContinuation<Void, Never>)] = []
+
+    func acquire(path: String) async {
+        guard busy else {
+            busy = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append((path, continuation))
+        }
+    }
+
+    func release() async {
+        guard !waiters.isEmpty else {
+            busy = false
+            return
+        }
+        let playing = await MainActor.run { MediaManager.shared.currentItem?.fileURL.path }
+        let index = Self.nextIndex(waiting: waiters.map(\.path), playing: playing)
+        let next = waiters.remove(at: index)
+        next.resume.resume()
+    }
+
+    /// The waiting song to run next: the playing one if it is waiting, otherwise the first to ask.
+    nonisolated static func nextIndex(waiting: [String], playing: String?) -> Int {
+        if let playing, let index = waiting.firstIndex(of: playing) { return index }
+        return 0
     }
 }
