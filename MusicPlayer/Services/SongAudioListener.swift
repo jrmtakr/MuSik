@@ -1450,34 +1450,31 @@ enum SongAudioListener {
         // Lyrics always show the words as sung: masked words from lyric sites or the speech model ("f**k") are
         // written out.
         var working = restoringExplicitWords(uncensoredLyrics(stripCreditHeaderLines(from: lyrics)), heard: heard)
+        // Timing only ever comes from the models (word timing model, speech model) or from lyrics published for this
+        // exact recording, never from guesses off the music's loudness: section stretching and onset snapping put
+        // lines early or late (Espresso, Flower In A Hurricane).
+        var timedByModel = false
         if working.isTimeSynced {
-            // 1. Run acoustic / Section-DTW alignment first using harmonic singing envelope
-            //    so skits/intros/breaks are locked across sections even when ASR missed parts of the song.
-            //    Duration-matched lyrics only get a small (<= 1s) global correction and never per-section warping.
-            let acousticallyAligned = alignAcousticallyInternal(lyrics: working, curve: curve, durationLocked: durationLocked)
-            let hadSectionDTW = acousticallyAligned.attributionText?.contains("section-DTW") == true
-            working = acousticallyAligned
-
-            // 1b. Lyrics for this recording can still be off by the same few seconds throughout (a copy with a longer
-            //     intro). When the words heard in the separated vocals agree on one delay, move every line by it.
-            //     Only lines sung once count (a repeated hook line can be matched to the copy before or after it,
-            //     which agrees on a wrong delay: "Too Many Years" was moved 7.3 s early), the matches must come from
-            //     across the song, and the singing itself must fit the moved lines better.
+            // 1. Lyrics for this recording can be off by the same few seconds throughout (a copy with a longer
+            //    intro). When the words heard agree on one delay, move every line by it. Only lines sung once count,
+            //    the matches must come from across the song, and the singing must fit the moved lines better.
             if durationLocked, let heard {
                 working = shiftedIfSingingAgrees(working, heard: heard, curve: curve, audioDuration: audioDuration)
             }
 
-            // 2. Refine individual lines using >= 4 ordered multi-section heard anchors without clobbering uncovered sections.
+            // 2. Lyrics for another cut of the song: re-time lines from where the speech model heard them.
             if !durationLocked, let heard, let sttRefined = alignWithAnchors(
                 lyrics: working,
                 heard: heard,
                 curve: curve,
-                preserveUncoveredSections: hadSectionDTW
+                preserveUncoveredSections: false
             ) {
                 working = sttRefined
+                timedByModel = true
             }
-        } else {
+        } else if heard != nil {
             working = alignPlainLyricsIntoRealTimeSync(lyrics: working, heard: heard, curve: curve)
+            timedByModel = working.isTimeSynced
         }
         // 3. Word timing model: line every lyric word up with the separated singing itself. When it fits, its times
         //    replace the estimates above (instrumental breaks are then added back for the gaps).
@@ -1490,13 +1487,17 @@ enum SongAudioListener {
             result.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
             return result
         }
+        // Neither published timing for this recording nor model timing yet: show the words without timing until
+        // the models have listened (never guessed times).
+        if !durationLocked && !timedByModel {
+            return untimedUntilModelsListen(working)
+        }
         // Lyrics published for this exact recording are never rewritten from what the speech model heard:
         // on fast or mumbled verses (Young Thug "Hot") it hears almost nothing and replaced real lines with
         // junk like "A (e) A (e)". Only instrumental breaks are added for them.
         if !durationLocked {
             working = reconcileLyricsWithAudio(in: working, heard: heard, curve: curve)
         }
-        working = refinePerLineVocalOnsets(in: working, curve: curve, maxShiftSeconds: durationLocked ? 0.2 : nil)
         working = withRealTimeWordTimings(in: working, heard: heard, curve: curve)
         working = insertSpokenDialogueAndBreaks(in: working, heard: durationLocked ? nil : heard, curve: curve)
         if durationLocked, !(working.attributionText ?? "").contains(durationLockedNote) {
@@ -1519,6 +1520,25 @@ enum SongAudioListener {
         }
         working.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
         return working
+    }
+
+    static let untimedNote = "timing comes after the song is listened to"
+
+    /// The lyrics as plain text (no line timing) until the models have timed them.
+    static func untimedUntilModelsListen(_ lyrics: ResolvedTrackLyrics) -> ResolvedTrackLyrics {
+        ResolvedTrackLyrics(
+            cacheKey: lyrics.cacheKey,
+            trackTitle: lyrics.trackTitle,
+            artistName: lyrics.artistName,
+            isTimeSynced: false,
+            sourceLabel: lyrics.sourceLabel,
+            attributionText: (lyrics.attributionText ?? "Lyrics") + " · \(untimedNote)",
+            syncedOffsetSeconds: 0,
+            tempoScale: 1.0,
+            expectedDurationSeconds: lyrics.expectedDurationSeconds,
+            alignmentVersion: SyncedLyricsService.currentAlignmentVersion,
+            lines: lyrics.lines.filter { !$0.isInstrumentalBreak }
+        )
     }
 
     static let durationLockedNote = "original timing kept"
