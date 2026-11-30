@@ -945,6 +945,52 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(SongAudioListener.restoringExplicitWords(lyrics, heard: nil).lines[0].text, lyrics.lines[0].text)
     }
 
+    @MainActor
+    func testLyricsThatMatchTheSingingBeatWordTimedJunk() {
+        let real = [
+            "Steady flow of the river runs deep", "Mountains echo every single dream", "Candles flicker in the evening breeze",
+            "Painted letters on a city wall", "Silver rhythm keeps the beat alive", "Broken records spinning through the night",
+            "Morning coffee with a quiet mind", "Footsteps fading down the empty street"
+        ]
+        func plainLine(_ i: Int) -> SyncedLyricLine {
+            SyncedLyricLine(startTime: Double(10 + i * 10), endTime: Double(17 + i * 10), text: real[i])
+        }
+        func junkLine(_ i: Int) -> SyncedLyricLine {
+            let text = i == 0 ? "Luvpt3 - Nujabes" : "Luva Luvo Luv Luv"
+            let start = Double(10 + i * 10)
+            return SyncedLyricLine(startTime: start, endTime: start + 2, text: text,
+                                   words: [LyricWordTiming(text: text, startTime: start, endTime: start + 2)],
+                                   hasNativeWordTimings: true)
+        }
+        func lyrics(_ label: String, _ lines: [SyncedLyricLine]) -> ResolvedTrackLyrics {
+            ResolvedTrackLyrics(cacheKey: label, trackTitle: "Luv(sic.) pt3", artistName: "Nujabes", isTimeSynced: true,
+                                sourceLabel: label, attributionText: nil, syncedOffsetSeconds: 0,
+                                expectedDurationSeconds: 100, lines: lines)
+        }
+        let studio = lyrics("Word-Synced Lyrics · Studio", (0..<8).map(junkLine))
+        let plain = lyrics("Synced Lyrics", (0..<8).map(plainLine))
+        var heard: [HeardWord] = []
+        for (i, text) in real.enumerated() {
+            for (j, word) in text.split(separator: " ").enumerated() {
+                let t = Double(10 + i * 10) + Double(j) * 0.8
+                heard.append(HeardWord(token: SongAudioListener.normalizeToken(String(word)), rawText: String(word), time: t, endTime: t + 0.5))
+            }
+        }
+        let picked = SyncedLyricsService.shared.selectVerifiedCandidateWithConfidence(
+            from: [studio, plain], targetTitle: "Luv(sic.) pt3", targetArtist: "Nujabes", targetDuration: 100,
+            heard: heard, isNonEnglish: false, englishASROnForeignTrack: false
+        )
+        XCTAssertEqual(picked?.lyrics.sourceLabel, "Synced Lyrics")
+    }
+
+    func testWordTimingIsDroppedWhenItIsConsistentlyOffFromWhatWasHeard() {
+        // Espresso: every heard line about 4.8 s from where the word timing model put it.
+        XCTAssertFalse(SongAudioListener.alignerOffsetIsAcceptable([4.7, 4.8, 4.9, 4.8, 4.6, 4.8, 5.0]))
+        XCTAssertTrue(SongAudioListener.alignerOffsetIsAcceptable([0.1, -0.2, 0.0, 0.3, -0.1, 0.2]))
+        XCTAssertTrue(SongAudioListener.alignerOffsetIsAcceptable([4.8, 4.8, 4.8]), "Too few lines heard to overrule it")
+        XCTAssertTrue(SongAudioListener.alignerOffsetIsAcceptable([-6, 5, 0.1, 9, -3, 0.2, 7]), "Scattered matches prove nothing")
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
