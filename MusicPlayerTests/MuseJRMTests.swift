@@ -1543,4 +1543,33 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(ordered.map(\.id), ["s1", "s2", "v1", "v2"])
     }
 
+
+    // MARK: - Lyric accuracy test
+
+    func testAccuracyScorePairsLinesAndMeasuresTiming() {
+        let reference = [
+            SyncedLyricLine(startTime: 10, endTime: 12, text: "I can't relate to desperation"),
+            SyncedLyricLine(startTime: 20, endTime: 22, text: "Give a f**k about it now"),
+            SyncedLyricLine(startTime: 30, endTime: 32, text: "A line the models left out"),
+            SyncedLyricLine(startTime: 40, endTime: 42, text: "That's that me espresso"),
+        ]
+        let timed = [
+            SyncedLyricLine(startTime: 10.2, endTime: 12, text: "I can't relate to desperation"),
+            SyncedLyricLine(startTime: 20.8, endTime: 22, text: "Give a fuck about it now"),
+            SyncedLyricLine(startTime: 43, endTime: 45, text: "That's that me espresso"),
+        ]
+        let score = LyricAccuracyTest.score(reference: reference, timed: timed)
+        XCTAssertEqual(score.referenceLines, 4)
+        XCTAssertEqual(score.matchedLines, 3, "A masked word still pairs; the left-out line doesn't")
+        XCTAssertEqual(score.withinHalfSecond, 1)
+        XCTAssertEqual(score.withinOneSecond, 2)
+        XCTAssertEqual(score.medianAbsoluteError ?? 0, 0.8, accuracy: 0.001)
+        XCTAssertEqual(score.medianSignedError ?? 0, 0.8, accuracy: 0.001, "Lines showing late give a positive bias")
+        XCTAssertEqual(score.shareWithinHalfSecond, 0.25, accuracy: 0.001)
+
+        let none = LyricAccuracyTest.score(reference: reference, timed: [])
+        XCTAssertEqual(none.matchedLines, 0)
+        XCTAssertNil(none.medianAbsoluteError)
+    }
+
 }
