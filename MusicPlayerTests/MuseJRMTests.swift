@@ -919,6 +919,13 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(SongAudioListener.anchorsCoverSong([20, 200], duration: 0))
     }
 
+    func testSongTitleCardIsNotALyric() {
+        XCTAssertTrue(SongAudioListener.isTitleHeaderLine("Luvpt3 - Nujabes", artist: "Nujabes"))
+        XCTAssertTrue(SongAudioListener.isTitleHeaderLine("Nujabes - Luv(sic.) pt3", artist: "Nujabes/Shing02"))
+        XCTAssertFalse(SongAudioListener.isTitleHeaderLine("Breakdown, breakdown (listen)", artist: "Karen Aoki"))
+        XCTAssertFalse(SongAudioListener.isTitleHeaderLine("Left - right - left", artist: "Nujabes"))
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
