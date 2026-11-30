@@ -118,6 +118,9 @@ final class MediaManager {
     private var isScrubbing = false
     @ObservationIgnored private var seekSettlingUntil: Date = .distantPast
     @ObservationIgnored private var seekSettlingTarget: Double = 0
+    /// When the seek now loading started (nil when none is): taps while it loads are folded into one.
+    @ObservationIgnored private var seekStartedAt: Date?
+    @ObservationIgnored private var queuedSeekTarget: Double?
     @ObservationIgnored private var lastWrappedHeartbeatUptime: TimeInterval = 0
     private(set) var remoteStreamSourceURL: URL?
 
@@ -993,6 +996,8 @@ final class MediaManager {
         ffmpegTimeTimer?.invalidate()
         ffmpegTimeTimer = nil
         seekSettlingUntil = .distantPast
+        seekStartedAt = nil
+        queuedSeekTarget = nil
         ffmpegPlayer?.shutdown()
         ffmpegPlayer = nil
         ksBridge = nil
@@ -1192,6 +1197,17 @@ final class MediaManager {
         seekSettlingTarget = clamped
         seekSettlingUntil = Date().addingTimeInterval(0.75)
 
+        // Skipping again and again while a streamed song loads on data used to stack the seeks up and freeze the
+        // song. While one seek is loading, the slider and lyrics move to the newest spot right away and only that
+        // spot is loaded next.
+        if Self.seekShouldWait(loadingSince: seekStartedAt, now: Date()) {
+            queuedSeekTarget = clamped
+            currentTime = clamped
+            seekSettlingUntil = Date().addingTimeInterval(Self.seekLoadLimit)
+            return
+        }
+        seekStartedAt = Date()
+
         if isUsingFFmpegBackend, let ks = ffmpegPlayer {
             let wasPlaying = isPlaying
             currentTime = clamped
@@ -1210,6 +1226,7 @@ final class MediaManager {
                     if let currentItem = self.currentItem {
                         self.updateNowPlayingInfo(for: currentItem)
                     }
+                    self.finishSeek()
                 }
             }
             return
@@ -1217,6 +1234,7 @@ final class MediaManager {
 
         if isUsingEqualizerBackend {
             seekSettlingUntil = .distantPast
+            seekStartedAt = nil
             equalizerPlayer.seek(to: clamped)
             currentTime = equalizerPlayer.currentTime
             if let currentItem {
@@ -1225,10 +1243,17 @@ final class MediaManager {
             return
         }
 
-        guard let player else { return }
+        guard let player else {
+            seekStartedAt = nil
+            return
+        }
         currentTime = clamped
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
-        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+        // A streamed song lands on the nearest spot it can play right away (within half a second) instead of
+        // waiting to download the exact frame.
+        let isStream = currentItem?.relativePath.hasPrefix("__remote__/") == true
+        let tolerance = isStream ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
+        player.seek(to: cmTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
             DispatchQueue.main.async {
                 guard let self else { return }
                 if finished {
@@ -1237,7 +1262,26 @@ final class MediaManager {
                 if let item = self.currentItem {
                     self.updateNowPlayingInfo(for: item)
                 }
+                self.finishSeek()
             }
+        }
+    }
+
+    /// A seek still loading after this long no longer holds new ones back, so playback can never stay stuck.
+    static let seekLoadLimit: TimeInterval = 3
+
+    /// True while an earlier seek is still loading (and hasn't hit the time limit), so a new tap is queued.
+    static func seekShouldWait(loadingSince: Date?, now: Date) -> Bool {
+        guard let loadingSince else { return false }
+        return now.timeIntervalSince(loadingSince) < seekLoadLimit
+    }
+
+    /// The seek finished: run the newest spot tapped meanwhile, if any.
+    private func finishSeek() {
+        seekStartedAt = nil
+        if let next = queuedSeekTarget {
+            queuedSeekTarget = nil
+            seek(to: next)
         }
     }
 
