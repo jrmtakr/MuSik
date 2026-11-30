@@ -148,12 +148,12 @@ final class MuseJRMTests: XCTestCase {
             ]
         )
 
+        // Timing is never guessed from loudness: lyrics for another cut, before the models have listened, show
+        // without timing (they used to be pulled onto the loud parts, which put lines early or late).
         let aligned = await SongAudioListener.autoAlign(lyrics: lateLyrics, heard: nil, fileURL: wavURL, precomputedCurve: curve)
-        let firstNonBreak = aligned.lines.first { !$0.isInstrumentalBreak }
-        XCTAssertNotNil(firstNonBreak)
-        if let first = firstNonBreak {
-            XCTAssertLessThan(abs(first.startTime - 4.0), 0.45, "Expected aligned start near 4.0s, got \(first.startTime)")
-        }
+        XCTAssertFalse(aligned.isTimeSynced, "No guessed timing before the models listen")
+        XCTAssertEqual(aligned.lines.map(\.text), lateLyrics.lines.map(\.text), "Every line still shows")
+        XCTAssertTrue((aligned.attributionText ?? "").contains(SongAudioListener.untimedNote))
     }
 
     // MARK: - Duration-Matched LRC Keeps Original Timing (Coda "Crazy my Beat" regression)
