@@ -1061,6 +1061,32 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(SongIdentificationService.heardIsClearlyEnglish(detectedLanguage: "ja", wordCount: 404))
     }
 
+    func testHeardLineIsTimedFromWhereTheLineStarts() {
+        // Each line ends with the word the next line starts with, as in a rap verse. Timing a match from the first
+        // shared word put every line about 3.6 s early, so good word timing was thrown out (Benzi Box).
+        let firsts = ["river", "candle", "mountain", "silver", "morning", "window", "garden", "thunder", "harbor"]
+        let mids = ["flows", "burns", "rises", "shines", "breaks", "opens", "grows", "rolls"]
+        let ends = ["slowly", "brightly", "quietly", "softly", "early", "widely", "greenly", "loudly"]
+        var lines: [SyncedLyricLine] = []
+        var heard: [HeardWord] = []
+        for k in 0..<8 {
+            let start = 10.0 + Double(k) * 6
+            let words = [firsts[k], mids[k], ends[k], firsts[k + 1]]
+            lines.append(SyncedLyricLine(startTime: start, endTime: start + 3.5, text: words.joined(separator: " ")))
+            for (j, word) in words.enumerated() {
+                let t = start + Double(j) * 0.8
+                heard.append(HeardWord(token: word, rawText: word, time: t, endTime: t + 0.5))
+            }
+        }
+        let timed = ResolvedTrackLyrics(cacheKey: "verse", trackTitle: "Verse", artistName: "Test", isTimeSynced: true,
+                                        sourceLabel: "Synced Lyrics", attributionText: nil, syncedOffsetSeconds: 0,
+                                        expectedDurationSeconds: 70, lines: lines)
+        XCTAssertTrue(SongAudioListener.startsLine(heard: heard, at: 4, lineTokens: ["candle", "burns", "brightly", "mountain"], lineIndex: 0))
+        XCTAssertFalse(SongAudioListener.startsLine(heard: heard, at: 3, lineTokens: ["candle", "burns", "brightly", "mountain"], lineIndex: 0),
+                       "The end of the line before isn't where this line starts")
+        XCTAssertTrue(SongAudioListener.alignerAgreesWithHeard(timed, heard: heard), "Lines placed right agree with what was heard")
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
