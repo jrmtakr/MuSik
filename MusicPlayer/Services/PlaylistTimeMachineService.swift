@@ -558,6 +558,10 @@ final class PlaylistTimeMachineService {
         downloader: WebMediaDownloader
     ) async -> MediaItem? {
         var videoID = track.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (videoID == nil || videoID?.isEmpty == true), AppSettings.prefersOfficialAudio,
+           let official = await PlaylistURLImporter.findOfficialAudio(title: track.displayTitle, artist: track.artist ?? "") {
+            videoID = official.videoID
+        }
         if videoID == nil || videoID?.isEmpty == true {
             let queryParts = [track.artist ?? "", track.displayTitle]
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

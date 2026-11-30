@@ -1502,6 +1502,9 @@ enum PlaylistURLImporter {
             return nil
         }
 
+        if AppSettings.prefersOfficialAudio, let official = await findOfficialAudio(title: title, artist: artist) {
+            return official.videoID
+        }
         let cleanedT = cleanSearchTerm(title)
         let cleanedA = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         let queryString = cleanedA.isEmpty ? cleanedT : "\(cleanedT) \(cleanedA) audio"
@@ -1690,6 +1693,18 @@ enum PlaylistURLImporter {
             return results
         }
 
+        results.append(contentsOf: remixListItems(in: rRoot, limit: limit - results.count, skipping: &seen))
+        return results
+    }
+
+    /// Songs and videos listed in a YouTube Music search response, in order, skipping ids already in `seen`.
+    static func remixListItems(
+        in root: Any,
+        limit: Int,
+        skipping seen: inout Set<String>
+    ) -> [(videoID: String, title: String, artist: String, durationSeconds: Double?)] {
+        var results: [(videoID: String, title: String, artist: String, durationSeconds: Double?)] = []
+        guard limit > 0 else { return results }
         func walkRemix(_ node: Any, depth: Int) {
             guard depth < 24, results.count < limit else { return }
             if let arr = node as? [Any] {
@@ -1743,9 +1758,119 @@ enum PlaylistURLImporter {
                 }
             }
         }
-
-        walkRemix(rRoot, depth: 0)
+        walkRemix(root, depth: 0)
         return results
+    }
+
+    // MARK: - Official audio (album versions instead of music videos)
+
+    /// YouTube Music's "Songs" search filter: album tracks only, no music videos or uploads.
+    static let songsOnlySearchParams = "EgWKAQIIAWoMEA4QChADEAQQCRAF"
+
+    private static let officialAudioMemo = OfficialAudioMemo()
+
+    /// The album version of a song on YouTube Music, when one clearly is this song by this artist. Music videos,
+    /// remixes, live and sped-up versions are never picked unless the title asks for them. Used instead of a music
+    /// video when "Official audio for YouTube search" is on: the album version has no skits or intros, so published
+    /// lyric timing fits it.
+    static func findOfficialAudio(title: String, artist: String) async -> (videoID: String, durationSeconds: Double?)? {
+        let cleanedA = artist.replacingOccurrences(of: " - Topic", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // Video titles often carry the artist and upload words ("Artist - Song (Official Video)").
+        let songOnly = ArtistDatabase.cleanSongTitleForSearch(
+            rawTitle: title, rawArtistTag: cleanedA.isEmpty ? nil : cleanedA
+        ).songOnly
+        let cleanedT = cleanSearchTerm(songOnly.isEmpty ? title : songOnly)
+        guard !cleanedT.isEmpty else { return nil }
+        let memoKey = (cleanedT + "|" + cleanedA).lowercased()
+        if let known = officialAudioMemo.value(for: memoKey) { return known.videoID.isEmpty ? nil : known }
+
+        guard let url = URL(string: "https://music.youtube.com/youtubei/v1/search?prettyPrint=false") else { return nil }
+        let body: [String: Any] = [
+            "context": [
+                "client": [
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": remixClientVersion,
+                    "hl": "en",
+                    "gl": "US"
+                ]
+            ],
+            "query": cleanedA.isEmpty ? cleanedT : "\(cleanedA) \(cleanedT)",
+            "params": songsOnlySearchParams
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.httpBody = bodyData
+        req.timeoutInterval = 7
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
+        req.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
+        req.setValue("67", forHTTPHeaderField: "X-YouTube-Client-Name")
+        req.setValue(remixClientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) else {
+            return nil // network trouble isn't remembered as "no album version"
+        }
+        var seen = Set<String>()
+        let songs = remixListItems(in: root, limit: 8, skipping: &seen)
+        let match = bestOfficialAudio(among: songs, title: cleanedT, artist: cleanedA)
+        officialAudioMemo.set(match ?? (videoID: "", durationSeconds: nil), for: memoKey)
+        return match
+    }
+
+    /// Words that describe an upload rather than the song.
+    static let uploadNoiseWords: Set<String> = [
+        "official", "video", "audio", "music", "lyrics", "lyric", "mv", "hd", "4k", "visualizer", "explicit", "clean"
+    ]
+
+    /// Words that mark a different recording of a song.
+    static let otherVersionWords: Set<String> = [
+        "remix", "live", "sped", "slowed", "reverb", "nightcore", "acoustic", "instrumental", "karaoke", "cover",
+        "edit", "version", "demo", "mashup", "remaster", "remastered", "extended", "rework", "bootleg", "8d", "mix"
+    ]
+
+    /// The first search result that is this song by this artist and the same recording kind (no remix or live
+    /// version unless the title says so). nil when none clearly matches.
+    static func bestOfficialAudio(
+        among songs: [(videoID: String, title: String, artist: String, durationSeconds: Double?)],
+        title: String,
+        artist: String
+    ) -> (videoID: String, durationSeconds: Double?)? {
+        func tokens(_ text: String) -> [String] {
+            text.lowercased()
+                .folding(options: .diacriticInsensitive, locale: nil)
+                .split { !$0.isLetter && !$0.isNumber }
+                .map(String.init)
+        }
+        // The song's own name: features and upload words ("official video") aren't part of it.
+        var titleTokens: [String] = []
+        for token in tokens(title) {
+            if ["feat", "ft", "featuring", "prod"].contains(token) { break }
+            if uploadNoiseWords.contains(token) { continue }
+            titleTokens.append(token)
+        }
+        let wantedTitle = Set(titleTokens)
+        guard !wantedTitle.isEmpty else { return nil }
+        let wantedVersionWords = wantedTitle.intersection(otherVersionWords)
+        let artistTokens = Set(tokens(artist).filter { $0.count >= 2 })
+        for song in songs {
+            let songTitle = Set(tokens(song.title))
+            guard wantedTitle.isSubset(of: songTitle) else { continue }
+            // Extra words may only be features ("feat. X") or the artist's name, never another version.
+            let extra = songTitle.subtracting(wantedTitle)
+            if !extra.intersection(otherVersionWords).subtracting(wantedVersionWords).isEmpty { continue }
+            if extra.count > 4 { continue }
+            if !artistTokens.isEmpty {
+                let songArtist = Set(tokens(song.artist))
+                guard !artistTokens.isDisjoint(with: songArtist) else { continue }
+            }
+            if let seconds = song.durationSeconds, seconds < 30 || seconds > 900 { continue }
+            return (song.videoID, song.durationSeconds)
+        }
+        return nil
     }
 
     // MARK: - Helpers
@@ -1939,5 +2064,22 @@ enum PlaylistURLImporter {
             idx = text.index(after: idx)
         }
         return nil
+    }
+}
+
+/// Remembered official-audio lookups (an empty id means "looked, no album version").
+final class OfficialAudioMemo: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: (videoID: String, durationSeconds: Double?)] = [:]
+
+    func value(for key: String) -> (videoID: String, durationSeconds: Double?)? {
+        lock.lock(); defer { lock.unlock() }
+        return entries[key]
+    }
+
+    func set(_ value: (videoID: String, durationSeconds: Double?), for key: String) {
+        lock.lock(); defer { lock.unlock() }
+        if entries.count > 500 { entries.removeAll() }
+        entries[key] = value
     }
 }

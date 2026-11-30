@@ -700,18 +700,23 @@ final class TrendingArtistsService {
 
     @MainActor
     func playArtistTrackAdFree(title: String, artist: String, isVideo: Bool = false) async -> Bool {
-        let query = isVideo ? "\(artist) \(title) official music video" : "\(artist) \(title)"
-        let hits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 5)
-        guard let best = hits.first,
-              let watchURL = URL(string: "https://www.youtube.com/watch?v=\(best.videoID)"),
-              let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
-                  for: watchURL,
-                  videoID: best.videoID,
-                  titleHint: title,
-                  authorHint: artist,
-                  durationHint: best.durationSeconds
-              ),
-              !resolved.streams.isEmpty else {
+        var found: YouTubeResolvedResult?
+        if !isVideo { found = await resolveOfficialAudioStream(title: title, artist: artist) }
+        if found == nil {
+            let query = isVideo ? "\(artist) \(title) official music video" : "\(artist) \(title)"
+            let hits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 5)
+            if let best = hits.first,
+               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(best.videoID)") {
+                found = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                    for: watchURL,
+                    videoID: best.videoID,
+                    titleHint: title,
+                    authorHint: artist,
+                    durationHint: best.durationSeconds
+                )
+            }
+        }
+        guard let resolved = found, !resolved.streams.isEmpty else {
             MediaManager.shared.errorMessage = "Could not find an ad-free stream for \"\(title)\"."
             return false
         }
@@ -740,17 +745,21 @@ final class TrendingArtistsService {
         downloader: WebMediaDownloader,
         targetPlaylistID: UUID? = nil
     ) async -> MediaItem? {
-        let hits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 5)
-        guard let best = hits.first,
-              let watchURL = URL(string: "https://www.youtube.com/watch?v=\(best.videoID)"),
-              let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
-                  for: watchURL,
-                  videoID: best.videoID,
-                  titleHint: title,
-                  authorHint: artist,
-                  durationHint: best.durationSeconds
-              ),
-              !resolved.streams.isEmpty else {
+        var found = await resolveOfficialAudioStream(title: title, artist: artist)
+        if found == nil {
+            let hits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 5)
+            if let best = hits.first,
+               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(best.videoID)") {
+                found = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                    for: watchURL,
+                    videoID: best.videoID,
+                    titleHint: title,
+                    authorHint: artist,
+                    durationHint: best.durationSeconds
+                )
+            }
+        }
+        guard let resolved = found, !resolved.streams.isEmpty else {
             MediaManager.shared.errorMessage = "Could not download \"\(title)\"."
             return nil
         }
@@ -779,13 +788,13 @@ final class TrendingArtistsService {
                 media,
                 fallbackStreams: Array(ordered.dropFirst()),
                 targetPlaylistID: targetPlaylistID,
-                sourceVideoID: best.videoID
+                sourceVideoID: resolved.videoID
             )
         } else {
             return await downloader.downloadGroupTrackOffline(
                 media,
                 fallbackStreams: Array(ordered.dropFirst()),
-                sourceVideoID: best.videoID
+                sourceVideoID: resolved.videoID
             )
         }
     }
@@ -1323,8 +1332,10 @@ final class TrendingArtistsService {
         let audioStreams = candidateStreams.filter { $0.isAudio && !$0.isHLS }
         let directAny = candidateStreams.filter { !$0.isHLS && $0.pairedAudioURL == nil }
 
+        // With official audio preferred, the resolved upload may be the album version instead of the listed video.
+        let usesListedVideo = song.videoID != nil && resolved.videoID == song.videoID
         let chosenStream: DetectedBrowserMedia?
-        if isVideo && song.videoID != nil {
+        if isVideo && usesListedVideo {
             chosenStream = videoProgressive.first ?? hlsStreams.first ?? directAny.first ?? audioStreams.first ?? candidateStreams.first
         } else {
             chosenStream = audioStreams.first ?? videoProgressive.first ?? hlsStreams.first ?? directAny.first ?? candidateStreams.first
@@ -1336,10 +1347,12 @@ final class TrendingArtistsService {
             title: song.title,
             artist: song.artist,
             headers: stream.customHeaders,
-            isVideo: (song.videoID != nil && !stream.isAudio),
+            isVideo: (usesListedVideo && !stream.isAudio),
             sourceVideoID: resolved.videoID,
             artworkURL: song.artworkURL,
-            durationSeconds: song.durationSeconds ?? resolved.durationSeconds
+            durationSeconds: usesListedVideo
+                ? (song.durationSeconds ?? resolved.durationSeconds)
+                : (resolved.durationSeconds ?? song.durationSeconds)
         )
         // Save a copy in the background, the way tapping a YouTube video does, without stopping the stream: the
         // song then shows up in Last Played, and its lyrics and timing are analysed from the saved file.
@@ -1382,7 +1395,8 @@ final class TrendingArtistsService {
             return nil
         }
         let videoStreams = resolved.streams.filter { !$0.isAudio }
-        let preferred = (song.videoID != nil && !videoStreams.isEmpty)
+        let usesListedVideo = song.videoID != nil && resolved.videoID == song.videoID
+        let preferred = (usesListedVideo && !videoStreams.isEmpty)
             ? videoStreams + resolved.streams.filter(\.isAudio)
             : resolved.streams
         let ordered = NetworkStatus.saveOrder(
@@ -1402,7 +1416,9 @@ final class TrendingArtistsService {
             qualityLabel: primary.qualityLabel,
             referer: primary.referer,
             customHeaders: primary.customHeaders,
-            durationSeconds: song.durationSeconds ?? resolved.durationSeconds ?? primary.durationSeconds,
+            durationSeconds: usesListedVideo
+                ? (song.durationSeconds ?? resolved.durationSeconds ?? primary.durationSeconds)
+                : (resolved.durationSeconds ?? song.durationSeconds ?? primary.durationSeconds),
             isActivelyPlaying: false
         )
         return await downloader.downloadGroupTrackOffline(
@@ -1412,7 +1428,27 @@ final class TrendingArtistsService {
         )
     }
 
+    /// The album version of a song resolved to streams, when "Official audio for YouTube search" is on and YouTube
+    /// Music has one that clearly matches. nil otherwise, so callers fall back to the music video.
+    private func resolveOfficialAudioStream(title: String, artist: String) async -> YouTubeResolvedResult? {
+        guard AppSettings.prefersOfficialAudio,
+              let official = await PlaylistURLImporter.findOfficialAudio(title: title, artist: artist),
+              let watchURL = URL(string: "https://www.youtube.com/watch?v=\(official.videoID)"),
+              let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                  for: watchURL,
+                  videoID: official.videoID,
+                  titleHint: title,
+                  authorHint: artist,
+                  durationHint: official.durationSeconds
+              ),
+              !resolved.streams.isEmpty else { return nil }
+        return resolved
+    }
+
     private func resolvePlayableTrendingStream(for song: TrendingSongItem) async -> YouTubeResolvedResult? {
+        if let official = await resolveOfficialAudioStream(title: song.title, artist: song.artist) {
+            return official
+        }
         var targetVideoID = song.videoID
         if targetVideoID == nil || targetVideoID?.isEmpty == true {
             let clean = ArtistDatabase.cleanSongTitleForSearch(rawTitle: song.title)

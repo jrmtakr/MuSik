@@ -1329,7 +1329,10 @@ final class DiscoverQueueService {
             excludedIDs: excludedIDs,
             excludedNorms: excludedNorms
         )
-        async let mvTask: [DiscoverQueueItem] = {
+        // With "Official audio for YouTube search" on, music videos are only a fallback for when the radio has
+        // little to offer: album versions keep published lyric timing in line.
+        let prefersOfficialAudio = AppSettings.prefersOfficialAudio
+        let relatedVideos: @Sendable () async -> [DiscoverQueueItem] = {
             guard !cleanArtist.isEmpty || !cleanSong.isEmpty else { return [] }
             let mvQuery = cleanArtist.isEmpty ? "\(cleanSong) official video" : "\(cleanArtist) \(cleanSong) music video"
             return await fetchRelatedMusicVideos(
@@ -1338,10 +1341,18 @@ final class DiscoverQueueService {
                 excludedIDs: Array(excludedIDs.union([activeVideoID])),
                 excludedNorms: excludedNorms
             )
+        }
+        async let mvTask: [DiscoverQueueItem] = {
+            if prefersOfficialAudio { return [] }
+            return await relatedVideos()
         }()
 
-        let mixItems = await mixTask
-        let mvItems = await mvTask
+        var mixItems = await mixTask
+        var mvItems = await mvTask
+        if prefersOfficialAudio {
+            mixItems = songsBeforeVideos(mixItems)
+            if mixItems.count < 5 { mvItems = await relatedVideos() }
+        }
 
         // Interleave related Music Videos early if the user is watching a video, or mix cleanly after top related tracks.
         var combined: [DiscoverQueueItem] = []
@@ -1491,8 +1502,37 @@ final class DiscoverQueueService {
         return out
     }
 
-    nonisolated private static func collectPanelRenderers(in obj: Any, into out: inout [[String: Any]]) {
+    /// Album songs first, then music videos and uploads, each group in its original order.
+    nonisolated static func songsBeforeVideos(_ items: [DiscoverQueueItem]) -> [DiscoverQueueItem] {
+        items.filter { $0.kind != .video } + items.filter { $0.kind == .video }
+    }
+
+    /// The radio lists some tracks twice: a music video and its album-song "counterpart". With official audio
+    /// preferred the album song is kept, otherwise the music video (YouTube Music's own choice).
+    nonisolated static func panelChoice(fromWrapper wrapper: [String: Any], prefersOfficialAudio: Bool) -> [String: Any]? {
+        let primary = (wrapper["primaryRenderer"] as? [String: Any])?["playlistPanelVideoRenderer"] as? [String: Any]
+        guard prefersOfficialAudio else { return primary }
+        let counterparts = (wrapper["counterpart"] as? [[String: Any]] ?? []).compactMap {
+            ($0["counterpartRenderer"] as? [String: Any])?["playlistPanelVideoRenderer"] as? [String: Any]
+        }
+        let candidates = ([primary].compactMap { $0 }) + counterparts
+        return candidates.first { panelMusicVideoType($0) == "MUSIC_VIDEO_TYPE_ATV" } ?? primary ?? counterparts.first
+    }
+
+    nonisolated static func panelMusicVideoType(_ panel: [String: Any]) -> String {
+        let watch = (panel["navigationEndpoint"] as? [String: Any])?["watchEndpoint"] as? [String: Any]
+        let configs = watch?["watchEndpointMusicSupportedConfigs"] as? [String: Any]
+        return ((configs?["watchEndpointMusicConfig"] as? [String: Any])?["musicVideoType"] as? String) ?? ""
+    }
+
+    nonisolated static func collectPanelRenderers(in obj: Any, into out: inout [[String: Any]]) {
         if let dict = obj as? [String: Any] {
+            if let wrapper = dict["playlistPanelVideoWrapperRenderer"] as? [String: Any] {
+                if let chosen = panelChoice(fromWrapper: wrapper, prefersOfficialAudio: AppSettings.prefersOfficialAudio) {
+                    out.append(chosen)
+                }
+                return
+            }
             if let panel = dict["playlistPanelVideoRenderer"] as? [String: Any] {
                 out.append(panel)
             }
