@@ -211,11 +211,20 @@ actor ForcedAligner {
         guard !lines.isEmpty, FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
         let key = (VocalSeparator.cacheKey(for: fileURL) ?? fileURL.path) + "|" + String(lines.map(\.text).joined(separator: "\n").hashValue)
         if let done = recent[key] { return done }
-        guard let model = await loadedModel(allowDownload: false) else { return nil }
+        guard let model = await loadedModel(allowDownload: false) else {
+            Self.log("MJRM align skipped: model not ready file=\(fileURL.lastPathComponent)")
+            return nil
+        }
         let duration = (try? await AVURLAsset(url: fileURL).load(.duration).seconds) ?? 0
-        guard duration.isFinite, duration > 5, duration <= VocalSeparator.maxSeparatedSeconds else { return nil }
+        guard duration.isFinite, duration > 5, duration <= VocalSeparator.maxSeparatedSeconds else {
+            Self.log(String(format: "MJRM align skipped: length %.0fs file=%@", duration, fileURL.lastPathComponent))
+            return nil
+        }
         guard let vocals = await VocalSeparator.shared.vocals16k(from: fileURL, maxSeconds: duration + 1),
-              vocals.count > Self.sampleRate * 2 else { return nil }
+              vocals.count > Self.sampleRate * 2 else {
+            Self.log("MJRM align skipped: no separated vocals file=\(fileURL.lastPathComponent)")
+            return nil
+        }
         let started = Date()
 
         let words = Self.wordsToAlign(lines)
@@ -236,7 +245,10 @@ actor ForcedAligner {
                           Date().timeIntervalSince(started), words.count, tokens.count, result.score, fileURL.lastPathComponent)
         Self.log(line)
         // Lyrics that don't belong to this song (or a different version) fit poorly; keep the old timing then.
-        guard result.score > Self.minimumAverageLogProb else { return nil }
+        guard result.score > Self.minimumAverageLogProb else {
+            Self.log(String(format: "MJRM align not used: fit %.2f below %.2f", result.score, Self.minimumAverageLogProb))
+            return nil
+        }
         let aligned = Self.applyTimings(to: lyrics, words: words, tokenFrames: result.frames)
         recent[key] = aligned
         recentOrder.append(key)

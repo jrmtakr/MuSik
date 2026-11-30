@@ -161,7 +161,7 @@ struct AIRecognizedTrackInfo: Equatable, Sendable {
 @Observable
 final class SyncedLyricsService {
     static let shared = SyncedLyricsService()
-    nonisolated static let currentAlignmentVersion = 13
+    nonisolated static let currentAlignmentVersion = 14
 
     var currentLyrics: ResolvedTrackLyrics?
     var currentLoadingKey: String?

@@ -1445,11 +1445,11 @@ enum SongAudioListener {
 
             // 1b. Lyrics for this recording can still be off by the same few seconds throughout (a copy with a longer
             //     intro). When the words heard in the separated vocals agree on one delay, move every line by it.
+            //     Only lines sung once count (a repeated hook line can be matched to the copy before or after it,
+            //     which agrees on a wrong delay: "Too Many Years" was moved 7.3 s early), the matches must come from
+            //     across the song, and the singing itself must fit the moved lines better.
             if durationLocked, let heard {
-                let deltas = alignmentAnchors(heard: heard, lines: working.lines).map { $0.fileTime - $0.lyricTime }
-                if let shift = consistentShift(deltas) {
-                    working = shiftedLyrics(working, by: shift)
-                }
+                working = shiftedIfSingingAgrees(working, heard: heard, curve: curve, audioDuration: audioDuration)
             }
 
             // 2. Refine individual lines using >= 4 ordered multi-section heard anchors without clobbering uncovered sections.
@@ -1687,6 +1687,60 @@ enum SongAudioListener {
             alignmentVersion: lyrics.alignmentVersion,
             lines: lines
         )
+    }
+
+    /// `lyrics` moved by the one delay that heard lines sung only once agree on, when those lines come from across
+    /// the song and the singing fits the moved lines better; otherwise `lyrics` unchanged.
+    static func shiftedIfSingingAgrees(
+        _ lyrics: ResolvedTrackLyrics,
+        heard: [HeardWord],
+        curve: VocalEnvelope?,
+        audioDuration: Double?
+    ) -> ResolvedTrackLyrics {
+        let once = linesSungOnce(lyrics.lines)
+        let items = lyrics.lines.enumerated()
+            .filter { once.contains($0.offset) }
+            .map { (pos: $0.element.startTime, text: $0.element.text, origIndex: $0.offset) }
+        let anchors = collectMultiPeakAnchors(heard: heard, items: items, minScore: 0.6)
+        let deltas = anchors.map { $0.fileTime - $0.pos }
+        guard let shift = consistentShift(deltas) else { return lyrics }
+        let duration = audioDuration ?? (lyrics.lines.last?.endTime ?? 0)
+        guard anchorsCoverSong(anchors.map { $0.fileTime }, duration: duration) else {
+            DebugLogBuffer.shared.append(String(format: "MJRM shift %+.1fs skipped: matches bunched together (%ld)", shift, anchors.count))
+            return lyrics
+        }
+        guard let curve else { return lyrics }
+        let moved = shiftedLyrics(lyrics, by: shift)
+        let before = acousticTimingScore(for: lyrics, curve: curve)
+        let after = acousticTimingScore(for: moved, curve: curve)
+        guard after > before + 0.01 else {
+            DebugLogBuffer.shared.append(String(format: "MJRM shift %+.1fs skipped: singing fits better unmoved (%.3f vs %.3f)", shift, after, before))
+            return lyrics
+        }
+        DebugLogBuffer.shared.append(String(format: "MJRM shift %+.1fs anchors=%ld fit %.3f -> %.3f", shift, anchors.count, before, after))
+        return moved
+    }
+
+    /// Indexes of sung lines whose words appear only once in the song (at least 3 words), so a heard match can't be
+    /// a repeat of the same line somewhere else.
+    nonisolated static func linesSungOnce(_ lines: [SyncedLyricLine]) -> Set<Int> {
+        var keys: [Int: String] = [:]
+        var counts: [String: Int] = [:]
+        for (index, line) in lines.enumerated() where !line.isInstrumentalBreak && !line.isSpokenDialogue {
+            let words = tokens(line.text)
+            guard words.count >= 3 else { continue }
+            let key = words.joined(separator: " ")
+            keys[index] = key
+            counts[key, default: 0] += 1
+        }
+        return Set(keys.filter { counts[$0.value] == 1 }.map { $0.key })
+    }
+
+    /// True when the matched times fall in at least 3 of the song's 4 quarters.
+    nonisolated static func anchorsCoverSong(_ times: [Double], duration: Double) -> Bool {
+        guard duration > 0 else { return false }
+        let quarters = Set(times.map { max(0, min(3, Int($0 / duration * 4))) })
+        return quarters.count >= 3
     }
 
     /// One delay that most heard anchors agree on, or nil. Needs at least 8 anchors, at most 0.8 s typical
