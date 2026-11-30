@@ -991,6 +991,46 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(SongAudioListener.alignerOffsetIsAcceptable([-6, 5, 0.1, 9, -3, 0.2, 7]), "Scattered matches prove nothing")
     }
 
+    func testDiscoverQueueTreatsVersionsOfASongAsOneSong() {
+        let base = DiscoverQueueService.baseSongKey(title: "Espresso", artist: "Sabrina Carpenter")
+        XCTAssertEqual(base, "espresso")
+        XCTAssertEqual(DiscoverQueueService.baseSongKey(title: "Espresso (Sped Up)", artist: "Sabrina Carpenter"), base)
+        XCTAssertEqual(DiscoverQueueService.baseSongKey(title: "Espresso (Official Video)", artist: "Sabrina Carpenter"), base)
+        XCTAssertEqual(DiscoverQueueService.baseSongKey(title: "Espresso Remix", artist: "Sabrina Carpenter"), base)
+        XCTAssertNotEqual(DiscoverQueueService.baseSongKey(title: "Please Please Please", artist: "Sabrina Carpenter"), base)
+    }
+
+    func testDiscoverQueueSkipsVideosAboutASong() {
+        XCTAssertTrue(DiscoverQueueService.isNotASong("Sabrina Carpenter - The Making of 'Nonsense' (Vevo Footnotes)"))
+        XCTAssertTrue(DiscoverQueueService.isNotASong("Sabrina Carpenter Interview on Espresso"))
+        XCTAssertFalse(DiscoverQueueService.isNotASong("Sabrina Carpenter - Nonsense (Official Video)"))
+        XCTAssertEqual(DiscoverQueueService.baseSongKey(title: "Nonsense (Remix) with Coi Leray [Lyric Video] ft. Coi Leray", artist: "Sabrina Carpenter"),
+                       DiscoverQueueService.baseSongKey(title: "Nonsense (Official Video)", artist: "Sabrina Carpenter"))
+    }
+
+    func testThePlayingSongIsListenedToFirst() {
+        XCTAssertEqual(AnalysisGate.nextIndex(waiting: ["/a.mp4", "/b.mp4", "/c.mp4"], playing: "/c.mp4"), 2)
+        XCTAssertEqual(AnalysisGate.nextIndex(waiting: ["/a.mp4", "/b.mp4"], playing: "/z.mp4"), 0)
+        XCTAssertEqual(AnalysisGate.nextIndex(waiting: ["/a.mp4"], playing: nil), 0)
+    }
+
+    func testMadeUpWordsAndLoopsAreLeftOutOfTranscribedLyrics() {
+        XCTAssertTrue(SongAudioListener.isMostlyRealWords("I'm feeling so much nonsense tonight"))
+        XCTAssertFalse(SongAudioListener.isMostlyRealWords("Zxqvb fhqwhgads blorptastic wuxxle"))
+        XCTAssertTrue(SongAudioListener.isMostlyRealWords("ナンセンス 今夜"), "Other scripts are kept")
+        func h(_ token: String, _ i: Int) -> HeardWord { HeardWord(token: token, rawText: token, time: Double(i), endTime: Double(i) + 0.4) }
+        let loop = ["na", "na", "na", "na", "na", "na", "na"].enumerated().map { h($1, $0) }
+        XCTAssertEqual(SongAudioListener.withoutRepeatLoops(loop).count, 4)
+        let phrase = (0..<5).flatMap { i in ["say", "it", "again"].enumerated().map { h($1, i * 3 + $0) } }
+        XCTAssertEqual(SongAudioListener.withoutRepeatLoops(phrase).map(\.token), ["say", "it", "again", "say", "it", "again"])
+    }
+
+    func testLookedUpStreamsAreOnlyUsedWhileFresh() {
+        let now = Date()
+        XCTAssertTrue(DiscoverQueueService.prefetchIsFresh(now.addingTimeInterval(-60), now: now))
+        XCTAssertFalse(DiscoverQueueService.prefetchIsFresh(now.addingTimeInterval(-25 * 60), now: now))
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
