@@ -1127,7 +1127,7 @@ final class MuseJRMTests: XCTestCase {
 
     func testLibraryIsOnlyAnalyzedInTheBackgroundOnACoolPhone() {
         XCTAssertTrue(SongIdentificationService.backgroundWorkAllowed(thermal: .nominal, lowPower: false))
-        XCTAssertTrue(SongIdentificationService.backgroundWorkAllowed(thermal: .fair, lowPower: false), "Normal in-use warmth: go ahead")
+        XCTAssertFalse(SongIdentificationService.backgroundWorkAllowed(thermal: .fair, lowPower: false), "Warm phone: wait")
         XCTAssertFalse(SongIdentificationService.backgroundWorkAllowed(thermal: .serious, lowPower: false))
         XCTAssertFalse(SongIdentificationService.backgroundWorkAllowed(thermal: .nominal, lowPower: true), "Low Power Mode: wait")
         XCTAssertGreaterThanOrEqual(SongIdentificationService.backgroundRestSeconds, 10)
@@ -1643,6 +1643,12 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(PlaybackStartGate.hasSettled(isPlaying: true, currentTime: 0.5), "Song just started: playing comes first")
         XCTAssertTrue(PlaybackStartGate.hasSettled(isPlaying: true, currentTime: 4.5))
         XCTAssertTrue(PlaybackStartGate.hasSettled(isPlaying: false, currentTime: 0), "Paused: nothing to wait for")
+    }
+
+
+    func testLyricsWaitForTheModelsBeforeShowing() {
+        XCTAssertEqual(SyncedLyricsService.pendingAlignmentVersion, SyncedLyricsService.currentAlignmentVersion - 1,
+                       "Lyrics shown before the models finished are timed again next time")
     }
 
 }
