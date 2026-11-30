@@ -1107,6 +1107,16 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(NetworkStatus.cellularSaveDelaySeconds, 10)
     }
 
+    func testTrendingKeepsOnlyRecentReleases() {
+        let formatter = ISO8601DateFormatter()
+        let now = formatter.date(from: "2026-11-30T12:00:00Z")!
+        XCTAssertTrue(TrendingArtistsService.isRecentRelease("2026-10-03", now: now))
+        XCTAssertTrue(TrendingArtistsService.isRecentRelease("2026-03-15", now: now))
+        XCTAssertFalse(TrendingArtistsService.isRecentRelease("2024-04-11", now: now), "Espresso (2024) isn't new")
+        XCTAssertFalse(TrendingArtistsService.isRecentRelease(nil, now: now))
+        XCTAssertFalse(TrendingArtistsService.isRecentRelease("soon", now: now))
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
