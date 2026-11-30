@@ -1087,6 +1087,14 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(SongAudioListener.alignerAgreesWithHeard(timed, heard: heard), "Lines placed right agree with what was heard")
     }
 
+    func testLibraryIsOnlyAnalyzedInTheBackgroundOnACoolPhone() {
+        XCTAssertTrue(SongIdentificationService.backgroundWorkAllowed(thermal: .nominal, lowPower: false))
+        XCTAssertFalse(SongIdentificationService.backgroundWorkAllowed(thermal: .fair, lowPower: false), "Warm phone: wait")
+        XCTAssertFalse(SongIdentificationService.backgroundWorkAllowed(thermal: .serious, lowPower: false))
+        XCTAssertFalse(SongIdentificationService.backgroundWorkAllowed(thermal: .nominal, lowPower: true), "Low Power Mode: wait")
+        XCTAssertGreaterThanOrEqual(SongIdentificationService.backgroundRestSeconds, 10)
+    }
+
     // MARK: - Uncensored Lyrics
 
     func testMaskedWordsAreWrittenOut() {
