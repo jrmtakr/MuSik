@@ -1441,6 +1441,12 @@ final class SyncedLyricsService {
             if let heard, !heard.isEmpty {
                 let report = pre?.report ?? SongAudioListener.versionAlignmentConfidence(heard: heard, lyrics: cand)
                 let foreignMismatch = englishASROnForeignTrack || (isNonEnglish && Self.containsNonLatinScript(cand))
+                // How much of what was sung these words actually match counts far more than where they came from:
+                // Nujabes "Luv(sic.) pt3" got a word-timed version with junk lines ("Luvpt3 - Nujabes", "Luva Luvo
+                // Luv Luv") that matched 12 of 68 lines, over plain versions of the real lyrics.
+                if !foreignMismatch {
+                    score += report.globalMatchRatio * 1.5
+                }
                 switch report.verdict {
                 case .confirmed:
                     confirmed = true
