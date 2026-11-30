@@ -2775,8 +2775,6 @@ enum SongAudioListener {
         )
     }
 
-    /// Generates time-synced lyrics directly from the whole-song AI Speech transcription when
-    /// an unreleased, mostly-instrumental adlib track, or local song does not exist in any online lyrics database.
     /// Heard words with runaway repeats cut down: the same word more than 4 times in a row, or the same 2-6 word
     /// phrase more than twice in a row, as the speech model does when it gets stuck.
     nonisolated static func withoutRepeatLoops(_ words: [HeardWord]) -> [HeardWord] {
@@ -2818,6 +2816,8 @@ enum SongAudioListener {
         return Double(unknown) <= Double(words.count) * 0.5
     }
 
+    /// Generates time-synced lyrics directly from the whole-song AI Speech transcription when
+    /// an unreleased, mostly-instrumental adlib track, or local song does not exist in any online lyrics database.
     static func buildSyncedLyricsFromHeard(
         _ heard: [HeardWord],
         trackTitle: String,

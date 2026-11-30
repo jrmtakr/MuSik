@@ -489,7 +489,6 @@ final class DiscoverQueueService {
         return true
     }
 
-    @discardableResult
     // MARK: Ready-to-play streams
 
     /// Streams already looked up for the next songs, so skipping starts them right away instead of after a lookup.
@@ -536,6 +535,7 @@ final class DiscoverQueueService {
         }
     }
 
+    @discardableResult
     func playPreviousDiscoverItem() async -> Bool {
         guard playedDiscoverStack.count >= 2 else { return false }
         _ = playedDiscoverStack.popLast()
