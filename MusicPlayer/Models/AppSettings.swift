@@ -90,7 +90,9 @@ enum SearchEngineOption: String, CaseIterable, Identifiable {
     }
 
     func searchURL(for query: String) -> URL? {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+        // With "Official audio for YouTube search" on, YouTube lists the album versions first.
+        let searchText = self == .youtube && AppSettings.prefersOfficialAudio ? Self.officialAudioQuery(query) : query
+        guard let encoded = searchText.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
             return nil
         }
         switch self {
@@ -101,6 +103,22 @@ enum SearchEngineOption: String, CaseIterable, Identifiable {
         case .bing: return URL(string: "https://www.bing.com/search?q=\(encoded)")
         case .yahoo: return URL(string: "https://search.yahoo.com/search?p=\(encoded)")
         }
+    }
+
+    /// Words that mean the search already asks for a particular kind of upload; the query is left alone then.
+    static let uploadKindWords: Set<String> = [
+        "audio", "video", "mv", "live", "remix", "lyrics", "lyric", "cover", "karaoke", "instrumental", "acoustic",
+        "sped", "slowed", "nightcore", "trailer", "podcast", "interview", "reaction", "tutorial", "review",
+        "gameplay", "full", "album", "playlist", "mix", "edit", "amv", "shorts"
+    ]
+
+    /// "espresso" → "espresso official audio", so YouTube puts the album versions ahead of music videos.
+    static func officialAudioQuery(_ query: String) -> String {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return query }
+        let words = Set(trimmed.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init))
+        guard words.isDisjoint(with: uploadKindWords) else { return trimmed }
+        return trimmed + " official audio"
     }
 }
 
