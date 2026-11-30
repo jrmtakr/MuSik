@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import CoreML
 import Foundation
@@ -49,7 +50,7 @@ actor ForcedAligner {
     private var model: MLModel?
     private var loadTask: Task<MLModel?, Never>?
     private var lastFailure: Date?
-    private var recent: [String: ResolvedTrackLyrics] = [:]
+    private var recent: [String: (lyrics: ResolvedTrackLyrics, fit: Double)] = [:]
     private var recentOrder: [String] = []
 
     // MARK: Status shown in Settings
@@ -207,6 +208,11 @@ actor ForcedAligner {
     /// The lyrics with every line and word timed to where it's sung in `fileURL`, or nil when the model isn't
     /// available or the lyrics don't fit the singing well enough to trust.
     func align(_ lyrics: ResolvedTrackLyrics, fileURL: URL) async -> ResolvedTrackLyrics? {
+        await alignWithFit(lyrics, fileURL: fileURL)?.lyrics
+    }
+
+    /// The timed lyrics and how well they fit the singing (average log-probability per letter; higher is better).
+    func alignWithFit(_ lyrics: ResolvedTrackLyrics, fileURL: URL) async -> (lyrics: ResolvedTrackLyrics, fit: Double)? {
         let lines = lyrics.lines.filter { !$0.isInstrumentalBreak && !$0.isSpokenDialogue }
         guard !lines.isEmpty, FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
         let key = (VocalSeparator.cacheKey(for: fileURL) ?? fileURL.path) + "|" + String(lines.map(\.text).joined(separator: "\n").hashValue)
@@ -259,10 +265,14 @@ actor ForcedAligner {
             return nil
         }
         let aligned = Self.applyTimings(to: lyrics, words: words, tokenFrames: result.frames)
-        recent[key] = aligned
+        let firstLines = aligned.lines.prefix(3).map { String(format: "%.1f", $0.startTime) }.joined(separator: ",")
+        let before = lyrics.lines.filter { !$0.isInstrumentalBreak && !$0.isSpokenDialogue }.prefix(3)
+            .map { String(format: "%.1f", $0.startTime) }.joined(separator: ",")
+        Self.log("MJRM align first lines \(firstLines) (were \(before))")
+        recent[key] = (aligned, result.score)
         recentOrder.append(key)
         if recentOrder.count > 6 { recent[recentOrder.removeFirst()] = nil }
-        return aligned
+        return (aligned, result.score)
     }
 
     /// Below this average log-probability per letter, the lyrics don't match the singing well enough to use.
@@ -320,6 +330,9 @@ actor ForcedAligner {
             let count = max(0, min(windowSamples, samples.count - start))
             if count > 0 {
                 samples.withUnsafeBufferPointer { src in pointer.update(from: src.baseAddress! + start, count: count) }
+                // The model was trained on audio scaled to zero mean and unit variance; the separated vocals are
+                // much quieter than that, which weakens every letter's score.
+                normalize(pointer, count: count)
             }
             guard let provider = try? MLDictionaryFeatureProvider(dictionary: ["waveform": input]),
                   let output = try? model.prediction(from: provider),
@@ -327,6 +340,23 @@ actor ForcedAligner {
                   let array = output.featureValue(for: name)?.multiArrayValue else { return nil }
             return VocalSeparator.readFloats(array, count: framesPerWindow * classes)
         }
+    }
+
+    /// Scales `count` samples to zero mean and unit variance in place (as the model's training audio was). Near
+    /// silence is left as it is so noise isn't blown up.
+    nonisolated static func normalize(_ samples: UnsafeMutablePointer<Float>, count: Int) {
+        guard count > 1 else { return }
+        var mean: Float = 0
+        var meanSquare: Float = 0
+        vDSP_meanv(samples, 1, &mean, vDSP_Length(count))
+        vDSP_measqv(samples, 1, &meanSquare, vDSP_Length(count))
+        let variance = max(0, meanSquare - mean * mean)
+        let deviation = variance.squareRoot()
+        guard deviation > 1e-4 else { return }
+        var negMean = -mean
+        var scale = 1 / deviation
+        vDSP_vsadd(samples, 1, &negMean, samples, 1, vDSP_Length(count))
+        vDSP_vsmul(samples, 1, &scale, samples, 1, vDSP_Length(count))
     }
 
     /// Stitches per-window model output (`run` returns `framesPerWindow × classes` values for the window starting at

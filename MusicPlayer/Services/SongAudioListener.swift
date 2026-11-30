@@ -1482,8 +1482,9 @@ enum SongAudioListener {
         // 3. Word timing model: line every lyric word up with the separated singing itself. When it fits, its times
         //    replace the estimates above (instrumental breaks are then added back for the gaps).
         //    Only on the background pass (with what was heard), so lyrics still show right away when a song starts.
-        if let heard, let timed = await ForcedAligner.shared.align(working, fileURL: fileURL),
-           alignerAgreesWithHeard(timed, heard: heard) {
+        if let heard, let aligned = await ForcedAligner.shared.alignWithFit(working, fileURL: fileURL),
+           alignerAgreesWithHeard(aligned.lyrics, heard: heard, fit: aligned.fit) {
+            let timed = aligned.lyrics
             var result = insertSpokenDialogueAndBreaks(in: timed, heard: nil, curve: curve)
             result = await addingHeldEnding(to: result, fileURL: fileURL, heard: heard)
             result.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
@@ -1815,7 +1816,15 @@ enum SongAudioListener {
 
     /// False when lines sung once, as placed by the word timing model, sit consistently more than 1.5 s away from
     /// where the speech model heard them (Espresso came out about 4.8 s off). The other timing is used then.
-    static func alignerAgreesWithHeard(_ timed: ResolvedTrackLyrics, heard: [HeardWord]) -> Bool {
+    /// A fit at least this good means the word timing model found every word in the singing; the speech model's own
+    /// word times (often a second or more off on music) don't overrule it then.
+    static let trustedAlignerFit = -3.5
+
+    static func alignerAgreesWithHeard(_ timed: ResolvedTrackLyrics, heard: [HeardWord], fit: Double? = nil) -> Bool {
+        if let fit, fit >= trustedAlignerFit {
+            DebugLogBuffer.shared.append(String(format: "MJRM align check skipped: fit %.2f is trusted", fit))
+            return true
+        }
         let once = linesSungOnce(timed.lines)
         let items = timed.lines.enumerated()
             .filter { once.contains($0.offset) }
