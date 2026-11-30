@@ -117,7 +117,6 @@ struct MusicPlayerApp: App {
 
     @State private var showPlayerSheet = false
     @State private var quickLookTarget: QuickLookTarget?
-    @State private var showModelRestorePicker = false
     @State private var modelRestorePromptAnswered = false
 
     var body: some Scene {
@@ -128,20 +127,21 @@ struct MusicPlayerApp: App {
                     get: { ModelKeeper.shared.waitingForRestore && !modelRestorePromptAnswered },
                     set: { if !$0 { modelRestorePromptAnswered = true } }
                 )) {
-                    Button("Restore") { showModelRestorePicker = true }
+                    Button("Restore") {
+                        FolderPicker.present { url in
+                            guard let url else { return }
+                            Task {
+                                if await ModelKeeper.shared.restore(from: url) {
+                                    await WhisperTranscriptionEngine.shared.downloadNow()
+                                }
+                            }
+                        }
+                    }
                     Button("Download Instead") {
                         Task { await WhisperTranscriptionEngine.shared.downloadNow() }
                     }
                 } message: {
                     Text("You saved a copy of the lyrics models. Tap Restore, then in the picker open \(ModelKeeper.shared.savedLocation ?? "On My iPhone › Downloads › \(ModelKeeper.copyFolderName)") and tap Open. It takes seconds instead of a new download.")
-                }
-                .fileImporter(isPresented: $showModelRestorePicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
-                    guard case .success(let urls) = result, let url = urls.first else { return }
-                    Task {
-                        if await ModelKeeper.shared.restore(from: url) {
-                            await WhisperTranscriptionEngine.shared.downloadNow()
-                        }
-                    }
                 }
                 .environment(mediaManager)
                 .environment(wifiServer)
