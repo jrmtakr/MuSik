@@ -1481,7 +1481,8 @@ enum SongAudioListener {
         // 3. Word timing model: line every lyric word up with the separated singing itself. When it fits, its times
         //    replace the estimates above (instrumental breaks are then added back for the gaps).
         //    Only on the background pass (with what was heard), so lyrics still show right away when a song starts.
-        if heard != nil, let timed = await ForcedAligner.shared.align(working, fileURL: fileURL) {
+        if let heard, let timed = await ForcedAligner.shared.align(working, fileURL: fileURL),
+           alignerAgreesWithHeard(timed, heard: heard) {
             var result = insertSpokenDialogueAndBreaks(in: timed, heard: nil, curve: curve)
             result = await addingHeldEnding(to: result, fileURL: fileURL, heard: heard)
             result.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
@@ -1809,6 +1810,30 @@ enum SongAudioListener {
         }
         DebugLogBuffer.shared.append(String(format: "MJRM shift %+.1fs anchors=%ld fit %.3f -> %.3f", shift, anchors.count, before, after))
         return moved
+    }
+
+    /// False when lines sung once, as placed by the word timing model, sit consistently more than 1.5 s away from
+    /// where the speech model heard them (Espresso came out about 4.8 s off). The other timing is used then.
+    static func alignerAgreesWithHeard(_ timed: ResolvedTrackLyrics, heard: [HeardWord]) -> Bool {
+        let once = linesSungOnce(timed.lines)
+        let items = timed.lines.enumerated()
+            .filter { once.contains($0.offset) }
+            .map { (pos: $0.element.startTime, text: $0.element.text, origIndex: $0.offset) }
+        let deltas = collectMultiPeakAnchors(heard: heard, items: items, minScore: 0.6).map { $0.fileTime - $0.pos }
+        let verdict = alignerOffsetIsAcceptable(deltas)
+        let median = deltas.sorted().dropFirst(deltas.count / 2).first ?? 0
+        DebugLogBuffer.shared.append(String(format: "MJRM align check anchors=%ld median=%+.2fs %@",
+                                            deltas.count, median, verdict ? "kept" : "not used"))
+        return verdict
+    }
+
+    /// The word timing model's lines are trusted unless enough heard lines (6+) agree it is off by more than 1.5 s.
+    nonisolated static func alignerOffsetIsAcceptable(_ deltas: [Double]) -> Bool {
+        guard deltas.count >= 6 else { return true }
+        let sorted = deltas.sorted()
+        let median = sorted[sorted.count / 2]
+        let within = deltas.filter { abs($0 - median) <= 1.0 }.count
+        return !(abs(median) > 1.5 && Double(within) >= Double(deltas.count) * 0.5)
     }
 
     /// Indexes of sung lines whose words appear only once in the song (at least 3 words), so a heard match can't be

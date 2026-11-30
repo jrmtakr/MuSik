@@ -928,8 +928,25 @@ final class MediaManager {
 
     /// A streamed song finished saving to the library while it plays: from now on it's that saved song (Last Played,
     /// lyrics and timing analysis use the file), and the stream simply keeps playing.
-    func adoptSavedCopy(_ saved: MediaItem, forRemotePath remotePath: String) {
+    /// Only when the saved file is the same recording as the stream (lengths within 1.5 s): lyrics are timed to the
+    /// saved file, so a different version (a music video with a longer intro) would put every line off.
+    @MainActor
+    func adoptSavedCopy(_ saved: MediaItem, forRemotePath remotePath: String) async {
         guard currentItem?.relativePath == remotePath else { return }
+        let playing = duration
+        let savedSeconds: Double
+        if let known = saved.durationSeconds, known > 0 {
+            savedSeconds = known
+        } else {
+            savedSeconds = (try? await AVURLAsset(url: saved.fileURL).load(.duration).seconds) ?? 0
+        }
+        guard currentItem?.relativePath == remotePath else { return }
+        if playing > 1, savedSeconds.isFinite, savedSeconds > 1, abs(savedSeconds - playing) > 1.5 {
+            DebugLogBuffer.shared.append(String(format: "MJRM saved copy is a different version (%.1fs, playing %.1fs); kept for next time",
+                                                savedSeconds, playing))
+            return
+        }
+        DebugLogBuffer.shared.append(String(format: "MJRM saved copy adopted %.1fs file=%@", savedSeconds, saved.fileName))
         if thumbnails[saved.relativePath] == nil, let art = thumbnails[remotePath] {
             thumbnails[saved.relativePath] = art
         }

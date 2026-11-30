@@ -475,7 +475,7 @@ final class DiscoverQueueService {
                 fallbackStreams: fallbacks,
                 sourceVideoID: videoID
             ) else { return }
-            MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath)
+            await MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath)
         }
         return true
     }

@@ -1342,7 +1342,7 @@ final class TrendingArtistsService {
         let remotePath = "__remote__/\(stream.url.absoluteString)"
         Task { @MainActor in
             guard let saved = await self.cacheTrendingSongOffline(song, downloader: WebMediaDownloader.shared, showsProgress: false) else { return }
-            MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath)
+            await MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath)
         }
         return true
     }
