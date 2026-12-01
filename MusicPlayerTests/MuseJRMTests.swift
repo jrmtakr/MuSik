@@ -1692,4 +1692,10 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(MediaManager.timeWorthPublishing(10.05, previous: 10.0, inBackground: true))
         XCTAssertTrue(MediaManager.timeWorthPublishing(10.5, previous: 10.0, inBackground: true))
     }
+
+    func testLyricsClockReanchorsFiveTimesASecondOrOnAJump() {
+        XCTAssertFalse(LyricsClock.needsReanchor(sinceLast: 0.05, predicted: 10.0, reported: 10.02))
+        XCTAssertTrue(LyricsClock.needsReanchor(sinceLast: 0.21, predicted: 10.0, reported: 10.02))
+        XCTAssertTrue(LyricsClock.needsReanchor(sinceLast: 0.05, predicted: 10.0, reported: 12.0), "A seek snaps at once")
+    }
 }
