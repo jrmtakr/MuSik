@@ -1708,4 +1708,34 @@ final class MuseJRMTests: XCTestCase {
         UserDefaults.standard.set(true, forKey: key)
         XCTAssertTrue(AppSettings.showsVideoWindowWhenLeavingApp)
     }
+
+    func testPastedYouTubeLinksDownloadUpTo720pFirst() {
+        func stream(_ label: String) -> DetectedBrowserMedia {
+            DetectedBrowserMedia(url: URL(string: "https://example.com/\(label)")!, isHLS: false, isAudio: false, qualityLabel: label)
+        }
+        let ordered = WebMediaDownloader.fastStreamsFirst([stream("1080p MP4"), stream("720p MP4"), stream("480p MP4")])
+        XCTAssertEqual(ordered.map(\.qualityLabel), ["720p MP4", "480p MP4", "1080p MP4"], "1080p stays as a fallback")
+        let onlyHD = WebMediaDownloader.fastStreamsFirst([stream("1080p MP4"), stream("HLS Multi-Quality")])
+        XCTAssertEqual(onlyHD.map(\.qualityLabel), ["1080p MP4", "HLS Multi-Quality"], "Order kept when nothing is 720p or less")
+        XCTAssertGreaterThanOrEqual(WebMediaDownloader.downloadPieceBytes, 1_048_576)
+    }
+
+    func testLyricTimingIsOnUnlessTurnedOff() {
+        let key = "musicplayer.lyrics.analysisEnabled"
+        let saved = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(saved, forKey: key) }
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertTrue(AppSettings.isLyricAnalysisEnabled, "On by default")
+        UserDefaults.standard.set(false, forKey: key)
+        XCTAssertFalse(AppSettings.isLyricAnalysisEnabled)
+    }
+
+    func testNothingIsListenedToWithLyricTimingOff() async {
+        let key = "musicplayer.lyrics.analysisEnabled"
+        let saved = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(saved, forKey: key) }
+        UserDefaults.standard.set(false, forKey: key)
+        let summary = await SongAudioListener.listenWithSummary(to: URL(fileURLWithPath: "/nonexistent/song.m4a"), titleHint: "Song")
+        XCTAssertTrue(summary.words.isEmpty)
+    }
 }
