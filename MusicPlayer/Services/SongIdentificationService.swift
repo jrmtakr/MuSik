@@ -296,8 +296,17 @@ final class SongIdentificationService {
 
     /// Library songs that aren't playing are analyzed only on a cool phone (thermal state nominal) outside Low
     /// Power Mode, to keep the phone cool. The song that's playing never waits (it's moved to the front).
-    nonisolated static func backgroundWorkAllowed(thermal: ProcessInfo.ThermalState, lowPower: Bool) -> Bool {
-        !lowPower && thermal == .nominal
+    /// On the charger a slightly warm phone ("fair") may also work: the heat lands on the nightstand, not in your
+    /// hand, and songs are timed before you play them.
+    nonisolated static func backgroundWorkAllowed(thermal: ProcessInfo.ThermalState, lowPower: Bool, charging: Bool = false) -> Bool {
+        guard !lowPower else { return false }
+        return thermal == .nominal || (charging && thermal == .fair)
+    }
+
+    private static var isCharging: Bool {
+        let device = UIDevice.current
+        if !device.isBatteryMonitoringEnabled { device.isBatteryMonitoringEnabled = true }
+        return device.batteryState == .charging || device.batteryState == .full
     }
 
     /// True while library analysis waits for the phone to cool down (or Low Power Mode to end).
@@ -323,7 +332,8 @@ final class SongIdentificationService {
         movePlayingSongToFront()
         while !playingSongIsNext,
               !Self.backgroundWorkAllowed(thermal: ProcessInfo.processInfo.thermalState,
-                                          lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) {
+                                          lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                                          charging: Self.isCharging) {
             if !logged {
                 DebugLogBuffer.shared.append("MJRM library analysis paused: phone hot or Low Power Mode")
                 logged = true
@@ -652,7 +662,8 @@ final class SongIdentificationService {
                         lyrics: verified.lyrics,
                         heard: nil,
                         fileURL: item.fileURL,
-                        precomputedCurve: vocalCurve
+                        precomputedCurve: vocalCurve,
+                        wordTimingWithoutListening: true
                     )
                     SyncedLyricsService.shared.storeAlignedLyrics(aligned, for: item)
                     SyncDiagnosticsService.shared.updateTrack(relativePath: request.relativePath) { diag in

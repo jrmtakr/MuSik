@@ -346,6 +346,12 @@ actor WhisperTranscriptionEngine {
 
     private var recentTranscripts: [String: (summary: TranscriptionSummary, coveredSeconds: Double, wholeSong: Bool, storedAt: Date)] = [:]
 
+    /// True when this song was listened to recently, so asking again costs nothing.
+    func hasRecentTranscript(for fileURL: URL) -> Bool {
+        guard let key = Self.transcriptCacheKey(for: fileURL) else { return false }
+        return recentTranscripts[key] != nil || inFlightTranscripts[key] != nil
+    }
+
     private static func transcriptCacheKey(for url: URL) -> String? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0

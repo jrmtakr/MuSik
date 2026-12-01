@@ -155,6 +155,7 @@ final class MediaManager {
         setupAudioSession()
         setupAudioNotifications()
         setupLockScreenPlaybackGuard()
+        setupForegroundTracking()
         setupRemoteCommands()
         setupEqualizerCallbacks()
         loadPlaylists()
@@ -196,6 +197,14 @@ final class MediaManager {
     }
 
     @ObservationIgnored private var lockScreenObserver: NSObjectProtocol?
+    @ObservationIgnored private var foregroundObserver: NSObjectProtocol?
+    /// While the app is in the background nothing on screen shows the time, so it's published twice a second
+    /// instead of twenty times (less work for the phone while the screen is locked).
+    @ObservationIgnored private var isInBackground = false
+
+    nonisolated static func timeWorthPublishing(_ new: Double, previous: Double, inBackground: Bool) -> Bool {
+        !inBackground || abs(new - previous) >= 0.5
+    }
 
     /// Locking the screen sometimes stopped the song: iOS pauses a player that was showing video, and the app still
     /// thought it was playing. For a few seconds after going to the background, a song the app is playing that the
@@ -206,6 +215,7 @@ final class MediaManager {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.isInBackground = true
             guard let self, self.isPlaying else { return }
             Task { @MainActor [weak self] in
                 for _ in 0..<8 {
@@ -217,6 +227,29 @@ final class MediaManager {
                     }
                 }
             }
+        }
+    }
+
+    private func setupForegroundTracking() {
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.isInBackground = false
+            self.refreshTimeNow()
+        }
+    }
+
+    /// Brings the shown time up to date right away (coming back from the background).
+    private func refreshTimeNow() {
+        guard !isScrubbing else { return }
+        if isUsingFFmpegBackend {
+            if let elapsed = ffmpegPlayer?.currentPlaybackTime, elapsed.isFinite, elapsed >= 0 { currentTime = elapsed }
+        } else if !isUsingEqualizerBackend, let player {
+            let elapsed = CMTimeGetSeconds(player.currentTime())
+            if elapsed.isFinite, elapsed >= 0 { currentTime = elapsed }
         }
     }
 
@@ -1089,7 +1122,9 @@ final class MediaManager {
                         if settling {
                             self.seekSettlingUntil = .distantPast
                         }
-                        self.currentTime = elapsed
+                        if Self.timeWorthPublishing(elapsed, previous: self.currentTime, inBackground: self.isInBackground) {
+                            self.currentTime = elapsed
+                        }
                     }
                 }
             }
@@ -3598,7 +3633,9 @@ final class MediaManager {
                     if settling {
                         self.seekSettlingUntil = .distantPast
                     }
-                    self.currentTime = elapsed
+                    if Self.timeWorthPublishing(elapsed, previous: self.currentTime, inBackground: self.isInBackground) {
+                        self.currentTime = elapsed
+                    }
                 }
             }
 
@@ -3755,7 +3792,9 @@ final class MediaManager {
     private func setupEqualizerCallbacks() {
         equalizerPlayer.onProgressUpdate = { [weak self] elapsed, totalDuration in
             guard let self, self.isUsingEqualizerBackend, !self.isScrubbing else { return }
-            self.currentTime = elapsed
+            if Self.timeWorthPublishing(elapsed, previous: self.currentTime, inBackground: self.isInBackground) {
+                self.currentTime = elapsed
+            }
             if totalDuration > 0, abs(self.duration - totalDuration) > 0.1 {
                 self.duration = totalDuration
                 if let path = self.currentItem?.relativePath {

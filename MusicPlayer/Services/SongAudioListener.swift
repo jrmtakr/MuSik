@@ -1424,11 +1424,15 @@ enum SongAudioListener {
     // MARK: - Hybrid Automatic Whole-Song Aligner (Whisper/STT + Section-DTW + Real-Time Word & Dialogue Timings)
 
     /// Automatically lines up ANY `lyrics` against `fileURL` into real-time synced line, word, and spoken dialogue timings.
+    /// `wordTimingWithoutListening`: lyrics published for this exact recording get word-by-word timing from the
+    /// word timing model without the speech model having listened (it's checked against the published line times
+    /// instead). The speech model is the biggest source of heat, and those lyrics don't need it.
     static func autoAlign(
         lyrics: ResolvedTrackLyrics,
         heard: [HeardWord]?,
         fileURL: URL,
-        precomputedCurve: VocalEnvelope? = nil
+        precomputedCurve: VocalEnvelope? = nil,
+        wordTimingWithoutListening: Bool = false
     ) async -> ResolvedTrackLyrics {
         guard !lyrics.lines.isEmpty else { return lyrics }
 
@@ -1480,8 +1484,10 @@ enum SongAudioListener {
         // 3. Word timing model: line every lyric word up with the separated singing itself. When it fits, its times
         //    replace the estimates above (instrumental breaks are then added back for the gaps).
         //    Only on the background pass (with what was heard), so lyrics still show right away when a song starts.
-        if let heard, let aligned = await ForcedAligner.shared.alignWithFit(working, fileURL: fileURL),
-           alignerAgreesWithHeard(aligned.lyrics, heard: heard, fit: aligned.fit) {
+        let mayUseWordTiming = heard != nil || (wordTimingWithoutListening && durationLocked)
+        if mayUseWordTiming, let aligned = await ForcedAligner.shared.alignWithFit(working, fileURL: fileURL),
+           heard.map({ alignerAgreesWithHeard(aligned.lyrics, heard: $0, fit: aligned.fit) })
+            ?? alignerAgreesWithPublished(aligned.lyrics, published: working, fit: aligned.fit) {
             let timed = aligned.lyrics
             var result = insertSpokenDialogueAndBreaks(in: timed, heard: nil, curve: curve)
             result = await addingHeldEnding(to: result, fileURL: fileURL, heard: heard)
@@ -1538,6 +1544,38 @@ enum SongAudioListener {
         }
         working.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
         return working
+    }
+
+    /// Word timing checked against lyrics published for this recording (no speech model): a good fit, and lines
+    /// starting within 0.6 s of the published times (median over 8+ lines). Otherwise the published timing stays.
+    static func alignerAgreesWithPublished(_ aligned: ResolvedTrackLyrics, published: ResolvedTrackLyrics, fit: Double?) -> Bool {
+        guard let fit, fit >= trustedAlignerFit,
+              let difference = medianLineStartDifference(aligned.lines, published.lines) else {
+            DebugLogBuffer.shared.append("MJRM align without listening not used: fit \(fit.map { String(format: "%.2f", $0) } ?? "-")")
+            return false
+        }
+        DebugLogBuffer.shared.append(String(format: "MJRM align without listening: fit %.2f, lines %.2fs from published", fit, difference))
+        return difference <= 0.6
+    }
+
+    /// Median distance between the starts of the same lines in two timings (lines paired by text, in order), or nil
+    /// when fewer than 8 lines pair up.
+    nonisolated static func medianLineStartDifference(_ a: [SyncedLyricLine], _ b: [SyncedLyricLine]) -> Double? {
+        func key(_ text: String) -> String {
+            text.lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        let others = b.filter { !$0.isInstrumentalBreak && !key($0.text).isEmpty }
+        var next = 0
+        var differences: [Double] = []
+        for line in a where !line.isInstrumentalBreak && !key(line.text).isEmpty {
+            guard let found = others[next...].firstIndex(where: { key($0.text) == key(line.text) }) else { continue }
+            differences.append(abs(line.startTime - others[found].startTime))
+            next = found + 1
+            if next >= others.count { break }
+        }
+        guard differences.count >= 8 else { return nil }
+        let sorted = differences.sorted()
+        return sorted[sorted.count / 2]
     }
 
     static let untimedNote = "timing comes after the song is listened to"

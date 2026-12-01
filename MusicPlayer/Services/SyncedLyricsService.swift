@@ -756,6 +756,11 @@ final class SyncedLyricsService {
 
     /// One background listen per song (when the speech model is already on the phone) to score how well the
     /// cached lyrics line up, so every song gets a measured sync error in the diagnostics export.
+    /// The first synced candidate published for this exact recording (length within 1.5 s), if any.
+    nonisolated static func lyricsMadeForThisRecording(_ candidates: [ResolvedTrackLyrics], duration: Double?) -> ResolvedTrackLyrics? {
+        candidates.first { SongAudioListener.isDurationMatchedSyncedLyrics($0, audioDuration: duration) }
+    }
+
     private func scheduleSyncAccuracyCheckIfNeeded(item: MediaItem, lyrics: ResolvedTrackLyrics) {
         guard Self.isScorableSyncedLyrics(lyrics),
               !item.isHLS,
@@ -767,7 +772,9 @@ final class SyncedLyricsService {
         syncCheckedPaths.insert(item.relativePath)
         activeSyncCheckTask?.cancel()
         activeSyncCheckTask = Task {
-            guard await WhisperTranscriptionEngine.shared.isModelCachedLocally else { return }
+            // A debug measurement only: it never runs the speech model just for itself (that heated the phone on
+            // every replay); it uses a listen that already happened.
+            guard await WhisperTranscriptionEngine.shared.hasRecentTranscript(for: item.fileURL) else { return }
             let summary = await SongAudioListener.listenWithSummary(
                 to: item.fileURL,
                 titleHint: item.displayTitle,
@@ -794,6 +801,40 @@ final class SyncedLyricsService {
             defer { self.finishRefinement(key, completed: !Task.isCancelled) }
             await PlaybackStartGate.waitForPlaybackToStart()
             guard !Task.isCancelled else { return }
+            // Lyrics published for this exact recording need only the word timing model: the speech model (the
+            // biggest source of heat) is skipped.
+            // The candidate must still be chosen as this song (title, artist) before it's used without listening.
+            let lockedCandidates = candidates.filter {
+                SongAudioListener.isDurationMatchedSyncedLyrics($0, audioDuration: item.durationSeconds)
+            }
+            if !lockedCandidates.isEmpty,
+               let chosen = await selectVerifiedLyrics(
+                   from: lockedCandidates,
+                   targetTitle: rawTitle,
+                   targetArtist: rawArtist,
+                   targetDuration: item.durationSeconds,
+                   heard: nil,
+                   isNonEnglish: SongAudioListener.detectLanguageContext(
+                       title: rawTitle, artist: rawArtist.isEmpty ? nil : rawArtist).isNonEnglish,
+                   englishASROnForeignTrack: false,
+                   vocalCurve: vocalCurve
+               ),
+               let locked = Self.lyricsMadeForThisRecording([chosen], duration: item.durationSeconds) {
+                DebugLogBuffer.shared.append("MJRM lyrics fit this recording: word timing only, speech model skipped")
+                let timed = await SongAudioListener.autoAlign(
+                    lyrics: locked,
+                    heard: nil,
+                    fileURL: item.fileURL,
+                    precomputedCurve: vocalCurve,
+                    wordTimingWithoutListening: true
+                )
+                guard !Task.isCancelled else { return }
+                if let existing = memoryCache[key], existing.sourceLabel.localizedCaseInsensitiveContains("Custom") {
+                    return
+                }
+                storeAlignedLyrics(timed, for: item)
+                return
+            }
             let summary = await Self.listenSummaryBounded(
                 to: item.fileURL,
                 titleHint: rawTitle,
