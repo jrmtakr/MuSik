@@ -195,6 +195,15 @@ struct SettingsView: View {
                         }
                     }
 
+                    Toggle(isOn: $settings.lyricAnalysisEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Lyric timing")
+                            Text("Times lyrics word by word. Turn off for faster caching and a cooler phone")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     Toggle(isOn: $settings.keepImportingWhenLocked) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Background Sync & Analysis Keep-Alive")
