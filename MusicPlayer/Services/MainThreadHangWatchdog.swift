@@ -18,6 +18,19 @@ final class MainThreadHangWatchdog: @unchecked Sendable {
     private var currentSong = "-"
     private var ignorePingsBefore = Date.distantPast
     private var lastLoopAt = Date()
+    private var isPaused = false
+
+    /// While the app is in the background nothing is on screen to freeze, so the main thread isn't woken four
+    /// times a second to check (less work while the screen is locked).
+    func setPaused(_ paused: Bool) {
+        lock.lock()
+        isPaused = paused
+        let now = Date()
+        lastAnswer = now
+        ignorePingsBefore = now
+        ongoingReported = false
+        lock.unlock()
+    }
 
     /// A gap this long between the tracker's own checks (normally 0.25s apart) means iOS paused the app.
     static let suspensionGapSeconds: Double = 2.0
@@ -66,7 +79,20 @@ final class MainThreadHangWatchdog: @unchecked Sendable {
             lastLoop = loopStart
             lock.lock()
             lastLoopAt = loopStart
+            let paused = isPaused
+            if paused {
+                lastAnswer = loopStart
+                ignorePingsBefore = loopStart
+            }
             lock.unlock()
+            if paused {
+                Thread.sleep(forTimeInterval: 1.0)
+                lastLoop = Date()
+                lock.lock()
+                lastLoopAt = lastLoop
+                lock.unlock()
+                continue
+            }
             let sent = Date()
             DispatchQueue.main.async { [weak self] in
                 self?.answer(sentAt: sent, song: MediaManager.shared.currentItem?.fileName ?? "-")

@@ -216,6 +216,7 @@ final class MediaManager {
             queue: .main
         ) { [weak self] _ in
             self?.isInBackground = true
+            MainThreadHangWatchdog.shared.setPaused(true)
             guard let self, self.isPlaying else { return }
             Task { @MainActor [weak self] in
                 for _ in 0..<8 {
@@ -236,6 +237,7 @@ final class MediaManager {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            MainThreadHangWatchdog.shared.setPaused(false)
             guard let self else { return }
             self.isInBackground = false
             self.refreshTimeNow()
