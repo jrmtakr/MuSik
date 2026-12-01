@@ -699,6 +699,12 @@ struct AppleMusicLyricsView: View {
             // Follow the running clock and ease toward the report instead, snapping only on a real jump.
             let dt = max(0, min(0.25, now.timeIntervalSince(lastSyncWallTime)))
             let predicted = lastSyncPlaybackTime + dt * Double(mediaManager.playbackRate)
+            // The running clock already shows the right time: re-anchoring on every report (20 a second) redrew
+            // the whole lyrics screen each time on top of its own 30 frames a second.
+            if !LyricsClock.needsReanchor(sinceLast: now.timeIntervalSince(lastSyncWallTime),
+                                          predicted: predicted, reported: reported) {
+                return
+            }
             lastSyncPlaybackTime = LyricsClock.anchor(predicted: predicted, reported: reported)
         } else {
             lastSyncPlaybackTime = reported
@@ -833,5 +839,11 @@ enum LyricsClock {
         let drift = reported - predicted
         if abs(drift) >= snapThresholdSeconds { return reported }
         return predicted + drift * 0.2
+    }
+
+    /// The clock is re-anchored to the player about five times a second, or at once on a jump. (It runs on its
+    /// own for at most 0.25 s between anchors.)
+    static func needsReanchor(sinceLast: Double, predicted: Double, reported: Double) -> Bool {
+        sinceLast >= 0.2 || abs(reported - predicted) >= snapThresholdSeconds
     }
 }

@@ -6,24 +6,11 @@ struct MiniPlayerBar: View {
     let onExpand: () -> Void
     var onQueueTap: (() -> Void)? = nil
 
-    private var progress: Double {
-        guard mediaManager.duration > 0 else { return 0 }
-        return min(max(mediaManager.currentTime / mediaManager.duration, 0), 1)
-    }
-
     var body: some View {
         if let item = mediaManager.currentItem {
             VStack(spacing: 0) {
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.secondary.opacity(0.2))
-                        Capsule()
-                            .fill(Color.accentColor)
-                            .frame(width: proxy.size.width * progress)
-                    }
-                }
-                .frame(height: 3)
+                MiniPlayerProgressLine()
+                    .frame(height: 3)
 
                 HStack(spacing: 12) {
                     MediaArtworkView(
@@ -43,8 +30,7 @@ struct MiniPlayerBar: View {
                             Text(item.artist ?? (item.isVideo ? "Video" : "Audio"))
                                 .lineLimit(1)
                             Text("•")
-                            Text("\(MediaTimeFormatter.format(mediaManager.currentTime)) / \(MediaTimeFormatter.format(mediaManager.duration))")
-                                .monospacedDigit()
+                            MiniPlayerTimeText()
                             if sleepTimer.isActive {
                                 Text("•")
                                 Image(systemName: "moon.zzz.fill")
@@ -173,5 +159,34 @@ struct MiniPlayerBar: View {
             .padding(.bottom, 8)
             .onTapGesture(perform: onQueueTap)
         }
+    }
+}
+
+/// The time and progress line are their own small views: the time changes twenty times a second, and only these
+/// redraw for it instead of the whole bar (artwork, title, buttons).
+private struct MiniPlayerProgressLine: View {
+    @Environment(MediaManager.self) private var mediaManager
+
+    var body: some View {
+        let progress = mediaManager.duration > 0
+            ? min(max(mediaManager.currentTime / mediaManager.duration, 0), 1) : 0
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.2))
+                Capsule()
+                    .fill(Color.accentColor)
+                    .frame(width: proxy.size.width * progress)
+            }
+        }
+    }
+}
+
+private struct MiniPlayerTimeText: View {
+    @Environment(MediaManager.self) private var mediaManager
+
+    var body: some View {
+        Text("\(MediaTimeFormatter.format(mediaManager.currentTime)) / \(MediaTimeFormatter.format(mediaManager.duration))")
+            .monospacedDigit()
     }
 }
