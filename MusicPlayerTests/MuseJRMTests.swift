@@ -1639,6 +1639,7 @@ final class MuseJRMTests: XCTestCase {
     }
 
 
+    @MainActor
     func testLyricAnalysisWaitsForTheSongToGetGoing() {
         XCTAssertFalse(PlaybackStartGate.hasSettled(isPlaying: true, currentTime: 0.5), "Song just started: playing comes first")
         XCTAssertTrue(PlaybackStartGate.hasSettled(isPlaying: true, currentTime: 4.5))
