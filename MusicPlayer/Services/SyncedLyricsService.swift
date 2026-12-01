@@ -794,6 +794,8 @@ final class SyncedLyricsService {
         candidates: [ResolvedTrackLyrics],
         vocalCurve: VocalEnvelope?
     ) {
+        // Lyric timing turned off in Settings: the song stays as it is and gets timed once it's back on.
+        guard AppSettings.isLyricAnalysisEnabled else { return }
         activeRefinementTask?.cancel()
         beginRefinement(key)
         activeRefinementTask = Task(priority: .utility) { [weak self] in

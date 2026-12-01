@@ -195,6 +195,10 @@ enum SongAudioListener {
         let titleIsInstrumental = hasInstrumentalFilenameHint([titleHint ?? "", fileURL.deletingPathExtension().lastPathComponent].joined(separator: " "))
         // Only force a language when the title/artist script makes it unambiguous (kana -> ja, hangul -> ko);
         // everything else keeps Whisper's own language detection.
+        // Lyric timing turned off in Settings: nothing is listened to (same as when listening isn't possible).
+        guard AppSettings.isLyricAnalysisEnabled else {
+            return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental)
+        }
         let effectiveHint = languageHint ?? whisperLanguageHint(title: titleHint, artist: artistHint)
         let promptHint = speechPromptHint(title: titleHint, artist: artistHint)
 
@@ -1513,7 +1517,10 @@ enum SongAudioListener {
             // be tapped; the models replace it as soon as they've listened. It's never moved by guesses.
             DebugLogBuffer.shared.append("MJRM lyrics: published timing shown until the models time this file (heard=\(heard?.count ?? 0))")
             var shown = working
-            shown.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
+            // With lyric timing off, the song is left to be timed once it's turned back on.
+            shown.alignmentVersion = AppSettings.isLyricAnalysisEnabled
+                ? SyncedLyricsService.currentAlignmentVersion
+                : SyncedLyricsService.pendingAlignmentVersion
             return shown
         }
         // Lyrics published for this exact recording are never rewritten from what the speech model heard:

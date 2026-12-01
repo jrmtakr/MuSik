@@ -1256,12 +1256,15 @@ final class PlaylistImportManager {
         // Step 4: On retries (after a 403/timeout/stall on background URLSession), download directly
         // through WebMediaDownloader with full client-matched headers + fallback stream rotation so a
         // single blocked CDN URL never fails the whole track.
-        if track.retryCount > 0 {
+        // While the app is open, the first try uses it too: it downloads in pieces, several at once, which YouTube
+        // serves far faster than one long download (the background download stays as the fallback).
+        if track.retryCount > 0 || UIApplication.shared.applicationState == .active {
             setTrackStatus(jobID: jobID, trackID: trackID, status: .downloading)
             resolveStartedAtByTrackID.removeValue(forKey: trackID)
             let fallbackTitle = track.title.isEmpty ? resolvedResult.title : track.title
             let fallbackArtist = track.artist.isEmpty ? resolvedResult.author : track.artist
-            if let primaryCandidate = resolvedResult.streams.first {
+            let quickOrder = WebMediaDownloader.fastStreamsFirst(resolvedResult.streams)
+            if let primaryCandidate = quickOrder.first {
                 let labeledPrimary = DetectedBrowserMedia(
                     url: primaryCandidate.url,
                     pairedAudioURL: primaryCandidate.pairedAudioURL,
@@ -1277,7 +1280,7 @@ final class PlaylistImportManager {
                 )
                 if let downloaded = await WebMediaDownloader.shared.downloadTrackIntoPlaylist(
                     labeledPrimary,
-                    fallbackStreams: Array(resolvedResult.streams.dropFirst()),
+                    fallbackStreams: Array(quickOrder.dropFirst()),
                     targetPlaylistID: job.targetPlaylistID,
                     maxDurationMinutes: 0,
                     sourceVideoID: resolvedVideoID,

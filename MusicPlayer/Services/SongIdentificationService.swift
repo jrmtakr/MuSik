@@ -328,6 +328,11 @@ final class SongIdentificationService {
     }
 
     private func waitUntilBackgroundWorkIsAllowed() async {
+        // Without lyric timing the work left is light (song details), so it doesn't wait for a cool phone.
+        guard AppSettings.isLyricAnalysisEnabled else {
+            isPausedForHeat = false
+            return
+        }
         var logged = false
         movePlayingSongToFront()
         while !playingSongIsNext,

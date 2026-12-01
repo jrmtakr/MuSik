@@ -178,8 +178,27 @@ final class WebMediaDownloader {
         config.httpShouldSetCookies = true
         config.timeoutIntervalForRequest = 25
         config.timeoutIntervalForResource = 900
+        // A video and its audio download side by side, six pieces each.
+        config.httpMaximumConnectionsPerHost = WebMediaDownloader.piecesAtOnce * 2
         return URLSession(configuration: config)
     }()
+
+    nonisolated static let downloadPieceBytes: Int64 = 1_048_576
+    nonisolated static let piecesAtOnce = 6
+
+    /// Pasted YouTube links: the best stream up to 720p goes first (about half the size of 1080p, and as sharp on
+    /// a phone screen), so the download finishes much sooner. Higher ones stay as fallbacks.
+    nonisolated static func fastStreamsFirst(_ streams: [DetectedBrowserMedia]) -> [DetectedBrowserMedia] {
+        func height(_ media: DetectedBrowserMedia) -> Int? {
+            guard let label = media.qualityLabel else { return nil }
+            let digits = label.prefix { $0.isNumber }
+            guard label.dropFirst(digits.count).first == "p", let value = Int(digits) else { return nil }
+            return value
+        }
+        let quick = streams.filter { height($0).map { $0 <= 720 } ?? false }
+        guard !quick.isEmpty else { return streams }
+        return quick + streams.filter { !(height($0).map { $0 <= 720 } ?? false) }
+    }
 
     @ObservationIgnored private lazy var hlsSession: AVAssetDownloadURLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: "com.personal.musicplayer.hls.bg")
@@ -683,9 +702,10 @@ final class WebMediaDownloader {
         using session: URLSession,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async -> URL? {
-        // Keep parallel chunks <= 512 KB on googlevideo.com to stay under YouTube CDN burst limits while removing serial latency.
+        // 1 MB pieces, six at a time: twice the old size and half again as many at once, so a song downloads
+        // about three times as fast. A piece YouTube refuses with 403 is split into smaller ones and retried.
         let isGooglevideo = url.host?.lowercased().contains("googlevideo.com") == true
-        var chunkSize: Int64 = isGooglevideo ? 524_288 : 1_048_576
+        var chunkSize: Int64 = Self.downloadPieceBytes
         var expectedTotal: Int64? = Self.queryContentLength(from: url)
 
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).\(ext)")
@@ -811,7 +831,7 @@ final class WebMediaDownloader {
                 cursor = end + 1
             }
 
-            let concurrency = min(4, slices.count)
+            let concurrency = min(Self.piecesAtOnce, slices.count)
             var nextSliceIndex = 0
             var allSucceeded = true
 
@@ -1217,7 +1237,7 @@ final class WebMediaDownloader {
 
             if let ytResult, !ytResult.streams.isEmpty {
                 let videoStreams = ytResult.streams.filter { !$0.isAudio }
-                let ordered = videoStreams.isEmpty ? ytResult.streams : videoStreams
+                let ordered = Self.fastStreamsFirst(videoStreams.isEmpty ? ytResult.streams : videoStreams)
                 if let primary = ordered.first {
                     let resolvedTitle = (title?.isEmpty == false ? title : nil) ?? ytResult.title
                     let patchedPrimary = DetectedBrowserMedia(

@@ -298,6 +298,7 @@ actor VocalSeparator {
     /// The vocals of `fileURL` (first `maxSeconds`), mono at 16 kHz for the speech model, or nil if separation
     /// isn't available.
     func vocals16k(from fileURL: URL, maxSeconds: Double) async -> [Float]? {
+        guard AppSettings.isLyricAnalysisEnabled else { return nil }
         guard let model = await loadedModel() else { return nil }
         let duration = (try? await AVURLAsset(url: fileURL).load(.duration).seconds) ?? 0
         guard duration.isFinite, duration > 0 else { return nil }

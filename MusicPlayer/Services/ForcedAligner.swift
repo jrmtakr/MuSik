@@ -213,6 +213,7 @@ actor ForcedAligner {
 
     /// The timed lyrics and how well they fit the singing (average log-probability per letter; higher is better).
     func alignWithFit(_ lyrics: ResolvedTrackLyrics, fileURL: URL) async -> (lyrics: ResolvedTrackLyrics, fit: Double)? {
+        guard AppSettings.isLyricAnalysisEnabled else { return nil }
         let lines = lyrics.lines.filter { !$0.isInstrumentalBreak && !$0.isSpokenDialogue }
         guard !lines.isEmpty, FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
         let key = (VocalSeparator.cacheKey(for: fileURL) ?? fileURL.path) + "|" + String(lines.map(\.text).joined(separator: "\n").hashValue)

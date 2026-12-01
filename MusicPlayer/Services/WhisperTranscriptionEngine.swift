@@ -189,6 +189,8 @@ actor WhisperTranscriptionEngine {
 
     /// Warms up or downloads the local Whisper CoreML model silently in background after app launch.
     func warmUpInBackground() async {
+        // Lyric timing turned off in Settings: the models aren't loaded (memory, heat, and downloads go faster).
+        guard AppSettings.isLyricAnalysisEnabled else { return }
         Self.relocateLegacyDocumentsHuggingFaceFolder()
         // A copy saved outside the app (Settings › Keep Models) is copied back in first, so nothing is downloaded. If
         // it can't be reached on its own, wait for the user to point at it rather than download again.
