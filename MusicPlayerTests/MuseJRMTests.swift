@@ -1660,4 +1660,36 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(MediaManager.playerStoppedOnItsOwn(appIsPlaying: true, playerIsRunning: nil))
     }
 
+
+    func testChargingPhoneMayAnalyzeWhenSlightlyWarm() {
+        XCTAssertTrue(SongIdentificationService.backgroundWorkAllowed(thermal: .fair, lowPower: false, charging: true))
+        XCTAssertFalse(SongIdentificationService.backgroundWorkAllowed(thermal: .serious, lowPower: false, charging: true))
+        XCTAssertFalse(SongIdentificationService.backgroundWorkAllowed(thermal: .nominal, lowPower: true, charging: true))
+    }
+
+    func testWordTimingWithoutListeningIsCheckedAgainstPublishedLines() {
+        func lines(_ shift: Double) -> [SyncedLyricLine] {
+            (0..<10).map { SyncedLyricLine(startTime: Double($0) * 5 + shift, endTime: Double($0) * 5 + 4 + shift,
+                                           text: "Line number \($0)", words: [], isInstrumentalBreak: false) }
+        }
+        XCTAssertEqual(SongAudioListener.medianLineStartDifference(lines(0.3), lines(0)) ?? -1, 0.3, accuracy: 0.001)
+        XCTAssertEqual(SongAudioListener.medianLineStartDifference(lines(2), lines(0)) ?? -1, 2, accuracy: 0.001)
+        XCTAssertNil(SongAudioListener.medianLineStartDifference(Array(lines(0).prefix(5)), lines(0)), "Too few lines to judge")
+    }
+
+    func testLyricsMadeForThisRecordingNeedTheSameLength() {
+        let lines = (0..<6).map { SyncedLyricLine(startTime: Double($0) * 10, endTime: Double($0) * 10 + 5,
+                                                  text: "Words \($0)", words: [], isInstrumentalBreak: false) }
+        let lyrics = ResolvedTrackLyrics(cacheKey: "k", trackTitle: "Song", artistName: "Artist", isTimeSynced: true,
+                                         sourceLabel: "Synced Lyrics", attributionText: "LRCLIB", syncedOffsetSeconds: 0,
+                                         expectedDurationSeconds: 180, lines: lines)
+        XCTAssertNotNil(SyncedLyricsService.lyricsMadeForThisRecording([lyrics], duration: 181))
+        XCTAssertNil(SyncedLyricsService.lyricsMadeForThisRecording([lyrics], duration: 190), "Another cut: still listened to")
+    }
+
+    func testTimeIsPublishedLessOftenInTheBackground() {
+        XCTAssertTrue(MediaManager.timeWorthPublishing(10.05, previous: 10.0, inBackground: false))
+        XCTAssertFalse(MediaManager.timeWorthPublishing(10.05, previous: 10.0, inBackground: true))
+        XCTAssertTrue(MediaManager.timeWorthPublishing(10.5, previous: 10.0, inBackground: true))
+    }
 }
