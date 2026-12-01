@@ -231,7 +231,19 @@ final class MediaManager {
         }
     }
 
+    @ObservationIgnored private var resignActiveObserver: NSObjectProtocol?
+
     private func setupForegroundTracking() {
+        // The video window when leaving the app follows the setting (off unless turned on).
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.ffmpegPlayer?.pipController?.canStartPictureInPictureAutomaticallyFromInline =
+                AppSettings.showsVideoWindowWhenLeavingApp
+        }
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil,
@@ -1153,7 +1165,7 @@ final class MediaManager {
             }
         }
         if #available(iOS 14.2, *) {
-            player.pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+            player.pipController?.canStartPictureInPictureAutomaticallyFromInline = AppSettings.showsVideoWindowWhenLeavingApp
         }
         player.playbackRate = playbackRate
         player.play()
