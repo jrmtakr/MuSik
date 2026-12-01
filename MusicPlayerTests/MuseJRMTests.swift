@@ -1709,15 +1709,9 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(AppSettings.showsVideoWindowWhenLeavingApp)
     }
 
-    func testPastedYouTubeLinksDownloadUpTo720pFirst() {
-        func stream(_ label: String) -> DetectedBrowserMedia {
-            DetectedBrowserMedia(url: URL(string: "https://example.com/\(label)")!, isHLS: false, isAudio: false, qualityLabel: label)
-        }
-        let ordered = WebMediaDownloader.fastStreamsFirst([stream("1080p MP4"), stream("720p MP4"), stream("480p MP4")])
-        XCTAssertEqual(ordered.map(\.qualityLabel), ["720p MP4", "480p MP4", "1080p MP4"], "1080p stays as a fallback")
-        let onlyHD = WebMediaDownloader.fastStreamsFirst([stream("1080p MP4"), stream("HLS Multi-Quality")])
-        XCTAssertEqual(onlyHD.map(\.qualityLabel), ["1080p MP4", "HLS Multi-Quality"], "Order kept when nothing is 720p or less")
+    func testYouTubeLinksDownloadInBiggerPiecesAtFullQuality() {
         XCTAssertGreaterThanOrEqual(WebMediaDownloader.downloadPieceBytes, 1_048_576)
+        XCTAssertGreaterThanOrEqual(WebMediaDownloader.piecesAtOnce, 6)
     }
 
     func testLyricTimingIsOnUnlessTurnedOff() {
