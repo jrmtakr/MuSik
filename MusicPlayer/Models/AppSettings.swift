@@ -237,6 +237,16 @@ final class AppSettings {
         didSet { UserDefaults.standard.set(officialAudioForYouTubeSearch, forKey: Keys.officialAudioForYouTubeSearch) }
     }
 
+    /// Leaving the app while a video plays opens it in a small floating window (Picture in Picture). Off unless
+    /// turned on in Settings: the song keeps playing without it.
+    var videoWindowWhenLeavingApp: Bool {
+        didSet { UserDefaults.standard.set(videoWindowWhenLeavingApp, forKey: Keys.videoWindowWhenLeavingApp) }
+    }
+
+    static var showsVideoWindowWhenLeavingApp: Bool {
+        UserDefaults.standard.bool(forKey: Keys.videoWindowWhenLeavingApp)
+    }
+
     /// Readable from any thread (searches run off the main actor). On unless turned off in Settings.
     static var prefersOfficialAudio: Bool {
         (UserDefaults.standard.object(forKey: Keys.officialAudioForYouTubeSearch) as? Bool) ?? true
@@ -324,6 +334,7 @@ final class AppSettings {
         static let autoIdentifyImportedSongs = "musicplayer.import.autoIdentify"
         static let keepImportingWhenLocked = "musicplayer.import.keepAliveWhenLocked"
         static let officialAudioForYouTubeSearch = "musicplayer.youtube.officialAudio"
+        static let videoWindowWhenLeavingApp = "musicplayer.video.pipWhenLeaving"
     }
 
     private static var themeAssetsDirectory: URL {
@@ -407,6 +418,7 @@ final class AppSettings {
         self.autoIdentifyImportedSongs = (defaults.object(forKey: Keys.autoIdentifyImportedSongs) as? Bool) ?? true
         self.keepImportingWhenLocked = (defaults.object(forKey: Keys.keepImportingWhenLocked) as? Bool) ?? true
         self.officialAudioForYouTubeSearch = (defaults.object(forKey: Keys.officialAudioForYouTubeSearch) as? Bool) ?? true
+        self.videoWindowWhenLeavingApp = defaults.bool(forKey: Keys.videoWindowWhenLeavingApp)
 
         if FileManager.default.fileExists(atPath: Self.customIconFileURL.path),
            let img = UIImage(contentsOfFile: Self.customIconFileURL.path) {
