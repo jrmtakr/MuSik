@@ -34,7 +34,7 @@ struct PiPVideoPlayer: UIViewControllerRepresentable {
         let controller = AVPlayerViewController()
         controller.player = player
         controller.allowsPictureInPicturePlayback = true
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        controller.canStartPictureInPictureAutomaticallyFromInline = AppSettings.showsVideoWindowWhenLeavingApp
         controller.updatesNowPlayingInfoCenter = false
         controller.showsPlaybackControls = true
         controller.delegate = context.coordinator
@@ -42,6 +42,9 @@ struct PiPVideoPlayer: UIViewControllerRepresentable {
             detach: { [weak controller] in controller?.player = nil },
             reattach: { [weak controller] in controller?.player = player }
         )
+        context.coordinator.beforeLeaving = { [weak controller] in
+            controller?.canStartPictureInPictureAutomaticallyFromInline = AppSettings.showsVideoWindowWhenLeavingApp
+        }
         return controller
     }
 
@@ -65,10 +68,16 @@ final class BackgroundVideoDetacher: NSObject, AVPlayerViewControllerDelegate {
     private var observers: [NSObjectProtocol] = []
     private var pictureInPictureActive = false
     private(set) var isDetached = false
+    /// Runs just before the app leaves the screen (the video window setting is applied then, so a change in
+    /// Settings counts right away).
+    var beforeLeaving: (() -> Void)?
 
     override init() {
         super.init()
         let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.beforeLeaving?()
+        })
         observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.pictureInPictureActive else { return }
             self.isDetached = true

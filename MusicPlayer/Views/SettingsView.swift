@@ -348,6 +348,14 @@ struct SettingsView: View {
                     }
 
                     Toggle("Inline video player", isOn: $settings.inlineVideoPlayback)
+                    Toggle(isOn: $settings.videoWindowWhenLeavingApp) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Video window when leaving the app")
+                            Text("Keeps the video on your Home Screen in a small window")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Toggle("Web page dark mode", isOn: $settings.webDarkModeEnabled)
                     Toggle("Ad-Block", isOn: $settings.adBlockEnabled)
 
