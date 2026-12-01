@@ -28,6 +28,8 @@ struct MovieTransferable: Transferable, Sendable {
 struct PiPVideoPlayer: UIViewControllerRepresentable {
     let player: AVPlayer
 
+    func makeCoordinator() -> BackgroundVideoDetacher { BackgroundVideoDetacher() }
+
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         controller.player = player
@@ -35,13 +37,65 @@ struct PiPVideoPlayer: UIViewControllerRepresentable {
         controller.canStartPictureInPictureAutomaticallyFromInline = true
         controller.updatesNowPlayingInfoCenter = false
         controller.showsPlaybackControls = true
+        controller.delegate = context.coordinator
+        context.coordinator.attach(
+            detach: { [weak controller] in controller?.player = nil },
+            reattach: { [weak controller] in controller?.player = player }
+        )
         return controller
     }
 
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        if uiViewController.player !== player {
+        if uiViewController.player !== player, !context.coordinator.isDetached {
             uiViewController.player = player
         }
+        context.coordinator.attach(
+            detach: { [weak uiViewController] in uiViewController?.player = nil },
+            reattach: { [weak uiViewController] in uiViewController?.player = player }
+        )
+    }
+}
+
+/// iOS pauses a player that's showing video when the screen locks or the app goes to the background, which
+/// stopped songs that were playing as music videos. Apple's way around it: take the player off the screen while in
+/// the background (the sound keeps going) and put it back on return. Picture in Picture is left alone.
+final class BackgroundVideoDetacher: NSObject, AVPlayerViewControllerDelegate {
+    private var detach: (() -> Void)?
+    private var reattach: (() -> Void)?
+    private var observers: [NSObjectProtocol] = []
+    private var pictureInPictureActive = false
+    private(set) var isDetached = false
+
+    override init() {
+        super.init()
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, !self.pictureInPictureActive else { return }
+            self.isDetached = true
+            self.detach?()
+        })
+        observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.isDetached else { return }
+            self.isDetached = false
+            self.reattach?()
+        })
+    }
+
+    deinit {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
+    func attach(detach: @escaping () -> Void, reattach: @escaping () -> Void) {
+        self.detach = detach
+        self.reattach = reattach
+    }
+
+    func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+        pictureInPictureActive = true
+    }
+
+    func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
+        pictureInPictureActive = false
     }
 }
 
@@ -55,22 +109,32 @@ struct MiniPlayerLayerView: UIViewRepresentable {
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
 
+    func makeCoordinator() -> BackgroundVideoDetacher { BackgroundVideoDetacher() }
+
     func makeUIView(context: Context) -> LayerView {
         let view = LayerView()
         view.backgroundColor = .black
         view.isUserInteractionEnabled = false
         view.playerLayer.videoGravity = .resizeAspectFill
         view.playerLayer.player = player
+        context.coordinator.attach(
+            detach: { [weak view] in view?.playerLayer.player = nil },
+            reattach: { [weak view] in view?.playerLayer.player = player }
+        )
         return view
     }
 
     func updateUIView(_ uiView: LayerView, context: Context) {
-        if uiView.playerLayer.player !== player {
+        if uiView.playerLayer.player !== player, !context.coordinator.isDetached {
             uiView.playerLayer.player = player
         }
+        context.coordinator.attach(
+            detach: { [weak uiView] in uiView?.playerLayer.player = nil },
+            reattach: { [weak uiView] in uiView?.playerLayer.player = player }
+        )
     }
 
-    static func dismantleUIView(_ uiView: LayerView, coordinator: ()) {
+    static func dismantleUIView(_ uiView: LayerView, coordinator: BackgroundVideoDetacher) {
         uiView.playerLayer.player = nil
     }
 }
