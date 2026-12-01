@@ -243,6 +243,23 @@ final class AppSettings {
         didSet { UserDefaults.standard.set(videoWindowWhenLeavingApp, forKey: Keys.videoWindowWhenLeavingApp) }
     }
 
+    /// Lyric timing: the phone listens to each song to time its lyrics word by word. Turned off, songs cache and
+    /// import faster and the phone stays cooler; lyrics still show (timed when they're published for the exact
+    /// recording, otherwise as plain text), and songs get timed once it's turned back on.
+    var lyricAnalysisEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(lyricAnalysisEnabled, forKey: Keys.lyricAnalysisEnabled)
+            if lyricAnalysisEnabled {
+                Task { await WhisperTranscriptionEngine.shared.warmUpInBackground() }
+            }
+        }
+    }
+
+    /// Readable from any thread. On unless turned off in Settings.
+    static var isLyricAnalysisEnabled: Bool {
+        (UserDefaults.standard.object(forKey: Keys.lyricAnalysisEnabled) as? Bool) ?? true
+    }
+
     static var showsVideoWindowWhenLeavingApp: Bool {
         UserDefaults.standard.bool(forKey: Keys.videoWindowWhenLeavingApp)
     }
@@ -335,6 +352,7 @@ final class AppSettings {
         static let keepImportingWhenLocked = "musicplayer.import.keepAliveWhenLocked"
         static let officialAudioForYouTubeSearch = "musicplayer.youtube.officialAudio"
         static let videoWindowWhenLeavingApp = "musicplayer.video.pipWhenLeaving"
+        static let lyricAnalysisEnabled = "musicplayer.lyrics.analysisEnabled"
     }
 
     private static var themeAssetsDirectory: URL {
@@ -419,6 +437,7 @@ final class AppSettings {
         self.keepImportingWhenLocked = (defaults.object(forKey: Keys.keepImportingWhenLocked) as? Bool) ?? true
         self.officialAudioForYouTubeSearch = (defaults.object(forKey: Keys.officialAudioForYouTubeSearch) as? Bool) ?? true
         self.videoWindowWhenLeavingApp = defaults.bool(forKey: Keys.videoWindowWhenLeavingApp)
+        self.lyricAnalysisEnabled = (defaults.object(forKey: Keys.lyricAnalysisEnabled) as? Bool) ?? true
 
         if FileManager.default.fileExists(atPath: Self.customIconFileURL.path),
            let img = UIImage(contentsOfFile: Self.customIconFileURL.path) {
