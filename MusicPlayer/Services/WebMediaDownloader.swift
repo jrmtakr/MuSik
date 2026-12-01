@@ -186,20 +186,6 @@ final class WebMediaDownloader {
     nonisolated static let downloadPieceBytes: Int64 = 1_048_576
     nonisolated static let piecesAtOnce = 6
 
-    /// Pasted YouTube links: the best stream up to 720p goes first (about half the size of 1080p, and as sharp on
-    /// a phone screen), so the download finishes much sooner. Higher ones stay as fallbacks.
-    nonisolated static func fastStreamsFirst(_ streams: [DetectedBrowserMedia]) -> [DetectedBrowserMedia] {
-        func height(_ media: DetectedBrowserMedia) -> Int? {
-            guard let label = media.qualityLabel else { return nil }
-            let digits = label.prefix { $0.isNumber }
-            guard label.dropFirst(digits.count).first == "p", let value = Int(digits) else { return nil }
-            return value
-        }
-        let quick = streams.filter { height($0).map { $0 <= 720 } ?? false }
-        guard !quick.isEmpty else { return streams }
-        return quick + streams.filter { !(height($0).map { $0 <= 720 } ?? false) }
-    }
-
     @ObservationIgnored private lazy var hlsSession: AVAssetDownloadURLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: "com.personal.musicplayer.hls.bg")
         config.urlCache = MediaInterceptURLProtocol.sharedCache
@@ -1237,7 +1223,7 @@ final class WebMediaDownloader {
 
             if let ytResult, !ytResult.streams.isEmpty {
                 let videoStreams = ytResult.streams.filter { !$0.isAudio }
-                let ordered = Self.fastStreamsFirst(videoStreams.isEmpty ? ytResult.streams : videoStreams)
+                let ordered = videoStreams.isEmpty ? ytResult.streams : videoStreams
                 if let primary = ordered.first {
                     let resolvedTitle = (title?.isEmpty == false ? title : nil) ?? ytResult.title
                     let patchedPrimary = DetectedBrowserMedia(

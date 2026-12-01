@@ -1263,8 +1263,7 @@ final class PlaylistImportManager {
             resolveStartedAtByTrackID.removeValue(forKey: trackID)
             let fallbackTitle = track.title.isEmpty ? resolvedResult.title : track.title
             let fallbackArtist = track.artist.isEmpty ? resolvedResult.author : track.artist
-            let quickOrder = WebMediaDownloader.fastStreamsFirst(resolvedResult.streams)
-            if let primaryCandidate = quickOrder.first {
+            if let primaryCandidate = resolvedResult.streams.first {
                 let labeledPrimary = DetectedBrowserMedia(
                     url: primaryCandidate.url,
                     pairedAudioURL: primaryCandidate.pairedAudioURL,
@@ -1280,7 +1279,7 @@ final class PlaylistImportManager {
                 )
                 if let downloaded = await WebMediaDownloader.shared.downloadTrackIntoPlaylist(
                     labeledPrimary,
-                    fallbackStreams: Array(quickOrder.dropFirst()),
+                    fallbackStreams: Array(resolvedResult.streams.dropFirst()),
                     targetPlaylistID: job.targetPlaylistID,
                     maxDurationMinutes: 0,
                     sourceVideoID: resolvedVideoID,
