@@ -1698,4 +1698,14 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(LyricsClock.needsReanchor(sinceLast: 0.21, predicted: 10.0, reported: 10.02))
         XCTAssertTrue(LyricsClock.needsReanchor(sinceLast: 0.05, predicted: 10.0, reported: 12.0), "A seek snaps at once")
     }
+
+    func testVideoWindowWhenLeavingTheAppIsOffUnlessTurnedOn() {
+        let key = "musicplayer.video.pipWhenLeaving"
+        let saved = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(saved, forKey: key) }
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertFalse(AppSettings.showsVideoWindowWhenLeavingApp, "Off by default")
+        UserDefaults.standard.set(true, forKey: key)
+        XCTAssertTrue(AppSettings.showsVideoWindowWhenLeavingApp)
+    }
 }
