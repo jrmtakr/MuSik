@@ -1652,4 +1652,12 @@ final class MuseJRMTests: XCTestCase {
                        "Lyrics shown before the models finished are timed again next time")
     }
 
+
+    func testASongStoppedByTheLockScreenIsStartedAgain() {
+        XCTAssertTrue(MediaManager.playerStoppedOnItsOwn(appIsPlaying: true, playerIsRunning: false))
+        XCTAssertFalse(MediaManager.playerStoppedOnItsOwn(appIsPlaying: false, playerIsRunning: false), "Paused by you: stays paused")
+        XCTAssertFalse(MediaManager.playerStoppedOnItsOwn(appIsPlaying: true, playerIsRunning: true))
+        XCTAssertFalse(MediaManager.playerStoppedOnItsOwn(appIsPlaying: true, playerIsRunning: nil))
+    }
+
 }
