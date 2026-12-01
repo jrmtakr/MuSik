@@ -154,6 +154,7 @@ final class MediaManager {
         KSOptions.secondPlayerType = KSMEPlayer.self
         setupAudioSession()
         setupAudioNotifications()
+        setupLockScreenPlaybackGuard()
         setupRemoteCommands()
         setupEqualizerCallbacks()
         loadPlaylists()
@@ -192,6 +193,44 @@ final class MediaManager {
         } catch {
             errorMessage = "Audio session error: \(error.localizedDescription)"
         }
+    }
+
+    @ObservationIgnored private var lockScreenObserver: NSObjectProtocol?
+
+    /// Locking the screen sometimes stopped the song: iOS pauses a player that was showing video, and the app still
+    /// thought it was playing. For a few seconds after going to the background, a song the app is playing that the
+    /// player stopped on its own is started again.
+    private func setupLockScreenPlaybackGuard() {
+        lockScreenObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isPlaying else { return }
+            Task { @MainActor [weak self] in
+                for _ in 0..<8 {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard let self, self.isPlaying else { return }
+                    if Self.playerStoppedOnItsOwn(appIsPlaying: self.isPlaying, playerIsRunning: self.playerIsRunning) {
+                        DebugLogBuffer.shared.append("MJRM playback stopped after going to the background; resuming")
+                        self.resume()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the active player is actually running (nil when there's no player).
+    private var playerIsRunning: Bool? {
+        if isUsingFFmpegBackend { return ffmpegPlayer?.isPlaying }
+        if isUsingEqualizerBackend { return equalizerPlayer.isPlaying }
+        guard let player else { return nil }
+        return player.timeControlStatus != .paused
+    }
+
+    /// The app means to be playing but the player stopped without being told to.
+    static func playerStoppedOnItsOwn(appIsPlaying: Bool, playerIsRunning: Bool?) -> Bool {
+        appIsPlaying && playerIsRunning == false
     }
 
     private func setupAudioNotifications() {
