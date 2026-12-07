@@ -3395,6 +3395,28 @@ final class MediaManager {
         guard let data = try? JSONEncoder().encode(playlists) else { return }
         try? data.write(to: playlistsFileURL, options: [.atomic])
         scheduleSpotlightReindex()
+        // Teach Siri the current playlist names ("Hey Siri, play Gym in MuseJRM").
+        MusicPlayerShortcuts.updateAppShortcutParameters()
+    }
+
+    /// Playlists for Siri / Shortcuts. Loads them from disk when Siri wakes the app in the background.
+    @MainActor
+    func playlistsForSiri() -> [Playlist] {
+        if playlists.isEmpty { loadPlaylists() }
+        return playlists
+    }
+
+    /// "Hey Siri, play <playlist> in MuseJRM" / "Shuffle <playlist> in MuseJRM".
+    @MainActor
+    func playPlaylistFromSiri(id: UUID, shuffle: Bool?) -> PlaylistIntentOutcome {
+        loadPlaylists()
+        loadLocalFiles()
+        guard let playlist = playlists.first(where: { $0.id == id }) else { return .notFound }
+        let count = items(in: playlist).count
+        guard count > 0 else { return .empty(name: playlist.name) }
+        if let shuffle { isShuffleEnabled = shuffle }
+        playPlaylist(playlist)
+        return .playing(name: playlist.name, count: count)
     }
 
     private func loadLibraryState() {
