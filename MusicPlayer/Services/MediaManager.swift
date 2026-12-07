@@ -337,10 +337,11 @@ final class MediaManager {
             if !Self.ensureLockScreenReadableProtection(at: cacheDir) {
                 anyFailed = true
             }
+            let repairFailed = anyFailed
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.needsProtectionRepairRetry = anyFailed
-                if !anyFailed {
+                self.needsProtectionRepairRetry = repairFailed
+                if !repairFailed {
                     self.didRepairProtectionThisLaunch = true
                 }
             }

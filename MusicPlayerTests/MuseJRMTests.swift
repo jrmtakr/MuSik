@@ -1785,6 +1785,7 @@ final class MuseJRMTests: XCTestCase {
     func testMetadataOverwriteGuardPreventsWrongSongReplacement() {
         XCTAssertTrue(SongIdentificationService.isTitleHidingFanUpload("【Persona5】Take your heart【AMV】"))
         XCTAssertFalse(SongIdentificationService.isTitleHidingFanUpload("Good Morning, Prison (Lyrics)"))
+        XCTAssertFalse(SongIdentificationService.isTitleHidingFanUpload("【Ado】うっせぇわ"))
 
         XCTAssertFalse(
             SongIdentificationService.isAcceptableMetadataOverwrite(
@@ -1804,6 +1805,16 @@ final class MuseJRMTests: XCTestCase {
                 candidateArtist: "Pop Star",
                 bareFileName: "MF DOOM - Accordion (Lyrics)",
                 source: "Shazam (acoustic match)"
+            )
+        )
+        XCTAssertFalse(
+            SongIdentificationService.isAcceptableMetadataOverwrite(
+                existingTitle: "うっせぇわ",
+                existingArtist: "Ado",
+                candidateTitle: "Unrelated Song",
+                candidateArtist: "Other Singer",
+                bareFileName: "【Ado】うっせぇわ",
+                source: "Heard lyrics"
             )
         )
         XCTAssertTrue(

@@ -1335,16 +1335,32 @@ final class SongIdentificationService {
         }
     }
 
-    /// Uploads whose title obscures the actual song name (e.g. AMV, GMV, Mashup, Nightcore), unlike normal `"Song (Lyrics)"` uploads.
+    /// Uploads whose title obscures the actual song name (e.g. AMV, GMV, Mashup, Nightcore), unlike normal `"Song (Lyrics)"` or `【Artist】Song` uploads.
     nonisolated static func isTitleHidingFanUpload(_ title: String) -> Bool {
         let lower = title.lowercased()
-        let hidingMarkers = ["amv", "gmv", "mad", "【", "「", "歌詞", "nightcore", "fan made",
-                             "fanmade", "tribute", "mashup"]
+        let hidingMarkers = ["amv", "gmv", "mad", "nightcore", "fan made", "fanmade", "tribute", "mashup"]
         return hidingMarkers.contains { marker in
             marker.unicodeScalars.allSatisfy(\.isASCII)
                 ? lower.range(of: "\\b" + NSRegularExpression.escapedPattern(for: marker) + "\\b", options: .regularExpression) != nil
                 : lower.contains(marker)
         }
+    }
+
+    /// Resolves the filename's artist credit while ignoring non-catalog game/anime tags in AMV/GMV/MAD uploads.
+    nonisolated private static func effectiveFileNamedArtist(
+        bareFileName: String,
+        ignoredChannels: Set<String>
+    ) -> String? {
+        let raw = ArtistDatabase.parseTrackHints(
+            rawTitle: bareFileName,
+            rawArtistTag: nil,
+            fileName: bareFileName,
+            ignoredChannels: ignoredChannels
+        ).artistHint
+        guard !isTitleHidingFanUpload(bareFileName) || (raw.flatMap { ArtistDatabase.lookup($0) } != nil) else {
+            return nil
+        }
+        return raw
     }
 
     /// Guards automated transcript/catalog renames so an already-named track cannot be overwritten into a completely different song.
@@ -1357,12 +1373,7 @@ final class SongIdentificationService {
         source: String,
         ignoredChannels: Set<String> = []
     ) -> Bool {
-        let fileNamedArtist = ArtistDatabase.parseTrackHints(
-            rawTitle: bareFileName,
-            rawArtistTag: nil,
-            fileName: bareFileName,
-            ignoredChannels: ignoredChannels
-        ).artistHint
+        let fileNamedArtist = effectiveFileNamedArtist(bareFileName: bareFileName, ignoredChannels: ignoredChannels)
         if contradictsFileNamedArtist(fileNamedArtist: fileNamedArtist, candidateArtist: candidateArtist, source: source) {
             return false
         }
@@ -1483,12 +1494,10 @@ final class SongIdentificationService {
         // The file's own name credits an artist ("frank ocean - american wedding"). A result credited to someone
         // else ("american wedding (Hotel California)" by dopuu) is another upload or a remix, so it's only taken
         // when the audio itself confirmed it; otherwise the file keeps its own title and artist.
-        let fileNamedArtist = ArtistDatabase.parseTrackHints(
-            rawTitle: bareFileTitle,
-            rawArtistTag: nil,
-            fileName: bareFileTitle,
+        let fileNamedArtist = Self.effectiveFileNamedArtist(
+            bareFileName: bareFileTitle,
             ignoredChannels: ListeningWrappedService.shared.ignoredChannels
-        ).artistHint
+        )
         if Self.contradictsFileNamedArtist(fileNamedArtist: fileNamedArtist, candidateArtist: candidate.artist, source: candidate.source) {
             return false
         }
