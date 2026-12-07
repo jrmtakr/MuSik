@@ -64,28 +64,115 @@ enum EqualizerPresetAppOption: String, AppEnum {
     }
 }
 
-struct PlayPlaylistIntent: AppIntent {
-    static var title: LocalizedStringResource = "Play Offline Playlist"
-    static var description = IntentDescription("Loads and plays a saved offline playlist in MuseJRM.")
-    static var openAppWhenRun: Bool = false
+// MARK: - Playlists for Siri
 
-    @Parameter(title: "Playlist Name", optionsProvider: PlaylistNameOptionsProvider())
-    var playlistName: String
+/// A MuseJRM playlist, so Siri can understand "Play <playlist name> in MuseJRM" in one sentence.
+struct PlaylistEntity: AppEntity {
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Playlist"
+    static var defaultQuery = PlaylistEntityQuery()
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        let outcome = await MediaManager.shared.playPlaylist(named: playlistName)
-        switch outcome {
-        case .playing(let resolvedName, let count):
-            return .result(dialog: "Playing \(resolvedName) (\(count) \(count == 1 ? "item" : "items")).")
-        case .empty(let resolvedName):
-            return .result(dialog: "Playlist \"\(resolvedName)\" is empty. Add media in MuseJRM first.")
-        case .notFound:
-            return .result(dialog: "No playlist named \"\(playlistName)\" was found.")
-        }
+    let id: UUID
+    let name: String
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(title: "\(name)")
     }
 }
 
-struct PlaySongIntent: AppIntent {
+struct PlaylistEntityQuery: EntityStringQuery {
+    func entities(for identifiers: [UUID]) async throws -> [PlaylistEntity] {
+        await MainActor.run {
+            MediaManager.shared.playlistsForSiri()
+                .filter { identifiers.contains($0.id) }
+                .map { PlaylistEntity(id: $0.id, name: $0.name) }
+        }
+    }
+
+    func entities(matching string: String) async throws -> [PlaylistEntity] {
+        let all = await MainActor.run {
+            MediaManager.shared.playlistsForSiri().map { PlaylistEntity(id: $0.id, name: $0.name) }
+        }
+        return Self.bestMatches(for: string, in: all)
+    }
+
+    func suggestedEntities() async throws -> [PlaylistEntity] {
+        await MainActor.run {
+            MediaManager.shared.playlistsForSiri().map { PlaylistEntity(id: $0.id, name: $0.name) }
+        }
+    }
+
+    /// Siri hears names loosely ("gym mix" for "Gym Mix 💪", "chill" for "Chill Vibes"), so compare letters and
+    /// numbers only: exact first, then starts-with, then contains.
+    static func bestMatches(for spoken: String, in playlists: [PlaylistEntity]) -> [PlaylistEntity] {
+        let query = normalized(spoken)
+        guard !query.isEmpty else { return [] }
+        let exact = playlists.filter { normalized($0.name) == query }
+        if !exact.isEmpty { return exact }
+        let prefix = playlists.filter { normalized($0.name).hasPrefix(query) }
+        if !prefix.isEmpty { return prefix }
+        return playlists.filter {
+            let name = normalized($0.name)
+            return !name.isEmpty && (name.contains(query) || query.contains(name))
+        }
+    }
+
+    static func normalized(_ text: String) -> String {
+        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        let kept = folded.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
+        return String(kept).split(separator: " ").joined(separator: " ")
+    }
+}
+
+struct PlayPlaylistIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "Play Playlist"
+    static var description = IntentDescription("Plays one of your MuseJRM playlists.")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Playlist")
+    var playlist: PlaylistEntity
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Play \(\.$playlist)")
+    }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let outcome = await MediaManager.shared.playPlaylistFromSiri(id: playlist.id, shuffle: nil)
+        return .result(dialog: Self.dialog(for: outcome, spokenName: playlist.name, shuffled: false))
+    }
+
+    static func dialog(for outcome: MediaManager.PlaylistIntentOutcome, spokenName: String, shuffled: Bool) -> IntentDialog {
+        let text: String
+        switch outcome {
+        case .playing(let name, let count):
+            text = "\(shuffled ? "Shuffling" : "Playing") \(name), \(count) \(count == 1 ? "song" : "songs")."
+        case .empty(let name):
+            text = "\(name) is empty. Add songs in MuseJRM first."
+        case .notFound:
+            text = "I couldn't find a playlist called \(spokenName)."
+        }
+        return IntentDialog(stringLiteral: text)
+    }
+}
+
+struct ShufflePlaylistIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "Shuffle Playlist"
+    static var description = IntentDescription("Shuffles one of your MuseJRM playlists.")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Playlist")
+    var playlist: PlaylistEntity
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Shuffle \(\.$playlist)")
+    }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let outcome = await MediaManager.shared.playPlaylistFromSiri(id: playlist.id, shuffle: true)
+        return .result(dialog: PlayPlaylistIntent.dialog(for: outcome, spokenName: playlist.name, shuffled: true))
+    }
+}
+
+struct PlaySongIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Play Offline Song"
     static var description = IntentDescription("Plays a matching offline song or video in MuseJRM.")
     static var openAppWhenRun: Bool = false
@@ -109,7 +196,7 @@ struct PlaySongIntent: AppIntent {
     }
 }
 
-struct ShuffleOfflineMusicIntent: AppIntent {
+struct ShuffleOfflineMusicIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Shuffle Offline Music"
     static var description = IntentDescription("Shuffles and plays your offline music library.")
     static var openAppWhenRun: Bool = false
@@ -126,7 +213,7 @@ struct ShuffleOfflineMusicIntent: AppIntent {
     }
 }
 
-struct ResumeLastPlayedIntent: AppIntent {
+struct ResumeLastPlayedIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Resume Last Played"
     static var description = IntentDescription("Resumes the current track or your most recently played song.")
     static var openAppWhenRun: Bool = false
@@ -260,11 +347,32 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: PlayPlaylistIntent(),
             phrases: [
-                "Play offline playlist in \(.applicationName)",
-                "Start playlist in \(.applicationName)"
+                "Play \(\.$playlist) in \(.applicationName)",
+                "Play \(\.$playlist) on \(.applicationName)",
+                "Play \(\.$playlist) from \(.applicationName)",
+                "Play my \(\.$playlist) playlist in \(.applicationName)",
+                "Play my \(\.$playlist) playlist from \(.applicationName)",
+                "Play playlist \(\.$playlist) in \(.applicationName)",
+                "Play a playlist in \(.applicationName)",
+                "Play a playlist from \(.applicationName)",
+                "Start playlist in \(.applicationName)",
+                "Play offline playlist in \(.applicationName)"
             ],
             shortTitle: "Play Playlist",
             systemImageName: "music.note.list"
+        )
+
+        AppShortcut(
+            intent: ShufflePlaylistIntent(),
+            phrases: [
+                "Shuffle \(\.$playlist) in \(.applicationName)",
+                "Shuffle \(\.$playlist) on \(.applicationName)",
+                "Shuffle \(\.$playlist) from \(.applicationName)",
+                "Shuffle my \(\.$playlist) playlist in \(.applicationName)",
+                "Shuffle a playlist in \(.applicationName)"
+            ],
+            shortTitle: "Shuffle Playlist",
+            systemImageName: "shuffle"
         )
 
         AppShortcut(
