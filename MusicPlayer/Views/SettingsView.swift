@@ -197,8 +197,8 @@ struct SettingsView: View {
 
                     Toggle(isOn: $settings.lyricAnalysisEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Lyric timing")
-                            Text("Times lyrics word by word. Turn off for faster caching and a cooler phone")
+                            Text("Voice Recognition")
+                            Text("Listens to songs after they cache to time lyrics word by word. Off = the app never listens on its own: faster caching and a cooler phone")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
