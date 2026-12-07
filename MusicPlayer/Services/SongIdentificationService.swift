@@ -56,7 +56,7 @@ protocol SongRecognitionEngine: Sendable {
 final class SongIdentificationService {
     static let shared = SongIdentificationService()
 
-    static let enabledDefaultsKey = "musicplayer.import.autoIdentify"
+    nonisolated static let enabledDefaultsKey = "musicplayer.import.autoIdentify"
 
     var isEnabled: Bool {
         (UserDefaults.standard.object(forKey: Self.enabledDefaultsKey) as? Bool) ?? true

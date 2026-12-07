@@ -48,9 +48,9 @@ final class LocalMediaCacheProxy {
     private(set) var cachedBytes: Int64 = 0
 
     @ObservationIgnored private var listener: NWListener?
-    private static let runtimeState = ProxyRuntimeState()
-    private static let upstreamRelay = ProxyUpstreamRelay()
-    private static let upstreamSession: URLSession = {
+    private nonisolated static let runtimeState = ProxyRuntimeState()
+    private nonisolated static let upstreamRelay = ProxyUpstreamRelay()
+    private nonisolated static let upstreamSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -78,8 +78,8 @@ final class LocalMediaCacheProxy {
             newListener.newConnectionHandler = { connection in
                 Self.handle(connection: connection)
             }
-            newListener.stateUpdateHandler = { [weak self] state in
-                if case .ready = state, let actualPort = newListener.port?.rawValue {
+            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                if case .ready = state, let actualPort = newListener?.port?.rawValue {
                     Self.runtimeState.setPort(actualPort)
                     Task { @MainActor in self?.port = actualPort }
                 }
@@ -135,8 +135,9 @@ final class LocalMediaCacheProxy {
                     total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
                 }
             }
+            let finalTotal = total
             await MainActor.run { [weak self] in
-                self?.cachedBytes = total
+                self?.cachedBytes = finalTotal
             }
         }
     }

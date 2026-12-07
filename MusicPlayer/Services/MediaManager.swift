@@ -2560,21 +2560,29 @@ final class MediaManager {
             metadataTitle: (cleanTitle?.isEmpty == false ? cleanTitle : nil),
             artist: (cleanArtist?.isEmpty == false ? cleanArtist : nil)
         )
+        existingIDsByPath[relPath] = newItem.id
+        if let cleanTitle, !cleanTitle.isEmpty { titlesByPath[relPath] = cleanTitle }
+        if let cleanArtist, !cleanArtist.isEmpty { artistsByPath[relPath] = cleanArtist }
         items.insert(newItem, at: 0)
 
-        if !folderPath.isEmpty && !folders.contains(where: { $0.relativePath == folderPath }) {
-            let folderName = (folderPath as NSString).lastPathComponent
-            let parentRel = (folderPath as NSString).deletingLastPathComponent
-            folders.append(
-                LocalFolder(
-                    id: existingFolderIDsByPath[folderPath] ?? UUID(),
-                    name: folderName,
-                    relativePath: folderPath,
-                    parentRelativePath: parentRel,
-                    itemCount: 1
+        if !folderPath.isEmpty {
+            if let existingFolderIdx = folders.firstIndex(where: { $0.relativePath == folderPath }) {
+                folders[existingFolderIdx].itemCount += 1
+                folders[existingFolderIdx].dateModified = .now
+            } else {
+                let folderName = (folderPath as NSString).lastPathComponent
+                let folderID = existingFolderIDsByPath[folderPath] ?? UUID()
+                existingFolderIDsByPath[folderPath] = folderID
+                folders.append(
+                    LocalFolder(
+                        id: folderID,
+                        name: folderName,
+                        relativePath: folderPath,
+                        itemCount: 1
+                    )
                 )
-            )
-            folders.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                folders.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            }
         }
 
         if recordRecentOnSuccess && !didUserClearQueueThisSession && !upNextPaths.contains(relPath) && currentItem?.relativePath != relPath {
