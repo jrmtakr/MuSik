@@ -347,9 +347,17 @@ final class WholeSongAIService {
         } ?? false
         let isConfidentMatch: Bool = {
             guard let top = topCandidate else { return false }
-            if top.score >= 76 { return true }
-            if topHasLyricEvidence && (top.score >= 66 || (topTitleMatches && top.score >= 56)) { return true }
-            return false
+            let thresholdMet = (top.score >= 76) || (topHasLyricEvidence && (top.score >= 66 || (topTitleMatches && top.score >= 56)))
+            guard thresholdMet else { return false }
+            return SongIdentificationService.isAcceptableMetadataOverwrite(
+                existingTitle: item.displayTitle,
+                existingArtist: item.artist,
+                candidateTitle: top.trackTitle,
+                candidateArtist: top.artistName,
+                bareFileName: item.name,
+                source: top.sources.joined(separator: " + "),
+                ignoredChannels: ListeningWrappedService.shared.ignoredChannels
+            )
         }()
 
         var decidedTitle = item.displayTitle
@@ -391,7 +399,8 @@ final class WholeSongAIService {
                 album: cleanFinalAlbum,
                 coverImage: downloadedArtwork,
                 markArtistVerified: true,
-                genre: decidedGenre
+                genre: decidedGenre,
+                autoIdentifiedSource: "Full-Song Audio Match"
             )
         }
 

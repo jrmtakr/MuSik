@@ -32,7 +32,9 @@ struct PiPVideoPlayer: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
-        controller.player = player
+        if !context.coordinator.isDetached {
+            controller.player = player
+        }
         controller.allowsPictureInPicturePlayback = true
         controller.canStartPictureInPictureAutomaticallyFromInline = AppSettings.showsVideoWindowWhenLeavingApp
         controller.updatesNowPlayingInfoCenter = false
@@ -49,13 +51,13 @@ struct PiPVideoPlayer: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        if uiViewController.player !== player, !context.coordinator.isDetached {
-            uiViewController.player = player
-        }
         context.coordinator.attach(
             detach: { [weak uiViewController] in uiViewController?.player = nil },
             reattach: { [weak uiViewController] in uiViewController?.player = player }
         )
+        if uiViewController.player !== player, !context.coordinator.isDetached {
+            uiViewController.player = player
+        }
     }
 }
 
@@ -72,8 +74,13 @@ final class BackgroundVideoDetacher: NSObject, AVPlayerViewControllerDelegate {
     /// Settings counts right away).
     var beforeLeaving: (() -> Void)?
 
+    private static var isAppInBackground: Bool {
+        Thread.isMainThread ? MainActor.assumeIsolated { UIApplication.shared.applicationState == .background } : false
+    }
+
     override init() {
         super.init()
+        self.isDetached = Self.isAppInBackground
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.beforeLeaving?()
@@ -84,6 +91,11 @@ final class BackgroundVideoDetacher: NSObject, AVPlayerViewControllerDelegate {
             self.detach?()
         })
         observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.isDetached else { return }
+            self.isDetached = false
+            self.reattach?()
+        })
+        observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.isDetached else { return }
             self.isDetached = false
             self.reattach?()
@@ -125,7 +137,9 @@ struct MiniPlayerLayerView: UIViewRepresentable {
         view.backgroundColor = .black
         view.isUserInteractionEnabled = false
         view.playerLayer.videoGravity = .resizeAspectFill
-        view.playerLayer.player = player
+        if !context.coordinator.isDetached {
+            view.playerLayer.player = player
+        }
         context.coordinator.attach(
             detach: { [weak view] in view?.playerLayer.player = nil },
             reattach: { [weak view] in view?.playerLayer.player = player }
@@ -134,13 +148,13 @@ struct MiniPlayerLayerView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: LayerView, context: Context) {
-        if uiView.playerLayer.player !== player, !context.coordinator.isDetached {
-            uiView.playerLayer.player = player
-        }
         context.coordinator.attach(
             detach: { [weak uiView] in uiView?.playerLayer.player = nil },
             reattach: { [weak uiView] in uiView?.playerLayer.player = player }
         )
+        if uiView.playerLayer.player !== player, !context.coordinator.isDetached {
+            uiView.playerLayer.player = player
+        }
     }
 
     static func dismantleUIView(_ uiView: LayerView, coordinator: BackgroundVideoDetacher) {

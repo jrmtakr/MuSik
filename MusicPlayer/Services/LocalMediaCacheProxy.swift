@@ -79,9 +79,23 @@ final class LocalMediaCacheProxy {
                 Self.handle(connection: connection)
             }
             newListener.stateUpdateHandler = { [weak self, weak newListener] state in
-                if case .ready = state, let actualPort = newListener?.port?.rawValue {
-                    Self.runtimeState.setPort(actualPort)
-                    Task { @MainActor in self?.port = actualPort }
+                switch state {
+                case .ready:
+                    if let actualPort = newListener?.port?.rawValue {
+                        Self.runtimeState.setPort(actualPort)
+                        Task { @MainActor in self?.port = actualPort }
+                    }
+                case .failed, .cancelled:
+                    Self.runtimeState.setPort(nil)
+                    Task { @MainActor [weak self, weak newListener] in
+                        guard let self else { return }
+                        if self.listener === newListener {
+                            self.listener = nil
+                            self.port = nil
+                        }
+                    }
+                default:
+                    break
                 }
             }
             newListener.start(queue: DispatchQueue.global(qos: .userInitiated))
@@ -96,8 +110,11 @@ final class LocalMediaCacheProxy {
             let key = cacheKey(for: remoteURL.absoluteString)
             runtimeState.setHeaders(headers, forKey: key)
         }
-        guard let port = runtimeState.getPort(),
-              var comps = URLComponents(string: "http://127.0.0.1:\(port)/proxy") else {
+        guard let port = runtimeState.getPort() else {
+            Task { @MainActor in LocalMediaCacheProxy.shared.start() }
+            return remoteURL
+        }
+        guard var comps = URLComponents(string: "http://127.0.0.1:\(port)/proxy") else {
             return remoteURL
         }
         comps.queryItems = [URLQueryItem(name: "url", value: remoteURL.absoluteString)]
@@ -603,6 +620,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
                 if !FileManager.default.fileExists(atPath: self.cacheBin.path) {
                     do {
                         try FileManager.default.moveItem(at: tmp, to: self.cacheBin)
+                        MediaManager.ensureLockScreenReadableProtection(at: self.cacheBin)
                         try? self.mime.write(to: self.cacheMeta, atomically: true, encoding: .utf8)
                         Task { @MainActor in LocalMediaCacheProxy.shared.refreshCacheSize() }
                     } catch {

@@ -15,6 +15,7 @@ struct TrackVerificationCandidate: Identifiable, Hashable {
     let score: Int
     let matchReasons: [String]
     let sources: [String]
+    var titleAligned: Bool = true
 
     var confidenceLabel: String {
         if score >= 85 { return "High Match" }
@@ -191,6 +192,8 @@ enum TrackVerificationService {
                 }
             }
 
+            let combinedScore = cand.score + bonus
+            let cappedScore = (cand.titleAligned || cand.sources.contains("YouTube Credits")) ? combinedScore : min(combinedScore, 62)
             cand = TrackVerificationCandidate(
                 artistName: cand.artistName,
                 trackTitle: cand.trackTitle,
@@ -199,9 +202,10 @@ enum TrackVerificationService {
                 durationSeconds: resolvedDuration,
                 lyricsSnippet: resolvedSnippet,
                 artworkURL: resolvedArtwork,
-                score: cand.score + bonus,
+                score: cappedScore,
                 matchReasons: reasons,
-                sources: sources
+                sources: sources,
+                titleAligned: cand.titleAligned
             )
             merged[idx] = cand
         }
@@ -897,6 +901,7 @@ enum TrackVerificationService {
                 reasons.append("Lyrics Preview")
             }
 
+            let alignedOrCredited = titleAligned || b.sources.contains("YouTube Credits")
             return TrackVerificationCandidate(
                 artistName: b.artistName,
                 trackTitle: b.trackTitle,
@@ -905,9 +910,10 @@ enum TrackVerificationService {
                 durationSeconds: b.durationSeconds,
                 lyricsSnippet: b.lyricsSnippet,
                 artworkURL: b.artworkURL,
-                score: titleAligned || b.sources.contains("YouTube Credits") ? score : min(score, 62),
+                score: alignedOrCredited ? score : min(score, 62),
                 matchReasons: reasons,
-                sources: b.sources
+                sources: b.sources,
+                titleAligned: titleAligned
             )
         }
     }

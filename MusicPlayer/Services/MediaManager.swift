@@ -151,6 +151,12 @@ final class MediaManager {
     @ObservationIgnored private var pendingAutoDiscoverTask: Task<Void, Never>?
     @ObservationIgnored private var pendingLibraryStateSaveTask: Task<Void, Never>?
     @ObservationIgnored private let libraryStateSaveQueue = DispatchQueue(label: "com.personal.musicplayer.libraryStateSave", qos: .utility)
+    @ObservationIgnored private var lockScreenTransitionTaskID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var lockScreenTransitionGeneration: UInt64 = 0
+    @ObservationIgnored private var didAttemptAudioRescueForCurrentItem = false
+    @ObservationIgnored private var didRepairProtectionThisLaunch = false
+    @ObservationIgnored private var needsProtectionRepairRetry = false
+    @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
 
     init() {
         KSOptions.canBackgroundPlay = true
@@ -194,6 +200,9 @@ final class MediaManager {
         }
         if let resignActiveObserver {
             NotificationCenter.default.removeObserver(resignActiveObserver)
+        }
+        if let protectedDataObserver {
+            NotificationCenter.default.removeObserver(protectedDataObserver)
         }
         metadataLoadTask?.cancel()
         pendingAutoDiscoverTask?.cancel()
@@ -265,10 +274,114 @@ final class MediaManager {
             queue: .main
         ) { [weak self] _ in
             MainThreadHangWatchdog.shared.setPaused(false)
+            MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
             guard let self else { return }
             self.isInBackground = false
+            if self.needsProtectionRepairRetry {
+                self.repairLibraryFileProtectionIfNeeded(urls: self.items.filter { !$0.relativePath.hasPrefix("__remote__/") }.map(\.fileURL))
+            }
             self.refreshTimeNow()
         }
+        protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.needsProtectionRepairRetry else { return }
+            self.repairLibraryFileProtectionIfNeeded(urls: self.items.filter { !$0.relativePath.hasPrefix("__remote__/") }.map(\.fileURL))
+        }
+    }
+
+    /// Relaxes iOS file protection from `.complete` / `.completeUnlessOpen` to `.completeUntilFirstUserAuthentication`
+    /// so files moved from `Inbox`, `URLSession` background downloads, or external pickers remain readable while the screen is locked.
+    @discardableResult
+    nonisolated static func ensureLockScreenReadableProtection(at url: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return true }
+        var allOK = true
+        func relaxSingle(_ target: URL) {
+            let current = (try? fm.attributesOfItem(atPath: target.path)[.protectionKey] as? FileProtectionType)
+            if current == .complete || current == .completeUnlessOpen {
+                do {
+                    try fm.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: target.path)
+                } catch {
+                    allOK = false
+                }
+            }
+        }
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            relaxSingle(url)
+            if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: nil) {
+                for case let child as URL in enumerator {
+                    relaxSingle(child)
+                }
+            }
+        } else {
+            relaxSingle(url)
+        }
+        return allOK
+    }
+
+    private func repairLibraryFileProtectionIfNeeded(urls: [URL]) {
+        guard !urls.isEmpty || !didRepairProtectionThisLaunch else { return }
+        let cacheDir = LocalMediaCacheProxy.proxyCacheDirectory
+        needsProtectionRepairRetry = false
+        Task.detached(priority: .utility) { [weak self] in
+            var anyFailed = false
+            for fileURL in urls {
+                if !Self.ensureLockScreenReadableProtection(at: fileURL) {
+                    anyFailed = true
+                }
+            }
+            if !Self.ensureLockScreenReadableProtection(at: cacheDir) {
+                anyFailed = true
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.needsProtectionRepairRetry = anyFailed
+                if !anyFailed {
+                    self.didRepairProtectionThisLaunch = true
+                }
+            }
+        }
+    }
+
+    private func holdLockScreenTransitionAssertion() {
+        let bg = isInBackground || (Thread.isMainThread && MainActor.assumeIsolated { UIApplication.shared.applicationState == .background })
+        guard bg else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { beginLockScreenTransitionTask() }
+        } else {
+            Task { @MainActor [weak self] in self?.beginLockScreenTransitionTask() }
+        }
+    }
+
+    @MainActor
+    private func beginLockScreenTransitionTask() {
+        lockScreenTransitionGeneration &+= 1
+        let gen = lockScreenTransitionGeneration
+        if lockScreenTransitionTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(lockScreenTransitionTaskID)
+            lockScreenTransitionTaskID = .invalid
+        }
+        lockScreenTransitionTaskID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.LockScreenPlayback") { [weak self] in
+            Task { @MainActor in
+                self?.endLockScreenTransitionTask()
+            }
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, self.lockScreenTransitionGeneration == gen else { return }
+            self.endLockScreenTransitionTask()
+        }
+    }
+
+    @MainActor
+    private func endLockScreenTransitionTask() {
+        guard lockScreenTransitionTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(lockScreenTransitionTaskID)
+        lockScreenTransitionTaskID = .invalid
     }
 
     /// Brings the shown time up to date right away (coming back from the background).
@@ -428,6 +541,9 @@ final class MediaManager {
             }
         }
         scheduleSpotlightReindex()
+        if !didRepairProtectionThisLaunch || needsProtectionRepairRetry {
+            repairLibraryFileProtectionIfNeeded(urls: loadedItems.map(\.fileURL))
+        }
     }
 
     private func scheduleSpotlightReindex() {
@@ -456,6 +572,7 @@ final class MediaManager {
         for url in contents {
             let dest = uniqueDestinationURL(for: url.lastPathComponent, inFolder: "")
             if (try? FileManager.default.moveItem(at: url, to: dest)) != nil {
+                Self.ensureLockScreenReadableProtection(at: dest)
                 drained.append(dest.lastPathComponent)
             }
         }
@@ -659,6 +776,7 @@ final class MediaManager {
                 try FileManager.default.removeItem(at: destURL)
             }
             try FileManager.default.copyItem(at: sourceURL, to: destURL)
+            Self.ensureLockScreenReadableProtection(at: destURL)
             let rel = folderPath.isEmpty ? destURL.lastPathComponent : "\(folderPath)/\(destURL.lastPathComponent)"
             if conflictAction == .overwrite {
                 durationsByPath.removeValue(forKey: rel)
@@ -739,6 +857,7 @@ final class MediaManager {
                     try FileManager.default.removeItem(at: targetChildURL)
                 }
                 try FileManager.default.copyItem(at: childURL, to: targetChildURL)
+                Self.ensureLockScreenReadableProtection(at: targetChildURL)
                 copiedCount += 1
                 if childURL.pathExtension.lowercased() == "movpkg" {
                     enumerator.skipDescendants()
@@ -776,6 +895,7 @@ final class MediaManager {
                 try FileManager.default.removeItem(at: destURL)
             }
             try FileManager.default.moveItem(at: tempURL, to: destURL)
+            Self.ensureLockScreenReadableProtection(at: destURL)
             let rel = folderPath.isEmpty ? destURL.lastPathComponent : "\(folderPath)/\(destURL.lastPathComponent)"
             if conflictAction == .overwrite {
                 durationsByPath.removeValue(forKey: rel)
@@ -856,8 +976,14 @@ final class MediaManager {
     // MARK: - Playback, Repeat, Favorites, Recents, & Up Next
 
     private func activatePlaybackAudioSession() {
-        Task { @MainActor in
-            ImportKeepAlive.shared.stop()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                ImportKeepAlive.shared.stop(preservingPlaybackSession: true)
+            }
+        } else {
+            Task { @MainActor in
+                ImportKeepAlive.shared.stop(preservingPlaybackSession: true)
+            }
         }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default)
@@ -871,10 +997,14 @@ final class MediaManager {
         keepExternalQueue: Bool = false,
         fromDiscoverQueue: Bool = false
     ) -> Bool {
+        holdLockScreenTransitionAssertion()
         guard FileManager.default.fileExists(atPath: item.fileURL.path) else {
             errorMessage = "File not found: \(item.fileName)"
             loadLocalFiles()
             return false
+        }
+        if !Self.ensureLockScreenReadableProtection(at: item.fileURL) {
+            needsProtectionRepairRetry = true
         }
 
         if isAIAnalysisPending(for: item) {
@@ -890,6 +1020,7 @@ final class MediaManager {
         }
 
         stopCurrentEngines()
+        didAttemptAudioRescueForCurrentItem = false
         crossfadeTriggeredForCurrentTrack = false
         remoteStreamSourceURL = nil
         activePlaylistID = playlistID
@@ -965,15 +1096,22 @@ final class MediaManager {
         durationSeconds: Double? = nil,
         fromDiscoverQueue: Bool = false
     ) {
+        holdLockScreenTransitionAssertion()
         if !keepExternalQueue {
             externalQueueNextHandler = nil
             externalQueuePreviousHandler = nil
         }
 
         stopCurrentEngines()
+        didAttemptAudioRescueForCurrentItem = false
         activePlaylistID = nil
         remoteStreamSourceURL = url
         activatePlaybackAudioSession()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
+        } else {
+            Task { @MainActor in LocalMediaCacheProxy.shared.start() }
+        }
 
         let ext = url.pathExtension.lowercased()
         let syntheticExt = MediaItem.allSupportedExtensions.contains(ext) ? ext : (isVideo ? "mp4" : "m4a")
@@ -1028,9 +1166,14 @@ final class MediaManager {
             attachEndObserver(to: playerItem)
             playerItemStatusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] itemObj, _ in
                 if itemObj.status == .failed {
+                    let underlyingErr = itemObj.error?.localizedDescription ?? "unknown"
                     DispatchQueue.main.async {
-                        let fallbackHeaders = (playURL == url) ? headers : nil
-                        self?.playWithFFmpegEngine(url: playURL, item: virtualItem, headers: fallbackHeaders)
+                        guard let self, self.player?.currentItem === itemObj else { return }
+                        DebugLogBuffer.shared.append("MJRM remote AVPlayer failed (\(underlyingErr)); trying FFmpeg")
+                        // Fall back to the direct upstream URL + headers instead of retrying a stalled/failed proxy URL.
+                        let fallbackURL = (playURL != url) ? url : playURL
+                        let fallbackHeaders = (fallbackURL == url) ? headers : nil
+                        self.playWithFFmpegEngine(url: fallbackURL, item: virtualItem, headers: fallbackHeaders)
                     }
                 }
             }
@@ -1091,7 +1234,8 @@ final class MediaManager {
         if let headers, !headers.isEmpty {
             options.appendHeader(headers)
         }
-        options.videoDisable = !item.isVideo
+        let appInBackground = isInBackground || (Thread.isMainThread && MainActor.assumeIsolated { UIApplication.shared.applicationState == .background })
+        options.videoDisable = !item.isVideo || appInBackground
 
         let bridge = KSMEPlayerBridge(manager: self)
         let ksPlayer = KSMEPlayer(url: url, options: options)
@@ -1134,11 +1278,54 @@ final class MediaManager {
     private func attachFailureFallbackObserver(to playerItem: AVPlayerItem, item: MediaItem) {
         playerItemStatusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] itemObj, _ in
             if itemObj.status == .failed {
+                let avErr = itemObj.error?.localizedDescription ?? "unknown"
                 DispatchQueue.main.async {
-                    guard let self, self.currentItem?.relativePath == item.relativePath else { return }
+                    guard let self,
+                          self.player?.currentItem === itemObj,
+                          self.currentItem?.relativePath == item.relativePath else { return }
+                    DebugLogBuffer.shared.append("MJRM AVPlayer failed for \(item.fileName): \(avErr)")
+                    if !Self.ensureLockScreenReadableProtection(at: item.fileURL) {
+                        self.needsProtectionRepairRetry = true
+                    }
+                    let appInBackground = self.isInBackground || MainActor.assumeIsolated { UIApplication.shared.applicationState == .background }
+                    // In background/lock transitions, try native CoreAudio playback first for local non-HLS media
+                    // so transient background video/VideoToolbox interruptions don't trigger avformat errors.
+                    if appInBackground && !item.isHLS && !self.didAttemptAudioRescueForCurrentItem {
+                        self.didAttemptAudioRescueForCurrentItem = true
+                        if self.tryEqualizerAudioRescue(for: item, resumingAt: self.currentTime) {
+                            return
+                        }
+                    }
                     self.playWithFFmpegEngine(url: item.fileURL, item: item, headers: nil)
                 }
             }
+        }
+    }
+
+    @discardableResult
+    private func tryEqualizerAudioRescue(for item: MediaItem, resumingAt seconds: Double = 0) -> Bool {
+        guard !item.isHLS, !item.relativePath.hasPrefix("__remote__/") else { return false }
+        do {
+            stopCurrentEngines()
+            activatePlaybackAudioSession()
+            equalizerPlayer.setPlaybackRate(playbackRate)
+            try equalizerPlayer.play(url: item.fileURL)
+            if seconds > 0.5 && seconds < equalizerPlayer.duration {
+                equalizerPlayer.seek(to: seconds)
+            }
+            isUsingEqualizerBackend = true
+            currentItem = item
+            currentTime = equalizerPlayer.currentTime
+            duration = equalizerPlayer.duration > 0 ? equalizerPlayer.duration : (item.durationSeconds ?? 0)
+            isPlaying = true
+            updateNowPlayingInfo(for: item)
+            syncWrappedSessionStart(for: item)
+            DebugLogBuffer.shared.append("MJRM CoreAudio rescue active for \(item.fileName)")
+            return true
+        } catch {
+            equalizerPlayer.stop()
+            isUsingEqualizerBackend = false
+            return false
         }
     }
 
@@ -1177,7 +1364,7 @@ final class MediaManager {
     }
 
     fileprivate func handleFFmpegReady(player: any MediaPlayerProtocol) {
-        guard isUsingFFmpegBackend else { return }
+        guard isUsingFFmpegBackend, let ks = player as? KSMEPlayer, ks === ffmpegPlayer else { return }
         if player.duration.isFinite, player.duration > 0 {
             duration = player.duration
             if let path = currentItem?.relativePath, !path.hasPrefix("__remote__/") {
@@ -1211,9 +1398,32 @@ final class MediaManager {
         downloader.downloadDirectMedia(from: sourceURL, title: title)
     }
 
-    fileprivate func handleFFmpegFinish(error: Error?) {
-        guard isUsingFFmpegBackend else { return }
+    fileprivate func handleFFmpegFinish(player: any MediaPlayerProtocol, error: Error?) {
+        guard isUsingFFmpegBackend, let ks = player as? KSMEPlayer, ks === ffmpegPlayer else { return }
         if let error {
+            DebugLogBuffer.shared.append("MJRM FFmpeg finished with error for \(currentItem?.fileName ?? "-"): \(error.localizedDescription)")
+            if let item = currentItem, !item.relativePath.hasPrefix("__remote__/"), !item.isHLS {
+                if !didAttemptAudioRescueForCurrentItem,
+                   FileManager.default.isReadableFile(atPath: item.fileURL.path) {
+                    didAttemptAudioRescueForCurrentItem = true
+                    if tryEqualizerAudioRescue(for: item, resumingAt: currentTime) {
+                        return
+                    }
+                }
+                if !FileManager.default.fileExists(atPath: item.fileURL.path) {
+                    isPlaying = false
+                    ListeningWrappedService.shared.pauseSession()
+                    errorMessage = "File not found: \(item.fileName)"
+                    return
+                }
+                if !FileManager.default.isReadableFile(atPath: item.fileURL.path) {
+                    needsProtectionRepairRetry = true
+                    isPlaying = false
+                    ListeningWrappedService.shared.pauseSession()
+                    errorMessage = "File is locked while screen is off. Unlock your iPhone once with MuseJRM open to finish updating file permissions."
+                    return
+                }
+            }
             isPlaying = false
             ListeningWrappedService.shared.pauseSession()
             errorMessage = "Playback error: \(error.localizedDescription)"
@@ -1665,6 +1875,7 @@ final class MediaManager {
     }
 
     func playNext(fromQueueOnly: Bool = false) {
+        holdLockScreenTransitionAssertion()
         AppHaptics.light()
         if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
             let seed = currentItem
@@ -1743,6 +1954,7 @@ final class MediaManager {
     }
 
     func playPrevious() {
+        holdLockScreenTransitionAssertion()
         if currentTime > 3 {
             seek(to: 0)
             return
@@ -1797,14 +2009,15 @@ final class MediaManager {
         coverImage: UIImage? = nil,
         removeCustomCover: Bool = false,
         markArtistVerified: Bool = true,
-        genre: String? = nil
+        genre: String? = nil,
+        autoIdentifiedSource: String? = nil
     ) {
         let previousMeta = resolvedTitleAndRawArtist(for: item)
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         var entry = customMetadataByPath[item.relativePath] ?? CustomTrackMetadata()
-        // A manual edit wins over AI song ID from now on.
-        entry.autoIdentifiedSource = nil
+        // A manual edit clears autoIdentifiedSource; AI matches pass their source name so user provenance stays accurate.
+        entry.autoIdentifiedSource = autoIdentifiedSource
 
         entry.title = cleanTitle.isEmpty ? nil : cleanTitle
         if cleanArtist.isEmpty {
@@ -2521,6 +2734,7 @@ final class MediaManager {
         do {
             try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: tempURL, to: destURL)
+            Self.ensureLockScreenReadableProtection(at: destURL)
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
             return nil
@@ -4309,7 +4523,6 @@ private final class KSMEPlayerBridge: MediaPlayerDelegate {
     }
 
     func finish(player: some MediaPlayerProtocol, error: Error?) {
-        _ = player
-        managerBox.value?.handleFFmpegFinish(error: error)
+        managerBox.value?.handleFFmpegFinish(player: player, error: error)
     }
 }

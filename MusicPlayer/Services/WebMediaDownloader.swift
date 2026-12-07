@@ -2847,6 +2847,7 @@ private final class DownloadDelegateProxy: NSObject, AVAssetDownloadDelegate, UR
             .appendingPathComponent("\(UUID().uuidString).movpkg")
         do {
             try FileManager.default.moveItem(at: location, to: staged)
+            MediaManager.ensureLockScreenReadableProtection(at: staged)
             Task { @MainActor [weak owner] in
                 owner?.handleFinishedDownload(
                     taskIdentifier: tid,
@@ -2897,6 +2898,7 @@ private final class DownloadDelegateProxy: NSObject, AVAssetDownloadDelegate, UR
             .appendingPathComponent("\(UUID().uuidString).\(responseExt)")
         do {
             try FileManager.default.moveItem(at: location, to: staged)
+            MediaManager.ensureLockScreenReadableProtection(at: staged)
             Task { @MainActor [weak owner] in
                 owner?.handleFinishedDownload(
                     taskIdentifier: tid,

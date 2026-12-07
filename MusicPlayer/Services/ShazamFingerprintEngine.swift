@@ -152,17 +152,17 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
             }
             let (peakVotes, secondVotes) = bestTimeOffsetMatchPeaks(songMap: songMap, previewLandmarks: previewLandmarks)
             // Guard against repetitive 4-bar chord/drum loops causing low-prominence hash collisions.
-            let prominent = peakVotes >= 26 && (secondVotes == 0 || Double(peakVotes) >= Double(secondVotes) * 1.65)
+            let prominent = peakVotes >= 32 && (secondVotes == 0 || Double(peakVotes) >= Double(secondVotes) * 1.80)
             if prominent && peakVotes > bestAlignedCount {
                 bestAlignedCount = peakVotes
                 bestSecondPeak = secondVotes
                 bestCandidate = candidate
             }
             // Early exit on an unmistakable acoustic lock.
-            if prominent && peakVotes >= 48 { break }
+            if prominent && peakVotes >= 54 { break }
         }
 
-        guard let matched = bestCandidate, bestAlignedCount >= 26 else {
+        guard let matched = bestCandidate, bestAlignedCount >= 32 else {
             return .noMatch
         }
         _ = bestSecondPeak
@@ -229,13 +229,13 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
                durationHint > 10, abs(durationHint - recDur) > 15 {
                 continue
             }
-            if let peak = deltaMap.values.max(), peak >= 26 {
+            if let peak = deltaMap.values.max(), peak >= 34 {
                 ranked.append((idx, peak))
             }
         }
         ranked.sort { $0.peakVotes > $1.peakVotes }
         guard let top = ranked.first else { return nil }
-        if ranked.count >= 2 && Double(top.peakVotes) < Double(ranked[1].peakVotes) * 1.60 && top.peakVotes < 48 {
+        if ranked.count >= 2 && Double(top.peakVotes) < Double(ranked[1].peakVotes) * 1.80 && top.peakVotes < 54 {
             return nil
         }
 

@@ -146,15 +146,33 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         guard let wv = ensureWebView() else { return nil }
         await loadAndWait(url: searchURL, in: wv, timeoutSeconds: 8)
 
+        let jsTokens = (title + " " + artist)
+            .lowercased()
+            .split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+            .filter { $0.count >= 2 }
+        let tokensJSON = (try? String(data: JSONSerialization.data(withJSONObject: Array(Set(jsTokens).prefix(8))), encoding: .utf8)) ?? "[]"
         let js = """
         (function() {
+            var wanted = \(tokensJSON);
             var links = Array.prototype.slice.call(document.querySelectorAll('a[href*="/watch?v="]'));
+            var fallbackId = '';
             for (var i = 0; i < links.length; i++) {
-                var href = links[i].getAttribute('href') || '';
+                var a = links[i];
+                if (a.closest('ytm-promoted-video-renderer, ytd-ad-slot-renderer, [data-ad], ad-slot-renderer')) continue;
+                var href = a.getAttribute('href') || '';
+                if (href.indexOf('/shorts/') !== -1) continue;
                 var m = href.match(/[?&]v=([A-Za-z0-9_-]{11})/);
-                if (m && m[1]) return m[1];
+                if (!m || !m[1]) continue;
+                if (!fallbackId) fallbackId = m[1];
+                var card = a.closest('ytm-video-with-context-renderer, ytm-compact-video-renderer, ytd-video-renderer') || a;
+                var txt = (card.innerText || a.innerText || a.getAttribute('aria-label') || '').toLowerCase();
+                if (!wanted.length) return m[1];
+                for (var t = 0; t < wanted.length; t++) {
+                    if (txt.indexOf(wanted[t]) !== -1) return m[1];
+                }
             }
-            return '';
+            return fallbackId;
         })();
         """
         for attempt in 0..<7 {

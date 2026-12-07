@@ -2076,6 +2076,7 @@ final class PlaylistImportManager {
                     try? FileManager.default.removeItem(at: stagedURL)
                 }
                 try FileManager.default.moveItem(at: location, to: stagedURL)
+                MediaManager.ensureLockScreenReadableProtection(at: stagedURL)
             } catch {
                 Task { @MainActor [weak self] in
                     self?.manager?.handleDownloadFailureOrRetry(

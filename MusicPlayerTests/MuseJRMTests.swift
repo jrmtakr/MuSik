@@ -1765,4 +1765,66 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(LocalMediaCacheProxy.isCompleteRangeFromZero(statusCode: 206, contentRange: "bytes 0-49/100"))
         XCTAssertFalse(LocalMediaCacheProxy.isCompleteRangeFromZero(statusCode: 200, contentRange: "bytes 0-99/100"))
     }
+
+    func testLockScreenReadableProtectionHelper() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("prot_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("track.mp4")
+        try Data([0x00, 0x01, 0x02]).write(to: fileURL)
+
+        XCTAssertTrue(MediaManager.ensureLockScreenReadableProtection(at: fileURL))
+        XCTAssertTrue(MediaManager.ensureLockScreenReadableProtection(at: dir))
+        let prot = try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.protectionKey] as? FileProtectionType
+        XCTAssertNotEqual(prot, .complete)
+        XCTAssertNotEqual(prot, .completeUnlessOpen)
+        XCTAssertTrue(MediaManager.ensureLockScreenReadableProtection(at: dir.appendingPathComponent("missing.mp4")))
+    }
+
+    func testMetadataOverwriteGuardPreventsWrongSongReplacement() {
+        XCTAssertTrue(SongIdentificationService.isTitleHidingFanUpload("【Persona5】Take your heart【AMV】"))
+        XCTAssertFalse(SongIdentificationService.isTitleHidingFanUpload("Good Morning, Prison (Lyrics)"))
+
+        XCTAssertFalse(
+            SongIdentificationService.isAcceptableMetadataOverwrite(
+                existingTitle: "Good Morning, Prison",
+                existingArtist: "asookha",
+                candidateTitle: "Completely Different Song",
+                candidateArtist: "Other Artist",
+                bareFileName: "Good Morning, Prison",
+                source: "LRCLIB + iTunes"
+            )
+        )
+        XCTAssertFalse(
+            SongIdentificationService.isAcceptableMetadataOverwrite(
+                existingTitle: "Accordion (Lyrics)",
+                existingArtist: "MF DOOM",
+                candidateTitle: "Unrelated Hit",
+                candidateArtist: "Pop Star",
+                bareFileName: "MF DOOM - Accordion (Lyrics)",
+                source: "Shazam (acoustic match)"
+            )
+        )
+        XCTAssertTrue(
+            SongIdentificationService.isAcceptableMetadataOverwrite(
+                existingTitle: "audio_001",
+                existingArtist: nil,
+                candidateTitle: "Life Will Change",
+                candidateArtist: "Lyn",
+                bareFileName: "audio_001",
+                source: "Heard lyrics"
+            )
+        )
+        XCTAssertTrue(
+            SongIdentificationService.isAcceptableMetadataOverwrite(
+                existingTitle: "【Persona5】Take your heart【AMV】",
+                existingArtist: nil,
+                candidateTitle: "Life Will Change",
+                candidateArtist: "Lyn",
+                bareFileName: "【Persona5】Take your heart【AMV】",
+                source: "Heard lyrics"
+            )
+        )
+    }
 }

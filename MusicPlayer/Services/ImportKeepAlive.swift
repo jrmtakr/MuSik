@@ -60,7 +60,7 @@ final class ImportKeepAlive {
         }
     }
 
-    func stop() {
+    func stop(preservingPlaybackSession: Bool = false) {
         guard let player else { return }
         player.stop()
         self.player = nil
@@ -69,8 +69,8 @@ final class ImportKeepAlive {
         }
         interruptionObserver = nil
         // Restore the normal (non-mixing) music category so lock-screen controls keep working
-        // for real playback. Only touch the session if the music player isn't using it right now.
-        if !MediaManager.shared.isPlaying {
+        // for real playback. Never override a session that playback is actively configuring/using.
+        if !preservingPlaybackSession && !MediaManager.shared.isPlaying {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         }
     }

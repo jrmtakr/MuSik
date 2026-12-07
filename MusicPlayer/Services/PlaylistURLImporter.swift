@@ -1540,9 +1540,13 @@ enum PlaylistURLImporter {
             return nil
         }
 
-        var candidates: [(videoID: String, score: Int)] = []
-        let targetTitleTokens = Set(cleanedT.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init))
-        let targetArtistTokens = Set(cleanedA.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init))
+        var candidates: [(videoID: String, score: Int, titleMatches: Int)] = []
+        let fold: (String) -> String = {
+            $0.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+        }
+        let targetTitleTokens = Set(fold(cleanedT).split { !$0.isLetter && !$0.isNumber }.map(String.init))
+        let significantTitleTokens = targetTitleTokens.filter { $0.count >= 2 }
+        let targetArtistTokens = Set(fold(cleanedA).split { !$0.isLetter && !$0.isNumber }.map(String.init))
 
         func walkSearch(_ node: Any, depth: Int) {
             guard depth < 22, candidates.count < 16 else { return }
@@ -1555,12 +1559,13 @@ enum PlaylistURLImporter {
             if let vr = dict["videoRenderer"] as? [String: Any],
                let vid = vr["videoId"] as? String,
                !vid.isEmpty {
-                let vTitle = (ytText(vr["title"]) ?? "").lowercased()
-                let owner = (ytText(vr["ownerText"]) ?? ytText(vr["longBylineText"]) ?? "").lowercased()
+                let vTitle = fold(ytText(vr["title"]) ?? "")
+                let owner = fold(ytText(vr["ownerText"]) ?? ytText(vr["longBylineText"]) ?? "")
                 let durStr = ytText(vr["lengthText"]) ?? ""
                 let seconds = parseDurationSeconds(durStr)
 
                 var score = 0
+                var titleMatchCount = 0
                 if owner.contains("topic") { score += 4 }
                 if vTitle.contains("official audio") || vTitle.contains("audio") { score += 3 }
                 if vTitle.contains("lyrics") { score += 1 }
@@ -1568,11 +1573,12 @@ enum PlaylistURLImporter {
                 if let seconds, seconds > 1100 { score -= 5 } // Avoid hour-long compilations for single songs
                 for tok in targetTitleTokens where tok.count >= 2 && vTitle.contains(tok) {
                     score += 3
+                    titleMatchCount += 1
                 }
                 for tok in targetArtistTokens where tok.count >= 2 && (owner.contains(tok) || vTitle.contains(tok)) {
                     score += 2
                 }
-                candidates.append((vid, score))
+                candidates.append((vid, score, titleMatchCount))
                 return
             }
 
@@ -1584,7 +1590,10 @@ enum PlaylistURLImporter {
         }
 
         walkSearch(root, depth: 0)
-        return candidates.max(by: { $0.score < $1.score })?.videoID
+        let eligible = significantTitleTokens.isEmpty
+            ? candidates.filter { $0.score >= 3 }
+            : candidates.filter { $0.titleMatches >= 1 && $0.score >= 3 }
+        return eligible.max(by: { $0.score < $1.score })?.videoID
     }
 
     static func searchYouTubeTracks(

@@ -1335,6 +1335,70 @@ final class SongIdentificationService {
         }
     }
 
+    /// Uploads whose title obscures the actual song name (e.g. AMV, GMV, Mashup, Nightcore), unlike normal `"Song (Lyrics)"` uploads.
+    nonisolated static func isTitleHidingFanUpload(_ title: String) -> Bool {
+        let lower = title.lowercased()
+        let hidingMarkers = ["amv", "gmv", "mad", "【", "「", "歌詞", "nightcore", "fan made",
+                             "fanmade", "tribute", "mashup"]
+        return hidingMarkers.contains { marker in
+            marker.unicodeScalars.allSatisfy(\.isASCII)
+                ? lower.range(of: "\\b" + NSRegularExpression.escapedPattern(for: marker) + "\\b", options: .regularExpression) != nil
+                : lower.contains(marker)
+        }
+    }
+
+    /// Guards automated transcript/catalog renames so an already-named track cannot be overwritten into a completely different song.
+    nonisolated static func isAcceptableMetadataOverwrite(
+        existingTitle: String,
+        existingArtist: String?,
+        candidateTitle: String,
+        candidateArtist: String,
+        bareFileName: String,
+        source: String,
+        ignoredChannels: Set<String> = []
+    ) -> Bool {
+        let fileNamedArtist = ArtistDatabase.parseTrackHints(
+            rawTitle: bareFileName,
+            rawArtistTag: nil,
+            fileName: bareFileName,
+            ignoredChannels: ignoredChannels
+        ).artistHint
+        if contradictsFileNamedArtist(fileNamedArtist: fileNamedArtist, candidateArtist: candidateArtist, source: source) {
+            return false
+        }
+
+        let cleanExistingArtist = existingArtist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lowerExistingArtist = cleanExistingArtist.lowercased()
+        let hasKnownArtist = !cleanExistingArtist.isEmpty
+            && lowerExistingArtist != "unknown artist"
+            && lowerExistingArtist != "various artists"
+            && !ArtistDatabase.looksLikeUploaderChannel(cleanExistingArtist, customIgnoredChannels: ignoredChannels)
+            && ArtistDatabase.lookup(cleanExistingArtist) != nil
+        if hasKnownArtist && !artistsAgree(cleanExistingArtist, candidateArtist) {
+            return false
+        }
+
+        let cleanSeed = stripVersionNoise(existingTitle, keepVersionTags: false)
+        let cleanCand = stripVersionNoise(candidateTitle, keepVersionTags: false)
+        guard !cleanCand.isEmpty else { return false }
+
+        let seedLooksReal = !cleanSeed.isEmpty && !isGenericTitleHint(cleanSeed) && !isGenericTitleHint(bareFileName)
+        if seedLooksReal && !isTitleHidingFanUpload(bareFileName) {
+            let titleMatch = similarity(cleanSeed, cleanCand)
+            if titleMatch < 0.45 {
+                return false
+            }
+            if !cleanExistingArtist.isEmpty
+                && lowerExistingArtist != "unknown artist"
+                && lowerExistingArtist != "various artists"
+                && !ArtistDatabase.looksLikeUploaderChannel(cleanExistingArtist, customIgnoredChannels: ignoredChannels)
+                && !artistsAgree(cleanExistingArtist, candidateArtist) {
+                return false
+            }
+        }
+        return true
+    }
+
     nonisolated private static func splitTrailingCatalogArtist(_ rawTitle: String) -> (title: String, artist: String)? {
         let noParen = stripVersionNoise(rawTitle, keepVersionTags: false)
         let tokens = noParen.split(separator: " ").map(String.init)
@@ -1462,14 +1526,21 @@ final class SongIdentificationService {
                 return false
             }
 
+            let cleanSeedA = seedArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanSeedA.isEmpty,
+               ArtistDatabase.lookup(cleanSeedA) != nil,
+               !Self.artistsAgree(cleanSeedA, candidate.artist) {
+                return false
+            }
+
             let lowerSrc = candidate.source.lowercased()
-            let isWeakTextGuess = lowerSrc.contains("heard lyrics")
+            let isWeakOrHeuristicGuess = lowerSrc.contains("heard lyrics")
                 || lowerSrc.contains("genius")
                 || lowerSrc.contains("lyrics search")
-                || (lowerSrc.contains("shazam") && !lowerSrc.contains("acoustic"))
-            // A fan upload's own name ("Take your heart AMV" for "Life Will Change") isn't the song's title, so a
-            // song found by the words heard in it may have a different name.
-            if isWeakTextGuess && titleMatch < 0.45 && !Self.isFanUploadTitle(bareFileTitle) {
+                || lowerSrc.contains("shazam")
+            // A fan upload whose title hides the song name ("Take your heart AMV") may identify a different name,
+            // whereas normal songs and "(Lyrics)" uploads must stay aligned with the track title.
+            if isWeakOrHeuristicGuess && titleMatch < 0.45 && !Self.isTitleHidingFanUpload(bareFileTitle) {
                 return false
             }
 
