@@ -1732,4 +1732,37 @@ final class MuseJRMTests: XCTestCase {
         let summary = await SongAudioListener.listenWithSummary(to: URL(fileURLWithPath: "/nonexistent/song.m4a"), titleHint: "Song")
         XCTAssertTrue(summary.words.isEmpty)
     }
+
+    func testStreamURLExpirationValidation() throws {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let freshURL = try XCTUnwrap(URL(string: "https://rr1---sn.googlevideo.com/videoplayback?expire=1750003600&itag=140"))
+        let expiringURL = try XCTUnwrap(URL(string: "https://rr1---sn.googlevideo.com/videoplayback?expire=1750000060&itag=140"))
+        let expiredURL = try XCTUnwrap(URL(string: "https://rr1---sn.googlevideo.com/videoplayback?expire=1749999000&itag=140"))
+        let staticURL = try XCTUnwrap(URL(string: "https://cdn.example.com/media/track.mp4"))
+
+        XCTAssertTrue(YouTubeStreamResolver.isStreamURLUnexpired(freshURL, minRemainingSeconds: 120, now: now))
+        XCTAssertFalse(YouTubeStreamResolver.isStreamURLUnexpired(expiringURL, minRemainingSeconds: 120, now: now))
+        XCTAssertFalse(YouTubeStreamResolver.isStreamURLUnexpired(expiredURL, minRemainingSeconds: 120, now: now))
+        XCTAssertTrue(YouTubeStreamResolver.isStreamURLUnexpired(staticURL, minRemainingSeconds: 120, now: now))
+    }
+
+    func testProxyByteRangeAndCompleteRangeParsing() {
+        let headSlice = LocalMediaCacheProxy.parseByteRange("bytes=0-1023", totalLength: 4096)
+        XCTAssertEqual(headSlice?.start, 0)
+        XCTAssertEqual(headSlice?.end, 1023)
+
+        let tailSlice = LocalMediaCacheProxy.parseByteRange("bytes=3000-", totalLength: 4096)
+        XCTAssertEqual(tailSlice?.start, 3000)
+        XCTAssertEqual(tailSlice?.end, 4095)
+
+        let suffixSlice = LocalMediaCacheProxy.parseByteRange("bytes=-256", totalLength: 4096)
+        XCTAssertEqual(suffixSlice?.start, 3840)
+        XCTAssertEqual(suffixSlice?.end, 4095)
+
+        XCTAssertNil(LocalMediaCacheProxy.parseByteRange("bytes=5000-6000", totalLength: 4096))
+
+        XCTAssertTrue(LocalMediaCacheProxy.isCompleteRangeFromZero(statusCode: 206, contentRange: "bytes 0-99/100"))
+        XCTAssertFalse(LocalMediaCacheProxy.isCompleteRangeFromZero(statusCode: 206, contentRange: "bytes 0-49/100"))
+        XCTAssertFalse(LocalMediaCacheProxy.isCompleteRangeFromZero(statusCode: 200, contentRange: "bytes 0-99/100"))
+    }
 }

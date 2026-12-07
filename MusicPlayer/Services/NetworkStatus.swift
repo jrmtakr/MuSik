@@ -9,12 +9,14 @@ final class NetworkStatus: @unchecked Sendable {
     private let monitor = NWPathMonitor()
     private let lock = NSLock()
     private var metered = false
+    private var generation: UInt64 = 0
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             self.lock.lock()
             self.metered = path.isExpensive || path.isConstrained
+            self.generation &+= 1
             self.lock.unlock()
         }
         monitor.start(queue: DispatchQueue(label: "musejrm.network-status"))
@@ -25,6 +27,13 @@ final class NetworkStatus: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return metered
+    }
+
+    /// Increments whenever the active network path changes (used to avoid stale IP-bound stream caches).
+    var pathGeneration: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
     }
 
     /// The longest a background save waits on cellular so the stream that's playing gets the connection first.

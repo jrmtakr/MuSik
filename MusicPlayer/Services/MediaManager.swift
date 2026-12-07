@@ -11,7 +11,7 @@ final class MediaManager {
 
     static let supportedExtensions: Set<String> = MediaItem.allSupportedExtensions
 
-    struct CustomTrackMetadata: Codable, Hashable {
+    struct CustomTrackMetadata: Codable, Hashable, Sendable {
         var title: String?
         var artist: String?
         var coverFileName: String?
@@ -27,7 +27,7 @@ final class MediaManager {
         var aiAnalysisCompleted: Bool?
     }
 
-    private struct LibraryPersistedState: Codable {
+    private struct LibraryPersistedState: Codable, Sendable {
         var likedPaths: [String] = []
         var recentPaths: [String] = []
         var upNextPaths: [String] = []
@@ -148,6 +148,9 @@ final class MediaManager {
     private var metadataLoadedPaths: Set<String> = []
     private var metadataLoadTask: Task<Void, Never>?
     @ObservationIgnored private var spotlightIndexTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingAutoDiscoverTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingLibraryStateSaveTask: Task<Void, Never>?
+    @ObservationIgnored private let libraryStateSaveQueue = DispatchQueue(label: "com.personal.musicplayer.libraryStateSave", qos: .utility)
 
     init() {
         KSOptions.canBackgroundPlay = true
@@ -183,7 +186,18 @@ final class MediaManager {
         if let routeChangeObserver {
             NotificationCenter.default.removeObserver(routeChangeObserver)
         }
+        if let lockScreenObserver {
+            NotificationCenter.default.removeObserver(lockScreenObserver)
+        }
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+        }
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+        }
         metadataLoadTask?.cancel()
+        pendingAutoDiscoverTask?.cancel()
+        pendingLibraryStateSaveTask?.cancel()
     }
 
     private func setupAudioSession() {
@@ -216,6 +230,7 @@ final class MediaManager {
             queue: .main
         ) { [weak self] _ in
             self?.isInBackground = true
+            self?.flushStateBeforeTermination()
             MainThreadHangWatchdog.shared.setPaused(true)
             guard let self, self.isPlaying else { return }
             Task { @MainActor [weak self] in
@@ -916,6 +931,7 @@ final class MediaManager {
         let playerItem = AVPlayerItem(url: item.fileURL)
         let newPlayer = AVPlayer(playerItem: playerItem)
         newPlayer.actionAtItemEnd = .pause
+        newPlayer.defaultRate = playbackRate
 
         player = newPlayer
         currentItem = item
@@ -1001,6 +1017,7 @@ final class MediaManager {
             let playerItem = AVPlayerItem(asset: asset)
             let newPlayer = AVPlayer(playerItem: playerItem)
             newPlayer.actionAtItemEnd = .pause
+            newPlayer.defaultRate = playbackRate
 
             player = newPlayer
             currentItem = virtualItem
@@ -1012,7 +1029,8 @@ final class MediaManager {
             playerItemStatusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] itemObj, _ in
                 if itemObj.status == .failed {
                     DispatchQueue.main.async {
-                        self?.playWithFFmpegEngine(url: url, item: virtualItem, headers: headers)
+                        let fallbackHeaders = (playURL == url) ? headers : nil
+                        self?.playWithFFmpegEngine(url: playURL, item: virtualItem, headers: fallbackHeaders)
                     }
                 }
             }
@@ -1094,6 +1112,8 @@ final class MediaManager {
     }
 
     private func stopCurrentEngines() {
+        pendingAutoDiscoverTask?.cancel()
+        pendingAutoDiscoverTask = nil
         cleanupObservers()
         ffmpegTimeTimer?.invalidate()
         ffmpegTimeTimer = nil
@@ -1648,9 +1668,11 @@ final class MediaManager {
         AppHaptics.light()
         if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
             let seed = currentItem
-            Task { @MainActor [weak self] in
+            pendingAutoDiscoverTask?.cancel()
+            pendingAutoDiscoverTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed)
+                guard !Task.isCancelled else { return }
                 if !started {
                     self.playFallbackActiveQueue(fromQueueOnly: fromQueueOnly)
                 }
@@ -1670,9 +1692,11 @@ final class MediaManager {
         // Automatically play from Discover Queue when the user's personal Up Next queue is empty.
         if activePlaylistID == nil && upNextPaths.isEmpty && DiscoverQueueService.isAutoPlayEnabledSync {
             let seed = currentItem
-            Task { @MainActor [weak self] in
+            pendingAutoDiscoverTask?.cancel()
+            pendingAutoDiscoverTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed)
+                guard !Task.isCancelled else { return }
                 if !started {
                     self.playFallbackActiveQueue(fromQueueOnly: fromQueueOnly)
                 }
@@ -2481,13 +2505,18 @@ final class MediaManager {
         durationSeconds: Double?,
         sourceVideoID: String?,
         playlistID: UUID?,
+        inFolder folderPath: String = "",
+        appendToPlaylist: Bool = true,
+        recordRecentOnSuccess: Bool = false,
+        autoAddTargetPlaylist: Bool = false,
+        enqueueSongID: Bool = false,
         flushState: Bool = false
     ) -> MediaItem? {
         let cleanBase = sanitizeName((preferredFileName as NSString).deletingPathExtension)
         let ext = (preferredFileName as NSString).pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedBase = cleanBase.isEmpty ? "Track_\(Int(Date().timeIntervalSince1970))" : String(cleanBase.prefix(120))
         let targetName = ext.isEmpty ? "\(resolvedBase).m4a" : "\(resolvedBase).\(ext)"
-        let destURL = uniqueDestinationURL(for: targetName, inFolder: "")
+        let destURL = uniqueDestinationURL(for: targetName, inFolder: folderPath)
 
         do {
             try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -2497,7 +2526,8 @@ final class MediaManager {
             return nil
         }
 
-        let relPath = destURL.lastPathComponent
+        let fileName = destURL.lastPathComponent
+        let relPath = folderPath.isEmpty ? fileName : "\(folderPath)/\(fileName)"
         let fileSize = (try? destURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
 
         let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2521,8 +2551,8 @@ final class MediaManager {
 
         let newItem = MediaItem(
             id: UUID(),
-            name: (relPath as NSString).deletingPathExtension,
-            fileName: relPath,
+            name: (fileName as NSString).deletingPathExtension,
+            fileName: fileName,
             relativePath: relPath,
             fileSize: fileSize,
             dateAdded: .now,
@@ -2532,15 +2562,102 @@ final class MediaManager {
         )
         items.insert(newItem, at: 0)
 
+        if !folderPath.isEmpty && !folders.contains(where: { $0.relativePath == folderPath }) {
+            let folderName = (folderPath as NSString).lastPathComponent
+            let parentRel = (folderPath as NSString).deletingLastPathComponent
+            folders.append(
+                LocalFolder(
+                    id: existingFolderIDsByPath[folderPath] ?? UUID(),
+                    name: folderName,
+                    relativePath: folderPath,
+                    parentRelativePath: parentRel,
+                    itemCount: 1
+                )
+            )
+            folders.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+
+        if recordRecentOnSuccess && !didUserClearQueueThisSession && !upNextPaths.contains(relPath) && currentItem?.relativePath != relPath {
+            upNextPaths.append(relPath)
+        }
+
+        var playlistsDirty = false
         if let playlistID, let pIdx = playlists.firstIndex(where: { $0.id == playlistID }) {
-            if !playlists[pIdx].itemFileNames.contains(relPath) {
-                playlists[pIdx].itemFileNames.append(relPath)
+            if !playlistContains(newItem, in: playlists[pIdx]) {
+                PlaylistTimeMachineService.shared.ensurePreChangeCaptured(
+                    for: playlists[pIdx],
+                    items: items,
+                    metadataByPath: customMetadataByPath
+                )
+                if appendToPlaylist {
+                    playlists[pIdx].itemFileNames.append(relPath)
+                } else {
+                    playlists[pIdx].itemFileNames.insert(relPath, at: 0)
+                }
+                playlistsDirty = true
+                PlaylistTimeMachineService.shared.recordSnapshot(
+                    for: playlists[pIdx],
+                    items: items,
+                    metadataByPath: customMetadataByPath,
+                    trigger: .imported,
+                    summary: "Downloaded \"\(newItem.displayTitle)\""
+                )
+            }
+            if recordRecentOnSuccess || autoAddTargetPlaylist {
+                statusMessage = "Saved to \(playlists[pIdx].name): \(newItem.displayTitle)"
+            }
+        } else {
+            if recordRecentOnSuccess {
+                recentPaths.removeAll { $0 == relPath }
+                recentPaths.insert(relPath, at: 0)
+                if recentPaths.count > 2000 {
+                    recentPaths = Array(recentPaths.prefix(2000))
+                }
+            }
+            if autoAddTargetPlaylist,
+               AppSettings.isAutoAddDownloadsToPlaylistEnabled,
+               let configuredID = AppSettings.storedTargetDownloadPlaylistID,
+               let pIdx = playlists.firstIndex(where: { $0.id == configuredID }) {
+                if !playlistContains(newItem, in: playlists[pIdx]) {
+                    PlaylistTimeMachineService.shared.ensurePreChangeCaptured(
+                        for: playlists[pIdx],
+                        items: items,
+                        metadataByPath: customMetadataByPath
+                    )
+                    playlists[pIdx].itemFileNames.insert(relPath, at: 0)
+                    playlistsDirty = true
+                    PlaylistTimeMachineService.shared.recordSnapshot(
+                        for: playlists[pIdx],
+                        items: items,
+                        metadataByPath: customMetadataByPath,
+                        trigger: .imported,
+                        summary: "Downloaded \"\(newItem.displayTitle)\""
+                    )
+                }
+                statusMessage = "Saved to Files & \(playlists[pIdx].name): \(newItem.displayTitle)"
+            } else if recordRecentOnSuccess || autoAddTargetPlaylist {
+                statusMessage = "Saved to Files & Last Played: \(newItem.displayTitle)"
+            }
+        }
+
+        if enqueueSongID && !isHLSExt {
+            Task { @MainActor in
+                SongIdentificationService.shared.enqueue(
+                    newItem,
+                    hintTitle: newItem.displayTitle,
+                    hintArtist: newItem.artist ?? "",
+                    sourceVideoID: cleanVID ?? customMetadataByPath[newItem.relativePath]?.sourceVideoID,
+                    sourcePlatform: nil,
+                    jobID: nil
+                )
             }
         }
 
         if flushState {
             saveLibraryState()
-            savePlaylists()
+            if playlistsDirty {
+                savePlaylists()
+            }
         }
         return newItem
     }
@@ -3446,12 +3563,17 @@ final class MediaManager {
     }
 
     func flushStateBeforeTermination() {
-        saveLibraryState()
+        pendingLibraryStateSaveTask?.cancel()
+        pendingLibraryStateSaveTask = nil
+        let state = snapshotLibraryState()
+        libraryStateSaveQueue.sync {
+            Self.writeLibraryState(state, to: libraryStateFileURL)
+        }
         savePlaylists()
     }
 
-    private func saveLibraryState() {
-        let state = LibraryPersistedState(
+    private func snapshotLibraryState() -> LibraryPersistedState {
+        LibraryPersistedState(
             likedPaths: Array(likedPaths),
             recentPaths: recentPaths,
             upNextPaths: upNextPaths,
@@ -3460,8 +3582,25 @@ final class MediaManager {
             lastPlaylistID: lastPlaylistID,
             repeatMode: repeatMode
         )
+    }
+
+    private nonisolated static func writeLibraryState(_ state: LibraryPersistedState, to url: URL) {
         guard let data = try? JSONEncoder().encode(state) else { return }
-        try? data.write(to: libraryStateFileURL, options: [.atomic])
+        try? data.write(to: url, options: [.atomic])
+    }
+
+    private func saveLibraryState() {
+        let state = snapshotLibraryState()
+        let url = libraryStateFileURL
+        let queue = libraryStateSaveQueue
+        pendingLibraryStateSaveTask?.cancel()
+        pendingLibraryStateSaveTask = Task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            queue.async {
+                Self.writeLibraryState(state, to: url)
+            }
+        }
     }
 
     private func recordRecent(_ relativePath: String) {
@@ -3719,9 +3858,11 @@ final class MediaManager {
         if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
             let seed = currentItem
             isPlaying = false
-            Task { @MainActor [weak self] in
+            pendingAutoDiscoverTask?.cancel()
+            pendingAutoDiscoverTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed)
+                guard !Task.isCancelled else { return }
                 if !started {
                     if self.repeatMode == .all {
                         self.seek(to: 0)
@@ -3750,9 +3891,11 @@ final class MediaManager {
         if activePlaylistID == nil && upNextPaths.isEmpty && DiscoverQueueService.isAutoPlayEnabledSync {
             let seed = currentItem
             isPlaying = false
-            Task { @MainActor [weak self] in
+            pendingAutoDiscoverTask?.cancel()
+            pendingAutoDiscoverTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed)
+                guard !Task.isCancelled else { return }
                 if !started {
                     if self.activeQueue.count > 1 {
                         self.playFallbackActiveQueue(fromQueueOnly: false)
@@ -3848,9 +3991,10 @@ final class MediaManager {
                self.repeatMode != .one,
                self.externalQueueNextHandler == nil {
                 let fadeSec = AppSettings.storedCrossfadeDuration
-                if totalDuration > fadeSec + 1.5,
+                let rate = Double(max(0.25, self.playbackRate))
+                if totalDuration > (fadeSec * rate) + 1.5,
                    elapsed > 0.5,
-                   (totalDuration - elapsed) <= fadeSec {
+                   ((totalDuration - elapsed) / rate) <= fadeSec {
                     self.performAutomaticCrossfade(duration: fadeSec)
                 }
             }
@@ -3859,6 +4003,17 @@ final class MediaManager {
         equalizerPlayer.onPlaybackEnded = { [weak self] in
             guard let self, self.isUsingEqualizerBackend else { return }
             self.handlePlaybackEnded()
+        }
+
+        equalizerPlayer.onConfigurationPause = { [weak self] in
+            guard let self, self.isUsingEqualizerBackend else { return }
+            ListeningWrappedService.shared.pauseSession()
+            self.currentTime = self.equalizerPlayer.currentTime
+            self.isPlaying = false
+            if let currentItem = self.currentItem {
+                self.updateNowPlayingInfo(for: currentItem)
+            }
+            Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
         }
     }
 
@@ -3994,16 +4149,28 @@ final class MediaManager {
             if Task.isCancelled { return }
             let path = item.relativePath
 
-            if let coverFile = customMetadataByPath[path]?.coverFileName,
-               thumbnails[path] == nil,
+            let coverFile = customMetadataByPath[path]?.coverFileName
+            let needsCover = coverFile != nil && thumbnails[path] == nil
+            let needsDuration = durationsByPath[path] == nil
+            let needsMetadata = !metadataLoadedPaths.contains(path)
+            if !needsCover && !needsDuration && !needsMetadata {
+                continue
+            }
+
+            if let coverFile,
+               needsCover,
                let data = try? Data(contentsOf: coversDirectoryURL.appendingPathComponent(coverFile)),
                let customImage = UIImage(data: data) {
-                thumbnails[path] = customImage
+                thumbnails[path] = Self.scaledCoverImage(customImage, maxDimension: 600)
+            }
+
+            if !needsDuration && !needsMetadata {
+                continue
             }
 
             let asset = AVURLAsset(url: item.fileURL)
 
-            if durationsByPath[path] == nil {
+            if needsDuration {
                 var resolvedSec: Double?
                 if !item.prefersFFmpegEngine, let loadedDuration = try? await asset.load(.duration) {
                     let sec = CMTimeGetSeconds(loadedDuration)
@@ -4032,7 +4199,7 @@ final class MediaManager {
                 var shouldRefreshNowPlaying = false
 
                 if let image = metadata.artwork, thumbnails[path] == nil {
-                    thumbnails[path] = image
+                    thumbnails[path] = Self.scaledCoverImage(image, maxDimension: 600)
                     shouldRefreshNowPlaying = true
                 }
 

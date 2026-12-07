@@ -145,7 +145,6 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
 
         guard let wv = ensureWebView() else { return nil }
         await loadAndWait(url: searchURL, in: wv, timeoutSeconds: 8)
-        try? await Task.sleep(nanoseconds: 700_000_000)
 
         let js = """
         (function() {
@@ -158,8 +157,14 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             return '';
         })();
         """
-        if let raw = await evaluateJS(js, in: wv), !raw.isEmpty {
-            return raw
+        for attempt in 0..<7 {
+            if Task.isCancelled { return nil }
+            if let raw = await evaluateJS(js, in: wv), !raw.isEmpty {
+                return raw
+            }
+            if attempt < 6 {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
         }
         return nil
     }
@@ -803,7 +808,14 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             let needsLoad = targetVID != nil ? !sameWatchPage : !sameHost
             if needsLoad {
                 await loadAndWait(url: contextURL, in: wv, timeoutSeconds: 8)
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                for attempt in 0..<5 {
+                    if Task.isCancelled { return nil }
+                    let ready = await evaluateJS("document.readyState === 'complete' ? '1' : ''", in: wv)
+                    if ready == "1" { break }
+                    if attempt < 4 {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                }
             }
         }
 

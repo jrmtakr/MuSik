@@ -2,6 +2,8 @@ import MediaPlayer
 import UIKit
 
 final class NowPlayingManager {
+    private static let artworkCacheLock = NSLock()
+    private static var cachedArtworkEntry: (imageID: ObjectIdentifier, artwork: MPMediaItemArtwork)?
     /// Lock-screen play/pause used to wait for the next main-thread turn, so a busy moment delayed the pause by
     /// a second. Remote commands already arrive on the main thread, so they now act right away.
     static func runOnMainNow(_ action: @escaping () -> Void) {
@@ -141,7 +143,17 @@ final class NowPlayingManager {
         }
 
         if let artworkImage {
-            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artworkImage.size) { _ in artworkImage }
+            let imgID = ObjectIdentifier(artworkImage)
+            artworkCacheLock.lock()
+            let artwork: MPMediaItemArtwork
+            if let existing = cachedArtworkEntry, existing.imageID == imgID {
+                artwork = existing.artwork
+            } else {
+                artwork = MPMediaItemArtwork(boundsSize: artworkImage.size) { _ in artworkImage }
+                cachedArtworkEntry = (imgID, artwork)
+            }
+            artworkCacheLock.unlock()
+            info[MPMediaItemPropertyArtwork] = artwork
         }
 
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info

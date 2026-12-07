@@ -60,6 +60,7 @@ final class EqualizerAudioPlayer {
 
     var onPlaybackEnded: (() -> Void)?
     var onProgressUpdate: ((Double, Double) -> Void)?
+    var onConfigurationPause: (() -> Void)?
 
     private var currentFile: AVAudioFile?
     private var deckAFormat: AVAudioFormat?
@@ -101,6 +102,7 @@ final class EqualizerAudioPlayer {
             self.abortCrossfade()
             if self.isPlaying {
                 self.pause()
+                self.onConfigurationPause?()
             }
         }
     }
@@ -248,7 +250,7 @@ final class EqualizerAudioPlayer {
 
         fadingInNode.stop()
         fadingInNode.volume = 0.0
-        connectActiveDeck(format: format, forceReconnect: activeFormat != format)
+        connectActiveDeck(format: format, forceReconnect: false)
 
         currentFile = newFile
         duration = sampleRate > 0 ? Double(newFile.length) / sampleRate : 0
@@ -368,7 +370,7 @@ final class EqualizerAudioPlayer {
         let clamped = min(max(seconds, 0), max(duration, 0))
         let wasPlaying = isPlaying
 
-        scheduleSegment(fromSeconds: clamped)
+        guard scheduleSegment(fromSeconds: clamped) else { return }
         if wasPlaying {
             do {
                 if !engine.isRunning {
@@ -405,10 +407,11 @@ final class EqualizerAudioPlayer {
 
     // MARK: - Private Helpers
 
-    private func scheduleSegment(fromSeconds seconds: Double) {
-        guard let file = currentFile else { return }
+    @discardableResult
+    private func scheduleSegment(fromSeconds seconds: Double) -> Bool {
+        guard let file = currentFile else { return false }
         let sampleRate = file.processingFormat.sampleRate
-        guard sampleRate > 0 else { return }
+        guard sampleRate > 0 else { return false }
 
         let totalFrames = file.length
         let startFrame = min(max(AVAudioFramePosition((seconds * sampleRate).rounded()), 0), totalFrames)
@@ -426,7 +429,7 @@ final class EqualizerAudioPlayer {
             isPlaying = false
             stopProgressTimer()
             onPlaybackEnded?()
-            return
+            return false
         }
 
         let frameCount = AVAudioFrameCount(min(remainingFrames, Int64(UInt32.max)))
@@ -445,6 +448,7 @@ final class EqualizerAudioPlayer {
                 self.onPlaybackEnded?()
             }
         }
+        return true
     }
 
     private func startProgressTimer() {

@@ -2705,18 +2705,46 @@ struct BrowserTabView: View {
                 }
             }
 
-            let cachedCookies: String?
-            if let memCookies = BrowserYouTubeResolver.cachedYouTubeCookieHeader(), !memCookies.isEmpty {
-                cachedCookies = memCookies
+            let preResolvedFromPage: YouTubeResolvedResult? = {
+                guard currentYouTubeVideoID == videoID else { return nil }
+                let qualified = browser.detectedStreams.filter { stream in
+                    stream.qualityLabel != nil
+                        && YouTubeStreamResolver.isStreamURLUnexpired(stream.url)
+                        && (stream.pairedAudioURL.map { YouTubeStreamResolver.isStreamURLUnexpired($0) } ?? true)
+                }
+                guard !qualified.isEmpty else { return nil }
+                let firstTitle = qualified.compactMap(\.title).first(where: { !$0.isEmpty })
+                    ?? hintTitle
+                    ?? (browser.pageTitle.isEmpty ? "YouTube Video" : browser.pageTitle)
+                let firstAuthor = qualified.compactMap(\.author).first
+                let firstDur = qualified.compactMap(\.durationSeconds).first(where: { $0.isFinite && $0 > 0 })
+                return YouTubeResolvedResult(
+                    videoID: videoID,
+                    title: firstTitle,
+                    author: firstAuthor,
+                    durationSeconds: firstDur,
+                    streams: qualified,
+                    errorReason: nil
+                )
+            }()
+
+            var resolved: YouTubeResolvedResult?
+            if let preResolvedFromPage {
+                resolved = preResolvedFromPage
             } else {
-                cachedCookies = await BrowserYouTubeResolver.youtubeCookieHeader(forceRefresh: true, timeoutSeconds: 0.4)
+                let cachedCookies: String?
+                if let memCookies = BrowserYouTubeResolver.cachedYouTubeCookieHeader(), !memCookies.isEmpty {
+                    cachedCookies = memCookies
+                } else {
+                    cachedCookies = await BrowserYouTubeResolver.youtubeCookieHeader(forceRefresh: true, timeoutSeconds: 0.4)
+                }
+                resolved = await YouTubeStreamResolver.resolveStreams(
+                    for: url,
+                    cookiesHeader: cachedCookies,
+                    referer: url.absoluteString,
+                    visitorData: latestYouTubeVisitorData
+                )
             }
-            var resolved = await YouTubeStreamResolver.resolveStreams(
-                for: url,
-                cookiesHeader: cachedCookies,
-                referer: url.absoluteString,
-                visitorData: latestYouTubeVisitorData
-            )
 
             if !Task.isCancelled,
                activeYouTubeResolveToken == resolveToken,

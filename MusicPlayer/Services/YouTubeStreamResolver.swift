@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-struct YouTubeResolvedResult {
+struct YouTubeResolvedResult: Sendable {
     let videoID: String
     let title: String
     let author: String?
@@ -141,8 +141,32 @@ enum YouTubeStreamResolver {
         return comps.url ?? url
     }
 
+    static func isStreamURLUnexpired(_ url: URL, minRemainingSeconds: TimeInterval = 120, now: Date = .now) -> Bool {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let expStr = comps.queryItems?.first(where: { $0.name.lowercased() == "expire" })?.value,
+              let expEpoch = TimeInterval(expStr),
+              expEpoch > 1_000_000_000 else {
+            return true
+        }
+        return expEpoch - now.timeIntervalSince1970 >= minRemainingSeconds
+    }
+
     private actor VisitorDataCache {
+        private static let defaultsValueKey = "musicplayer.yt.visitorData.value"
+        private static let defaultsDateKey = "musicplayer.yt.visitorData.date"
         private var cached: (value: String, date: Date)?
+
+        init() {
+            let defaults = UserDefaults.standard
+            if let val = defaults.string(forKey: Self.defaultsValueKey),
+               !val.isEmpty,
+               let ts = defaults.object(forKey: Self.defaultsDateKey) as? Double {
+                let dt = Date(timeIntervalSince1970: ts)
+                if Date().timeIntervalSince(dt) < 900 {
+                    cached = (val, dt)
+                }
+            }
+        }
 
         func current() -> String? {
             guard let cached, Date().timeIntervalSince(cached.date) < 900 else { return nil }
@@ -152,11 +176,75 @@ enum YouTubeStreamResolver {
         func store(_ value: String) {
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
-            cached = (trimmed, Date())
+            let now = Date()
+            cached = (trimmed, now)
+            let defaults = UserDefaults.standard
+            defaults.set(trimmed, forKey: Self.defaultsValueKey)
+            defaults.set(now.timeIntervalSince1970, forKey: Self.defaultsDateKey)
+        }
+    }
+
+    private actor ResolvedStreamCache {
+        private struct Entry {
+            let result: YouTubeResolvedResult
+            let cachedAt: Date
+            let pathGen: UInt64
+        }
+        private var entries: [String: Entry] = [:]
+
+        func get(videoID: String, hasCookies: Bool, pathGen: UInt64) -> YouTubeResolvedResult? {
+            let key = "\(videoID)|\(hasCookies)"
+            guard let entry = entries[key] else { return nil }
+            guard entry.pathGen == pathGen,
+                  Date().timeIntervalSince(entry.cachedAt) < 900 else {
+                entries.removeValue(forKey: key)
+                return nil
+            }
+            let validStreams = entry.result.streams.filter { stream in
+                YouTubeStreamResolver.isStreamURLUnexpired(stream.url)
+                    && (stream.pairedAudioURL.map { YouTubeStreamResolver.isStreamURLUnexpired($0) } ?? true)
+            }
+            guard !validStreams.isEmpty else {
+                entries.removeValue(forKey: key)
+                return nil
+            }
+            if validStreams.count == entry.result.streams.count {
+                return entry.result
+            }
+            return YouTubeResolvedResult(
+                videoID: entry.result.videoID,
+                title: entry.result.title,
+                author: entry.result.author,
+                durationSeconds: entry.result.durationSeconds,
+                streams: validStreams,
+                errorReason: nil
+            )
+        }
+
+        func store(_ result: YouTubeResolvedResult, hasCookies: Bool, pathGen: UInt64) {
+            guard !result.streams.isEmpty else { return }
+            let key = "\(result.videoID)|\(hasCookies)"
+            entries[key] = Entry(result: result, cachedAt: Date(), pathGen: pathGen)
+            if entries.count > 48 {
+                let oldest = entries.sorted { $0.value.cachedAt < $1.value.cachedAt }.prefix(entries.count - 48)
+                for (k, _) in oldest {
+                    entries.removeValue(forKey: k)
+                }
+            }
+        }
+
+        func invalidate(videoID: String) {
+            entries.removeValue(forKey: "\(videoID)|true")
+            entries.removeValue(forKey: "\(videoID)|false")
         }
     }
 
     private static let visitorCache = VisitorDataCache()
+    private static let resolvedStreamCache = ResolvedStreamCache()
+
+    static func invalidateCachedStreams(for videoID: String) async {
+        await resolvedStreamCache.invalidate(videoID: videoID)
+    }
 
     static func cacheVisitorData(_ value: String?) async {
         guard let value, !value.isEmpty else { return }
@@ -171,6 +259,12 @@ enum YouTubeStreamResolver {
         skipReachabilityProbe: Bool = false
     ) async -> YouTubeResolvedResult? {
         guard let videoID = extractVideoID(from: url) else { return nil }
+        let hasCookies = hasSignedInCookies(cookiesHeader)
+        let pathGen = NetworkStatus.shared.pathGeneration
+        if !skipReachabilityProbe,
+           let cached = await resolvedStreamCache.get(videoID: videoID, hasCookies: hasCookies, pathGen: pathGen) {
+            return cached
+        }
 
         enum ResolveRaceOutcome {
             case resolved(YouTubeResolvedResult?)
@@ -197,6 +291,9 @@ enum YouTubeStreamResolver {
                 switch outcome {
                 case .resolved(let res):
                     group.cancelAll()
+                    if let res, !res.streams.isEmpty, !skipReachabilityProbe {
+                        await resolvedStreamCache.store(res, hasCookies: hasCookies, pathGen: pathGen)
+                    }
                     return res
                 case .timedOut:
                     group.cancelAll()
@@ -420,6 +517,9 @@ enum YouTubeStreamResolver {
                         group.cancelAll()
                         break
                     }
+                }
+                if workingResults.isEmpty && signedIn {
+                    await stsCache.clear()
                 }
             }
 
@@ -671,15 +771,39 @@ enum YouTubeStreamResolver {
     }
 
     private actor SignatureTimestampCache {
+        private static let defaultsValueKey = "musicplayer.yt.sts.value"
+        private static let defaultsDateKey = "musicplayer.yt.sts.date"
         private var cached: (sts: Int, fetchedAt: Date)?
 
+        init() {
+            let defaults = UserDefaults.standard
+            let val = defaults.integer(forKey: Self.defaultsValueKey)
+            if val > 10000, let ts = defaults.object(forKey: Self.defaultsDateKey) as? Double {
+                let dt = Date(timeIntervalSince1970: ts)
+                if Date().timeIntervalSince(dt) < 21_600 {
+                    cached = (val, dt)
+                }
+            }
+        }
+
         func current() -> Int? {
-            guard let cached, Date().timeIntervalSince(cached.fetchedAt) < 1800 else { return nil }
+            guard let cached, Date().timeIntervalSince(cached.fetchedAt) < 21_600 else { return nil }
             return cached.sts
         }
 
         func store(_ sts: Int) {
-            cached = (sts, Date())
+            let now = Date()
+            cached = (sts, now)
+            let defaults = UserDefaults.standard
+            defaults.set(sts, forKey: Self.defaultsValueKey)
+            defaults.set(now.timeIntervalSince1970, forKey: Self.defaultsDateKey)
+        }
+
+        func clear() {
+            cached = nil
+            let defaults = UserDefaults.standard
+            defaults.removeObject(forKey: Self.defaultsValueKey)
+            defaults.removeObject(forKey: Self.defaultsDateKey)
         }
     }
 

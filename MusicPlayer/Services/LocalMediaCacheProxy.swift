@@ -49,6 +49,17 @@ final class LocalMediaCacheProxy {
 
     @ObservationIgnored private var listener: NWListener?
     private static let runtimeState = ProxyRuntimeState()
+    private static let upstreamRelay = ProxyUpstreamRelay()
+    private static let upstreamSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = true
+        config.httpMaximumConnectionsPerHost = 8
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = 900
+        return URLSession(configuration: config, delegate: upstreamRelay, delegateQueue: nil)
+    }()
 
     nonisolated static var proxyCacheDirectory: URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -98,19 +109,36 @@ final class LocalMediaCacheProxy {
     }
 
     nonisolated static func cachedDataURL(for remoteURL: URL) -> URL? {
-        let bin = proxyCacheDirectory.appendingPathComponent(cacheKey(for: remoteURL.absoluteString) + ".bin")
-        return FileManager.default.fileExists(atPath: bin.path) ? bin : nil
+        cachedMetadata(for: remoteURL)?.dataURL
+    }
+
+    nonisolated static func cachedMetadata(for remoteURL: URL) -> (dataURL: URL, mimeType: String?)? {
+        let key = cacheKey(for: remoteURL.absoluteString)
+        let bin = proxyCacheDirectory.appendingPathComponent("\(key).bin")
+        guard FileManager.default.fileExists(atPath: bin.path),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: bin.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value,
+              size > 0 else {
+            return nil
+        }
+        let meta = proxyCacheDirectory.appendingPathComponent("\(key).meta")
+        let savedMime = (try? String(contentsOf: meta, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (bin, savedMime?.isEmpty == false ? savedMime : nil)
     }
 
     func refreshCacheSize() {
         let dir = Self.proxyCacheDirectory
-        var total: Int64 = 0
-        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
-            for file in files {
-                total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        Task.detached(priority: .utility) {
+            var total: Int64 = 0
+            if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
+                for file in files {
+                    total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                }
+            }
+            await MainActor.run { [weak self] in
+                self?.cachedBytes = total
             }
         }
-        cachedBytes = total
     }
 
     func clearCache() {
@@ -207,17 +235,32 @@ final class LocalMediaCacheProxy {
 
                 if let rangeHeader, let slice = parseByteRange(rangeHeader, totalLength: totalSize) {
                     if let fh = try? FileHandle(forReadingFrom: cacheBin) {
-                        defer { try? fh.close() }
-                        try? fh.seek(toOffset: UInt64(slice.start))
-                        let count = Int(slice.end - slice.start + 1)
-                        let bodyData = (try? fh.read(upToCount: count)) ?? Data()
-                        sendHTTP(
+                        let count = slice.end - slice.start + 1
+                        if count <= 262_144 {
+                            defer { try? fh.close() }
+                            try? fh.seek(toOffset: UInt64(slice.start))
+                            let bodyData = (try? fh.read(upToCount: Int(count))) ?? Data()
+                            sendHTTP(
+                                connection: connection,
+                                status: "206 Partial Content",
+                                contentType: mime,
+                                body: bodyData,
+                                extraHeaders: [
+                                    "Content-Range": "bytes \(slice.start)-\(slice.start + Int64(bodyData.count) - 1)/\(totalSize)",
+                                    "Accept-Ranges": "bytes"
+                                ]
+                            )
+                            return
+                        }
+                        streamFileRange(
+                            handle: fh,
+                            startOffset: slice.start,
+                            length: count,
                             connection: connection,
                             status: "206 Partial Content",
                             contentType: mime,
-                            body: bodyData,
                             extraHeaders: [
-                                "Content-Range": "bytes \(slice.start)-\(slice.start + Int64(bodyData.count) - 1)/\(totalSize)",
+                                "Content-Range": "bytes \(slice.start)-\(slice.end)/\(totalSize)",
                                 "Accept-Ranges": "bytes"
                             ]
                         )
@@ -225,12 +268,14 @@ final class LocalMediaCacheProxy {
                     }
                 }
 
-                if let fullData = try? Data(contentsOf: cacheBin, options: [.mappedIfSafe]) {
-                    sendHTTP(
+                if let fh = try? FileHandle(forReadingFrom: cacheBin) {
+                    streamFileRange(
+                        handle: fh,
+                        startOffset: 0,
+                        length: totalSize,
                         connection: connection,
                         status: "200 OK",
                         contentType: mime,
-                        body: fullData,
                         extraHeaders: ["Accept-Ranges": "bytes"]
                     )
                     return
@@ -248,9 +293,8 @@ final class LocalMediaCacheProxy {
                 request.setValue(rangeHeader, forHTTPHeaderField: "Range")
             }
 
-            let downloadSession = URLSession(configuration: .ephemeral)
             if method == "HEAD" {
-                downloadSession.dataTask(with: request) { _, response, error in
+                upstreamSession.dataTask(with: request) { _, response, error in
                     guard let httpResp = response as? HTTPURLResponse, error == nil else {
                         sendSimpleResponse(connection: connection, status: "502 Bad Gateway", body: Data())
                         return
@@ -267,62 +311,124 @@ final class LocalMediaCacheProxy {
                 return
             }
 
-            downloadSession.downloadTask(with: request) { tempURL, response, error in
-                guard let tempURL, let httpResp = response as? HTTPURLResponse, error == nil else {
-                    sendSimpleResponse(connection: connection, status: "502 Bad Gateway", body: Data())
-                    return
+            let task = upstreamSession.dataTask(with: request)
+            let context = ProxyStreamContext(
+                connection: connection,
+                targetURL: targetURL,
+                cacheBin: cacheBin,
+                cacheMeta: cacheMeta
+            )
+            upstreamRelay.register(task: task, context: context)
+            connection.stateUpdateHandler = { [weak task] state in
+                switch state {
+                case .cancelled, .failed:
+                    task?.cancel()
+                default:
+                    break
                 }
-                defer { try? FileManager.default.removeItem(at: tempURL) }
-
-                let mime = httpResp.mimeType ?? inferredMIME(for: targetURL)
-                let bodySize = (try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-
-                let isFullResponse = (httpResp.statusCode == 200)
-                    || (httpResp.statusCode == 206 && rangeHeader?.lowercased() == "bytes=0-" && !httpResp.allHeaderFields.isEmpty)
-                let contentRange = httpResp.value(forHTTPHeaderField: "Content-Range")
-                let isCompleteRangeFromZero: Bool = {
-                    guard httpResp.statusCode == 206, let contentRange else { return false }
-                    // e.g. "bytes 0-1234/1235"
-                    let cleaned = contentRange.replacingOccurrences(of: "bytes ", with: "")
-                    let splitSlash = cleaned.split(separator: "/")
-                    guard splitSlash.count == 2,
-                          let total = Int64(splitSlash[1]),
-                          let rangePart = splitSlash.first?.split(separator: "-"),
-                          rangePart.count == 2,
-                          let start = Int64(rangePart[0]),
-                          let end = Int64(rangePart[1]) else {
-                        return false
-                    }
-                    return start == 0 && (end + 1) == total
-                }()
-
-                if (httpResp.statusCode == 200 || isCompleteRangeFromZero) && bodySize > 0 && bodySize <= 250 * 1024 * 1024 {
-                    try? FileManager.default.createDirectory(at: proxyCacheDirectory, withIntermediateDirectories: true)
-                    if !FileManager.default.fileExists(atPath: cacheBin.path) {
-                        try? FileManager.default.copyItem(at: tempURL, to: cacheBin)
-                        try? mime.write(to: cacheMeta, atomically: true, encoding: .utf8)
-                        Task { @MainActor in LocalMediaCacheProxy.shared.refreshCacheSize() }
-                    }
-                } else if isFullResponse == false {
-                    _ = isCompleteRangeFromZero
-                }
-
-                guard let mapped = try? Data(contentsOf: tempURL, options: [.mappedIfSafe]) else {
-                    sendSimpleResponse(connection: connection, status: "500 Internal Server Error", body: Data())
-                    return
-                }
-
-                let statusStr = httpResp.statusCode == 206 ? "206 Partial Content" : "200 OK"
-                var respHeaders: [String: String] = ["Accept-Ranges": "bytes"]
-                if let cr = contentRange {
-                    respHeaders["Content-Range"] = cr
-                }
-                sendHTTP(connection: connection, status: statusStr, contentType: mime, body: mapped, extraHeaders: respHeaders)
-            }.resume()
+            }
+            task.resume()
         }
     }
 
-    nonisolated private static func parseByteRange(_ header: String, totalLength: Int64) -> (start: Int64, end: Int64)? {
+    nonisolated static func isCompleteRangeFromZero(statusCode: Int, contentRange: String?) -> Bool {
+        guard statusCode == 206, let contentRange else { return false }
+        let cleaned = contentRange.replacingOccurrences(of: "bytes ", with: "")
+        let splitSlash = cleaned.split(separator: "/")
+        guard splitSlash.count == 2,
+              let total = Int64(splitSlash[1]),
+              let rangePart = splitSlash.first?.split(separator: "-"),
+              rangePart.count == 2,
+              let start = Int64(rangePart[0]),
+              let end = Int64(rangePart[1]) else {
+            return false
+        }
+        return start == 0 && (end + 1) == total
+    }
+
+    nonisolated private static func streamFileRange(
+        handle: FileHandle,
+        startOffset: Int64,
+        length: Int64,
+        connection: NWConnection,
+        status: String,
+        contentType: String,
+        extraHeaders: [String: String]
+    ) {
+        let queue = DispatchQueue(label: "com.personal.musicplayer.proxy.filestream", qos: .userInitiated)
+        queue.async {
+            do {
+                try handle.seek(toOffset: UInt64(max(0, startOffset)))
+            } catch {
+                try? handle.close()
+                sendSimpleResponse(connection: connection, status: "500 Internal Server Error", body: Data())
+                return
+            }
+
+            var header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(length)\r\nConnection: close\r\n"
+            for (k, v) in extraHeaders {
+                header += "\(k): \(v)\r\n"
+            }
+            header += "\r\n"
+
+            final class PumpState: @unchecked Sendable {
+                let handle: FileHandle
+                var remaining: Int64
+                var cancelled = false
+                init(handle: FileHandle, remaining: Int64) {
+                    self.handle = handle
+                    self.remaining = remaining
+                }
+            }
+            let pump = PumpState(handle: handle, remaining: length)
+            connection.stateUpdateHandler = { state in
+                if case .cancelled = state { pump.cancelled = true }
+                if case .failed = state { pump.cancelled = true }
+            }
+
+            @Sendable
+            func sendNextChunk() {
+                queue.async {
+                    if pump.cancelled || pump.remaining <= 0 {
+                        try? pump.handle.close()
+                        connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            connection.cancel()
+                        })
+                        return
+                    }
+                    let chunkCount = Int(min(262_144, pump.remaining))
+                    let chunk = (try? pump.handle.read(upToCount: chunkCount)) ?? Data()
+                    if chunk.isEmpty {
+                        try? pump.handle.close()
+                        connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            connection.cancel()
+                        })
+                        return
+                    }
+                    pump.remaining -= Int64(chunk.count)
+                    connection.send(content: chunk, completion: .contentProcessed { error in
+                        if error != nil {
+                            queue.async { try? pump.handle.close() }
+                            connection.cancel()
+                            return
+                        }
+                        sendNextChunk()
+                    })
+                }
+            }
+
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { error in
+                if error != nil {
+                    queue.async { try? pump.handle.close() }
+                    connection.cancel()
+                    return
+                }
+                sendNextChunk()
+            })
+        }
+    }
+
+    nonisolated static func parseByteRange(_ header: String, totalLength: Int64) -> (start: Int64, end: Int64)? {
         let lower = header.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         guard lower.hasPrefix("bytes=") else { return nil }
         let spec = String(lower.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""
@@ -343,7 +449,7 @@ final class LocalMediaCacheProxy {
         return (start, end)
     }
 
-    nonisolated private static func inferredMIME(for url: URL) -> String {
+    nonisolated fileprivate static func inferredMIME(for url: URL) -> String {
         switch url.pathExtension.lowercased() {
         case "m3u8": return "application/vnd.apple.mpegurl"
         case "mp3": return "audio/mpeg"
@@ -358,7 +464,7 @@ final class LocalMediaCacheProxy {
         }
     }
 
-    nonisolated private static func sendSimpleResponse(connection: NWConnection, status: String, body: Data) {
+    nonisolated fileprivate static func sendSimpleResponse(connection: NWConnection, status: String, body: Data) {
         sendHTTP(connection: connection, status: status, contentType: "text/plain", body: body)
     }
 
@@ -396,5 +502,175 @@ final class LocalMediaCacheProxy {
         connection.send(content: payload, completion: .contentProcessed { _ in
             connection.cancel()
         })
+    }
+}
+
+private final class ProxyStreamContext: @unchecked Sendable {
+    let queue = DispatchQueue(label: "com.personal.musicplayer.proxy.upstream", qos: .userInitiated)
+    let connection: NWConnection
+    let targetURL: URL
+    let cacheBin: URL
+    let cacheMeta: URL
+
+    var didSendHeader = false
+    var mime = "video/mp4"
+    var canCache = false
+    var tempCacheURL: URL?
+    var tempHandle: FileHandle?
+    var writtenBytes: Int64 = 0
+    private static let maxCacheBytes: Int64 = 250 * 1024 * 1024
+
+    init(connection: NWConnection, targetURL: URL, cacheBin: URL, cacheMeta: URL) {
+        self.connection = connection
+        self.targetURL = targetURL
+        self.cacheBin = cacheBin
+        self.cacheMeta = cacheMeta
+    }
+
+    func handleResponse(_ httpResp: HTTPURLResponse) {
+        queue.async {
+            guard !self.didSendHeader else { return }
+            self.didSendHeader = true
+            let resolvedMime = httpResp.mimeType ?? LocalMediaCacheProxy.inferredMIME(for: self.targetURL)
+            self.mime = resolvedMime
+            let contentRange = httpResp.value(forHTTPHeaderField: "Content-Range")
+            let isCompleteZero = LocalMediaCacheProxy.isCompleteRangeFromZero(statusCode: httpResp.statusCode, contentRange: contentRange)
+            let expected = httpResp.expectedContentLength
+
+            if (httpResp.statusCode == 200 || isCompleteZero),
+               expected <= Self.maxCacheBytes,
+               !FileManager.default.fileExists(atPath: self.cacheBin.path) {
+                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("proxy_\(UUID().uuidString).tmp")
+                FileManager.default.createFile(atPath: tmp.path, contents: nil)
+                if let handle = try? FileHandle(forWritingTo: tmp) {
+                    self.tempCacheURL = tmp
+                    self.tempHandle = handle
+                    self.canCache = true
+                } else {
+                    try? FileManager.default.removeItem(at: tmp)
+                }
+            }
+
+            let statusStr: String
+            switch httpResp.statusCode {
+            case 206: statusStr = "206 Partial Content"
+            case 200...299: statusStr = "\(httpResp.statusCode) OK"
+            default: statusStr = "\(httpResp.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: httpResp.statusCode))"
+            }
+            var header = "HTTP/1.1 \(statusStr)\r\nContent-Type: \(resolvedMime)\r\n"
+            if expected >= 0 {
+                header += "Content-Length: \(expected)\r\n"
+            }
+            header += "Accept-Ranges: bytes\r\n"
+            if let cr = contentRange {
+                header += "Content-Range: \(cr)\r\n"
+            }
+            header += "Connection: close\r\n\r\n"
+            self.connection.send(content: Data(header.utf8), completion: .idempotent)
+        }
+    }
+
+    func handleData(_ data: Data) {
+        queue.async {
+            if self.canCache, let handle = self.tempHandle {
+                if self.writtenBytes + Int64(data.count) <= Self.maxCacheBytes {
+                    do {
+                        try handle.write(contentsOf: data)
+                        self.writtenBytes += Int64(data.count)
+                    } catch {
+                        self.discardTempCache()
+                    }
+                } else {
+                    self.discardTempCache()
+                }
+            }
+            self.connection.send(content: data, completion: .idempotent)
+        }
+    }
+
+    func handleCompletion(error: Error?) {
+        queue.async {
+            let tmp = self.tempCacheURL
+            let canCommit = self.canCache && error == nil && self.writtenBytes > 0
+            try? self.tempHandle?.close()
+            self.tempHandle = nil
+            self.tempCacheURL = nil
+            self.canCache = false
+
+            if canCommit, let tmp {
+                try? FileManager.default.createDirectory(at: LocalMediaCacheProxy.proxyCacheDirectory, withIntermediateDirectories: true)
+                if !FileManager.default.fileExists(atPath: self.cacheBin.path) {
+                    do {
+                        try FileManager.default.moveItem(at: tmp, to: self.cacheBin)
+                        try? self.mime.write(to: self.cacheMeta, atomically: true, encoding: .utf8)
+                        Task { @MainActor in LocalMediaCacheProxy.shared.refreshCacheSize() }
+                    } catch {
+                        try? FileManager.default.removeItem(at: tmp)
+                    }
+                } else {
+                    try? FileManager.default.removeItem(at: tmp)
+                }
+            } else if let tmp {
+                try? FileManager.default.removeItem(at: tmp)
+            }
+
+            if !self.didSendHeader {
+                LocalMediaCacheProxy.sendSimpleResponse(connection: self.connection, status: "502 Bad Gateway", body: Data())
+            } else {
+                self.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    self.connection.cancel()
+                })
+            }
+        }
+    }
+
+    private func discardTempCache() {
+        canCache = false
+        try? tempHandle?.close()
+        tempHandle = nil
+        if let tmp = tempCacheURL {
+            try? FileManager.default.removeItem(at: tmp)
+            tempCacheURL = nil
+        }
+    }
+}
+
+private final class ProxyUpstreamRelay: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var contextsByTaskID: [Int: ProxyStreamContext] = [:]
+
+    func register(task: URLSessionDataTask, context: ProxyStreamContext) {
+        lock.lock()
+        contextsByTaskID[task.taskIdentifier] = context
+        lock.unlock()
+    }
+
+    private func context(for taskIdentifier: Int, remove: Bool = false) -> ProxyStreamContext? {
+        lock.lock()
+        defer { lock.unlock() }
+        return remove ? contextsByTaskID.removeValue(forKey: taskIdentifier) : contextsByTaskID[taskIdentifier]
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let httpResp = response as? HTTPURLResponse,
+              let ctx = context(for: dataTask.taskIdentifier) else {
+            completionHandler(.cancel)
+            return
+        }
+        ctx.handleResponse(httpResp)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        context(for: dataTask.taskIdentifier)?.handleData(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        context(for: task.taskIdentifier, remove: true)?.handleCompletion(error: error)
     }
 }

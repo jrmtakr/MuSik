@@ -74,7 +74,7 @@ struct HistoryEntry: Identifiable, Codable, Hashable {
     }
 }
 
-struct DetectedBrowserMedia: Identifiable, Equatable {
+struct DetectedBrowserMedia: Identifiable, Equatable, Sendable {
     let id = UUID()
     let url: URL
     let pairedAudioURL: URL?
