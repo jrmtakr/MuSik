@@ -958,7 +958,7 @@ enum ArtistDatabase {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func isJunkArtistString(_ raw: String) -> Bool {
+    static func isJunkArtistString(_ raw: String) -> Bool {
         let low = normalizeLookupKey(raw)
         if low.isEmpty { return true }
         let junkSet: Set<String> = [

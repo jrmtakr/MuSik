@@ -1260,14 +1260,15 @@ final class PlaylistImportManager {
         // serves far faster than one long download (the background download stays as the fallback).
         let rawTitleForImport = track.title.isEmpty ? resolvedResult.title : track.title
         let rawArtistForImport = track.artist.isEmpty ? (resolvedResult.author ?? "") : track.artist
-        let sanitizedResolved: (title: String, artist: String?) = {
-            if track.title.isEmpty || track.artist.isEmpty || sourcePlatform(forJobID: jobID) == .youtube {
-                return ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: rawTitleForImport, rawAuthor: rawArtistForImport)
-            }
-            return (rawTitleForImport, rawArtistForImport)
-        }()
-        let finalTrackTitle = sanitizedResolved.title.isEmpty ? rawTitleForImport : sanitizedResolved.title
-        let finalTrackArtist = sanitizedResolved.artist
+        let needsYouTubeSanitize = track.title.isEmpty
+            || track.artist.isEmpty
+            || ArtistDatabase.looksLikeUploaderChannel(rawArtistForImport)
+            || rawTitleForImport.range(of: #"(?i)\((?:official|lyric|visualizer|audio|video)|\[(?:official|lyric|hd|4k)|#shorts"#, options: .regularExpression) != nil
+        let sanitized: (title: String, artist: String?) = needsYouTubeSanitize
+            ? ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: rawTitleForImport, rawAuthor: rawArtistForImport)
+            : (rawTitleForImport, rawArtistForImport)
+        let finalTrackTitle = sanitized.title.isEmpty ? rawTitleForImport : sanitized.title
+        let finalTrackArtist = sanitized.artist
 
         if track.retryCount > 0 || UIApplication.shared.applicationState == .active {
             setTrackStatus(jobID: jobID, trackID: trackID, status: .downloading)
