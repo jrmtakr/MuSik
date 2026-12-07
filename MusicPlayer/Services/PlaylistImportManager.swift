@@ -212,7 +212,9 @@ final class PlaylistImportManager {
     static let backgroundSessionIdentifier = "com.personal.musicplayer.playlist.bg"
     static let backgroundTaskIdentifier = "com.personal.musicplayer.playlist.sync"
 
-    var jobs: [PlaylistImportJob] = []
+    var jobs: [PlaylistImportJob] = [] {
+        didSet { syncImportActivityState() }
+    }
     var activeDownloadProgressByTrackID: [UUID: Double] = [:]
     var currentStatusMessage: String?
 
@@ -224,6 +226,14 @@ final class PlaylistImportManager {
         activeJobs.contains(where: { !$0.isPaused && !$0.isCancelled })
             || !activeDownloadTasksByTrackID.isEmpty
             || !activeResolvingTrackIDs.isEmpty
+    }
+
+    private func syncImportActivityState() {
+        let active = hasActiveBackgroundWork
+        SongIdentificationService.setPlaylistImporting(active)
+        if !active {
+            SongIdentificationService.shared.notifyImportStateChanged()
+        }
     }
 
     /// Songs being worked on right now (found on YouTube / downloading), for the "Now caching" list.
@@ -243,8 +253,12 @@ final class PlaylistImportManager {
     @ObservationIgnored private var backgroundSession: URLSession!
     @ObservationIgnored private var sessionDelegate: BackgroundSessionDelegateProxy!
     @ObservationIgnored private var backgroundEventsCompletionHandler: (() -> Void)?
-    @ObservationIgnored private var activeDownloadTasksByTrackID: [UUID: URLSessionDownloadTask] = [:]
-    @ObservationIgnored private var activeResolvingTrackIDs = Set<UUID>()
+    @ObservationIgnored private var activeDownloadTasksByTrackID: [UUID: URLSessionDownloadTask] = [:] {
+        didSet { syncImportActivityState() }
+    }
+    @ObservationIgnored private var activeResolvingTrackIDs = Set<UUID>() {
+        didSet { syncImportActivityState() }
+    }
     @ObservationIgnored private var discoveryTasksByJobID: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var discoveryTokenByJobID: [UUID: UUID] = [:]
     @ObservationIgnored private var pumpTask: Task<Void, Never>?
@@ -598,6 +612,7 @@ final class PlaylistImportManager {
             BrowserYouTubeResolver.shared.releaseIdleWebView()
         }
         persistJobsNow()
+        syncImportActivityState()
         if let wakeup = pumpWakeupContinuation {
             pumpWakeupContinuation = nil
             wakeup.resume()
@@ -728,6 +743,7 @@ final class PlaylistImportManager {
         }
         BrowserYouTubeResolver.shared.releaseIdleWebView()
         persistJobsNow()
+        syncImportActivityState()
         if let wakeup = pumpWakeupContinuation {
             pumpWakeupContinuation = nil
             wakeup.resume()

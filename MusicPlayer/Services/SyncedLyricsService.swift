@@ -243,6 +243,28 @@ final class SyncedLyricsService {
         return String(hash, radix: 16, uppercase: false)
     }
 
+    func resumeDeferredAnalysisIfNeeded() {
+        guard !SongIdentificationService.isImportInProgress(),
+              let current = MediaManager.shared.currentItem,
+              !current.relativePath.hasPrefix("__remote__/"),
+              !current.isHLS,
+              activeFetchTask == nil else {
+            return
+        }
+        let key = cacheKey(for: current)
+        let needsRetry = currentLyrics?.cacheKey != key
+            || lastError == "Analyzing Lyrics"
+            || (currentLyrics?.alignmentVersion ?? 0) < Self.currentAlignmentVersion
+        guard needsRetry else { return }
+        if currentLyrics?.cacheKey == key,
+           let cur = currentLyrics,
+           cur.alignmentVersion >= Self.currentAlignmentVersion,
+           lastError != "Analyzing Lyrics" {
+            return
+        }
+        loadLyricsIfNeeded(for: current, forceReload: currentLyrics == nil || lastError == "Analyzing Lyrics")
+    }
+
     func loadLyricsIfNeeded(for item: MediaItem, forceReload: Bool = false, customTitle: String? = nil, customArtist: String? = nil) {
         let key = cacheKey(for: item, artistOverride: customArtist, titleOverride: customTitle)
 
@@ -284,6 +306,7 @@ final class SyncedLyricsService {
                         guard let self else { return }
                         defer { self.finishRefinement(key, completed: !Task.isCancelled) }
                         await PlaybackStartGate.waitForPlaybackToStart()
+                        await SongIdentificationService.waitUntilImportsFinish()
                         guard !Task.isCancelled else { return }
                         let summary = await SongAudioListener.listenWithSummary(
                             to: item.fileURL,
@@ -394,7 +417,7 @@ final class SyncedLyricsService {
                     currentLyrics = offline
                     lastError = nil
                 } else {
-                    if !importAnalysisPending {
+                    if !importAnalysisPending && !SongIdentificationService.isImportInProgress() {
                         WholeSongAIService.shared.triggerIfFirstTimeUnknown(item: item)
                     }
                     lastError = "Analyzing Lyrics"
@@ -802,6 +825,7 @@ final class SyncedLyricsService {
             guard let self else { return }
             defer { self.finishRefinement(key, completed: !Task.isCancelled) }
             await PlaybackStartGate.waitForPlaybackToStart()
+            await SongIdentificationService.waitUntilImportsFinish()
             guard !Task.isCancelled else { return }
             // Lyrics published for this exact recording need only the word timing model: the speech model (the
             // biggest source of heat) is skipped.
@@ -940,6 +964,9 @@ final class SyncedLyricsService {
         }
 
         let emptyFallback = SongAudioListener.ListenSummary(words: [], detectedLanguage: nil, isMostlyInstrumental: false)
+        if await SongIdentificationService.isImportInProgress() {
+            return emptyFallback
+        }
         let gate = SummaryGate()
         let workTask = Task {
             let summary = await SongAudioListener.listenWithSummary(
@@ -1240,6 +1267,7 @@ final class SyncedLyricsService {
         playbackRate: Float
     ) {
         guard AppSettings.isLyricAnalysisEnabled, // Settings → Voice Recognition off: never listen on our own
+              !SongIdentificationService.isImportInProgress(),
               SFSpeechRecognizer.authorizationStatus() == .authorized,
               !isAIRecognizing,
               currentLoadingKey == nil,
@@ -1769,7 +1797,9 @@ final class SyncedLyricsService {
         var heardForFallback = heard
         var rescueNote: String?
         let modelWasLoaded = await WhisperTranscriptionEngine.shared.isModelReadyInMemory
+        let importingNow = SongIdentificationService.isImportInProgress()
         if allowTranscriptionRescue,
+           !importingNow,
            (heardForFallback?.isEmpty ?? true),
            !englishASROnForeignTrack,
            extractCurve,

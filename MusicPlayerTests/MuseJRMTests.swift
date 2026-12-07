@@ -1909,4 +1909,52 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(badChannel.title, "Mystery Track")
         XCTAssertNil(badChannel.artist)
     }
+
+    func testVocalRecognitionDeferredWhileImportsActive() {
+        defer {
+            SongIdentificationService.setPlaylistImporting(false)
+            SongIdentificationService.setDownloaderActive(false)
+            SongIdentificationService.setConvertingActive(false)
+        }
+
+        XCTAssertFalse(SongIdentificationService.hasActiveImports(
+            playlistImporting: false,
+            downloaderActive: false,
+            convertingActive: false
+        ))
+        XCTAssertTrue(SongIdentificationService.hasActiveImports(
+            playlistImporting: true,
+            downloaderActive: false,
+            convertingActive: false
+        ))
+        XCTAssertTrue(SongIdentificationService.hasActiveImports(
+            playlistImporting: false,
+            downloaderActive: true,
+            convertingActive: false
+        ))
+        XCTAssertTrue(SongIdentificationService.hasActiveImports(
+            playlistImporting: false,
+            downloaderActive: false,
+            convertingActive: true
+        ))
+
+        SongIdentificationService.setPlaylistImporting(false)
+        SongIdentificationService.setDownloaderActive(false)
+        SongIdentificationService.setConvertingActive(false)
+        XCTAssertFalse(SongIdentificationService.isImportInProgress())
+
+        SongIdentificationService.setPlaylistImporting(true)
+        XCTAssertTrue(SongIdentificationService.isImportInProgress())
+
+        SongIdentificationService.setDownloaderActive(true)
+        SongIdentificationService.setPlaylistImporting(false)
+        XCTAssertTrue(SongIdentificationService.isImportInProgress())
+
+        SongIdentificationService.setConvertingActive(true)
+        SongIdentificationService.setDownloaderActive(false)
+        XCTAssertTrue(SongIdentificationService.isImportInProgress())
+
+        SongIdentificationService.setConvertingActive(false)
+        XCTAssertFalse(SongIdentificationService.isImportInProgress())
+    }
 }

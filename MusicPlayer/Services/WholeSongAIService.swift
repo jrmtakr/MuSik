@@ -128,16 +128,28 @@ final class WholeSongAIService {
         }
 
         if isUnknownSongNeedingFirstListen(item),
-           !SongIdentificationService.shared.isIdentifying(item) {
+           !SongIdentificationService.shared.isIdentifying(item),
+           !SongIdentificationService.isImportInProgress() {
             startWholeSongListen(for: item, force: false)
         }
+    }
+
+    func resumeDeferredIfPlaying(_ item: MediaItem) {
+        guard MediaManager.shared.currentItem?.relativePath == item.relativePath,
+              !SongIdentificationService.isImportInProgress(),
+              isUnknownSongNeedingFirstListen(item),
+              !SongIdentificationService.shared.isIdentifying(item) else {
+            return
+        }
+        startWholeSongListen(for: item, force: false)
     }
 
     func triggerIfFirstTimeUnknown(item: MediaItem) {
         guard !item.relativePath.hasPrefix("__remote__/"),
               !hasCompletedFirstListen(for: item),
               activeTrackPath != item.relativePath,
-              !SongIdentificationService.shared.isIdentifying(item) else {
+              !SongIdentificationService.shared.isIdentifying(item),
+              !SongIdentificationService.isImportInProgress() else {
             return
         }
         if let dur = item.durationSeconds, dur > 1800 {

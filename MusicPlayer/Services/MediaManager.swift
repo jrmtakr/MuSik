@@ -88,7 +88,15 @@ final class MediaManager {
         return queue.first(where: { $0.relativePath == path })
     }
 
-    var convertingItemID: UUID?
+    var convertingItemID: UUID? {
+        didSet {
+            let active = convertingItemID != nil
+            SongIdentificationService.setConvertingActive(active)
+            if !active {
+                SongIdentificationService.shared.notifyImportStateChanged()
+            }
+        }
+    }
     var conversionProgress: Double = 0
     var statusMessage: String?
     var errorMessage: String?

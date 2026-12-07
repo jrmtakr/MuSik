@@ -111,23 +111,31 @@ struct FailedCacheEvent: Equatable {
 @Observable
 final class WebMediaDownloader {
     private(set) var activeDownloads: [BrowserDownloadItem] = [] {
-        didSet { BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+        didSet { handlePendingWorkChanged() }
     }
     private(set) var isResolvingFallback: Bool = false {
-        didSet { BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+        didSet { handlePendingWorkChanged() }
     }
     private(set) var pendingFinalizationCount: Int = 0 {
-        didSet { BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+        didSet { handlePendingWorkChanged() }
     }
     private(set) var isResolvingURL: Bool = false {
-        didSet { BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+        didSet { handlePendingWorkChanged() }
     }
     private(set) var isResolvingBrowserStream: Bool = false {
-        didSet { BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+        didSet { handlePendingWorkChanged() }
     }
     var isFinalizingDownload: Bool { pendingFinalizationCount > 0 }
     var hasPendingWork: Bool {
         !activeDownloads.isEmpty || isResolvingFallback || isFinalizingDownload || isResolvingURL || isResolvingBrowserStream
+    }
+    private func handlePendingWorkChanged() {
+        BackgroundWorkCoordinator.shared.refreshBackgroundState()
+        let active = hasPendingWork
+        SongIdentificationService.setDownloaderActive(active)
+        if !active {
+            SongIdentificationService.shared.notifyImportStateChanged()
+        }
     }
     var lastCompletedMediaItem: MediaItem?
     var lastCompletedCacheEvent: CompletedCacheEvent?

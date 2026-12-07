@@ -74,6 +74,7 @@ final class SongIdentificationService {
         }
     }
     var hasPendingWork: Bool { activePath != nil || !queue.isEmpty || pendingCount > 0 }
+    private(set) var isWaitingForImports = false
     private(set) var lastStatus: String?
     /// Per-track live analysis progress (`0.0 ... 1.0`) and step label for imported songs/videos.
     private(set) var progressByPath: [String: Double] = [:]
@@ -89,7 +90,79 @@ final class SongIdentificationService {
     @ObservationIgnored private var queue: [Request] = []
     @ObservationIgnored private var queuedPaths = Set<String>()
     @ObservationIgnored private var worker: Task<Void, Never>?
+    @ObservationIgnored private var importWaitSleepTask: Task<Void, Never>?
     @ObservationIgnored private var lastMusicBrainzRequestAt = Date.distantPast
+
+    private final class ImportActivityBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var playlistImporting = false
+        private var downloaderActive = false
+        private var convertingActive = false
+
+        func setPlaylistImporting(_ value: Bool) {
+            lock.lock(); playlistImporting = value; lock.unlock()
+        }
+
+        func setDownloaderActive(_ value: Bool) {
+            lock.lock(); downloaderActive = value; lock.unlock()
+        }
+
+        func setConvertingActive(_ value: Bool) {
+            lock.lock(); convertingActive = value; lock.unlock()
+        }
+
+        var isAnyImportActive: Bool {
+            lock.lock()
+            let result = playlistImporting || downloaderActive || convertingActive
+            lock.unlock()
+            return result
+        }
+    }
+
+    nonisolated private static let importActivityBox = ImportActivityBox()
+
+    nonisolated static func setPlaylistImporting(_ active: Bool) {
+        importActivityBox.setPlaylistImporting(active)
+    }
+
+    nonisolated static func setDownloaderActive(_ active: Bool) {
+        importActivityBox.setDownloaderActive(active)
+    }
+
+    nonisolated static func setConvertingActive(_ active: Bool) {
+        importActivityBox.setConvertingActive(active)
+    }
+
+    nonisolated static func hasActiveImports(
+        playlistImporting: Bool,
+        downloaderActive: Bool,
+        convertingActive: Bool
+    ) -> Bool {
+        playlistImporting || downloaderActive || convertingActive
+    }
+
+    nonisolated static func isImportInProgress() -> Bool {
+        importActivityBox.isAnyImportActive
+    }
+
+    func notifyImportStateChanged() {
+        guard !Self.isImportInProgress() else { return }
+        importWaitSleepTask?.cancel()
+        importWaitSleepTask = nil
+        if !queue.isEmpty {
+            startWorkerIfNeeded()
+        }
+        SyncedLyricsService.shared.resumeDeferredAnalysisIfNeeded()
+        if let current = MediaManager.shared.currentItem {
+            WholeSongAIService.shared.resumeDeferredIfPlaying(current)
+        }
+    }
+
+    nonisolated static func waitUntilImportsFinish() async {
+        while !Task.isCancelled && isImportInProgress() {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+        }
+    }
 
     private final class SyncStateBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -158,6 +231,12 @@ final class SongIdentificationService {
         let sourceVideoID: String?
         let sourcePlatform: ExternalPlaylistPlatform?
         let jobID: UUID?
+        var isVocalDeferredPass: Bool = false
+    }
+
+    private enum FullIdentificationResult {
+        case finished(IdentifiedSong?)
+        case deferredForVocalRecognition
     }
 
     private struct Candidate: Sendable {
@@ -254,29 +333,69 @@ final class SongIdentificationService {
 
     private func startWorkerIfNeeded() {
         guard worker == nil else { return }
-        // Background matching runs below playback priority so a song that's starting gets the CPU first.
+        // Background matching runs below playback priority so importing videos & playing come first.
         worker = Task(priority: .utility) { [weak self] in
             while true {
                 guard let self else { return }
                 await PlaybackStartGate.waitForPlaybackToStart()
                 guard !self.queue.isEmpty else {
+                    self.isWaitingForImports = false
                     self.worker = nil
                     self.pendingCount = 0
                     return
                 }
-                // Songs in the library that aren't playing are analyzed only while the phone is cool and not in Low
-                // Power Mode, with a rest between songs: working through a whole library nonstop on the Neural
-                // Engine made the phone run hot. The playing song never waits.
+                if Self.isImportInProgress() {
+                    self.isWaitingForImports = true
+                    await ForcedAligner.shared.releaseModelKeepingReadyStatus()
+                    await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
+                    while Self.isImportInProgress() && !self.queue.isEmpty {
+                        if Task.isCancelled { return }
+                        let sleepTask = Task<Void, Never> {
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        }
+                        self.importWaitSleepTask = sleepTask
+                        await sleepTask.value
+                        self.importWaitSleepTask = nil
+                    }
+                    self.isWaitingForImports = false
+                    guard !self.queue.isEmpty else {
+                        self.worker = nil
+                        self.pendingCount = 0
+                        return
+                    }
+                }
+                // Check all unverified metadata passes first before running slower per-song vocal recognition;
+                // once every queued song's info is settled, vocal analysis runs with the playing song first.
                 self.movePlayingSongToFront()
+                if let firstMetaIdx = self.queue.firstIndex(where: { !$0.isVocalDeferredPass }), firstMetaIdx > 0 {
+                    let metaReq = self.queue.remove(at: firstMetaIdx)
+                    self.queue.insert(metaReq, at: 0)
+                }
                 if self.queue.first?.relativePath != MediaManager.shared.currentItem?.relativePath {
                     await self.waitUntilBackgroundWorkIsAllowed()
+                    if Self.isImportInProgress() { continue }
                 }
                 guard !self.queue.isEmpty else { continue }
                 let request = self.queue.removeFirst()
+                let hasRemainingMetadataPasses = self.queue.contains { !$0.isVocalDeferredPass }
+                let allowVocal = request.isVocalDeferredPass || !hasRemainingMetadataPasses
                 self.pendingCount = self.queue.count
                 self.activePath = request.relativePath
                 Self.syncStateBox.setPending(request.relativePath, pending: true)
-                await self.process(request)
+                let outcome = await self.process(request, allowVocalRecognition: allowVocal)
+                if case .deferredForVocalRecognition = outcome {
+                    self.activePath = nil
+                    var deferredReq = request
+                    deferredReq.isVocalDeferredPass = true
+                    self.queue.append(deferredReq)
+                    self.pendingCount = self.queue.count
+                    self.updateTrackStep(
+                        path: request.relativePath,
+                        progress: 0.25,
+                        label: "Track info verified — queued for vocal sync..."
+                    )
+                    continue
+                }
                 self.progressByPath.removeValue(forKey: request.relativePath)
                 self.stepLabelByPath.removeValue(forKey: request.relativePath)
                 Self.syncStateBox.setPending(request.relativePath, pending: false)
@@ -372,6 +491,9 @@ final class SongIdentificationService {
     }
 
     func analysisStatusText(for item: MediaItem) -> String? {
+        if (isWaitingForImports || Self.isImportInProgress()) && isBlockedPendingAI(item) {
+            return "Waiting for imports to finish..."
+        }
         if let step = stepLabelByPath[item.relativePath], !step.isEmpty {
             return step
         }
@@ -468,21 +590,31 @@ final class SongIdentificationService {
             sourcePlatform: nil,
             jobID: nil
         )
-        return await runFullIdentification(req, allowOverwriteVerified: true)
+        switch await runFullIdentification(req, allowOverwriteVerified: true, allowVocalRecognition: true) {
+        case .finished(let song): return song
+        case .deferredForVocalRecognition: return nil
+        }
     }
 
     // MARK: Processing
 
-    private func process(_ request: Request) async {
-        _ = await runFullIdentification(request, allowOverwriteVerified: false)
+    private func process(_ request: Request, allowVocalRecognition: Bool) async -> FullIdentificationResult {
+        await runFullIdentification(request, allowOverwriteVerified: false, allowVocalRecognition: allowVocalRecognition)
     }
 
     @discardableResult
-    private func runFullIdentification(_ request: Request, allowOverwriteVerified: Bool) async -> IdentifiedSong? {
+    private func runFullIdentification(
+        _ request: Request,
+        allowOverwriteVerified: Bool,
+        allowVocalRecognition: Bool = true
+    ) async -> FullIdentificationResult {
+        var shouldMarkCompleted = true
         defer {
-            MediaManager.shared.markAIAnalysisCompleted(relativePath: request.relativePath)
+            if shouldMarkCompleted {
+                MediaManager.shared.markAIAnalysisCompleted(relativePath: request.relativePath)
+            }
         }
-        guard FileManager.default.fileExists(atPath: request.fileURL.path) else { return nil }
+        guard FileManager.default.fileExists(atPath: request.fileURL.path) else { return .finished(nil) }
         updateTrackStep(path: request.relativePath, progress: 0.08, label: "Reading track tags & metadata...")
         lastStatus = "Analyzing \"\(request.hintTitle)\"..."
 
@@ -711,9 +843,16 @@ final class SongIdentificationService {
                         }
                     }
                     progressByPath[request.relativePath] = 1.0
-                    return earlyApplied ? immediateSong : nil
+                    return .finished(earlyApplied ? immediateSong : nil)
                 }
             }
+        }
+
+        // Never run vocal recognition while active imports are still downloading/caching or while earlier imported
+        // tracks still need their catalog metadata & covers checked first.
+        if !allowVocalRecognition || Self.isImportInProgress() {
+            shouldMarkCompleted = false
+            return .deferredForVocalRecognition
         }
 
         // Slow/Rescue Path: listen across the song when track is unknown, lacks synced online lyrics, or needs ASR verification.
@@ -923,12 +1062,12 @@ final class SongIdentificationService {
                 youtubeSongs: ytCards.map { ($0.title, $0.artist, $0.genre) },
                 allowLongDurationFallback: true
             ) {
-                return await finalizeCompilation(
+                return .finished(await finalizeCompilation(
                     lateComp,
                     ytCards: ytCards,
                     request: request,
                     allowOverwriteVerified: allowOverwriteVerified
-                )
+                ))
             }
 
             // Even when a song isn't in any database, preserve/apply on-file song name & artist,
@@ -989,7 +1128,7 @@ final class SongIdentificationService {
             )
             progressByPath[request.relativePath] = 1.0
             lastStatus = "Analyzed: \"\(fallbackTitle)\" by \(fallbackArtist) (\(fallbackAlbum))"
-            return nil
+            return .finished(nil)
         }
 
         // Prefer explicit on-file project/album tag (e.g. "Bully") when catalog returned nil or generic empty release;
@@ -1123,7 +1262,7 @@ final class SongIdentificationService {
             hasLyrics: hasFinalLyrics
         )
         progressByPath[request.relativePath] = 1.0
-        return applied ? finalSong : nil
+        return .finished(applied ? finalSong : nil)
     }
 
     private func prefetchLyricsIfReady(

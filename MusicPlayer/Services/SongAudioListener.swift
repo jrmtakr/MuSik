@@ -1488,13 +1488,16 @@ enum SongAudioListener {
         // 3. Word timing model: line every lyric word up with the separated singing itself. When it fits, its times
         //    replace the estimates above (instrumental breaks are then added back for the gaps).
         //    Only on the background pass (with what was heard), so lyrics still show right away when a song starts.
-        let mayUseWordTiming = heard != nil || (wordTimingWithoutListening && durationLocked)
+        let importing = await SongAudioListener.isImportBusy()
+        let mayUseWordTiming = !importing && (heard != nil || (wordTimingWithoutListening && durationLocked))
         if mayUseWordTiming, let aligned = await ForcedAligner.shared.alignWithFit(working, fileURL: fileURL),
            heard.map({ alignerAgreesWithHeard(aligned.lyrics, heard: $0, fit: aligned.fit) })
             ?? alignerAgreesWithPublished(aligned.lyrics, published: working, fit: aligned.fit) {
             let timed = aligned.lyrics
             var result = insertSpokenDialogueAndBreaks(in: timed, heard: nil, curve: curve)
-            result = await addingHeldEnding(to: result, fileURL: fileURL, heard: heard)
+            if !importing {
+                result = await addingHeldEnding(to: result, fileURL: fileURL, heard: heard)
+            }
             result.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
             return result
         }
@@ -1546,7 +1549,7 @@ enum SongAudioListener {
                 lines: working.lines
             )
         }
-        if heard != nil {
+        if heard != nil, !(await Self.isImportBusy()) {
             working = await addingHeldEnding(to: working, fileURL: fileURL, heard: heard)
         }
         working.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
@@ -2906,8 +2909,13 @@ enum SongAudioListener {
     /// Lyrics written out by the speech model, checked line by line by the word timing model: lines it can't find in
     /// the singing (misheard or made up) are dropped and the rest get its word timing. Unchanged when the word timing
     /// model isn't available or the check fails.
+    private static func isImportBusy() async -> Bool {
+        await SongIdentificationService.isImportInProgress()
+    }
+
     static func recheckedWithWordTiming(_ transcribed: ResolvedTrackLyrics, fileURL: URL) async -> ResolvedTrackLyrics {
-        guard let checked = await ForcedAligner.shared.align(transcribed, fileURL: fileURL) else { return transcribed }
+        guard !(await isImportBusy()),
+              let checked = await ForcedAligner.shared.align(transcribed, fileURL: fileURL) else { return transcribed }
         let before = transcribed.lines.filter { !$0.isInstrumentalBreak }.count
         let after = checked.lines.count
         DebugLogBuffer.shared.append("MJRM transcribed lines checked kept=\(after) of \(before)")
