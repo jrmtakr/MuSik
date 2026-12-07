@@ -92,8 +92,10 @@ final class MediaManager {
         didSet {
             let active = convertingItemID != nil
             SongIdentificationService.setConvertingActive(active)
-            if !active {
-                SongIdentificationService.shared.notifyImportStateChanged()
+            if oldValue != nil, !active {
+                Task { @MainActor in
+                    SongIdentificationService.shared.notifyImportStateChanged()
+                }
             }
         }
     }
