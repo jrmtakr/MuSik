@@ -1184,6 +1184,9 @@ private struct AddToPlaylistSheet: View {
                                     iconSize: 16
                                 )
                                 .frame(width: 44, height: 44)
+                                .onAppear {
+                                    mediaManager.ensureThumbnailLoaded(for: item)
+                                }
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.displayTitle)

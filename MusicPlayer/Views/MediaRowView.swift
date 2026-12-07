@@ -47,6 +47,9 @@ struct MediaRowView: View {
                             iconSize: 20
                         )
                         .frame(width: 54, height: 54)
+                        .onAppear {
+                            mediaManager.ensureThumbnailLoaded(for: item)
+                        }
 
                         if isPendingAIAnalysis {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)

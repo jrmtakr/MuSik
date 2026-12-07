@@ -127,6 +127,7 @@ final class MediaManager {
     private var endObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
+    private var memoryWarningObserver: NSObjectProtocol?
     private var ffmpegTimeTimer: Timer?
     private var ksBridge: KSMEPlayerBridge?
     private var isScrubbing = false
@@ -136,6 +137,8 @@ final class MediaManager {
     @ObservationIgnored private var seekStartedAt: Date?
     @ObservationIgnored private var queuedSeekTarget: Double?
     @ObservationIgnored private var lastWrappedHeartbeatUptime: TimeInterval = 0
+    @ObservationIgnored private var thumbnailAccessOrder: [String] = []
+    @ObservationIgnored private var thumbnailLoadInFlight: Set<String> = []
     private(set) var remoteStreamSourceURL: URL?
 
     private var existingIDsByPath: [String: UUID] = [:]
@@ -191,6 +194,9 @@ final class MediaManager {
         }
         if let routeChangeObserver {
             NotificationCenter.default.removeObserver(routeChangeObserver)
+        }
+        if let memoryWarningObserver {
+            NotificationCenter.default.removeObserver(memoryWarningObserver)
         }
         if let lockScreenObserver {
             NotificationCenter.default.removeObserver(lockScreenObserver)
@@ -446,6 +452,98 @@ final class MediaManager {
 
             if reason == .oldDeviceUnavailable {
                 self.pause()
+            }
+        }
+
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleMemoryWarning()
+        }
+    }
+
+    private func handleMemoryWarning() {
+        trimThumbnailsIfNeeded(maxEntries: 20)
+        thumbnailLoadInFlight.removeAll()
+        let prevMem = URLCache.shared.memoryCapacity
+        URLCache.shared.memoryCapacity = 0
+        URLCache.shared.memoryCapacity = prevMem
+    }
+
+    private func pinnedThumbnailPaths() -> Set<String> {
+        var pinned = Set<String>()
+        if let cur = currentItem?.relativePath { pinned.insert(cur) }
+        for path in upNextPaths.prefix(20) { pinned.insert(path) }
+        return pinned
+    }
+
+    private func trimThumbnailsIfNeeded(maxEntries: Int = 90) {
+        thumbnailAccessOrder.removeAll { thumbnails[$0] == nil }
+        guard thumbnails.count > maxEntries else { return }
+        let pinned = pinnedThumbnailPaths()
+        var removeIdx: [Int] = []
+        var currentCount = thumbnails.count
+        for (idx, path) in thumbnailAccessOrder.enumerated() where currentCount > maxEntries {
+            guard !pinned.contains(path) else { continue }
+            if thumbnails.removeValue(forKey: path) != nil {
+                currentCount -= 1
+            }
+            removeIdx.append(idx)
+        }
+        for idx in removeIdx.reversed() {
+            thumbnailAccessOrder.remove(at: idx)
+        }
+        // Fallback if keys existed outside thumbnailAccessOrder
+        if thumbnails.count > maxEntries {
+            for key in Array(thumbnails.keys) where thumbnails.count > maxEntries && !pinned.contains(key) {
+                thumbnails.removeValue(forKey: key)
+            }
+        }
+    }
+
+    private func cacheThumbnail(_ image: UIImage, forPath path: String, maxDimension: CGFloat = 420) {
+        let scaled = Self.scaledCoverImage(image, maxDimension: maxDimension)
+        thumbnails[path] = scaled
+        thumbnailAccessOrder.removeAll { $0 == path }
+        thumbnailAccessOrder.append(path)
+        trimThumbnailsIfNeeded(maxEntries: 90)
+    }
+
+    func ensureThumbnailLoaded(for item: MediaItem, maxDimension: CGFloat = 420) {
+        let path = item.relativePath
+        guard !path.hasPrefix("__remote__/"),
+              thumbnails[path] == nil,
+              !thumbnailLoadInFlight.contains(path) else {
+            return
+        }
+        thumbnailLoadInFlight.insert(path)
+        let coverFile = customMetadataByPath[path]?.coverFileName
+        let coversDir = coversDirectoryURL
+        let fileURL = item.fileURL
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.thumbnailLoadInFlight.remove(path) }
+            if let coverFile {
+                let diskImg = await Task.detached(priority: .utility) { () -> UIImage? in
+                    guard let data = try? Data(contentsOf: coversDir.appendingPathComponent(coverFile)) else { return nil }
+                    return UIImage(data: data)
+                }.value
+                if let diskImg {
+                    self.cacheThumbnail(diskImg, forPath: path, maxDimension: maxDimension)
+                    if self.currentItem?.relativePath == path {
+                        self.updateNowPlayingInfo(for: item)
+                    }
+                    return
+                }
+            }
+            let meta = await extractMetadata(from: fileURL)
+            if let art = meta.artwork {
+                self.cacheThumbnail(art, forPath: path, maxDimension: maxDimension)
+                if self.currentItem?.relativePath == path {
+                    self.updateNowPlayingInfo(for: item)
+                }
             }
         }
     }
@@ -1029,6 +1127,7 @@ final class MediaManager {
             lastPlaylistID = playlistID
         }
         recordRecent(item.relativePath)
+        ensureThumbnailLoaded(for: item, maxDimension: 600)
         activatePlaybackAudioSession()
 
         if item.prefersFFmpegEngine {
@@ -1138,7 +1237,7 @@ final class MediaManager {
                 guard let self,
                       let (data, _) = try? await URLSession.shared.data(from: artworkURL),
                       let img = UIImage(data: data) else { return }
-                self.thumbnails[remotePath] = img
+                self.cacheThumbnail(img, forPath: remotePath, maxDimension: 600)
                 if self.currentItem?.relativePath == remotePath {
                     self.updateNowPlayingInfo(for: virtualItem)
                 }
@@ -1213,7 +1312,7 @@ final class MediaManager {
         }
         DebugLogBuffer.shared.append(String(format: "MJRM saved copy adopted %.1fs file=%@", savedSeconds, saved.fileName))
         if thumbnails[saved.relativePath] == nil, let art = thumbnails[remotePath] {
-            thumbnails[saved.relativePath] = art
+            cacheThumbnail(art, forPath: saved.relativePath, maxDimension: 600)
         }
         currentItem = saved
         updateNowPlayingInfo(for: saved)
@@ -2056,7 +2155,7 @@ final class MediaManager {
             try? FileManager.default.createDirectory(at: coversDirectoryURL, withIntermediateDirectories: true)
             try? jpeg.write(to: coversDirectoryURL.appendingPathComponent(coverName), options: [.atomic])
             entry.coverFileName = coverName
-            thumbnails[item.relativePath] = coverImage
+            cacheThumbnail(coverImage, forPath: item.relativePath, maxDimension: 600)
         }
 
         if entry.title == nil && entry.artist == nil && entry.album == nil && entry.coverFileName == nil && entry.sourceVideoID == nil {
@@ -2161,7 +2260,7 @@ final class MediaManager {
             try? FileManager.default.createDirectory(at: coversDirectoryURL, withIntermediateDirectories: true)
             try? jpeg.write(to: coversDirectoryURL.appendingPathComponent(coverName), options: [.atomic])
             entry.coverFileName = coverName
-            thumbnails[relativePath] = coverImage
+            cacheThumbnail(coverImage, forPath: relativePath, maxDimension: 420)
         }
         customMetadataByPath[relativePath] = entry
 
@@ -4390,12 +4489,16 @@ final class MediaManager {
 
     @MainActor
     private func loadMetadataAndThumbnails(for snapshot: [MediaItem]) async {
+        let pinned = pinnedThumbnailPaths()
+        var eagerCoverDecodes = thumbnails.count
         for item in snapshot {
             if Task.isCancelled { return }
             let path = item.relativePath
 
+            let isPriorityCover = pinned.contains(path)
+            let canDecodeCoverNow = isPriorityCover || eagerCoverDecodes < 80
             let coverFile = customMetadataByPath[path]?.coverFileName
-            let needsCover = coverFile != nil && thumbnails[path] == nil
+            let needsCover = canDecodeCoverNow && coverFile != nil && thumbnails[path] == nil
             let needsDuration = durationsByPath[path] == nil
             let needsMetadata = !metadataLoadedPaths.contains(path)
             if !needsCover && !needsDuration && !needsMetadata {
@@ -4406,7 +4509,8 @@ final class MediaManager {
                needsCover,
                let data = try? Data(contentsOf: coversDirectoryURL.appendingPathComponent(coverFile)),
                let customImage = UIImage(data: data) {
-                thumbnails[path] = Self.scaledCoverImage(customImage, maxDimension: 600)
+                cacheThumbnail(customImage, forPath: path, maxDimension: isPriorityCover ? 600 : 420)
+                eagerCoverDecodes += 1
             }
 
             if !needsDuration && !needsMetadata {
@@ -4443,8 +4547,9 @@ final class MediaManager {
                 metadataLoadedPaths.insert(path)
                 var shouldRefreshNowPlaying = false
 
-                if let image = metadata.artwork, thumbnails[path] == nil {
-                    thumbnails[path] = Self.scaledCoverImage(image, maxDimension: 600)
+                if let image = metadata.artwork, thumbnails[path] == nil, (isPriorityCover || eagerCoverDecodes < 80) {
+                    cacheThumbnail(image, forPath: path, maxDimension: isPriorityCover ? 600 : 420)
+                    eagerCoverDecodes += 1
                     shouldRefreshNowPlaying = true
                 }
 

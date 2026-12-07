@@ -38,9 +38,19 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
 
     private var activePageFinishContinuation: CheckedContinuation<Void, Never>?
     private var activePageFinishToken: UUID?
+    private var memoryWarningObserver: NSObjectProtocol?
 
     private override init() {
         super.init()
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.releaseIdleWebView()
+            }
+        }
     }
 
     private static var cachedCookieState: (value: String?, fetchedAt: Date)?
@@ -112,8 +122,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         idleCleanupTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             guard !Task.isCancelled, let self, !self.isBusy else { return }
-            self.webView?.stopLoading()
-            self.webView?.loadHTMLString("", baseURL: nil)
+            self.releaseIdleWebView()
         }
     }
 
