@@ -70,6 +70,8 @@ final class EqualizerAudioPlayer {
     private var progressTimer: Timer?
     private var crossfadeTimer: Timer?
     private var configChangeObserver: NSObjectProtocol?
+    private var hasCaptureTap = false
+    private var needsGraphRebuild = false
 
     private static let gainsDefaultsKey = "pocketmedia.eq.gains"
     private static let enabledDefaultsKey = "pocketmedia.eq.enabled"
@@ -85,11 +87,7 @@ final class EqualizerAudioPlayer {
         engine.attach(eqNode)
         engine.attach(timePitchNode)
 
-        engine.connect(deckA, to: deckMixerNode, fromBus: 0, toBus: 0, format: nil)
-        engine.connect(deckB, to: deckMixerNode, fromBus: 0, toBus: 1, format: nil)
-        engine.connect(deckMixerNode, to: eqNode, format: nil)
-        engine.connect(eqNode, to: timePitchNode, format: nil)
-        engine.connect(timePitchNode, to: engine.mainMixerNode, format: nil)
+        connectEngineGraph()
 
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
@@ -97,6 +95,7 @@ final class EqualizerAudioPlayer {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
+            self.removeAudioCaptureTap()
             self.deckAFormat = nil
             self.deckBFormat = nil
             self.abortCrossfade()
@@ -104,7 +103,31 @@ final class EqualizerAudioPlayer {
                 self.pause()
                 self.onConfigurationPause?()
             }
+            self.engine.stop()
+            self.engine.reset()
+            self.needsGraphRebuild = true
         }
+    }
+
+    private func connectEngineGraph() {
+        engine.connect(deckA, to: deckMixerNode, fromBus: 0, toBus: 0, format: nil)
+        engine.connect(deckB, to: deckMixerNode, fromBus: 0, toBus: 1, format: nil)
+        engine.connect(deckMixerNode, to: eqNode, format: nil)
+        engine.connect(eqNode, to: timePitchNode, format: nil)
+        engine.connect(timePitchNode, to: engine.mainMixerNode, format: nil)
+        deckAFormat = nil
+        deckBFormat = nil
+        needsGraphRebuild = false
+    }
+
+    private func rebuildGraphIfNeeded() {
+        guard needsGraphRebuild else { return }
+        removeAudioCaptureTap()
+        deckA.stop()
+        deckB.stop()
+        engine.stop()
+        engine.reset()
+        connectEngineGraph()
     }
 
     deinit {
@@ -112,6 +135,10 @@ final class EqualizerAudioPlayer {
         crossfadeTimer?.invalidate()
         if let configChangeObserver {
             NotificationCenter.default.removeObserver(configChangeObserver)
+        }
+        if hasCaptureTap {
+            engine.mainMixerNode.removeTap(onBus: 0)
+            hasCaptureTap = false
         }
         deckA.stop()
         deckB.stop()
@@ -172,7 +199,11 @@ final class EqualizerAudioPlayer {
         }
     }
 
-    private func connectActiveDeck(format: AVAudioFormat, forceReconnect: Bool = false) {
+    private func connectActiveDeck(format: AVAudioFormat, forceReconnect: Bool = false) throws {
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw NSError(domain: "EqualizerAudioPlayer", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid audio format"])
+        }
+        rebuildGraphIfNeeded()
         if activeFormat == format && !forceReconnect { return }
         engine.connect(activeNode, to: deckMixerNode, fromBus: 0, toBus: activeBus, format: format)
         activeFormat = format
@@ -188,9 +219,12 @@ final class EqualizerAudioPlayer {
 
     func play(url: URL, fadeInDuration: Double = 0) throws {
         abortCrossfade()
+        rebuildGraphIfNeeded()
         let file = try AVAudioFile(forReading: url)
         let format = file.processingFormat
         let sampleRate = format.sampleRate
+
+        try connectActiveDeck(format: format)
 
         currentFile = file
         duration = sampleRate > 0 ? Double(file.length) / sampleRate : 0
@@ -202,8 +236,6 @@ final class EqualizerAudioPlayer {
         deckB.stop()
         deckA.volume = 1.0
         deckB.volume = 1.0
-
-        connectActiveDeck(format: format)
 
         timePitchNode.rate = playbackRate
         engine.prepare()
@@ -229,9 +261,13 @@ final class EqualizerAudioPlayer {
     /// using an equal-power S-curve over `crossfadeDuration` seconds.
     func crossfadeTo(url: URL, duration crossfadeDuration: Double) throws {
         let clampedFade = max(0.5, crossfadeDuration)
+        rebuildGraphIfNeeded()
         let newFile = try AVAudioFile(forReading: url)
         let format = newFile.processingFormat
         let sampleRate = format.sampleRate
+        guard sampleRate > 0, format.channelCount > 0 else {
+            throw NSError(domain: "EqualizerAudioPlayer", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid crossfade audio format"])
+        }
 
         // Increment generation first so the outgoing deck's previous completion callback is cleanly ignored.
         scheduleGeneration &+= 1
@@ -250,7 +286,7 @@ final class EqualizerAudioPlayer {
 
         fadingInNode.stop()
         fadingInNode.volume = 0.0
-        connectActiveDeck(format: format, forceReconnect: false)
+        try connectActiveDeck(format: format, forceReconnect: false)
 
         currentFile = newFile
         duration = sampleRate > 0 ? Double(newFile.length) / sampleRate : 0
@@ -319,10 +355,11 @@ final class EqualizerAudioPlayer {
     func resume() {
         guard let file = currentFile else { return }
         do {
+            rebuildGraphIfNeeded()
             if activeFormat == nil {
                 let format = file.processingFormat
                 let resumeFrom = currentTime
-                connectActiveDeck(format: format, forceReconnect: true)
+                try connectActiveDeck(format: format, forceReconnect: true)
                 timePitchNode.rate = playbackRate
                 engine.prepare()
                 try engine.start()
@@ -393,16 +430,29 @@ final class EqualizerAudioPlayer {
     }
 
     func installAudioCaptureTap(_ handler: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void) {
-        engine.mainMixerNode.removeTap(onBus: 0)
-        let format = engine.mainMixerNode.outputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0 else { return }
-        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, time in
-            handler(buffer, time)
+        let install: () -> Void = {
+            if self.hasCaptureTap {
+                self.engine.mainMixerNode.removeTap(onBus: 0)
+                self.hasCaptureTap = false
+            }
+            guard !self.needsGraphRebuild, self.engine.isRunning else { return }
+            let format = self.engine.mainMixerNode.outputFormat(forBus: 0)
+            guard format.channelCount > 0, format.sampleRate > 0 else { return }
+            self.engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, time in
+                handler(buffer, time)
+            }
+            self.hasCaptureTap = true
         }
+        if Thread.isMainThread { install() } else { DispatchQueue.main.sync(execute: install) }
     }
 
     func removeAudioCaptureTap() {
-        engine.mainMixerNode.removeTap(onBus: 0)
+        let remove: () -> Void = {
+            guard self.hasCaptureTap else { return }
+            self.engine.mainMixerNode.removeTap(onBus: 0)
+            self.hasCaptureTap = false
+        }
+        if Thread.isMainThread { remove() } else { DispatchQueue.main.async(execute: remove) }
     }
 
     // MARK: - Private Helpers
@@ -428,7 +478,10 @@ final class EqualizerAudioPlayer {
         guard remainingFrames > 0 else {
             isPlaying = false
             stopProgressTimer()
-            onPlaybackEnded?()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.scheduleGeneration == generation else { return }
+                self.onPlaybackEnded?()
+            }
             return false
         }
 

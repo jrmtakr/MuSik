@@ -1838,4 +1838,75 @@ final class MuseJRMTests: XCTestCase {
             )
         )
     }
+
+    func testBestOfficialAudioRejectsLooseTitleAndWeakArtistCollisions() {
+        typealias Hit = (videoID: String, title: String, artist: String, durationSeconds: Double?)
+
+        // A short song title like "Home" must not match longer songs merely sharing the word.
+        let longerWrongTitles: [Hit] = [
+            ("wrong", "Take Me Home", "Phillip Phillips", 210),
+            ("wrong2", "Welcome Home", "Coheed and Cambria", 375),
+        ]
+        XCTAssertNil(
+            PlaylistURLImporter.bestOfficialAudio(among: longerWrongTitles, title: "Home", artist: "Phillip Phillips")
+        )
+
+        // Shared generic prefixes ("Lil", "The", "Young") must never substitute another artist.
+        let artistCollisions: [Hit] = [
+            ("wrongArtist", "Home", "Lil Baby", 190),
+        ]
+        XCTAssertNil(
+            PlaylistURLImporter.bestOfficialAudio(among: artistCollisions, title: "Home", artist: "Lil Wayne")
+        )
+        let thePrefixCollisions: [Hit] = [
+            ("wrongBand", "Stay", "The Doors", 195),
+        ]
+        XCTAssertNil(
+            PlaylistURLImporter.bestOfficialAudio(among: thePrefixCollisions, title: "Stay", artist: "The Weeknd")
+        )
+    }
+
+    func testYouTubeFallbackRejectsShortOverlapAndGenericPrefixCollision() {
+        // One shared word in a multi-word title must not score >= 0.72 overlap.
+        XCTAssertLessThan(YouTubeStreamResolver.titleTokenOverlap("Home", "Take Me Home Tonight"), 0.5)
+        XCTAssertEqual(YouTubeStreamResolver.titleTokenOverlap("Espresso (Official Video)", "Espresso"), 1.0, accuracy: 0.01)
+
+        XCTAssertFalse(
+            YouTubeStreamResolver.artistMatchesTarget(
+                expectedTokens: ["lil", "wayne"],
+                candidateTitle: "Some Song",
+                candidateArtist: "Lil Baby"
+            )
+        )
+        XCTAssertTrue(
+            YouTubeStreamResolver.artistMatchesTarget(
+                expectedTokens: ["lil", "wayne"],
+                candidateTitle: "Lil Wayne - A Milli",
+                candidateArtist: "Lil Wayne - Topic"
+            )
+        )
+    }
+
+    func testYouTubeLabelSanitizerCleansNoiseChannelsAndOrientation() {
+        let indie = ArtistDatabase.sanitizeYouTubeTrackLabels(
+            rawTitle: "Unknown Indie Artist - Midnight Drive (Official Video) [4K]",
+            rawAuthor: "CloudMusicPromotions"
+        )
+        XCTAssertEqual(indie.title, "Midnight Drive")
+        XCTAssertEqual(indie.artist, "Unknown Indie Artist")
+
+        let topic = ArtistDatabase.sanitizeYouTubeTrackLabels(
+            rawTitle: "Good Morning, Prison",
+            rawAuthor: "asookha - Topic"
+        )
+        XCTAssertEqual(topic.title, "Good Morning, Prison")
+        XCTAssertEqual(topic.artist, "asookha")
+
+        let badChannel = ArtistDatabase.sanitizeYouTubeTrackLabels(
+            rawTitle: "Mystery Track (Official Audio)",
+            rawAuthor: "Various Artists - Topic"
+        )
+        XCTAssertEqual(badChannel.title, "Mystery Track")
+        XCTAssertNil(badChannel.artist)
+    }
 }

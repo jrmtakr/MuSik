@@ -2909,13 +2909,30 @@ struct BrowserTabView: View {
     ) {
         let videoStreams = result.streams.filter { !$0.isAudio }
         let ordered = videoStreams.isEmpty ? result.streams : videoStreams
-        guard let primary = ordered.first else {
+        guard let rawPrimary = ordered.first else {
             isResolvingYouTubeCache = false
             cachingOverlayTitle = nil
             awaitingAutoOpenPlayer = false
             activeCacheVideoID = nil
             return
         }
+        let sanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(
+            rawTitle: result.title,
+            rawAuthor: result.author ?? rawPrimary.author
+        )
+        let primary = DetectedBrowserMedia(
+            url: rawPrimary.url,
+            pairedAudioURL: rawPrimary.pairedAudioURL,
+            isHLS: rawPrimary.isHLS,
+            isAudio: rawPrimary.isAudio,
+            title: sanitized.title,
+            author: sanitized.artist,
+            qualityLabel: rawPrimary.qualityLabel,
+            referer: rawPrimary.referer,
+            customHeaders: rawPrimary.customHeaders,
+            durationSeconds: rawPrimary.durationSeconds ?? result.durationSeconds,
+            isActivelyPlaying: rawPrimary.isActivelyPlaying
+        )
 
         if settings.autoCacheDetectedMedia || forcePlayerOpen {
             guard !startedYouTubeCacheIDs.contains(videoID) else {
@@ -2949,7 +2966,7 @@ struct BrowserTabView: View {
             activeCacheVideoID = videoID
             isResolvingYouTubeCache = false
             if forcePlayerOpen || awaitingAutoOpenPlayer || settings.autoOpenPlayerAfterCache {
-                cachingOverlayTitle = result.title
+                cachingOverlayTitle = primary.title ?? result.title
                 awaitingAutoOpenPlayer = true
                 browser.pausePageMedia()
             } else {

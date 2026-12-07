@@ -1594,13 +1594,23 @@ enum YouTubeStreamResolver {
         return rawTokens.filter { !$0.isEmpty && !stopWords.contains($0) && $0.count >= 2 }
     }
 
-    private static func titleTokenOverlap(_ a: String, _ b: String) -> Double {
-        let ta = Set(normalizedWordTokens(a))
-        let tb = Set(normalizedWordTokens(b))
-        guard !ta.isEmpty, !tb.isEmpty else { return 0 }
-        let inter = Double(ta.intersection(tb).count)
-        let denom = Double(min(ta.count, tb.count))
-        return denom > 0 ? inter / denom : 0
+    private static let titleUploadNoiseTokens: Set<String> = [
+        "official", "video", "audio", "music", "lyrics", "lyric", "mv", "hd", "4k", "visualizer",
+        "explicit", "clean", "feat", "ft", "featuring", "prod"
+    ]
+
+    private static let weakArtistStopWords: Set<String> = [
+        "the", "a", "an", "and", "of", "dj", "mc", "lil", "big", "young", "baby", "mr", "ms", "dr"
+    ]
+
+    static func titleTokenOverlap(_ a: String, _ b: String) -> Double {
+        let ta = Set(normalizedWordTokens(a).filter { !titleUploadNoiseTokens.contains($0) })
+        let tb = Set(normalizedWordTokens(b).filter { !titleUploadNoiseTokens.contains($0) })
+        let lhs = ta.isEmpty ? Set(normalizedWordTokens(a)) : ta
+        let rhs = tb.isEmpty ? Set(normalizedWordTokens(b)) : tb
+        guard !lhs.isEmpty, !rhs.isEmpty else { return 0 }
+        let inter = Double(lhs.intersection(rhs).count)
+        return (2.0 * inter) / Double(lhs.count + rhs.count)
     }
 
     private static func cleanAuthorName(_ rawAuthor: String?) -> String {
@@ -1630,20 +1640,24 @@ enum YouTubeStreamResolver {
         return []
     }
 
-    private static func artistMatchesTarget(
+    static func artistMatchesTarget(
         expectedTokens: Set<String>,
         candidateTitle: String,
         candidateArtist: String?
     ) -> Bool {
         guard !expectedTokens.isEmpty else { return true }
+        let distinctive = expectedTokens.subtracting(weakArtistStopWords)
+        let requiredTokens = distinctive.isEmpty ? expectedTokens : distinctive
         let titleToks = Set(normalizedWordTokens(candidateTitle))
-        if !expectedTokens.isDisjoint(with: titleToks) { return true }
         let cleanedCandA = cleanAuthorName(candidateArtist)
         let candArtistToks = Set(normalizedWordTokens(cleanedCandA))
-        if !expectedTokens.isDisjoint(with: candArtistToks) { return true }
+        let combinedCandToks = titleToks.union(candArtistToks)
+        let matchedCount = requiredTokens.intersection(combinedCandToks).count
+        let minNeeded = requiredTokens.count >= 2 ? Int(ceil(Double(requiredTokens.count) * 0.5)) : 1
+        if matchedCount >= minNeeded { return true }
         let joinedCandA = normalizedWordTokens(candidateArtist ?? "").joined()
         let joinedCandT = normalizedWordTokens(candidateTitle).joined()
-        return expectedTokens.contains { tok in
+        return requiredTokens.contains { tok in
             tok.count >= 4 && (joinedCandA.contains(tok) || joinedCandT.contains(tok))
         }
     }
@@ -1807,7 +1821,9 @@ enum YouTubeStreamResolver {
                     ) else {
                         continue
                     }
-                    let overlap = titleTokenOverlap(targetTitle, hit.title)
+                    let cleanCandArtist = cleanAuthorName(hit.artist)
+                    let combinedHit = cleanCandArtist.isEmpty ? hit.title : "\(cleanCandArtist) \(hit.title)"
+                    let overlap = max(titleTokenOverlap(targetTitle, hit.title), titleTokenOverlap(targetTitle, combinedHit))
                     guard matchesDurationOrStudioAudio(
                         candidateDuration: hit.durationSeconds,
                         targetDuration: targetDuration,
@@ -1820,7 +1836,9 @@ enum YouTubeStreamResolver {
                           let resolvedAlt = await fetchPlayableYouTubeAlternative(videoID: hit.videoID, altURL: altURL) else {
                         continue
                     }
-                    let realOverlap = max(overlap, titleTokenOverlap(targetTitle, resolvedAlt.title))
+                    let cleanResolvedArtist = cleanAuthorName(resolvedAlt.author ?? hit.artist)
+                    let combinedResolved = cleanResolvedArtist.isEmpty ? resolvedAlt.title : "\(cleanResolvedArtist) \(resolvedAlt.title)"
+                    let realOverlap = max(overlap, titleTokenOverlap(targetTitle, resolvedAlt.title), titleTokenOverlap(targetTitle, combinedResolved))
                     guard !hasDisallowedNoiseTokens(targetTitle: targetTitle, candidateTitle: resolvedAlt.title),
                           artistMatchesTarget(
                               expectedTokens: targetArtistTokens,

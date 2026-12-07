@@ -2955,6 +2955,55 @@ enum SongAudioListener {
         return Double(unknown) <= Double(words.count) * 0.5
     }
 
+    /// Filters synthesized lines using at most a single batched main-thread spell check pass so long songs
+    /// never issue dozens of sequential `DispatchQueue.main.sync` round trips.
+    nonisolated static func filterMostlyRealWordLines(_ lines: [SyncedLyricLine]) -> [SyncedLyricLine] {
+        let tokenized: [(line: SyncedLyricLine, words: [String])] = lines.map { line in
+            if line.isInstrumentalBreak { return (line, []) }
+            let words = line.text.split(whereSeparator: { $0.isWhitespace || $0 == "-" })
+                .map { $0.trimmingCharacters(in: .punctuationCharacters).lowercased() }
+                .filter { !$0.isEmpty }
+            return (line, words)
+        }
+        var uniqueWordsToCheck = Set<String>()
+        for entry in tokenized where !entry.line.isInstrumentalBreak {
+            guard entry.words.count >= 2,
+                  entry.words.allSatisfy({ $0.unicodeScalars.allSatisfy { $0.isASCII } }) else { continue }
+            for word in entry.words where word.count > 1 && word.contains(where: \.isLetter) {
+                uniqueWordsToCheck.insert(word)
+            }
+        }
+        guard !uniqueWordsToCheck.isEmpty else { return lines }
+
+        let wordsToLookup = Array(uniqueWordsToCheck)
+        let misspelled: Set<String> = {
+            let run: () -> Set<String> = {
+                MainActor.assumeIsolated {
+                    let checker = UITextChecker()
+                    var bad = Set<String>()
+                    for word in wordsToLookup {
+                        let range = NSRange(location: 0, length: (word as NSString).length)
+                        if checker.rangeOfMisspelledWord(in: word, range: range, startingAt: 0, wrap: false, language: "en_US").location != NSNotFound {
+                            bad.insert(word)
+                        }
+                    }
+                    return bad
+                }
+            }
+            return Thread.isMainThread ? run() : DispatchQueue.main.sync(execute: run)
+        }()
+
+        return tokenized.compactMap { entry in
+            if entry.line.isInstrumentalBreak { return entry.line }
+            guard entry.words.count >= 2,
+                  entry.words.allSatisfy({ $0.unicodeScalars.allSatisfy { $0.isASCII } }) else {
+                return entry.line
+            }
+            let unknown = entry.words.filter { $0.count > 1 && $0.contains(where: \.isLetter) && misspelled.contains($0) }.count
+            return Double(unknown) <= Double(entry.words.count) * 0.5 ? entry.line : nil
+        }
+    }
+
     /// Generates time-synced lyrics directly from the whole-song AI Speech transcription when
     /// an unreleased, mostly-instrumental adlib track, or local song does not exist in any online lyrics database.
     static func buildSyncedLyricsFromHeard(
@@ -2979,12 +3028,13 @@ enum SongAudioListener {
         let totalDur = max(duration ?? 0, (words.last?.time ?? 0) + 4.0)
         // The speech model sometimes loops a phrase or makes up words over the music (end of a remix); those lines
         // are left out rather than shown as lyrics.
-        let lines = buildSyncedLines(
+        let rawLines = buildSyncedLines(
             from: withoutRepeatLoops(words),
             totalDuration: totalDur,
             includeLeadingBreak: true,
             includeGapBreaks: true
-        ).filter { $0.isInstrumentalBreak || isMostlyRealWords($0.text) }
+        )
+        let lines = filterMostlyRealWordLines(rawLines)
 
         guard !lines.isEmpty else { return nil }
         let isSparseAdlib = words.count < 12

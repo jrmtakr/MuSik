@@ -2,6 +2,7 @@ import Accelerate
 import AVFoundation
 import CoreML
 import Foundation
+import UIKit
 import os
 
 /// Word timing model: lines the lyrics up with the singing itself. Instead of writing down what it hears and matching
@@ -52,6 +53,52 @@ actor ForcedAligner {
     private var lastFailure: Date?
     private var recent: [String: (lyrics: ResolvedTrackLyrics, fit: Double)] = [:]
     private var recentOrder: [String] = []
+    private var activeAlignments = 0
+    private var hasVerifiedReady = false
+    private var idleUnloadTask: Task<Void, Never>?
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            Task { await ForcedAligner.shared.handleMemoryWarning() }
+        }
+    }
+
+    private func handleMemoryWarning() {
+        recent.removeAll()
+        recentOrder.removeAll()
+        if activeAlignments == 0 && loadTask == nil && model != nil {
+            model = nil
+            Self.publish(hasVerifiedReady ? .ready : .downloaded, fraction: 1)
+            Self.log("MJRM alignModel released on memory warning")
+        }
+    }
+
+    /// Releases the 631 MB CoreML weights from RAM when idle while keeping `.mlmodelc` compiled on disk
+    /// and preserving Settings `.ready` status so Whisper / audio playback never hits Jetsam.
+    func releaseModelKeepingReadyStatus() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        guard activeAlignments == 0, loadTask == nil, model != nil else { return }
+        model = nil
+        if hasVerifiedReady {
+            Self.publish(.ready, fraction: 1)
+        }
+        Self.log("MJRM alignModel idle-unloaded to free memory")
+    }
+
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task {
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled else { return }
+            releaseModelKeepingReadyStatus()
+        }
+    }
 
     // MARK: Status shown in Settings
 
@@ -76,7 +123,7 @@ actor ForcedAligner {
     }
 
     func refreshStatus() {
-        if model != nil {
+        if model != nil || (hasVerifiedReady && FileManager.default.fileExists(atPath: Self.compiledURL.path)) {
             Self.publish(.ready, fraction: 1)
         } else if loadTask != nil {
             return
@@ -149,6 +196,7 @@ actor ForcedAligner {
         loadTask = nil
         if let loaded {
             model = loaded
+            hasVerifiedReady = true
             lastFailure = nil
             UserDefaults.standard.removeObject(forKey: Self.crashCountKey)
             Self.publish(.ready, fraction: 1)
@@ -218,6 +266,16 @@ actor ForcedAligner {
         guard !lines.isEmpty, FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
         let key = (VocalSeparator.cacheKey(for: fileURL) ?? fileURL.path) + "|" + String(lines.map(\.text).joined(separator: "\n").hashValue)
         if let done = recent[key] { return done }
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        activeAlignments += 1
+        defer {
+            activeAlignments = max(0, activeAlignments - 1)
+            if activeAlignments == 0 {
+                scheduleIdleUnload()
+            }
+        }
+        await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
         guard let model = await loadedModel(allowDownload: false) else {
             Self.log("MJRM align skipped: model not ready file=\(fileURL.lastPathComponent)")
             return nil
@@ -366,21 +424,23 @@ actor ForcedAligner {
     /// log-probabilities per 20 ms frame. Nil when the model's output is unusable.
     nonisolated static func emissions(for samples: [Float], model: MLModel) -> (values: [Float], frames: Int)? {
         stitchEmissions(sampleCount: samples.count) { start in
-            guard let input = try? MLMultiArray(shape: [1, NSNumber(value: windowSamples)], dataType: .float32) else { return nil }
-            let pointer = input.dataPointer.bindMemory(to: Float.self, capacity: windowSamples)
-            pointer.initialize(repeating: 0, count: windowSamples)
-            let count = max(0, min(windowSamples, samples.count - start))
-            if count > 0 {
-                samples.withUnsafeBufferPointer { src in pointer.update(from: src.baseAddress! + start, count: count) }
-                // The model was trained on audio scaled to zero mean and unit variance; the separated vocals are
-                // much quieter than that, which weakens every letter's score.
-                normalize(pointer, count: count)
+            autoreleasepool {
+                guard let input = try? MLMultiArray(shape: [1, NSNumber(value: windowSamples)], dataType: .float32) else { return nil }
+                let pointer = input.dataPointer.bindMemory(to: Float.self, capacity: windowSamples)
+                pointer.initialize(repeating: 0, count: windowSamples)
+                let count = max(0, min(windowSamples, samples.count - start))
+                if count > 0 {
+                    samples.withUnsafeBufferPointer { src in pointer.update(from: src.baseAddress! + start, count: count) }
+                    // The model was trained on audio scaled to zero mean and unit variance; the separated vocals are
+                    // much quieter than that, which weakens every letter's score.
+                    normalize(pointer, count: count)
+                }
+                guard let provider = try? MLDictionaryFeatureProvider(dictionary: ["waveform": input]),
+                      let output = try? model.prediction(from: provider),
+                      let name = output.featureNames.first,
+                      let array = output.featureValue(for: name)?.multiArrayValue else { return nil }
+                return VocalSeparator.readFloats(array, count: framesPerWindow * classes)
             }
-            guard let provider = try? MLDictionaryFeatureProvider(dictionary: ["waveform": input]),
-                  let output = try? model.prediction(from: provider),
-                  let name = output.featureNames.first,
-                  let array = output.featureValue(for: name)?.multiArrayValue else { return nil }
-            return VocalSeparator.readFloats(array, count: framesPerWindow * classes)
         }
     }
 

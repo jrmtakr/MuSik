@@ -2,6 +2,7 @@ import Accelerate
 import AVFoundation
 import CoreML
 import Foundation
+import UIKit
 import os
 
 /// Short-time Fourier transform matching `torch.stft`/`torch.istft` (periodic Hann window, `center=True` with
@@ -175,6 +176,29 @@ actor VocalSeparator {
     private var model: MLModel?
     private var loadTask: Task<MLModel?, Never>?
     private var lastFailure: Date?
+    private var activeSeparations = 0
+    private var hasVerifiedReady = false
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            Task { await VocalSeparator.shared.handleMemoryWarning() }
+        }
+    }
+
+    private func handleMemoryWarning() {
+        recentVocals.removeAll()
+        if activeSeparations == 0 && loadTask == nil && model != nil {
+            model = nil
+            Self.publish(hasVerifiedReady ? .ready : .downloaded, fraction: 1)
+            Self.logger.notice("MJRM vocalModel released on memory warning")
+            DebugLogBuffer.shared.append("MJRM vocalModel released on memory warning")
+        }
+    }
 
     static var modelsFolder: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -212,7 +236,7 @@ actor VocalSeparator {
 
     /// Updates Settings without loading anything.
     func refreshStatus() {
-        if model != nil {
+        if model != nil || (hasVerifiedReady && FileManager.default.fileExists(atPath: Self.compiledURL.path)) {
             Self.publish(.ready, fraction: 1)
         } else if loadTask != nil {
             return
@@ -258,6 +282,7 @@ actor VocalSeparator {
         loadTask = nil
         if let loaded {
             model = loaded
+            hasVerifiedReady = true
             lastFailure = nil
             Self.publish(.ready, fraction: 1)
         } else {
@@ -321,7 +346,7 @@ actor VocalSeparator {
             inFlight[key] = nil
             guard let vocals else { return nil }
             if recentVocals[key] == nil {
-                if recentVocals.count >= 2, let oldest = recentVocals.min(by: { $0.value.usedAt < $1.value.usedAt })?.key {
+                if recentVocals.count >= 1, let oldest = recentVocals.min(by: { $0.value.usedAt < $1.value.usedAt })?.key {
                     recentVocals[oldest] = nil
                 }
                 recentVocals[key] = (vocals, Date())
@@ -332,7 +357,7 @@ actor VocalSeparator {
         return await separateNow(fileURL: fileURL, maxSeconds: maxSeconds, model: model)
     }
 
-    /// Separated vocals of the last couple of songs (16 kHz mono, about 15 MB for a 4-minute song), kept in memory only.
+    /// Separated vocals of the most recent song (16 kHz mono, about 15 MB for a 4-minute song), kept in memory only.
     private var recentVocals: [String: (vocals: [Float], usedAt: Date)] = [:]
     private var inFlight: [String: Task<[Float]?, Never>] = [:]
 
@@ -344,17 +369,26 @@ actor VocalSeparator {
     }
 
     private func separateNow(fileURL: URL, maxSeconds: Double, model: MLModel) async -> [Float]? {
+        activeSeparations += 1
+        defer { activeSeparations = max(0, activeSeparations - 1) }
         let started = Date()
-        guard let stereo = await Self.readStereo44k(from: fileURL, maxSeconds: maxSeconds), stereo.left.count > Self.nFFT else {
-            return nil
+        let sampleCount: Int
+        let vocals: [Float]?
+        do {
+            guard let stereo = await Self.readStereo44k(from: fileURL, maxSeconds: maxSeconds), stereo.left.count > Self.nFFT else {
+                return nil
+            }
+            sampleCount = stereo.left.count
+            let left = stereo.left
+            let right = stereo.right
+            vocals = await Task.detached(priority: Task.currentPriority) {
+                Self.separate(left: left, right: right, model: model)
+            }.value
         }
-        let vocals = await Task.detached(priority: Task.currentPriority) {
-            Self.separate(left: stereo.left, right: stereo.right, model: model)
-        }.value
         guard let vocals else { return nil }
         let resampled = Self.resample(vocals, from: Self.sampleRate, to: 16_000)
         let line = String(format: "MJRM separate seconds=%.1f audio=%.1f file=%@",
-                          Date().timeIntervalSince(started), Double(stereo.left.count) / Self.sampleRate,
+                          Date().timeIntervalSince(started), Double(sampleCount) / Self.sampleRate,
                           fileURL.lastPathComponent)
         Self.logger.notice("\(line, privacy: .public)")
         DebugLogBuffer.shared.append(line)
@@ -417,40 +451,44 @@ actor VocalSeparator {
         var badValues = 0
         var totalValues = 0
         for c in 0..<chunks {
-            let start = c * generatedPerChunk - trim
-            let segL = segment(left, start: start)
-            let segR = segment(right, start: start)
-            let specL = spectrogram.stft(segL)
-            let specR = spectrogram.stft(segR)
-            guard specL.frames == dimT, specR.frames == dimT else { return nil }
-            // Planes [L_re, L_im, R_re, R_im], each [bin][frame]; the Nyquist bin is dropped.
-            for (plane, source) in [specL.re, specL.im, specR.re, specR.im].enumerated() {
-                source.withUnsafeBufferPointer { sp in
-                    planes.withUnsafeMutableBufferPointer { pp in
-                        (pp.baseAddress! + plane * planeCount).update(from: sp.baseAddress!, count: planeCount)
+            let chunkOK = autoreleasepool { () -> Bool in
+                let start = c * generatedPerChunk - trim
+                let segL = segment(left, start: start)
+                let segR = segment(right, start: start)
+                let specL = spectrogram.stft(segL)
+                let specR = spectrogram.stft(segR)
+                guard specL.frames == dimT, specR.frames == dimT else { return false }
+                // Planes [L_re, L_im, R_re, R_im], each [bin][frame]; the Nyquist bin is dropped.
+                for (plane, source) in [specL.re, specL.im, specR.re, specR.im].enumerated() {
+                    source.withUnsafeBufferPointer { sp in
+                        planes.withUnsafeMutableBufferPointer { pp in
+                            (pp.baseAddress! + plane * planeCount).update(from: sp.baseAddress!, count: planeCount)
+                        }
                     }
                 }
+                guard writeFloat16(planes, into: input),
+                      let output = predict(input),
+                      var values = readFloats(output, count: 4 * planeCount) else {
+                    return false
+                }
+                // Half-precision math can overflow on some chips; such values are dropped (treated as silence), and if
+                // too many are bad the song is listened to unseparated instead of as garbage.
+                badValues += sanitize(&values)
+                totalValues += values.count
+                let bins = spectrogram.bins
+                func stemPlane(_ index: Int) -> [Float] {
+                    var full = [Float](repeating: 0, count: bins * dimT)
+                    for i in 0..<planeCount { full[i] = values[index * planeCount + i] }
+                    return full
+                }
+                let outL = spectrogram.istft(re: stemPlane(0), im: stemPlane(1), frames: dimT, length: chunkSize)
+                let outR = spectrogram.istft(re: stemPlane(2), im: stemPlane(3), frames: dimT, length: chunkSize)
+                for i in trim..<(chunkSize - trim) {
+                    vocals.append(0.5 * (outL[i] + outR[i]) / gain)
+                }
+                return true
             }
-            guard writeFloat16(planes, into: input),
-                  let output = predict(input),
-                  var values = readFloats(output, count: 4 * planeCount) else {
-                return nil
-            }
-            // Half-precision math can overflow on some chips; such values are dropped (treated as silence), and if
-            // too many are bad the song is listened to unseparated instead of as garbage.
-            badValues += sanitize(&values)
-            totalValues += values.count
-            let bins = spectrogram.bins
-            func stemPlane(_ index: Int) -> [Float] {
-                var full = [Float](repeating: 0, count: bins * dimT)
-                for i in 0..<planeCount { full[i] = values[index * planeCount + i] }
-                return full
-            }
-            let outL = spectrogram.istft(re: stemPlane(0), im: stemPlane(1), frames: dimT, length: chunkSize)
-            let outR = spectrogram.istft(re: stemPlane(2), im: stemPlane(3), frames: dimT, length: chunkSize)
-            for i in trim..<(chunkSize - trim) {
-                vocals.append(0.5 * (outL[i] + outR[i]) / gain)
-            }
+            if !chunkOK { return nil }
         }
         if totalValues > 0, Double(badValues) / Double(totalValues) > maxBadFraction {
             DebugLogBuffer.shared.append(String(format: "MJRM separate unusable bad=%.1f%%", 100 * Double(badValues) / Double(totalValues)))
@@ -635,20 +673,24 @@ actor VocalSeparator {
             var left: [Float] = []
             var right: [Float] = []
             while reader.status == .reading, left.count < maxFrames {
-                guard let sb = output.copyNextSampleBuffer(), let bb = CMSampleBufferGetDataBuffer(sb) else { break }
-                var totalLen = 0
-                var pointer: UnsafeMutablePointer<Int8>?
-                if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen,
-                                               dataPointerOut: &pointer) == noErr, let ptr = pointer {
-                    let frameCount = min(totalLen / (2 * MemoryLayout<Float>.size), maxFrames - left.count)
-                    ptr.withMemoryRebound(to: Float.self, capacity: frameCount * 2) { fp in
-                        for i in 0..<frameCount {
-                            left.append(fp[i * 2])
-                            right.append(fp[i * 2 + 1])
+                let gotMore = autoreleasepool { () -> Bool in
+                    guard let sb = output.copyNextSampleBuffer(), let bb = CMSampleBufferGetDataBuffer(sb) else { return false }
+                    var totalLen = 0
+                    var pointer: UnsafeMutablePointer<Int8>?
+                    if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen,
+                                                   dataPointerOut: &pointer) == noErr, let ptr = pointer {
+                        let frameCount = min(totalLen / (2 * MemoryLayout<Float>.size), maxFrames - left.count)
+                        ptr.withMemoryRebound(to: Float.self, capacity: frameCount * 2) { fp in
+                            for i in 0..<frameCount {
+                                left.append(fp[i * 2])
+                                right.append(fp[i * 2 + 1])
+                            }
                         }
                     }
+                    CMSampleBufferInvalidate(sb)
+                    return true
                 }
-                CMSampleBufferInvalidate(sb)
+                if !gotMore { break }
             }
             reader.cancelReading()
             return left.isEmpty ? nil : (left, right)

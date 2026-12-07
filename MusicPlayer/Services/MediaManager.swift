@@ -2203,8 +2203,19 @@ final class MediaManager {
         appendOrder: Bool = false,
         sourceVideoID: String? = nil
     ) -> MediaItem {
-        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanArtist = artist?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = rawTitle.map {
+            $0.replacingOccurrences(of: #"(?i)#shorts\b"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let cleanedArtistCandidate = artist?
+            .replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist: String? = {
+            guard let a = cleanedArtistCandidate, !a.isEmpty,
+                  !ArtistDatabase.isJunkArtistString(a) else { return nil }
+            return a
+        }()
         let cleanVID = sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines)
         if (cleanTitle?.isEmpty == false) || (cleanArtist?.isEmpty == false) || (cleanVID?.isEmpty == false) {
             var entry = customMetadataByPath[item.relativePath] ?? CustomTrackMetadata()
@@ -2745,8 +2756,19 @@ final class MediaManager {
         let relPath = folderPath.isEmpty ? fileName : "\(folderPath)/\(fileName)"
         let fileSize = (try? destURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
 
-        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanArtist = artist?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = rawTitle.map {
+            $0.replacingOccurrences(of: #"(?i)#shorts\b"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let cleanedArtistCandidate = artist?
+            .replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist: String? = {
+            guard let a = cleanedArtistCandidate, !a.isEmpty,
+                  !ArtistDatabase.isJunkArtistString(a) else { return nil }
+            return a
+        }()
         let cleanVID = sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var entry = customMetadataByPath[relPath] ?? CustomTrackMetadata()

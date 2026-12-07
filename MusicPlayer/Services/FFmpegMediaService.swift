@@ -590,10 +590,16 @@ enum FFmpegMediaService {
 
             let remaining = Int(max(0, maxFrames - writtenFrames))
             let count = min(nSamples, remaining)
-            guard count > 0, let extData = f.pointee.extended_data else { return }
+            guard count > 0,
+                  srcCh > 0,
+                  outChannels > 0,
+                  let extData = f.pointee.extended_data,
+                  let rawPlane0 = extData[0] else { return }
+            let rawPlane1 = (outChannels > 1 && srcCh > 1) ? extData[1] : nil
 
             @inline(__always)
             func clampI16(_ x: Double) -> Int16 {
+                guard x.isFinite else { return 0 }
                 let c = max(-1.0, min(1.0, x))
                 return Int16((c * 32767.0).rounded())
             }
@@ -603,16 +609,14 @@ enum FFmpegMediaService {
 
             switch fmt {
             case AV_SAMPLE_FMT_FLTP:
-                let ch0 = UnsafeRawPointer(extData[0]!).assumingMemoryBound(to: Float.self)
-                let ch1 = (outChannels > 1 && srcCh > 1 && extData[1] != nil)
-                    ? UnsafeRawPointer(extData[1]!).assumingMemoryBound(to: Float.self)
-                    : ch0
+                let ch0 = UnsafeRawPointer(rawPlane0).assumingMemoryBound(to: Float.self)
+                let ch1 = rawPlane1.map { UnsafeRawPointer($0).assumingMemoryBound(to: Float.self) } ?? ch0
                 for s in 0..<count {
                     outI16[s * outChannels] = clampI16(Double(ch0[s]))
                     if outChannels > 1 { outI16[s * outChannels + 1] = clampI16(Double(ch1[s])) }
                 }
             case AV_SAMPLE_FMT_FLT:
-                let buf = UnsafeRawPointer(extData[0]!).assumingMemoryBound(to: Float.self)
+                let buf = UnsafeRawPointer(rawPlane0).assumingMemoryBound(to: Float.self)
                 for s in 0..<count {
                     outI16[s * outChannels] = clampI16(Double(buf[s * srcCh]))
                     if outChannels > 1 {
@@ -621,16 +625,14 @@ enum FFmpegMediaService {
                     }
                 }
             case AV_SAMPLE_FMT_S16P:
-                let ch0 = UnsafeRawPointer(extData[0]!).assumingMemoryBound(to: Int16.self)
-                let ch1 = (outChannels > 1 && srcCh > 1 && extData[1] != nil)
-                    ? UnsafeRawPointer(extData[1]!).assumingMemoryBound(to: Int16.self)
-                    : ch0
+                let ch0 = UnsafeRawPointer(rawPlane0).assumingMemoryBound(to: Int16.self)
+                let ch1 = rawPlane1.map { UnsafeRawPointer($0).assumingMemoryBound(to: Int16.self) } ?? ch0
                 for s in 0..<count {
                     outI16[s * outChannels] = ch0[s]
                     if outChannels > 1 { outI16[s * outChannels + 1] = ch1[s] }
                 }
             case AV_SAMPLE_FMT_S16:
-                let buf = UnsafeRawPointer(extData[0]!).assumingMemoryBound(to: Int16.self)
+                let buf = UnsafeRawPointer(rawPlane0).assumingMemoryBound(to: Int16.self)
                 for s in 0..<count {
                     outI16[s * outChannels] = buf[s * srcCh]
                     if outChannels > 1 {
@@ -639,16 +641,14 @@ enum FFmpegMediaService {
                     }
                 }
             case AV_SAMPLE_FMT_S32P:
-                let ch0 = UnsafeRawPointer(extData[0]!).assumingMemoryBound(to: Int32.self)
-                let ch1 = (outChannels > 1 && srcCh > 1 && extData[1] != nil)
-                    ? UnsafeRawPointer(extData[1]!).assumingMemoryBound(to: Int32.self)
-                    : ch0
+                let ch0 = UnsafeRawPointer(rawPlane0).assumingMemoryBound(to: Int32.self)
+                let ch1 = rawPlane1.map { UnsafeRawPointer($0).assumingMemoryBound(to: Int32.self) } ?? ch0
                 for s in 0..<count {
                     outI16[s * outChannels] = clampI16(Double(ch0[s]) / 2147483648.0)
                     if outChannels > 1 { outI16[s * outChannels + 1] = clampI16(Double(ch1[s]) / 2147483648.0) }
                 }
             case AV_SAMPLE_FMT_S32:
-                let buf = UnsafeRawPointer(extData[0]!).assumingMemoryBound(to: Int32.self)
+                let buf = UnsafeRawPointer(rawPlane0).assumingMemoryBound(to: Int32.self)
                 for s in 0..<count {
                     outI16[s * outChannels] = clampI16(Double(buf[s * srcCh]) / 2147483648.0)
                     if outChannels > 1 {
@@ -657,16 +657,14 @@ enum FFmpegMediaService {
                     }
                 }
             case AV_SAMPLE_FMT_DBLP:
-                let ch0 = UnsafeRawPointer(extData[0]!).assumingMemoryBound(to: Double.self)
-                let ch1 = (outChannels > 1 && srcCh > 1 && extData[1] != nil)
-                    ? UnsafeRawPointer(extData[1]!).assumingMemoryBound(to: Double.self)
-                    : ch0
+                let ch0 = UnsafeRawPointer(rawPlane0).assumingMemoryBound(to: Double.self)
+                let ch1 = rawPlane1.map { UnsafeRawPointer($0).assumingMemoryBound(to: Double.self) } ?? ch0
                 for s in 0..<count {
                     outI16[s * outChannels] = clampI16(ch0[s])
                     if outChannels > 1 { outI16[s * outChannels + 1] = clampI16(ch1[s]) }
                 }
             case AV_SAMPLE_FMT_DBL:
-                let buf = UnsafeRawPointer(extData[0]!).assumingMemoryBound(to: Double.self)
+                let buf = UnsafeRawPointer(rawPlane0).assumingMemoryBound(to: Double.self)
                 for s in 0..<count {
                     outI16[s * outChannels] = clampI16(buf[s * srcCh])
                     if outChannels > 1 {
@@ -675,16 +673,14 @@ enum FFmpegMediaService {
                     }
                 }
             case AV_SAMPLE_FMT_U8P:
-                let ch0 = UnsafeRawPointer(extData[0]!).assumingMemoryBound(to: UInt8.self)
-                let ch1 = (outChannels > 1 && srcCh > 1 && extData[1] != nil)
-                    ? UnsafeRawPointer(extData[1]!).assumingMemoryBound(to: UInt8.self)
-                    : ch0
+                let ch0 = UnsafeRawPointer(rawPlane0).assumingMemoryBound(to: UInt8.self)
+                let ch1 = rawPlane1.map { UnsafeRawPointer($0).assumingMemoryBound(to: UInt8.self) } ?? ch0
                 for s in 0..<count {
                     outI16[s * outChannels] = Int16(Int(ch0[s]) - 128) * 256
                     if outChannels > 1 { outI16[s * outChannels + 1] = Int16(Int(ch1[s]) - 128) * 256 }
                 }
             case AV_SAMPLE_FMT_U8:
-                let buf = UnsafeRawPointer(extData[0]!).assumingMemoryBound(to: UInt8.self)
+                let buf = UnsafeRawPointer(rawPlane0).assumingMemoryBound(to: UInt8.self)
                 for s in 0..<count {
                     outI16[s * outChannels] = Int16(Int(buf[s * srcCh]) - 128) * 256
                     if outChannels > 1 {

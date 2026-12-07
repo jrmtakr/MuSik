@@ -110,9 +110,13 @@ actor WhisperTranscriptionEngine {
     private var initTask: Task<WhisperKit?, Never>?
     private var initTaskIsNetworkDownload = false
     private var lastFailureAt: Date?
+    private var activeTranscriptions = 0
+    private var hasVerifiedReady = false
+    private var idleUnloadTask: Task<Void, Never>?
+    private var memoryWarningObserver: NSObjectProtocol?
 
     var isModelReadyInMemory: Bool {
-        whisperKit != nil
+        whisperKit != nil || (hasVerifiedReady && isModelCachedLocally)
     }
 
     /// The big model's largest file is on the phone (from a download or a restored copy).
@@ -128,7 +132,48 @@ actor WhisperTranscriptionEngine {
         return dir
     }
 
-    private init() {}
+    private init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            Task { await WhisperTranscriptionEngine.shared.handleMemoryWarning() }
+        }
+    }
+
+    private func handleMemoryWarning() {
+        recentTranscripts.removeAll()
+        if activeTranscriptions == 0 && initTask == nil && whisperKit != nil {
+            idleUnloadTask?.cancel()
+            idleUnloadTask = nil
+            whisperKit = nil
+            Self.publish(hasVerifiedReady ? .ready : .downloaded, fraction: 1)
+            Self.transcribeLogger.notice("MJRM speechModel released on memory warning")
+            DebugLogBuffer.shared.append("MJRM speechModel released on memory warning")
+        }
+    }
+
+    func releaseModelIfIdleKeepingStatus() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        guard activeTranscriptions == 0, initTask == nil, !upgrading, whisperKit != nil else { return }
+        whisperKit = nil
+        if hasVerifiedReady {
+            Self.publish(.ready, fraction: 1)
+        }
+        Self.transcribeLogger.notice("MJRM speechModel idle-unloaded to free memory")
+        DebugLogBuffer.shared.append("MJRM speechModel idle-unloaded to free memory")
+    }
+
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task {
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard !Task.isCancelled else { return }
+            releaseModelIfIdleKeepingStatus()
+        }
+    }
 
     /// User-initiated download from Settings: clears the retry cooldown and downloads (with progress) + loads the model.
     @discardableResult
@@ -142,13 +187,16 @@ actor WhisperTranscriptionEngine {
         _ = await separator
         await alignerFiles
         // Set up one big model at a time: two Neural Engine setups together can run out of memory.
+        await AnalysisGate.shared.acquire(path: "__download_aligner__")
         _ = await ForcedAligner.shared.loadedModel()
+        await ForcedAligner.shared.releaseModelKeepingReadyStatus()
+        await AnalysisGate.shared.release()
         return loaded
     }
 
     /// Re-publishes the current state for the Settings screen without starting any download.
     func refreshStatus() {
-        if whisperKit != nil {
+        if whisperKit != nil || (hasVerifiedReady && isModelCachedLocally) {
             Self.publish(.ready, fraction: 1)
         } else if initTask != nil {
             return
@@ -206,7 +254,11 @@ actor WhisperTranscriptionEngine {
         _ = await ensureLoaded(allowDownload: true)
         _ = await separator
         await alignerFiles
+        await AnalysisGate.shared.acquire(path: "__warmup_aligner__")
         _ = await ForcedAligner.shared.loadedModel()
+        // Release ForcedAligner's 631 MB RAM footprint once compiled & verified; alignWithFit reloads it in <0.3s on demand.
+        await ForcedAligner.shared.releaseModelKeepingReadyStatus()
+        await AnalysisGate.shared.release()
         // Keep the saved copy up to date with what's now on the phone.
         await ModelKeeper.shared.refreshSavedCopy()
         // If the model ended up on a slower chip (or a stand-in loaded), keep working toward the Neural Engine.
@@ -372,7 +424,18 @@ actor WhisperTranscriptionEngine {
         // One song is listened to at a time, the playing song first: skipping through several songs used to listen
         // to all of them at once, and the song left playing waited minutes behind the skipped ones.
         await AnalysisGate.shared.acquire(path: fileURL.path)
-        defer { Task { await AnalysisGate.shared.release() } }
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        activeTranscriptions += 1
+        defer {
+            activeTranscriptions = max(0, activeTranscriptions - 1)
+            if activeTranscriptions == 0 {
+                scheduleIdleUnload()
+            }
+            Task { await AnalysisGate.shared.release() }
+        }
+        // Free idle aligner weights before Whisper + Neural Engine slice buffers allocate memory.
+        await ForcedAligner.shared.releaseModelKeepingReadyStatus()
         guard let prepared = SongAudioListener.prepareReadableAudioFile(for: fileURL) else {
             return nil
         }
@@ -466,8 +529,10 @@ actor WhisperTranscriptionEngine {
                 sliceOptions.language = lockedLanguage
                 sliceOptions.detectLanguage = false
             }
-            sliceOptions.concurrentWorkerCount = 4
-            let arrays = slices.map { Array(pcm.samples[$0.start..<$0.end]) }
+            // Cap parallel slice workers to 2 so Neural Engine overlaps CPU prep without doubling/tripling
+            // CoreML decoder memory (which caused iOS Jetsam 298 terminations on 8 GB iPhones too).
+            sliceOptions.concurrentWorkerCount = 2
+            var arrays = slices.map { Array(pcm.samples[$0.start..<$0.end]) }
             let outcomes = await kit.transcribeWithResults(
                 audioArrays: arrays,
                 decodeOptions: sliceOptions,
@@ -477,6 +542,7 @@ actor WhisperTranscriptionEngine {
                     return !Task.isCancelled
                 }
             )
+            arrays.removeAll(keepingCapacity: false)
             for (index, outcome) in outcomes.enumerated() where index < slices.count {
                 if case .success(let results) = outcome {
                     let slice = slices[index]
@@ -761,7 +827,11 @@ actor WhisperTranscriptionEngine {
         initTaskIsNetworkDownload = false
         if let loaded {
             self.whisperKit = loaded
+            self.hasVerifiedReady = true
             self.lastFailureAt = nil
+            if self.activeTranscriptions == 0 {
+                self.scheduleIdleUnload()
+            }
             if loadedTier != .neuralEngine || loaded.modelFolder?.lastPathComponent != Self.primaryVariantName {
                 // Lyrics already work; start the Neural Engine setup (or the big model) now, quietly.
                 Task { await self.upgradeIfNeeded() }
@@ -1118,34 +1188,38 @@ actor WhisperTranscriptionEngine {
             var sumMidSq: Double = 0
             var sumSideSq: Double = 0
             while reader.status == .reading, midSamples.count < maxFrames {
-                guard let sb = output.copyNextSampleBuffer(),
-                      let bb = CMSampleBufferGetDataBuffer(sb) else {
-                    break
-                }
-                var totalLen = 0
-                var pointer: UnsafeMutablePointer<Int8>?
-                if CMBlockBufferGetDataPointer(
-                    bb,
-                    atOffset: 0,
-                    lengthAtOffsetOut: nil,
-                    totalLengthOut: &totalLen,
-                    dataPointerOut: &pointer
-                ) == noErr, let ptr = pointer, totalLen >= 8 {
-                    let frameCount = min(totalLen / (2 * MemoryLayout<Float>.size), maxFrames - midSamples.count)
-                    ptr.withMemoryRebound(to: Float.self, capacity: frameCount * 2) { fPtr in
-                        for idx in 0..<frameCount {
-                            let l = fPtr[idx * 2]
-                            let r = fPtr[idx * 2 + 1]
-                            let m = 0.5 * (l + r)
-                            let s = 0.5 * (l - r)
-                            midSamples.append(m)
-                            sideSamples.append(s)
-                            sumMidSq += Double(m * m)
-                            sumSideSq += Double(s * s)
+                let gotMore = autoreleasepool { () -> Bool in
+                    guard let sb = output.copyNextSampleBuffer(),
+                          let bb = CMSampleBufferGetDataBuffer(sb) else {
+                        return false
+                    }
+                    var totalLen = 0
+                    var pointer: UnsafeMutablePointer<Int8>?
+                    if CMBlockBufferGetDataPointer(
+                        bb,
+                        atOffset: 0,
+                        lengthAtOffsetOut: nil,
+                        totalLengthOut: &totalLen,
+                        dataPointerOut: &pointer
+                    ) == noErr, let ptr = pointer, totalLen >= 8 {
+                        let frameCount = min(totalLen / (2 * MemoryLayout<Float>.size), maxFrames - midSamples.count)
+                        ptr.withMemoryRebound(to: Float.self, capacity: frameCount * 2) { fPtr in
+                            for idx in 0..<frameCount {
+                                let l = fPtr[idx * 2]
+                                let r = fPtr[idx * 2 + 1]
+                                let m = 0.5 * (l + r)
+                                let s = 0.5 * (l - r)
+                                midSamples.append(m)
+                                sideSamples.append(s)
+                                sumMidSq += Double(m * m)
+                                sumSideSq += Double(s * s)
+                            }
                         }
                     }
+                    CMSampleBufferInvalidate(sb)
+                    return true
                 }
-                CMSampleBufferInvalidate(sb)
+                if !gotMore { break }
             }
             guard !midSamples.isEmpty else { return nil }
             let actualDur = Double(midSamples.count) / sampleRate

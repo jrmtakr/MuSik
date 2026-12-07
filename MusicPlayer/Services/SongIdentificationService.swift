@@ -1986,7 +1986,7 @@ final class SongIdentificationService {
             let cleanTopicArtist = vdAuthor
                 .replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanTopicArtist.isEmpty {
+            if !cleanTopicArtist.isEmpty && !ArtistDatabase.isJunkArtistString(cleanTopicArtist) {
                 cards.append(Candidate(
                     title: stripVersionNoise(vdTitle, keepVersionTags: true),
                     artist: ArtistDatabase.canonicalizeSingle(cleanTopicArtist),

@@ -587,12 +587,10 @@ struct CollabMessagesView: View {
                     .accessibilityLabel("Tag current song: \(current.displayTitle)")
                 }
 
-                TextField(
-                    attachCurrentTrack && mediaManager.currentItem != nil
-                        ? "Note for \(mediaManager.currentItem!.displayTitle)..."
-                        : "Write a message or pick TikTok sticker/GIF...",
-                    text: $draftNote
-                )
+                let composerPlaceholder = (attachCurrentTrack ? mediaManager.currentItem?.displayTitle : nil)
+                    .map { "Note for \($0)..." }
+                    ?? "Write a message or pick TikTok sticker/GIF..."
+                TextField(composerPlaceholder, text: $draftNote)
                 .font(.subheadline)
                 .foregroundStyle(isEmbeddedDarkGlass ? .white : .primary)
                 .padding(.horizontal, 12)

@@ -660,6 +660,35 @@ enum LiveAudioLyricsAI {
         )
     }
 
+    private final class SpeechTapGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ended = false
+        private let request: SFSpeechAudioBufferRecognitionRequest
+
+        init(request: SFSpeechAudioBufferRecognitionRequest) {
+            self.request = request
+        }
+
+        func append(_ buffer: AVAudioPCMBuffer) {
+            lock.lock()
+            let canAppend = !ended
+            lock.unlock()
+            if canAppend {
+                request.append(buffer)
+            }
+        }
+
+        func end() {
+            lock.lock()
+            let shouldEnd = !ended
+            ended = true
+            lock.unlock()
+            if shouldEnd {
+                request.endAudio()
+            }
+        }
+    }
+
     private static func captureLiveAudioTapWords(
         startPlaybackTime: Double,
         playbackRate: Float,
@@ -671,13 +700,16 @@ enum LiveAudioLyricsAI {
         if #available(iOS 16.0, *) {
             request.addsPunctuation = false
         }
+        let gate = SpeechTapGate(request: request)
 
-        equalizerPlayer.installAudioCaptureTap { buffer, _ in
-            request.append(buffer)
+        await MainActor.run {
+            equalizerPlayer.installAudioCaptureTap { buffer, _ in
+                gate.append(buffer)
+            }
         }
         defer {
             equalizerPlayer.removeAudioCaptureTap()
-            request.endAudio()
+            gate.end()
         }
 
         return await runRecognition(
@@ -686,7 +718,7 @@ enum LiveAudioLyricsAI {
             clipStart: startPlaybackTime,
             timeRate: Double(max(0.25, playbackRate)),
             timeoutSeconds: 8.5,
-            endAudioAction: { request.endAudio() }
+            endAudioAction: { gate.end() }
         )
     }
 

@@ -1273,14 +1273,16 @@ final class WebMediaDownloader {
                 let videoStreams = ytResult.streams.filter { !$0.isAudio }
                 let ordered = videoStreams.isEmpty ? ytResult.streams : videoStreams
                 if let primary = ordered.first {
-                    let resolvedTitle = (title?.isEmpty == false ? title : nil) ?? ytResult.title
+                    let sanitized = (title?.isEmpty == false)
+                        ? (title: title!, artist: ytResult.author ?? primary.author)
+                        : ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: ytResult.title, rawAuthor: ytResult.author ?? primary.author)
                     let patchedPrimary = DetectedBrowserMedia(
                         url: primary.url,
                         pairedAudioURL: primary.pairedAudioURL,
                         isHLS: primary.isHLS,
                         isAudio: primary.isAudio,
-                        title: resolvedTitle,
-                        author: ytResult.author ?? primary.author,
+                        title: sanitized.title,
+                        author: sanitized.artist,
                         qualityLabel: primary.qualityLabel,
                         referer: primary.referer,
                         customHeaders: primary.customHeaders,

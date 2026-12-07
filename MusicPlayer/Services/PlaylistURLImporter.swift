@@ -1008,9 +1008,10 @@ enum PlaylistURLImporter {
             }
         }
 
+        let sanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
         return ExternalPlaylistTrack(
-            title: cleanTitle(rawTitle),
-            artist: rawArtist.trimmingCharacters(in: .whitespacesAndNewlines),
+            title: sanitized.title,
+            artist: sanitized.artist ?? "",
             youtubeVideoID: vid,
             durationText: duration
         )
@@ -1104,13 +1105,13 @@ enum PlaylistURLImporter {
                rawTitle != "[Deleted video]",
                rawTitle != "[Private video]",
                seenIDs.insert(vid).inserted {
-                let rawArtist = (ytText(pv["shortBylineText"]) ?? ytText(pv["longBylineText"]) ?? "")
-                    .replacingOccurrences(of: " - Topic", with: "")
+                let rawArtist = ytText(pv["shortBylineText"]) ?? ytText(pv["longBylineText"]) ?? ""
                 let duration = ytText(pv["lengthText"])
+                let sanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
                 tracks.append(
                     ExternalPlaylistTrack(
-                        title: cleanTitle(rawTitle),
-                        artist: rawArtist.trimmingCharacters(in: .whitespacesAndNewlines),
+                        title: sanitized.title,
+                        artist: sanitized.artist ?? "",
                         youtubeVideoID: vid,
                         durationText: duration
                     )
@@ -1125,13 +1126,13 @@ enum PlaylistURLImporter {
                rawTitle != "[Deleted video]",
                rawTitle != "[Private video]",
                seenIDs.insert(vid).inserted {
-                let rawArtist = (ytText(ppv["shortBylineText"]) ?? ytText(ppv["longBylineText"]) ?? "")
-                    .replacingOccurrences(of: " - Topic", with: "")
+                let rawArtist = ytText(ppv["shortBylineText"]) ?? ytText(ppv["longBylineText"]) ?? ""
                 let duration = ytText(ppv["lengthText"])
+                let sanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
                 tracks.append(
                     ExternalPlaylistTrack(
-                        title: cleanTitle(rawTitle),
-                        artist: rawArtist.trimmingCharacters(in: .whitespacesAndNewlines),
+                        title: sanitized.title,
+                        artist: sanitized.artist ?? "",
                         youtubeVideoID: vid,
                         durationText: duration
                     )
@@ -1203,13 +1204,13 @@ enum PlaylistURLImporter {
                    rawTitle != "[Deleted video]",
                    rawTitle != "[Private video]",
                    seenIDs.insert(vid).inserted {
-                    let rawArtist = (ytText(vr["shortBylineText"]) ?? ytText(vr["longBylineText"]) ?? ytText(vr["ownerText"]) ?? "")
-                        .replacingOccurrences(of: " - Topic", with: "")
+                    let rawArtist = ytText(vr["shortBylineText"]) ?? ytText(vr["longBylineText"]) ?? ytText(vr["ownerText"]) ?? ""
                     let duration = ytText(vr["lengthText"])
+                    let sanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
                     tracks.append(
                         ExternalPlaylistTrack(
-                            title: cleanTitle(rawTitle),
-                            artist: rawArtist.trimmingCharacters(in: .whitespacesAndNewlines),
+                            title: sanitized.title,
+                            artist: sanitized.artist ?? "",
                             youtubeVideoID: vid,
                             durationText: duration
                         )
@@ -1505,8 +1506,11 @@ enum PlaylistURLImporter {
         if AppSettings.prefersOfficialAudio, let official = await findOfficialAudio(title: title, artist: artist) {
             return official.videoID
         }
-        let cleanedT = cleanSearchTerm(title)
-        let cleanedA = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preTrimmedA = artist.replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let extractedForSearch = preTrimmedA.isEmpty ? ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: title, rawAuthor: nil) : nil
+        let cleanedT = cleanSearchTerm(extractedForSearch?.title ?? title)
+        let cleanedA = !preTrimmedA.isEmpty ? preTrimmedA : (extractedForSearch?.artist ?? "")
         let queryString = cleanedA.isEmpty ? cleanedT : "\(cleanedT) \(cleanedA) audio"
 
         let body: [String: Any] = [
@@ -1540,13 +1544,17 @@ enum PlaylistURLImporter {
             return nil
         }
 
-        var candidates: [(videoID: String, score: Int, titleMatches: Int)] = []
+        var candidates: [(videoID: String, score: Int, titleMatches: Int, artistMatches: Int, hasBadVersion: Bool)] = []
         let fold: (String) -> String = {
             $0.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
         }
         let targetTitleTokens = Set(fold(cleanedT).split { !$0.isLetter && !$0.isNumber }.map(String.init))
-        let significantTitleTokens = targetTitleTokens.filter { $0.count >= 2 }
-        let targetArtistTokens = Set(fold(cleanedA).split { !$0.isLetter && !$0.isNumber }.map(String.init))
+        let significantTitleTokens = targetTitleTokens.filter { $0.count >= 2 && !uploadNoiseWords.contains($0) }
+        let wantedVersions = targetTitleTokens.intersection(otherVersionWords)
+        let rawArtistTokens = Set(fold(cleanedA).split { !$0.isLetter && !$0.isNumber }.map(String.init)).filter { $0.count >= 2 }
+        let weakArtistPrefixes: Set<String> = ["the", "a", "an", "and", "of", "dj", "mc", "lil", "big", "young", "baby", "mr", "ms", "dr"]
+        let distinctiveArtistTokens = rawArtistTokens.subtracting(weakArtistPrefixes)
+        let effectiveArtistTokens = distinctiveArtistTokens.isEmpty ? rawArtistTokens : distinctiveArtistTokens
 
         func walkSearch(_ node: Any, depth: Int) {
             guard depth < 22, candidates.count < 16 else { return }
@@ -1559,26 +1567,35 @@ enum PlaylistURLImporter {
             if let vr = dict["videoRenderer"] as? [String: Any],
                let vid = vr["videoId"] as? String,
                !vid.isEmpty {
-                let vTitle = fold(ytText(vr["title"]) ?? "")
-                let owner = fold(ytText(vr["ownerText"]) ?? ytText(vr["longBylineText"]) ?? "")
+                let rawVTitle = ytText(vr["title"]) ?? ""
+                let rawOwner = ytText(vr["ownerText"]) ?? ytText(vr["longBylineText"]) ?? ""
+                let vTitle = fold(rawVTitle)
+                let owner = fold(rawOwner)
+                let vTitleTokens = Set(vTitle.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+                let ownerTokens = Set(owner.split { !$0.isLetter && !$0.isNumber }.map(String.init))
                 let durStr = ytText(vr["lengthText"]) ?? ""
                 let seconds = parseDurationSeconds(durStr)
 
                 var score = 0
                 var titleMatchCount = 0
+                var artistMatchCount = 0
+                let hasBadVersion = !vTitleTokens.intersection(otherVersionWords).subtracting(wantedVersions).isEmpty
                 if owner.contains("topic") { score += 4 }
                 if vTitle.contains("official audio") || vTitle.contains("audio") { score += 3 }
                 if vTitle.contains("lyrics") { score += 1 }
-                if vTitle.contains("#shorts") { score -= 4 }
-                if let seconds, seconds > 1100 { score -= 5 } // Avoid hour-long compilations for single songs
-                for tok in targetTitleTokens where tok.count >= 2 && vTitle.contains(tok) {
+                if vTitle.contains("#shorts") { score -= 6 }
+                if hasBadVersion { score -= 10 }
+                if let seconds, seconds > 1100 { score -= 8 } // Avoid hour-long compilations for single songs
+                for tok in significantTitleTokens where vTitleTokens.contains(tok) {
                     score += 3
                     titleMatchCount += 1
                 }
-                for tok in targetArtistTokens where tok.count >= 2 && (owner.contains(tok) || vTitle.contains(tok)) {
-                    score += 2
+                for tok in effectiveArtistTokens where ownerTokens.contains(tok) || vTitleTokens.contains(tok)
+                    || (tok.count >= 4 && (owner.contains(tok) || vTitle.contains(tok))) {
+                    score += 4
+                    artistMatchCount += 1
                 }
-                candidates.append((vid, score, titleMatchCount))
+                candidates.append((vid, score, titleMatchCount, artistMatchCount, hasBadVersion))
                 return
             }
 
@@ -1590,10 +1607,25 @@ enum PlaylistURLImporter {
         }
 
         walkSearch(root, depth: 0)
-        let eligible = significantTitleTokens.isEmpty
-            ? candidates.filter { $0.score >= 3 }
-            : candidates.filter { $0.titleMatches >= 1 && $0.score >= 3 }
-        return eligible.max(by: { $0.score < $1.score })?.videoID
+        let requiredTitleMatches = significantTitleTokens.isEmpty
+            ? 0
+            : (significantTitleTokens.count == 1 ? 1 : max(2, Int(ceil(Double(significantTitleTokens.count) * 0.6))))
+        let titleEligible = candidates.filter {
+            (requiredTitleMatches == 0 || $0.titleMatches >= requiredTitleMatches) && $0.score >= 3
+        }
+        let nonNoise = titleEligible.filter { !$0.hasBadVersion }
+        let pool = nonNoise.isEmpty ? titleEligible : nonNoise
+        if !effectiveArtistTokens.isEmpty {
+            let artistMatched = pool.filter { $0.artistMatches >= 1 }
+            if !artistMatched.isEmpty {
+                return artistMatched.max(by: { $0.score < $1.score })?.videoID
+            }
+            // Do not substitute a totally different artist when an explicit artist was requested.
+            if !ArtistDatabase.looksLikeUploaderChannel(cleanedA) {
+                return nil
+            }
+        }
+        return pool.max(by: { $0.score < $1.score })?.videoID
     }
 
     static func searchYouTubeTracks(
@@ -1783,12 +1815,14 @@ enum PlaylistURLImporter {
     /// video when "Official audio for YouTube search" is on: the album version has no skits or intros, so published
     /// lyric timing fits it.
     static func findOfficialAudio(title: String, artist: String) async -> (videoID: String, durationSeconds: Double?)? {
-        let cleanedA = artist.replacingOccurrences(of: " - Topic", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-        // Video titles often carry the artist and upload words ("Artist - Song (Official Video)").
-        let songOnly = ArtistDatabase.cleanSongTitleForSearch(
-            rawTitle: title, rawArtistTag: cleanedA.isEmpty ? nil : cleanedA
-        ).songOnly
-        let cleanedT = cleanSearchTerm(songOnly.isEmpty ? title : songOnly)
+        let initialArtist = artist.replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let ytSanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(
+            rawTitle: title,
+            rawAuthor: initialArtist.isEmpty ? nil : initialArtist
+        )
+        let cleanedA = !initialArtist.isEmpty ? initialArtist : (ytSanitized.artist ?? "")
+        let cleanedT = cleanSearchTerm(ytSanitized.title.isEmpty ? title : ytSanitized.title)
         guard !cleanedT.isEmpty else { return nil }
         let memoKey = (cleanedT + "|" + cleanedA).lowercased()
         if let known = officialAudioMemo.value(for: memoKey) { return known.videoID.isEmpty ? nil : known }
@@ -1854,27 +1888,43 @@ enum PlaylistURLImporter {
                 .split { !$0.isLetter && !$0.isNumber }
                 .map(String.init)
         }
-        // The song's own name: features and upload words ("official video") aren't part of it.
-        var titleTokens: [String] = []
-        for token in tokens(title) {
-            if ["feat", "ft", "featuring", "prod"].contains(token) { break }
-            if uploadNoiseWords.contains(token) { continue }
-            titleTokens.append(token)
+        func coreTitleTokens(_ text: String) -> [String] {
+            var out: [String] = []
+            for token in tokens(text) {
+                if ["feat", "ft", "featuring", "prod"].contains(token) { break }
+                if uploadNoiseWords.contains(token) { continue }
+                out.append(token)
+            }
+            return out
         }
-        let wantedTitle = Set(titleTokens)
+        let wantedTitle = Set(coreTitleTokens(title))
         guard !wantedTitle.isEmpty else { return nil }
         let wantedVersionWords = wantedTitle.intersection(otherVersionWords)
-        let artistTokens = Set(tokens(artist).filter { $0.count >= 2 })
+        let cleanedArtist = artist.replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let artistTokens = Set(tokens(cleanedArtist).filter { $0.count >= 2 })
+
         for song in songs {
-            let songTitle = Set(tokens(song.title))
-            guard wantedTitle.isSubset(of: songTitle) else { continue }
-            // Extra words may only be features ("feat. X") or the artist's name, never another version.
-            let extra = songTitle.subtracting(wantedTitle)
+            let fullSongTokens = Set(tokens(song.title))
+            let songCore = Set(coreTitleTokens(song.title))
+            guard wantedTitle.isSubset(of: songCore) || wantedTitle.isSubset(of: fullSongTokens) else { continue }
+            // Never pick another recording kind (remix/live/slowed/cover) unless requested.
+            let extra = fullSongTokens.subtracting(wantedTitle)
             if !extra.intersection(otherVersionWords).subtracting(wantedVersionWords).isEmpty { continue }
-            if extra.count > 4 { continue }
-            if !artistTokens.isEmpty {
-                let songArtist = Set(tokens(song.artist))
-                guard !artistTokens.isDisjoint(with: songArtist) else { continue }
+            // Reject unrelated longer songs that merely share a generic word like "Home" in "Take Me Home".
+            let unexpectedCore = songCore.subtracting(wantedTitle).subtracting(wantedVersionWords).subtracting(artistTokens)
+            let strippedCoreCount = max(1, songCore.subtracting(artistTokens).count)
+            let coverage = Double(wantedTitle.count) / Double(strippedCoreCount)
+            if !unexpectedCore.isEmpty && (coverage < 0.7 || unexpectedCore.count > 1) {
+                continue
+            }
+            if !cleanedArtist.isEmpty {
+                let songArtistTrimmed = song.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !songArtistTrimmed.isEmpty else { continue }
+                guard SyncedLyricsService.areArtistsCompatible(target: cleanedArtist, candidate: songArtistTrimmed) else { continue }
+            } else if !unexpectedCore.isEmpty {
+                // Without an artist constraint, only accept an exact core title match.
+                continue
             }
             if let seconds = song.durationSeconds, seconds < 30 || seconds > 900 { continue }
             return (song.videoID, song.durationSeconds)

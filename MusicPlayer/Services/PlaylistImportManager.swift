@@ -1258,19 +1258,28 @@ final class PlaylistImportManager {
         // single blocked CDN URL never fails the whole track.
         // While the app is open, the first try uses it too: it downloads in pieces, several at once, which YouTube
         // serves far faster than one long download (the background download stays as the fallback).
+        let rawTitleForImport = track.title.isEmpty ? resolvedResult.title : track.title
+        let rawArtistForImport = track.artist.isEmpty ? (resolvedResult.author ?? "") : track.artist
+        let sanitizedResolved: (title: String, artist: String?) = {
+            if track.title.isEmpty || track.artist.isEmpty || sourcePlatform(forJobID: jobID) == .youtube {
+                return ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: rawTitleForImport, rawAuthor: rawArtistForImport)
+            }
+            return (rawTitleForImport, rawArtistForImport)
+        }()
+        let finalTrackTitle = sanitizedResolved.title.isEmpty ? rawTitleForImport : sanitizedResolved.title
+        let finalTrackArtist = sanitizedResolved.artist
+
         if track.retryCount > 0 || UIApplication.shared.applicationState == .active {
             setTrackStatus(jobID: jobID, trackID: trackID, status: .downloading)
             resolveStartedAtByTrackID.removeValue(forKey: trackID)
-            let fallbackTitle = track.title.isEmpty ? resolvedResult.title : track.title
-            let fallbackArtist = track.artist.isEmpty ? resolvedResult.author : track.artist
             if let primaryCandidate = resolvedResult.streams.first {
                 let labeledPrimary = DetectedBrowserMedia(
                     url: primaryCandidate.url,
                     pairedAudioURL: primaryCandidate.pairedAudioURL,
                     isHLS: primaryCandidate.isHLS,
                     isAudio: primaryCandidate.isAudio,
-                    title: primaryCandidate.title ?? fallbackTitle,
-                    author: primaryCandidate.author ?? fallbackArtist,
+                    title: finalTrackTitle,
+                    author: finalTrackArtist ?? resolvedResult.author,
                     qualityLabel: primaryCandidate.qualityLabel,
                     referer: primaryCandidate.referer,
                     customHeaders: primaryCandidate.customHeaders,
@@ -1289,8 +1298,8 @@ final class PlaylistImportManager {
                     markTrackCompleted(jobID: jobID, trackID: trackID, viaBrowser: usedBrowser)
                     SongIdentificationService.shared.enqueue(
                         downloaded,
-                        hintTitle: track.title,
-                        hintArtist: track.artist,
+                        hintTitle: finalTrackTitle,
+                        hintArtist: finalTrackArtist ?? "",
                         sourceVideoID: resolvedVideoID,
                         sourcePlatform: sourcePlatform(forJobID: jobID),
                         jobID: jobID
@@ -1308,15 +1317,13 @@ final class PlaylistImportManager {
                 setTrackStatus(jobID: jobID, trackID: trackID, status: .downloading)
                 // Long HLS downloads are exempt from the resolve timeout.
                 resolveStartedAtByTrackID.removeValue(forKey: trackID)
-                let fallbackTitle = track.title.isEmpty ? resolvedResult.title : track.title
-                let fallbackArtist = track.artist.isEmpty ? resolvedResult.author : track.artist
                 let labeledHLS = DetectedBrowserMedia(
                     url: rawHLS.url,
                     pairedAudioURL: rawHLS.pairedAudioURL,
                     isHLS: rawHLS.isHLS,
                     isAudio: rawHLS.isAudio,
-                    title: rawHLS.title ?? fallbackTitle,
-                    author: rawHLS.author ?? fallbackArtist,
+                    title: finalTrackTitle,
+                    author: finalTrackArtist ?? resolvedResult.author,
                     qualityLabel: rawHLS.qualityLabel,
                     referer: rawHLS.referer,
                     customHeaders: rawHLS.customHeaders,
@@ -1335,8 +1342,8 @@ final class PlaylistImportManager {
                     markTrackCompleted(jobID: jobID, trackID: trackID, viaBrowser: usedBrowser)
                     SongIdentificationService.shared.enqueue(
                         downloaded,
-                        hintTitle: track.title,
-                        hintArtist: track.artist,
+                        hintTitle: finalTrackTitle,
+                        hintArtist: finalTrackArtist ?? "",
                         sourceVideoID: resolvedVideoID,
                         sourcePlatform: sourcePlatform(forJobID: jobID),
                         jobID: jobID
@@ -1370,8 +1377,8 @@ final class PlaylistImportManager {
             jobID: jobID,
             track: track,
             videoID: resolvedVideoID,
-            resolvedTitle: track.title.isEmpty ? resolvedResult.title : track.title,
-            resolvedArtist: track.artist.isEmpty ? (resolvedResult.author ?? "") : track.artist,
+            resolvedTitle: finalTrackTitle,
+            resolvedArtist: finalTrackArtist ?? "",
             durationSeconds: resolvedResult.durationSeconds,
             primaryURL: picked.primaryURL,
             pairedAudioURL: picked.pairedAudioURL,
