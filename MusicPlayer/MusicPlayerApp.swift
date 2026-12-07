@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         SpeechModelBackgroundDownloader.shared.reconnect()
         SystemActionRouter.registerHomeQuickActions()
         PlaylistImportManager.shared.registerBackgroundTasks()
+        // Lets Siri recognise playlist names in "Play <playlist> in MuseJRM".
+        MusicPlayerShortcuts.updateAppShortcutParameters()
         BackgroundWorkCoordinator.shared.registerBackgroundTasks()
         BackgroundWorkCoordinator.shared.startObserving()
         TrendingArtistsService.shared.registerBackgroundRefresh()
