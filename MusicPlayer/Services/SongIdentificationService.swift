@@ -637,12 +637,12 @@ final class SongIdentificationService {
             youtubeSongs: ytCards.map { ($0.title, $0.artist, $0.genre) },
             allowLongDurationFallback: false
         ) {
-            return await finalizeCompilation(
+            return .finished(await finalizeCompilation(
                 earlyComp,
                 ytCards: ytCards,
                 request: request,
                 allowOverwriteVerified: allowOverwriteVerified
-            )
+            ))
         }
 
         let bareFileTitle = request.fileURL.deletingPathExtension().lastPathComponent
