@@ -430,11 +430,15 @@ final class DiscoverQueueService {
     /// ignored while the first song's stream was being found, which felt unresponsive).
     func playItem(_ discoverItem: DiscoverQueueItem, userTapped: Bool = false) async -> Bool {
         guard userTapped || !isResolvingPlayback else { return false }
+        if userTapped {
+            prefetchTask?.cancel()
+            prefetchTask = nil
+        }
         playRequestGeneration += 1
         let generation = playRequestGeneration
         isResolvingPlayback = true
         activePlayingID = discoverItem.id
-        statusMessage = "Starting \(discoverItem.title)..."
+        statusMessage = "Loading \(discoverItem.title)..."
         defer {
             if generation == playRequestGeneration {
                 isResolvingPlayback = false
@@ -442,18 +446,19 @@ final class DiscoverQueueService {
             }
         }
 
-        recordPlayedDiscoverItem(discoverItem)
-        items.removeAll { $0.id == discoverItem.id }
-
+        let removedIndex = items.firstIndex(where: { $0.id == discoverItem.id })
         let mm = MediaManager.shared
         enterDiscoverPlaybackMode(preservingPlaylistID: mm.activePlaylistID)
-        playedDiscoverStack.append(discoverItem)
-        if playedDiscoverStack.count > 40 {
-            playedDiscoverStack.removeFirst(playedDiscoverStack.count - 40)
-        }
 
         if let localMatch = findCachedLocalMatch(for: discoverItem, in: mm.items) {
+            recordPlayedDiscoverItem(discoverItem)
+            items.removeAll { $0.id == discoverItem.id }
+            playedDiscoverStack.append(discoverItem)
+            if playedDiscoverStack.count > 40 {
+                playedDiscoverStack.removeFirst(playedDiscoverStack.count - 40)
+            }
             _ = mm.play(localMatch, inPlaylist: nil, fromDiscoverQueue: true)
+            scheduleDeferredPrefetch()
             return true
         }
 
@@ -462,6 +467,7 @@ final class DiscoverQueueService {
             return false
         }
 
+        let preferVideo = discoverItem.kind == .video || (mm.currentItem?.isVideo == true)
         let resolved: YouTubeResolvedResult?
         if let ready = takePrefetched(videoID) {
             DebugLogBuffer.shared.append("MJRM discover next: stream was ready for \(discoverItem.title)")
@@ -472,46 +478,98 @@ final class DiscoverQueueService {
                 videoID: videoID,
                 titleHint: discoverItem.title,
                 authorHint: discoverItem.artist,
-                durationHint: discoverItem.durationSeconds
+                durationHint: discoverItem.durationSeconds,
+                interactiveFast: userTapped,
+                preferAudio: !preferVideo
             )
         }
         // A newer tap took over while this stream was being found.
         guard generation == playRequestGeneration else { return false }
-        guard let candidateStreams = resolved?.streams, !candidateStreams.isEmpty else {
+
+        let orderedCandidates = Self.prioritizedPlayableStreams(
+            from: resolved?.streams ?? [],
+            preferVideo: preferVideo
+        )
+        guard let stream = orderedCandidates.first else {
+            if userTapped {
+                mm.errorMessage = resolved?.errorReason ?? "Could not load stream for \"\(discoverItem.title)\"."
+            }
             return false
         }
-        defer { prefetchUpcoming() }
 
-        let preferVideo = discoverItem.kind == .video || (mm.currentItem?.isVideo == true)
-        let videoProgressive = candidateStreams.filter { !$0.isHLS && !$0.isAudio && $0.pairedAudioURL == nil }
-        let hlsStreams = candidateStreams.filter { $0.isHLS }
-        let audioStreams = candidateStreams.filter { $0.isAudio && !$0.isHLS }
-        let directAny = candidateStreams.filter { !$0.isHLS && $0.pairedAudioURL == nil }
-        let singleFileFallback = candidateStreams.first(where: { $0.pairedAudioURL == nil })
-
-        let chosenStream: DetectedBrowserMedia?
-        if preferVideo {
-            chosenStream = videoProgressive.first ?? hlsStreams.first ?? directAny.first ?? singleFileFallback ?? candidateStreams.first
-        } else {
-            chosenStream = audioStreams.first ?? videoProgressive.first ?? hlsStreams.first ?? directAny.first ?? singleFileFallback ?? candidateStreams.first
+        recordPlayedDiscoverItem(discoverItem)
+        items.removeAll { $0.id == discoverItem.id }
+        playedDiscoverStack.append(discoverItem)
+        if playedDiscoverStack.count > 40 {
+            playedDiscoverStack.removeFirst(playedDiscoverStack.count - 40)
         }
 
-        guard let stream = chosenStream else { return false }
+        let primaryIsVideo = Self.candidateIsVideo(stream, preferVideo: preferVideo)
+        let fallbackCandidates = orderedCandidates.dropFirst().map {
+            RemoteStreamCandidate(
+                url: $0.url,
+                headers: $0.customHeaders,
+                isVideo: Self.candidateIsVideo($0, preferVideo: preferVideo)
+            )
+        }
 
+        let capturedPreferVideo = preferVideo
+        let capturedItem = discoverItem
+        let capturedIndex = removedIndex
         mm.playRemoteStream(
             url: stream.url,
             title: discoverItem.title,
             artist: discoverItem.artist,
             headers: stream.customHeaders,
-            isVideo: discoverItem.kind == .video || !stream.isAudio,
+            isVideo: primaryIsVideo,
             sourceVideoID: videoID,
             artworkURL: discoverItem.artworkURL,
             durationSeconds: discoverItem.durationSeconds ?? resolved?.durationSeconds,
-            fromDiscoverQueue: true
+            fromDiscoverQueue: true,
+            fallbackCandidates: fallbackCandidates,
+            onRetryResolve: {
+                guard let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                    for: watchURL,
+                    videoID: videoID,
+                    titleHint: capturedItem.title,
+                    authorHint: capturedItem.artist,
+                    durationHint: capturedItem.durationSeconds,
+                    bypassCache: true,
+                    interactiveFast: true,
+                    preferAudio: !capturedPreferVideo
+                ) else { return nil }
+                let freshOrdered = Self.prioritizedPlayableStreams(
+                    from: fresh.streams,
+                    preferVideo: capturedPreferVideo
+                )
+                return freshOrdered.map {
+                    RemoteStreamCandidate(
+                        url: $0.url,
+                        headers: $0.customHeaders,
+                        isVideo: Self.candidateIsVideo($0, preferVideo: capturedPreferVideo)
+                    )
+                }
+            },
+            onTerminalFailure: { [weak self] in
+                guard let self else { return false }
+                if self.activePlayingID == capturedItem.id {
+                    self.activePlayingID = nil
+                }
+                if userTapped {
+                    self.restoreItemIfNeeded(capturedItem, at: capturedIndex)
+                    return false
+                }
+                Task { @MainActor [weak self] in
+                    _ = await self?.playNextAutoDiscover(after: nil)
+                }
+                return true
+            }
         )
         // Save a copy in the background without stopping the stream: the song then shows up in Last Played, and its
         // lyrics and timing are analysed from the saved file (a stream can't be analysed).
         let remotePath = "__remote__/\(stream.url.absoluteString)"
+        scheduleDeferredPrefetch()
+
         Task { @MainActor in
             // On cellular the save waits for the stream to get going and then takes only the audio, so the song
             // that's playing doesn't stall behind a full video download.
@@ -520,8 +578,8 @@ final class DiscoverQueueService {
                 await NetworkStatus.waitForPlaybackHeadStart()
             }
             let order = NetworkStatus.saveOrder(
-                candidateStreams,
-                playing: candidateStreams.firstIndex { $0.url == stream.url },
+                orderedCandidates,
+                playing: orderedCandidates.firstIndex { $0.url == stream.url },
                 isAudio: { $0.isAudio && !$0.isHLS },
                 cellular: cellular
             )
@@ -531,15 +589,127 @@ final class DiscoverQueueService {
                       fallbackStreams: Array(order.dropFirst()),
                       sourceVideoID: videoID
                   ) else { return }
-            await MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath)
+            await MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath, sourceVideoID: videoID)
         }
         return true
+    }
+
+    private func restoreItemIfNeeded(_ discoverItem: DiscoverQueueItem, at index: Int?) {
+        unrecordPlayedDiscoverItem(discoverItem)
+        guard !items.contains(where: { $0.id == discoverItem.id }) else { return }
+        if let index, index >= 0, index <= items.count {
+            items.insert(discoverItem, at: index)
+        } else {
+            items.insert(discoverItem, at: 0)
+        }
+    }
+
+    private func unrecordPlayedDiscoverItem(_ discoverItem: DiscoverQueueItem) {
+        let norm = Self.normalizedTrackKey(title: discoverItem.title, artist: discoverItem.artist)
+        playedDiscoverStack.removeAll { $0.id == discoverItem.id }
+        playedEntries.removeAll { entry in
+            entry.id == discoverItem.id
+                || (discoverItem.videoID != nil && !discoverItem.videoID!.isEmpty && entry.videoID == discoverItem.videoID)
+                || (!norm.isEmpty && entry.normKey == norm)
+        }
+        rebuildPlayedLookupTables()
+        schedulePlayedHistorySave()
+    }
+
+    nonisolated static func candidateIsVideo(_ stream: DetectedBrowserMedia, preferVideo: Bool) -> Bool {
+        if stream.isAudio && !stream.isHLS { return false }
+        if !stream.isAudio && !stream.isHLS && stream.pairedAudioURL == nil { return true }
+        return preferVideo && !stream.isAudio
+    }
+
+    nonisolated static func prioritizedPlayableStreams(
+        from candidateStreams: [DetectedBrowserMedia],
+        preferVideo: Bool
+    ) -> [DetectedBrowserMedia] {
+        var expanded: [DetectedBrowserMedia] = []
+        for candidate in candidateStreams {
+            let cleanMainURL = candidate.isHLS ? candidate.url : YouTubeStreamResolver.cleanGooglevideoURL(candidate.url)
+            if cleanMainURL.absoluteString.lowercased().contains("ump=1") { continue }
+
+            if candidate.pairedAudioURL == nil {
+                expanded.append(
+                    DetectedBrowserMedia(
+                        url: cleanMainURL,
+                        pairedAudioURL: nil,
+                        isHLS: candidate.isHLS,
+                        isAudio: candidate.isAudio,
+                        title: candidate.title,
+                        author: candidate.author,
+                        uploader: candidate.uploader,
+                        releaseTags: candidate.releaseTags,
+                        qualityLabel: candidate.qualityLabel,
+                        referer: candidate.referer,
+                        customHeaders: candidate.customHeaders,
+                        durationSeconds: candidate.durationSeconds,
+                        isActivelyPlaying: candidate.isActivelyPlaying
+                    )
+                )
+            } else if let paired = candidate.pairedAudioURL {
+                let cleanAudio = YouTubeStreamResolver.cleanGooglevideoURL(paired)
+                if !cleanAudio.absoluteString.lowercased().contains("ump=1") {
+                    expanded.append(
+                        DetectedBrowserMedia(
+                            url: cleanAudio,
+                            pairedAudioURL: nil,
+                            isHLS: false,
+                            isAudio: true,
+                            title: candidate.title,
+                            author: candidate.author,
+                            uploader: candidate.uploader,
+                            releaseTags: candidate.releaseTags,
+                            qualityLabel: "Audio (.m4a)",
+                            referer: candidate.referer,
+                            customHeaders: candidate.customHeaders,
+                            durationSeconds: candidate.durationSeconds,
+                            isActivelyPlaying: candidate.isActivelyPlaying
+                        )
+                    )
+                }
+            }
+        }
+
+        let tier: (DetectedBrowserMedia) -> Int = { stream in
+            let isFFmpegOnly = MediaManager.isFFmpegPreferredRemoteStream(url: stream.url, isVideo: !stream.isAudio)
+            if preferVideo {
+                if !stream.isAudio && !stream.isHLS && !isFFmpegOnly { return 0 }
+                if stream.isHLS { return 1 }
+                if stream.isAudio && !isFFmpegOnly { return 2 }
+                return 3
+            } else {
+                if stream.isAudio && !stream.isHLS && !isFFmpegOnly { return 0 }
+                if !stream.isAudio && !stream.isHLS && !isFFmpegOnly {
+                    let q = stream.qualityLabel?.lowercased() ?? ""
+                    return (q.contains("720p") || q.contains("1080p") || q.contains("1440p") || q.contains("2160p")) ? 2 : 1
+                }
+                if stream.isHLS { return 3 }
+                return 4
+            }
+        }
+
+        let sorted = expanded.enumerated().sorted { lhs, rhs in
+            let lt = tier(lhs.element)
+            let rt = tier(rhs.element)
+            if lt != rt { return lt < rt }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+
+        var seenKeys = Set<String>()
+        return sorted.filter { s in
+            let ua = s.customHeaders?["User-Agent"] ?? ""
+            let key = "\(s.url.absoluteString)|\(s.isAudio)|\(s.isHLS)|\(ua)"
+            return seenKeys.insert(key).inserted
+        }
     }
 
     // MARK: Ready-to-play streams
 
     /// Streams already looked up for the next songs, so skipping starts them right away instead of after a lookup.
-    @ObservationIgnored private var prefetchedStreams: [String: (result: YouTubeResolvedResult, at: Date)] = [:]
+    @ObservationIgnored private var prefetchedStreams: [String: (result: YouTubeResolvedResult, at: Date, pathGen: UInt64)] = [:]
     @ObservationIgnored private var prefetchTask: Task<Void, Never>?
 
     /// Stream links stop working after a while; looked-up streams are used for this long.
@@ -549,14 +719,44 @@ final class DiscoverQueueService {
         now.timeIntervalSince(at) < prefetchLifetime
     }
 
+    nonisolated static func prefetchIsUsable(
+        cachedAt: Date,
+        cachedPathGeneration: UInt64,
+        currentPathGeneration: UInt64,
+        now: Date = Date()
+    ) -> Bool {
+        prefetchIsFresh(cachedAt, now: now) && cachedPathGeneration == currentPathGeneration
+    }
+
     private func takePrefetched(_ videoID: String) -> YouTubeResolvedResult? {
-        guard let entry = prefetchedStreams.removeValue(forKey: videoID), Self.prefetchIsFresh(entry.at) else { return nil }
+        let currentGen = NetworkStatus.shared.pathGeneration
+        guard let entry = prefetchedStreams.removeValue(forKey: videoID),
+              Self.prefetchIsUsable(cachedAt: entry.at, cachedPathGeneration: entry.pathGen, currentPathGeneration: currentGen) else {
+            return nil
+        }
         return entry.result
+    }
+
+    private func scheduleDeferredPrefetch(afterSeconds delay: Double = 2.5) {
+        prefetchTask?.cancel()
+        prefetchTask = Task { [weak self] in
+            let ns = UInt64(max(0.2, delay) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled else { return }
+            self?.prefetchUpcoming()
+        }
     }
 
     /// Looks up the streams of the next two songs in the background (songs already saved need nothing).
     func prefetchUpcoming() {
-        prefetchedStreams = prefetchedStreams.filter { Self.prefetchIsFresh($0.value.at) }
+        let currentGen = NetworkStatus.shared.pathGeneration
+        prefetchedStreams = prefetchedStreams.filter {
+            Self.prefetchIsUsable(cachedAt: $0.value.at, cachedPathGeneration: $0.value.pathGen, currentPathGeneration: currentGen)
+        }
+        guard !isResolvingPlayback else { return }
+        if PlaylistImportManager.shared.hasActiveBackgroundWork && NetworkStatus.shared.isOnCellular {
+            return
+        }
         let library = MediaManager.shared.items
         let upcoming = Array(visibleItems.prefix(2)).filter {
             guard let vid = $0.videoID, !vid.isEmpty else { return false }
@@ -566,17 +766,27 @@ final class DiscoverQueueService {
         prefetchTask?.cancel()
         prefetchTask = Task { [weak self] in
             for item in upcoming {
-                guard !Task.isCancelled, let vid = item.videoID,
+                guard !Task.isCancelled else { break }
+                if PlaylistImportManager.shared.hasActiveBackgroundWork && NetworkStatus.shared.isOnCellular {
+                    break
+                }
+                guard let vid = item.videoID,
                       let url = URL(string: "https://www.youtube.com/watch?v=\(vid)") else { continue }
+                let pathGenBefore = NetworkStatus.shared.pathGeneration
                 let result = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
                     for: url,
                     videoID: vid,
                     titleHint: item.title,
                     authorHint: item.artist,
-                    durationHint: item.durationSeconds
+                    durationHint: item.durationSeconds,
+                    preferAudio: item.kind != .video
                 )
-                guard let self, let result, !result.streams.isEmpty else { continue }
-                self.prefetchedStreams[vid] = (result, Date())
+                guard !Task.isCancelled,
+                      let self,
+                      let result,
+                      !result.streams.isEmpty,
+                      NetworkStatus.shared.pathGeneration == pathGenBefore else { continue }
+                self.prefetchedStreams[vid] = (result, Date(), pathGenBefore)
                 DebugLogBuffer.shared.append("MJRM discover ready: \(item.title)")
             }
         }

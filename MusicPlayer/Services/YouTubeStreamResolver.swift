@@ -256,12 +256,17 @@ enum YouTubeStreamResolver {
         cookiesHeader: String? = nil,
         referer: String? = nil,
         visitorData: String? = nil,
-        skipReachabilityProbe: Bool = false
+        skipReachabilityProbe: Bool = false,
+        bypassCache: Bool = false,
+        interactiveFast: Bool = false,
+        preferAudio: Bool = false
     ) async -> YouTubeResolvedResult? {
         guard let videoID = extractVideoID(from: url) else { return nil }
         let hasCookies = hasSignedInCookies(cookiesHeader)
         let pathGen = NetworkStatus.shared.pathGeneration
-        if !skipReachabilityProbe,
+        if bypassCache {
+            await resolvedStreamCache.invalidate(videoID: videoID)
+        } else if !skipReachabilityProbe,
            let cached = await resolvedStreamCache.get(videoID: videoID, hasCookies: hasCookies, pathGen: pathGen) {
             return cached
         }
@@ -271,6 +276,7 @@ enum YouTubeStreamResolver {
             case timedOut
         }
 
+        let raceTimeoutNs: UInt64 = interactiveFast ? 7_500_000_000 : 14_000_000_000
         return await withTaskGroup(of: ResolveRaceOutcome.self) { group in
             group.addTask {
                 let result = await performResolveStreams(
@@ -279,12 +285,14 @@ enum YouTubeStreamResolver {
                     cookiesHeader: cookiesHeader,
                     referer: referer,
                     visitorData: visitorData,
-                    skipReachabilityProbe: skipReachabilityProbe
+                    skipReachabilityProbe: skipReachabilityProbe,
+                    interactiveFast: interactiveFast,
+                    preferAudio: preferAudio
                 )
                 return .resolved(result)
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: 14_000_000_000)
+                try? await Task.sleep(nanoseconds: raceTimeoutNs)
                 return .timedOut
             }
             while let outcome = await group.next() {
@@ -317,7 +325,9 @@ enum YouTubeStreamResolver {
         cookiesHeader: String?,
         referer: String?,
         visitorData: String?,
-        skipReachabilityProbe: Bool
+        skipReachabilityProbe: Bool,
+        interactiveFast: Bool,
+        preferAudio: Bool
     ) async -> YouTubeResolvedResult? {
         var resolvedVisitorData: String?
         if let visitorData, !visitorData.isEmpty {
@@ -344,7 +354,11 @@ enum YouTubeStreamResolver {
                 workingResults.append(candidate)
                 return true
             }
-            let reachable = await filterReachableStreams(candidate.streams)
+            let reachable = await filterReachableStreams(
+                candidate.streams,
+                interactiveFast: interactiveFast,
+                preferAudio: preferAudio
+            )
             if !reachable.isEmpty {
                 workingResults.append(
                     YouTubeResolvedResult(
@@ -381,7 +395,8 @@ enum YouTubeStreamResolver {
         _ = await evaluateCandidate(androidResult)
 
         // If Web visitorData caused ANDROID to fail/require login, retry cleanly without visitorData.
-        if workingResults.isEmpty, !Task.isCancelled, visitorDataForRequests != nil {
+        // In interactive mode, run clean ANDROID in parallel with Stage 2 instead of stacking sequential delays.
+        if !interactiveFast, workingResults.isEmpty, !Task.isCancelled, visitorDataForRequests != nil {
             let cleanAndroid = await fetchInnerTube(
                 videoID: videoID,
                 sourcePageURL: url,
@@ -417,6 +432,25 @@ enum YouTubeStreamResolver {
             }
 
             await withTaskGroup(of: YouTubeResolvedResult?.self) { group in
+                if interactiveFast, visitorDataForRequests != nil {
+                    group.addTask {
+                        await fetchInnerTube(
+                            videoID: videoID,
+                            sourcePageURL: url,
+                            clientName: "ANDROID",
+                            clientHeaderID: "3",
+                            clientVersion: androidClientVersion,
+                            userAgent: androidClientUserAgent,
+                            extraClientFields: [
+                                "osName": "Android",
+                                "osVersion": "14",
+                                "androidSdkVersion": 34
+                            ],
+                            visitorData: nil,
+                            cookiesHeader: nil
+                        )
+                    }
+                }
                 group.addTask {
                     await fetchInnerTube(
                         videoID: videoID,
@@ -564,20 +598,43 @@ enum YouTubeStreamResolver {
         )
     }
 
-    static func filterReachableStreams(_ streams: [DetectedBrowserMedia]) async -> [DetectedBrowserMedia] {
+    static func filterReachableStreams(
+        _ streams: [DetectedBrowserMedia],
+        interactiveFast: Bool = false,
+        preferAudio: Bool = false
+    ) async -> [DetectedBrowserMedia] {
         guard !streams.isEmpty else { return [] }
 
         var representativeByBucket: [ProbeBucket: DetectedBrowserMedia] = [:]
         for s in streams {
             let bucket = ProbeBucket(media: s)
+            if interactiveFast, preferAudio, case .adaptiveMux = bucket {
+                continue
+            }
             if representativeByBucket[bucket] == nil {
                 representativeByBucket[bucket] = s
             }
         }
+        if representativeByBucket.isEmpty {
+            for s in streams {
+                let bucket = ProbeBucket(media: s)
+                if representativeByBucket[bucket] == nil {
+                    representativeByBucket[bucket] = s
+                }
+            }
+        }
+
+        enum ProbeEvent {
+            case outcome(ProbeBucket, Bool)
+            case timeout
+        }
 
         let probes = Array(representativeByBucket)
         var allowedBuckets = Set<ProbeBucket>()
-        await withTaskGroup(of: (ProbeBucket, Bool)?.self) { group in
+        let maxWaitNs: UInt64 = interactiveFast ? 3_200_000_000 : 5_500_000_000
+        let firstSuccessGraceNs: UInt64 = interactiveFast ? 350_000_000 : 900_000_000
+
+        await withTaskGroup(of: ProbeEvent.self) { group in
             for (bucket, sample) in probes {
                 group.addTask {
                     if let paired = sample.pairedAudioURL {
@@ -585,23 +642,39 @@ enum YouTubeStreamResolver {
                         async let audioTask = isURLReachable(paired, headers: sample.customHeaders)
                         let mainOK = await mainTask
                         let audioOK = await audioTask
-                        return (bucket, mainOK && audioOK)
+                        return .outcome(bucket, mainOK && audioOK)
                     }
                     let mainOK = await isURLReachable(sample.url, headers: sample.customHeaders)
-                    return (bucket, mainOK)
+                    return .outcome(bucket, mainOK)
                 }
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: 5_500_000_000)
-                return nil
+                try? await Task.sleep(nanoseconds: maxWaitNs)
+                return .timeout
             }
-            for await probeResult in group {
-                guard let (bucket, ok) = probeResult else {
+            var completedProbes = 0
+            var scheduledGrace = false
+            for await event in group {
+                switch event {
+                case .timeout:
                     group.cancelAll()
-                    break
-                }
-                if ok {
-                    allowedBuckets.insert(bucket)
+                    return
+                case .outcome(let bucket, let ok):
+                    completedProbes += 1
+                    if ok {
+                        allowedBuckets.insert(bucket)
+                        if !scheduledGrace && completedProbes < probes.count {
+                            scheduledGrace = true
+                            group.addTask {
+                                try? await Task.sleep(nanoseconds: firstSuccessGraceNs)
+                                return .timeout
+                            }
+                        }
+                    }
+                    if completedProbes >= probes.count {
+                        group.cancelAll()
+                        return
+                    }
                 }
             }
         }
@@ -1250,7 +1323,7 @@ enum YouTubeStreamResolver {
 
         // Adaptive H.264/HEVC Video + Best AAC M4A Audio
         if let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] {
-            let bestAudio = adaptive.compactMap { fmt -> (bitrate: Int, url: URL, ext: String, label: String)? in
+            let sortedAudio = adaptive.compactMap { fmt -> (bitrate: Int, url: URL, ext: String, label: String)? in
                 guard let mime = (fmt["mimeType"] as? String)?.lowercased(),
                       mime.contains("audio/mp4"),
                       let urlStr = fmt["url"] as? String,
@@ -1261,7 +1334,8 @@ enum YouTubeStreamResolver {
                 let kbps = bitrate > 0 ? "\(bitrate / 1000)kbps" : ""
                 let label = kbps.isEmpty ? "Audio (.m4a)" : "Audio .m4a (\(kbps))"
                 return (bitrate, audioURL, "m4a", label)
-            }.sorted { $0.bitrate > $1.bitrate }.first
+            }.sorted { $0.bitrate > $1.bitrate }
+            let bestAudio = sortedAudio.first
 
             let adaptiveVideos = adaptive.compactMap { fmt -> (height: Int, isAVC: Bool, bitrate: Int, url: URL, label: String)? in
                 guard let mime = (fmt["mimeType"] as? String)?.lowercased(),
@@ -1306,22 +1380,24 @@ enum YouTubeStreamResolver {
                     )
                 }
 
-                // Standalone M4A audio option (downloads directly into Offline Songs + Playlists)
-                audioOnlyStreams.append(
-                    DetectedBrowserMedia(
-                        url: bestAudio.url,
-                        pairedAudioURL: nil,
-                        isHLS: false,
-                        isAudio: true,
-                        title: title,
-                        author: author,
-                        qualityLabel: bestAudio.label,
-                        referer: refererStr,
-                        customHeaders: headers,
-                        durationSeconds: durationSeconds,
-                        isActivelyPlaying: false
+                // Standalone M4A audio options (primary high-bitrate + backup lower-bitrate M4A for cellular resilience)
+                for audioItem in sortedAudio.prefix(2) {
+                    audioOnlyStreams.append(
+                        DetectedBrowserMedia(
+                            url: audioItem.url,
+                            pairedAudioURL: nil,
+                            isHLS: false,
+                            isAudio: true,
+                            title: title,
+                            author: author,
+                            qualityLabel: audioItem.label,
+                            referer: refererStr,
+                            customHeaders: headers,
+                            durationSeconds: durationSeconds,
+                            isActivelyPlaying: false
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -1376,14 +1452,20 @@ enum YouTubeStreamResolver {
         referer: String? = nil,
         visitorData: String? = nil,
         skipReachabilityProbe: Bool = false,
-        allowBrowserResolver: Bool = true
+        allowBrowserResolver: Bool = true,
+        bypassCache: Bool = false,
+        interactiveFast: Bool = false,
+        preferAudio: Bool = false
     ) async -> YouTubeResolvedResult? {
         var resolved = await resolveStreams(
             for: watchURL,
             cookiesHeader: cookiesHeader,
             referer: referer,
             visitorData: visitorData,
-            skipReachabilityProbe: skipReachabilityProbe
+            skipReachabilityProbe: skipReachabilityProbe,
+            bypassCache: bypassCache,
+            interactiveFast: interactiveFast,
+            preferAudio: preferAudio
         )
         if let res = resolved, !res.streams.isEmpty {
             return res
@@ -1403,7 +1485,9 @@ enum YouTubeStreamResolver {
             if !skipBrowserLoginWall,
                let browserResolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(
                    videoID: videoID,
-                   priorityLockTimeout: 3.0
+                   priorityLockTimeout: interactiveFast ? 1.5 : 3.0,
+                   highPriority: interactiveFast,
+                   maxWaitSeconds: interactiveFast ? 6.5 : nil
                ) {
                 if !browserResolved.result.streams.isEmpty {
                     return browserResolved.result

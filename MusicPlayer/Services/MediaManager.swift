@@ -5,6 +5,12 @@ import Observation
 import SwiftUI
 import UIKit
 
+struct RemoteStreamCandidate: Sendable, Equatable {
+    let url: URL
+    let headers: [String: String]?
+    let isVideo: Bool
+}
+
 @Observable
 final class MediaManager {
     static let shared = MediaManager()
@@ -161,6 +167,16 @@ final class MediaManager {
     @ObservationIgnored private var thumbnailAccessOrder: [String] = []
     @ObservationIgnored private var thumbnailLoadInFlight: Set<String> = []
     private(set) var remoteStreamSourceURL: URL?
+    @ObservationIgnored private var remoteAttemptToken = UUID()
+    @ObservationIgnored private var remotePlaybackFallbackQueue: [RemoteStreamCandidate] = []
+    @ObservationIgnored private var remoteFallbackRetryHandler: (@MainActor () async -> [RemoteStreamCandidate]?)?
+    @ObservationIgnored private var remoteDidAttemptFreshRetry = false
+    @ObservationIgnored private var remoteTerminalFailureHandler: (@MainActor () -> Bool)?
+    @ObservationIgnored private var remoteTrackTitle: String = ""
+    @ObservationIgnored private var remoteTrackArtist: String?
+    @ObservationIgnored private var remoteTrackSourceVideoID: String?
+    @ObservationIgnored private var remoteTrackDurationSeconds: Double?
+    @ObservationIgnored private var remoteLoadWatchdogTask: Task<Void, Never>?
 
     private var existingIDsByPath: [String: UUID] = [:]
     private var existingOtherIDsByPath: [String: UUID] = [:]
@@ -190,6 +206,11 @@ final class MediaManager {
     init() {
         KSOptions.canBackgroundPlay = true
         KSOptions.secondPlayerType = KSMEPlayer.self
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
+        } else {
+            Task { @MainActor in LocalMediaCacheProxy.shared.start() }
+        }
         setupAudioSession()
         setupAudioNotifications()
         setupLockScreenPlaybackGuard()
@@ -1152,6 +1173,7 @@ final class MediaManager {
         }
 
         stopCurrentEngines()
+        clearRemoteFallbackChain()
         didAttemptAudioRescueForCurrentItem = false
         crossfadeTriggeredForCurrentTrack = false
         remoteStreamSourceURL = nil
@@ -1229,6 +1251,111 @@ final class MediaManager {
         return true
     }
 
+    nonisolated static func isFFmpegPreferredRemoteStream(url: URL, isVideo: Bool) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if ext == "m3u8" || url.absoluteString.lowercased().contains(".m3u8") {
+            return false
+        }
+        if MediaItem.ffmpegVideoExtensions.contains(ext) || MediaItem.ffmpegAudioExtensions.contains(ext) {
+            return true
+        }
+        let mime = LocalMediaCacheProxy.inferredMIME(for: url).lowercased()
+        if mime.contains("webm") || mime.contains("ogg") || mime.contains("opus") || mime.contains("matroska") {
+            return true
+        }
+        _ = isVideo
+        return false
+    }
+
+    nonisolated static func shouldPassAVAssetHeaders(playURL: URL, originalURL: URL) -> Bool {
+        playURL == originalURL
+    }
+
+    nonisolated static func resolvedFFmpegOptionValues(
+        headers: [String: String]?
+    ) -> (userAgent: String, extraHeaders: [String: String], rwTimeout: String) {
+        let sanitized = LocalMediaCacheProxy.sanitizedRequestHeaders(headers)
+        let ua = (sanitized["User-Agent"].flatMap { $0.isEmpty ? nil : $0 }) ?? WebMediaDownloader.browserUserAgent
+        let extra = sanitized.filter {
+            $0.key.caseInsensitiveCompare("User-Agent") != .orderedSame
+        }
+        return (ua, extra, "10000000")
+    }
+
+    static func configureKSOptions(
+        _ options: KSOptions,
+        url: URL,
+        headers: [String: String]?,
+        isVideo: Bool,
+        appInBackground: Bool
+    ) {
+        options.registerRemoteControll = false
+        options.isLoopPlay = false
+        options.videoDisable = !isVideo || appInBackground
+
+        guard !url.isFileURL else { return }
+        let resolved = resolvedFFmpegOptionValues(headers: headers)
+        options.userAgent = resolved.userAgent
+        if !resolved.extraHeaders.isEmpty {
+            options.appendHeader(resolved.extraHeaders)
+        }
+        if options.formatContextOptions["rw_timeout"] == nil {
+            options.formatContextOptions["rw_timeout"] = resolved.rwTimeout
+        }
+    }
+
+    private func clearRemoteFallbackChain() {
+        remoteAttemptToken = UUID()
+        remotePlaybackFallbackQueue = []
+        remoteFallbackRetryHandler = nil
+        remoteDidAttemptFreshRetry = false
+        remoteTerminalFailureHandler = nil
+        remoteTrackTitle = ""
+        remoteTrackArtist = nil
+        remoteTrackSourceVideoID = nil
+        remoteTrackDurationSeconds = nil
+        remoteLoadWatchdogTask?.cancel()
+        remoteLoadWatchdogTask = nil
+    }
+
+    private func makeRemoteVirtualItem(
+        for candidate: RemoteStreamCandidate,
+        title: String,
+        artist: String?,
+        sourceVideoID: String?,
+        durationSeconds: Double?,
+        previousArtworkPath: String? = nil
+    ) -> MediaItem {
+        let ext = candidate.url.pathExtension.lowercased()
+        let syntheticExt = MediaItem.allSupportedExtensions.contains(ext)
+            ? ext
+            : (candidate.isVideo ? "mp4" : "m4a")
+        let remotePath = "__remote__/\(candidate.url.absoluteString)"
+        let virtualItem = MediaItem(
+            id: UUID(),
+            name: title,
+            fileName: "\(title).\(syntheticExt)",
+            relativePath: remotePath,
+            fileSize: 0,
+            dateAdded: .now,
+            durationSeconds: durationSeconds,
+            metadataTitle: title,
+            artist: artist ?? candidate.url.host
+        )
+        if let sourceVideoID, !sourceVideoID.isEmpty {
+            var entry = customMetadataByPath[remotePath] ?? CustomTrackMetadata()
+            entry.sourceVideoID = sourceVideoID
+            customMetadataByPath[remotePath] = entry
+        }
+        if let previousArtworkPath,
+           previousArtworkPath != remotePath,
+           thumbnails[remotePath] == nil,
+           let cachedArt = thumbnails[previousArtworkPath] {
+            cacheThumbnail(cachedArt, forPath: remotePath, maxDimension: 600)
+        }
+        return virtualItem
+    }
+
     func playRemoteStream(
         url: URL,
         title: String,
@@ -1239,7 +1366,10 @@ final class MediaManager {
         sourceVideoID: String? = nil,
         artworkURL: URL? = nil,
         durationSeconds: Double? = nil,
-        fromDiscoverQueue: Bool = false
+        fromDiscoverQueue: Bool = false,
+        fallbackCandidates: [RemoteStreamCandidate] = [],
+        onRetryResolve: (@MainActor () async -> [RemoteStreamCandidate]?)? = nil,
+        onTerminalFailure: (@MainActor () -> Bool)? = nil
     ) {
         holdLockScreenTransitionAssertion()
         if !keepExternalQueue {
@@ -1248,9 +1378,9 @@ final class MediaManager {
         }
 
         stopCurrentEngines()
+        clearRemoteFallbackChain()
         didAttemptAudioRescueForCurrentItem = false
         activePlaylistID = nil
-        remoteStreamSourceURL = url
         activatePlaybackAudioSession()
         if Thread.isMainThread {
             MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
@@ -1258,45 +1388,66 @@ final class MediaManager {
             Task { @MainActor in LocalMediaCacheProxy.shared.start() }
         }
 
-        let ext = url.pathExtension.lowercased()
-        let syntheticExt = MediaItem.allSupportedExtensions.contains(ext) ? ext : (isVideo ? "mp4" : "m4a")
-        let remotePath = "__remote__/\(url.absoluteString)"
-        let virtualItem = MediaItem(
-            id: UUID(),
-            name: title,
-            fileName: "\(title).\(syntheticExt)",
-            relativePath: remotePath,
-            fileSize: 0,
-            dateAdded: .now,
-            durationSeconds: durationSeconds,
-            metadataTitle: title,
-            artist: artist ?? url.host
+        let primary = RemoteStreamCandidate(url: url, headers: headers, isVideo: isVideo)
+        remotePlaybackFallbackQueue = fallbackCandidates.filter { $0.url != url || $0.isVideo != isVideo }
+        remoteFallbackRetryHandler = onRetryResolve
+        remoteTerminalFailureHandler = onTerminalFailure
+        remoteTrackTitle = title
+        remoteTrackArtist = artist
+        remoteTrackSourceVideoID = sourceVideoID
+        remoteTrackDurationSeconds = durationSeconds
+
+        let token = UUID()
+        remoteAttemptToken = token
+        let virtualItem = makeRemoteVirtualItem(
+            for: primary,
+            title: title,
+            artist: artist,
+            sourceVideoID: sourceVideoID,
+            durationSeconds: durationSeconds
         )
-        if let sourceVideoID, !sourceVideoID.isEmpty {
-            var entry = customMetadataByPath[remotePath] ?? CustomTrackMetadata()
-            entry.sourceVideoID = sourceVideoID
-            customMetadataByPath[remotePath] = entry
-        }
-        if let artworkURL, thumbnails[remotePath] == nil {
+        if let artworkURL, thumbnails[virtualItem.relativePath] == nil {
+            let capturedPath = virtualItem.relativePath
             Task { @MainActor [weak self] in
                 guard let self,
                       let (data, _) = try? await URLSession.shared.data(from: artworkURL),
                       let img = UIImage(data: data) else { return }
-                self.cacheThumbnail(img, forPath: remotePath, maxDimension: 600)
-                if self.currentItem?.relativePath == remotePath {
-                    self.updateNowPlayingInfo(for: virtualItem)
+                self.cacheThumbnail(img, forPath: capturedPath, maxDimension: 600)
+                if let activePath = self.currentItem?.relativePath,
+                   activePath.hasPrefix("__remote__/"),
+                   self.remoteTrackSourceVideoID == sourceVideoID || activePath == capturedPath {
+                    if self.thumbnails[activePath] == nil {
+                        self.cacheThumbnail(img, forPath: activePath, maxDimension: 600)
+                    }
+                    if let currentItem = self.currentItem {
+                        self.updateNowPlayingInfo(for: currentItem)
+                    }
                 }
             }
         }
         Task { @MainActor in WholeSongAIService.shared.handlePlaybackStarted(for: virtualItem) }
 
-        let isHLS = ext == "m3u8" || url.absoluteString.lowercased().contains(".m3u8")
-        if isHLS || !MediaItem.ffmpegVideoExtensions.contains(ext) {
-            let playURL = isHLS ? url : LocalMediaCacheProxy.proxiedURL(for: url, headers: headers)
-            let asset = AVURLAsset(
-                url: playURL,
-                options: headers.map { ["AVURLAssetHTTPHeaderFieldsKey": $0] }
-            )
+        startRemoteCandidate(primary, virtualItem: virtualItem, token: token)
+        DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: fromDiscoverQueue)
+        Task { @MainActor in DiscoverQueueService.shared.handleNowPlayingChanged(to: virtualItem, fromDiscoverQueue: fromDiscoverQueue) }
+    }
+
+    private func startRemoteCandidate(
+        _ candidate: RemoteStreamCandidate,
+        virtualItem: MediaItem,
+        token: UUID
+    ) {
+        remoteStreamSourceURL = candidate.url
+        let cleanHeaders = LocalMediaCacheProxy.sanitizedRequestHeaders(candidate.headers)
+        let ext = candidate.url.pathExtension.lowercased()
+        let isHLS = ext == "m3u8" || candidate.url.absoluteString.lowercased().contains(".m3u8")
+
+        if isHLS || !Self.isFFmpegPreferredRemoteStream(url: candidate.url, isVideo: candidate.isVideo) {
+            let playURL = isHLS ? candidate.url : LocalMediaCacheProxy.proxiedURL(for: candidate.url, headers: cleanHeaders)
+            let assetOptions: [String: Any]? = Self.shouldPassAVAssetHeaders(playURL: playURL, originalURL: candidate.url)
+                ? ["AVURLAssetHTTPHeaderFieldsKey": cleanHeaders]
+                : nil
+            let asset = AVURLAsset(url: playURL, options: assetOptions)
             let playerItem = AVPlayerItem(asset: asset)
             let newPlayer = AVPlayer(playerItem: playerItem)
             newPlayer.actionAtItemEnd = .pause
@@ -1305,21 +1456,49 @@ final class MediaManager {
             player = newPlayer
             currentItem = virtualItem
             currentTime = 0
-            duration = durationSeconds ?? 0
+            duration = remoteTrackDurationSeconds ?? virtualItem.durationSeconds ?? 0
 
             attachTimeObserver(to: newPlayer, playerItem: playerItem)
             attachEndObserver(to: playerItem)
             playerItemStatusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] itemObj, _ in
-                if itemObj.status == .failed {
+                if itemObj.status == .readyToPlay {
+                    DispatchQueue.main.async {
+                        guard let self, self.remoteAttemptToken == token else { return }
+                        self.remoteLoadWatchdogTask?.cancel()
+                        self.remoteLoadWatchdogTask = nil
+                    }
+                } else if itemObj.status == .failed {
                     let underlyingErr = itemObj.error?.localizedDescription ?? "unknown"
                     DispatchQueue.main.async {
-                        guard let self, self.player?.currentItem === itemObj else { return }
+                        guard let self,
+                              self.remoteAttemptToken == token,
+                              self.player?.currentItem === itemObj else { return }
+                        self.remoteLoadWatchdogTask?.cancel()
+                        self.remoteLoadWatchdogTask = nil
                         DebugLogBuffer.shared.append("MJRM remote AVPlayer failed (\(underlyingErr)); trying FFmpeg")
-                        // Fall back to the direct upstream URL + headers instead of retrying a stalled/failed proxy URL.
-                        let fallbackURL = (playURL != url) ? url : playURL
-                        let fallbackHeaders = (fallbackURL == url) ? headers : nil
-                        self.playWithFFmpegEngine(url: fallbackURL, item: virtualItem, headers: fallbackHeaders)
+                        self.playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token)
                     }
+                }
+            }
+
+            remoteLoadWatchdogTask?.cancel()
+            remoteLoadWatchdogTask = Task { @MainActor [weak self, weak playerItem] in
+                try? await Task.sleep(nanoseconds: 7_000_000_000)
+                guard !Task.isCancelled,
+                      let self,
+                      let playerItem,
+                      self.remoteAttemptToken == token,
+                      self.player?.currentItem === playerItem,
+                      playerItem.status != .readyToPlay,
+                      self.currentTime <= 0.05,
+                      self.bufferedAheadSeconds <= 0.1 else {
+                    return
+                }
+                DebugLogBuffer.shared.append("MJRM remote AVPlayer stalled loading stream; trying fallback")
+                if !self.remotePlaybackFallbackQueue.isEmpty {
+                    self.handleRemotePlaybackFailure(forToken: token, errorDescription: "Timed out loading remote stream.")
+                } else {
+                    self.playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token)
                 }
             }
 
@@ -1329,10 +1508,8 @@ final class MediaManager {
             updateNowPlayingInfo(for: virtualItem)
             syncWrappedSessionStart(for: virtualItem)
         } else {
-            playWithFFmpegEngine(url: url, item: virtualItem, headers: headers)
+            playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token)
         }
-        DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: fromDiscoverQueue)
-        Task { @MainActor in DiscoverQueueService.shared.handleNowPlayingChanged(to: virtualItem, fromDiscoverQueue: fromDiscoverQueue) }
     }
 
     /// A streamed song finished saving to the library while it plays: from now on it's that saved song (Last Played,
@@ -1340,8 +1517,17 @@ final class MediaManager {
     /// Only when the saved file is the same recording as the stream (lengths within 1.5 s): lyrics are timed to the
     /// saved file, so a different version (a music video with a longer intro) would put every line off.
     @MainActor
-    func adoptSavedCopy(_ saved: MediaItem, forRemotePath remotePath: String) async {
-        guard currentItem?.relativePath == remotePath else { return }
+    func adoptSavedCopy(_ saved: MediaItem, forRemotePath remotePath: String, sourceVideoID: String? = nil) async {
+        let isSameRemoteTrack: Bool = {
+            guard let activePath = currentItem?.relativePath, activePath.hasPrefix("__remote__/") else { return false }
+            if activePath == remotePath { return true }
+            if let sourceVideoID, !sourceVideoID.isEmpty,
+               customMetadataByPath[activePath]?.sourceVideoID == sourceVideoID {
+                return true
+            }
+            return false
+        }()
+        guard isSameRemoteTrack, let activePath = currentItem?.relativePath else { return }
         let playing = duration
         let savedSeconds: Double
         if let known = saved.durationSeconds, known > 0 {
@@ -1349,14 +1535,14 @@ final class MediaManager {
         } else {
             savedSeconds = (try? await AVURLAsset(url: saved.fileURL).load(.duration).seconds) ?? 0
         }
-        guard currentItem?.relativePath == remotePath else { return }
+        guard currentItem?.relativePath == activePath else { return }
         if playing > 1, savedSeconds.isFinite, savedSeconds > 1, abs(savedSeconds - playing) > 1.5 {
             DebugLogBuffer.shared.append(String(format: "MJRM saved copy is a different version (%.1fs, playing %.1fs); kept for next time",
                                                 savedSeconds, playing))
             return
         }
         DebugLogBuffer.shared.append(String(format: "MJRM saved copy adopted %.1fs file=%@", savedSeconds, saved.fileName))
-        if thumbnails[saved.relativePath] == nil, let art = thumbnails[remotePath] {
+        if thumbnails[saved.relativePath] == nil, let art = thumbnails[activePath] ?? thumbnails[remotePath] {
             cacheThumbnail(art, forPath: saved.relativePath, maxDimension: 600)
         }
         currentItem = saved
@@ -1365,22 +1551,28 @@ final class MediaManager {
         SongIdentificationService.shared.prioritize(saved)
     }
 
-    private func playWithFFmpegEngine(url: URL, item: MediaItem, headers: [String: String]?) {
+    private func playWithFFmpegEngine(
+        url: URL,
+        item: MediaItem,
+        headers: [String: String]?,
+        remoteToken: UUID? = nil
+    ) {
         cleanupObservers()
+        ffmpegTimeTimer?.invalidate()
+        ffmpegTimeTimer = nil
+        ffmpegPlayer?.shutdown()
+        ffmpegPlayer = nil
+        ksBridge = nil
         player?.pause()
         player = nil
         equalizerPlayer.stop()
         isUsingEqualizerBackend = false
+        remoteLoadWatchdogTask?.cancel()
+        remoteLoadWatchdogTask = nil
 
         let options = KSOptions()
-        options.registerRemoteControll = false
-        options.isLoopPlay = false
-        options.userAgent = WebMediaDownloader.browserUserAgent
-        if let headers, !headers.isEmpty {
-            options.appendHeader(headers)
-        }
         let appInBackground = isInBackground || (Thread.isMainThread && MainActor.assumeIsolated { UIApplication.shared.applicationState == .background })
-        options.videoDisable = !item.isVideo || appInBackground
+        Self.configureKSOptions(options, url: url, headers: headers, isVideo: item.isVideo, appInBackground: appInBackground)
 
         let bridge = KSMEPlayerBridge(manager: self)
         let ksPlayer = KSMEPlayer(url: url, options: options)
@@ -1395,14 +1587,107 @@ final class MediaManager {
         self.duration = item.durationSeconds ?? 0
         self.isPlaying = true
 
+        if item.relativePath.hasPrefix("__remote__/") {
+            let activeToken = remoteToken ?? remoteAttemptToken
+            remoteLoadWatchdogTask = Task { @MainActor [weak self, weak ksPlayer] in
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                guard !Task.isCancelled,
+                      let self,
+                      let ksPlayer,
+                      self.isUsingFFmpegBackend,
+                      self.ffmpegPlayer === ksPlayer,
+                      self.remoteAttemptToken == activeToken,
+                      self.currentTime <= 0.05,
+                      !ksPlayer.isPlaying else {
+                    return
+                }
+                DebugLogBuffer.shared.append("MJRM remote FFmpeg timed out opening stream; trying fallback")
+                self.handleRemotePlaybackFailure(forToken: activeToken, errorDescription: "Timed out opening remote stream.")
+            }
+        }
+
         ksPlayer.prepareToPlay()
         startFFmpegTimer()
         updateNowPlayingInfo(for: item)
     }
 
+    private func handleRemotePlaybackFailure(forToken token: UUID, errorDescription: String) {
+        guard remoteAttemptToken == token else { return }
+        remoteLoadWatchdogTask?.cancel()
+        remoteLoadWatchdogTask = nil
+
+        if !remotePlaybackFallbackQueue.isEmpty {
+            let next = remotePlaybackFallbackQueue.removeFirst()
+            let previousPath = currentItem?.relativePath
+            let nextToken = UUID()
+            remoteAttemptToken = nextToken
+            stopCurrentEngines()
+            DebugLogBuffer.shared.append("MJRM remote stream failed (\(errorDescription)); trying fallback \(next.url.host ?? "stream")")
+            let nextVirtualItem = makeRemoteVirtualItem(
+                for: next,
+                title: remoteTrackTitle.isEmpty ? (currentItem?.displayTitle ?? "Stream Media") : remoteTrackTitle,
+                artist: remoteTrackArtist ?? currentItem?.artist,
+                sourceVideoID: remoteTrackSourceVideoID,
+                durationSeconds: remoteTrackDurationSeconds ?? currentItem?.durationSeconds,
+                previousArtworkPath: previousPath
+            )
+            startRemoteCandidate(next, virtualItem: nextVirtualItem, token: nextToken)
+            return
+        }
+
+        if !remoteDidAttemptFreshRetry, let retryHandler = remoteFallbackRetryHandler {
+            remoteDidAttemptFreshRetry = true
+            let retryToken = token
+            let previousPath = currentItem?.relativePath
+            stopCurrentEngines()
+            isPlaying = false
+            Task { @MainActor [weak self] in
+                guard let self, self.remoteAttemptToken == retryToken else { return }
+                DebugLogBuffer.shared.append("MJRM remote stream candidates exhausted; resolving fresh stream")
+                if let fresh = await retryHandler(),
+                   !fresh.isEmpty,
+                   self.remoteAttemptToken == retryToken {
+                    let firstFresh = fresh[0]
+                    self.remotePlaybackFallbackQueue = Array(fresh.dropFirst())
+                    let nextToken = UUID()
+                    self.remoteAttemptToken = nextToken
+                    let nextVirtualItem = self.makeRemoteVirtualItem(
+                        for: firstFresh,
+                        title: self.remoteTrackTitle.isEmpty ? (self.currentItem?.displayTitle ?? "Stream Media") : self.remoteTrackTitle,
+                        artist: self.remoteTrackArtist ?? self.currentItem?.artist,
+                        sourceVideoID: self.remoteTrackSourceVideoID,
+                        durationSeconds: self.remoteTrackDurationSeconds ?? self.currentItem?.durationSeconds,
+                        previousArtworkPath: previousPath
+                    )
+                    self.startRemoteCandidate(firstFresh, virtualItem: nextVirtualItem, token: nextToken)
+                    return
+                }
+                self.finalizeRemoteTerminalFailure(forToken: retryToken, errorDescription: errorDescription)
+            }
+            return
+        }
+
+        finalizeRemoteTerminalFailure(forToken: token, errorDescription: errorDescription)
+    }
+
+    private func finalizeRemoteTerminalFailure(forToken token: UUID, errorDescription: String) {
+        guard remoteAttemptToken == token else { return }
+        let terminalHandler = remoteTerminalFailureHandler
+        clearRemoteFallbackChain()
+        stopCurrentEngines()
+        isPlaying = false
+        ListeningWrappedService.shared.pauseSession()
+        let handledSilently = terminalHandler?() ?? false
+        if !handledSilently {
+            errorMessage = "Playback error: \(errorDescription)"
+        }
+    }
+
     private func stopCurrentEngines() {
         pendingAutoDiscoverTask?.cancel()
         pendingAutoDiscoverTask = nil
+        remoteLoadWatchdogTask?.cancel()
+        remoteLoadWatchdogTask = nil
         cleanupObservers()
         ffmpegTimeTimer?.invalidate()
         ffmpegTimeTimer = nil
@@ -1510,6 +1795,8 @@ final class MediaManager {
 
     fileprivate func handleFFmpegReady(player: any MediaPlayerProtocol) {
         guard isUsingFFmpegBackend, let ks = player as? KSMEPlayer, ks === ffmpegPlayer else { return }
+        remoteLoadWatchdogTask?.cancel()
+        remoteLoadWatchdogTask = nil
         if player.duration.isFinite, player.duration > 0 {
             duration = player.duration
             if let path = currentItem?.relativePath, !path.hasPrefix("__remote__/") {
@@ -1545,8 +1832,14 @@ final class MediaManager {
 
     fileprivate func handleFFmpegFinish(player: any MediaPlayerProtocol, error: Error?) {
         guard isUsingFFmpegBackend, let ks = player as? KSMEPlayer, ks === ffmpegPlayer else { return }
+        remoteLoadWatchdogTask?.cancel()
+        remoteLoadWatchdogTask = nil
         if let error {
             DebugLogBuffer.shared.append("MJRM FFmpeg finished with error for \(currentItem?.fileName ?? "-"): \(error.localizedDescription)")
+            if let item = currentItem, item.relativePath.hasPrefix("__remote__/") {
+                handleRemotePlaybackFailure(forToken: remoteAttemptToken, errorDescription: error.localizedDescription)
+                return
+            }
             if let item = currentItem, !item.relativePath.hasPrefix("__remote__/"), !item.isHLS {
                 if !didAttemptAudioRescueForCurrentItem,
                    FileManager.default.isReadableFile(atPath: item.fileURL.path) {
@@ -1649,6 +1942,7 @@ final class MediaManager {
     func stop() {
         ListeningWrappedService.shared.endSession(didFinishTrack: false)
         stopCurrentEngines()
+        clearRemoteFallbackChain()
         crossfadeTriggeredForCurrentTrack = false
         remoteStreamSourceURL = nil
         activePlaylistID = nil

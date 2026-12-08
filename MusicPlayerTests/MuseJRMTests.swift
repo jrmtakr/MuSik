@@ -2763,4 +2763,117 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(mgr.upNextPaths.prefix(3).map { $0 }, [a.relativePath, b.relativePath, c.relativePath])
         XCTAssertEqual(mgr.manualQueuePaths.prefix(3).map { $0 }, [a.relativePath, b.relativePath, c.relativePath])
     }
+
+    // MARK: - Discover Queue Stream Prioritization, Proxy Headers, & Remote Fallback Helpers
+
+    func testLocalMediaCacheProxyHeadersMIMEAndHTTPStatus() {
+        let nativeHeaders = LocalMediaCacheProxy.sanitizedRequestHeaders([
+            "user-agent": "com.google.android.youtube/20.12.4 (Linux; U; Android 14; en_US) gzip",
+            "User-Agent": "com.google.android.youtube/20.12.4 (Linux; U; Android 14; en_US) gzip",
+            "Referer": "https://m.youtube.com/watch?v=abc123",
+            "Origin": "https://m.youtube.com",
+            "Cookie": "SAPISID=secret"
+        ])
+        XCTAssertEqual(nativeHeaders["User-Agent"], "com.google.android.youtube/20.12.4 (Linux; U; Android 14; en_US) gzip")
+        XCTAssertNil(nativeHeaders["Referer"])
+        XCTAssertNil(nativeHeaders["Origin"])
+        XCTAssertNil(nativeHeaders["Cookie"])
+        XCTAssertEqual(nativeHeaders["Accept"], "*/*")
+
+        let webHeaders = LocalMediaCacheProxy.sanitizedRequestHeaders([
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0)",
+            "Referer": "https://soundcloud.com/datfootdive/friends"
+        ])
+        XCTAssertEqual(webHeaders["User-Agent"], "Mozilla/5.0 (Windows NT 10.0)")
+        XCTAssertEqual(webHeaders["Referer"], "https://soundcloud.com/datfootdive/friends")
+        XCTAssertEqual(webHeaders["Accept"], "*/*")
+
+        XCTAssertEqual(
+            LocalMediaCacheProxy.inferredMIME(for: URL(string: "https://rr3---sn-a5mekn6k.googlevideo.com/videoplayback?itag=140&mime=audio%2Fmp4&clen=1088000")!),
+            "audio/mp4"
+        )
+        XCTAssertEqual(
+            LocalMediaCacheProxy.inferredMIME(for: URL(string: "https://rr3---sn-a5mekn6k.googlevideo.com/videoplayback?itag=251&mime=audio%2Fwebm%3B%20codecs%3D%22opus%22")!),
+            "audio/webm"
+        )
+        XCTAssertEqual(LocalMediaCacheProxy.httpStatusLine(for: 206), "206 Partial Content")
+        XCTAssertEqual(LocalMediaCacheProxy.httpStatusLine(for: 200), "200 OK")
+        XCTAssertFalse(LocalMediaCacheProxy.httpStatusLine(for: 403).contains("OK"))
+    }
+
+    func testFFmpegOptionsAndStreamRoutingHelpers() {
+        let ffmpegOpts = MediaManager.resolvedFFmpegOptionValues(headers: [
+            "User-Agent": "com.google.ios.youtube/20.11.6",
+            "Cookie": "CONSENT=YES",
+            "Referer": "https://m.youtube.com/watch?v=test"
+        ])
+        XCTAssertEqual(ffmpegOpts.userAgent, "com.google.ios.youtube/20.11.6")
+        XCTAssertNil(ffmpegOpts.extraHeaders["User-Agent"])
+        XCTAssertNil(ffmpegOpts.extraHeaders["Cookie"])
+        XCTAssertNil(ffmpegOpts.extraHeaders["Referer"])
+        XCTAssertEqual(ffmpegOpts.extraHeaders["Accept"], "*/*")
+
+        XCTAssertTrue(MediaManager.isFFmpegPreferredRemoteStream(
+            url: URL(string: "https://rr1.googlevideo.com/videoplayback?mime=audio%2Fwebm&itag=251")!,
+            isVideo: false
+        ))
+        XCTAssertFalse(MediaManager.isFFmpegPreferredRemoteStream(
+            url: URL(string: "https://rr1.googlevideo.com/videoplayback?mime=audio%2Fmp4&itag=140")!,
+            isVideo: false
+        ))
+        XCTAssertFalse(MediaManager.isFFmpegPreferredRemoteStream(
+            url: URL(string: "https://manifest.googlevideo.com/api/manifest/hls_variant/file/index.m3u8")!,
+            isVideo: true
+        ))
+        XCTAssertFalse(MediaManager.shouldPassAVAssetHeaders(
+            playURL: URL(string: "http://127.0.0.1:54321/proxy?url=https%3A%2F%2Fexample.com")!,
+            originalURL: URL(string: "https://example.com")!
+        ))
+        XCTAssertTrue(MediaManager.shouldPassAVAssetHeaders(
+            playURL: URL(string: "https://manifest.googlevideo.com/index.m3u8")!,
+            originalURL: URL(string: "https://manifest.googlevideo.com/index.m3u8")!
+        ))
+    }
+
+    func testDiscoverQueuePrioritizedPlayableStreamsAndNetworkAwarePrefetch() {
+        let umpURL = URL(string: "https://rr1.googlevideo.com/videoplayback?ump=1&itag=140")!
+        let webmAudioURL = URL(string: "https://rr1.googlevideo.com/videoplayback?mime=audio%2Fwebm&itag=251&range=0-999")!
+        let hdMP4URL = URL(string: "https://rr1.googlevideo.com/videoplayback?mime=video%2Fmp4&itag=22&rbuf=1")!
+        let sdMP4URL = URL(string: "https://rr1.googlevideo.com/videoplayback?mime=video%2Fmp4&itag=18&rn=3")!
+        let hlsURL = URL(string: "https://manifest.googlevideo.com/api/manifest/hls_playlist/index.m3u8")!
+        let pairedVideoURL = URL(string: "https://rr1.googlevideo.com/videoplayback?mime=video%2Fmp4&itag=137")!
+        let pairedAudioURL = URL(string: "https://rr1.googlevideo.com/videoplayback?mime=audio%2Fmp4&itag=140&range=0-512")!
+
+        let raw: [DetectedBrowserMedia] = [
+            DetectedBrowserMedia(url: umpURL, isHLS: false, isAudio: true, qualityLabel: "UMP"),
+            DetectedBrowserMedia(url: webmAudioURL, isHLS: false, isAudio: true, qualityLabel: "Opus"),
+            DetectedBrowserMedia(url: hlsURL, isHLS: true, isAudio: false, qualityLabel: "HLS"),
+            DetectedBrowserMedia(url: hdMP4URL, isHLS: false, isAudio: false, qualityLabel: "720p MP4"),
+            DetectedBrowserMedia(url: sdMP4URL, isHLS: false, isAudio: false, qualityLabel: "360p MP4"),
+            DetectedBrowserMedia(url: pairedVideoURL, pairedAudioURL: pairedAudioURL, isHLS: false, isAudio: false, qualityLabel: "1080p")
+        ]
+
+        let songOrder = DiscoverQueueService.prioritizedPlayableStreams(from: raw, preferVideo: false)
+        XCTAssertFalse(songOrder.contains { $0.url.absoluteString.contains("ump=1") })
+        XCTAssertEqual(songOrder.count, 5)
+        // Native unwrapped M4A audio first, then fast 360p MP4, 720p MP4, HLS, and WebM/Opus last.
+        XCTAssertTrue(songOrder[0].isAudio)
+        XCTAssertEqual(songOrder[0].url.absoluteString, "https://rr1.googlevideo.com/videoplayback?mime=audio%2Fmp4&itag=140")
+        XCTAssertEqual(songOrder[1].qualityLabel, "360p MP4")
+        XCTAssertEqual(songOrder[2].qualityLabel, "720p MP4")
+        XCTAssertTrue(songOrder[3].isHLS)
+        XCTAssertEqual(songOrder[4].qualityLabel, "Opus")
+
+        let videoOrder = DiscoverQueueService.prioritizedPlayableStreams(from: raw, preferVideo: true)
+        XCTAssertEqual(videoOrder[0].qualityLabel, "720p MP4")
+        XCTAssertEqual(videoOrder[1].qualityLabel, "360p MP4")
+        XCTAssertTrue(videoOrder[2].isHLS)
+        XCTAssertTrue(videoOrder[3].isAudio)
+
+        let now = Date()
+        XCTAssertTrue(DiscoverQueueService.prefetchIsUsable(cachedAt: now.addingTimeInterval(-60), cachedPathGeneration: 4, currentPathGeneration: 4, now: now))
+        // Changing network path (e.g. Wi-Fi -> 5G) must immediately invalidate cached IP-locked streams.
+        XCTAssertFalse(DiscoverQueueService.prefetchIsUsable(cachedAt: now.addingTimeInterval(-60), cachedPathGeneration: 4, currentPathGeneration: 5, now: now))
+        XCTAssertFalse(DiscoverQueueService.prefetchIsUsable(cachedAt: now.addingTimeInterval(-25 * 60), cachedPathGeneration: 4, currentPathGeneration: 4, now: now))
+    }
 }

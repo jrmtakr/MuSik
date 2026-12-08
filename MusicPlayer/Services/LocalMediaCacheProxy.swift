@@ -105,10 +105,61 @@ final class LocalMediaCacheProxy {
         }
     }
 
+    nonisolated static func sanitizedRequestHeaders(
+        _ headers: [String: String]?,
+        userAgentFallback: String = WebMediaDownloader.browserUserAgent
+    ) -> [String: String] {
+        var sanitized: [String: String] = [:]
+        var canonicalKeyByLower: [String: String] = [:]
+        if let headers {
+            for (rawKey, rawVal) in headers {
+                let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                let val = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty, !val.isEmpty else { continue }
+                let lower = key.lowercased()
+                if let existingKey = canonicalKeyByLower[lower] {
+                    sanitized.removeValue(forKey: existingKey)
+                }
+                canonicalKeyByLower[lower] = key
+                sanitized[key] = val
+            }
+        }
+        if canonicalKeyByLower["user-agent"] == nil {
+            sanitized["User-Agent"] = userAgentFallback
+            canonicalKeyByLower["user-agent"] = "User-Agent"
+        }
+        let uaKey = canonicalKeyByLower["user-agent"] ?? "User-Agent"
+        let effectiveUA = sanitized[uaKey] ?? userAgentFallback
+        // Native YouTube Android/iOS InnerTube CDN URLs reject browser Cookie/Referer/Origin headers with 403.
+        if effectiveUA.hasPrefix("com.google.") {
+            for dropLower in ["cookie", "referer", "origin"] {
+                if let existing = canonicalKeyByLower[dropLower] {
+                    sanitized.removeValue(forKey: existing)
+                }
+            }
+        }
+        if canonicalKeyByLower["accept"] == nil {
+            sanitized["Accept"] = "*/*"
+        }
+        return sanitized
+    }
+
+    nonisolated static func httpStatusLine(for statusCode: Int) -> String {
+        switch statusCode {
+        case 206: return "206 Partial Content"
+        case 200...299: return "\(statusCode) OK"
+        default:
+            let reason = HTTPURLResponse.localizedString(forStatusCode: statusCode)
+            let cleanReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleanReason.isEmpty ? "\(statusCode)" : "\(statusCode) \(cleanReason)"
+        }
+    }
+
     nonisolated static func proxiedURL(for remoteURL: URL, headers: [String: String]? = nil) -> URL {
-        if let headers, !headers.isEmpty {
+        let sanitized = sanitizedRequestHeaders(headers)
+        if !sanitized.isEmpty {
             let key = cacheKey(for: remoteURL.absoluteString)
-            runtimeState.setHeaders(headers, forKey: key)
+            runtimeState.setHeaders(sanitized, forKey: key)
         }
         guard let port = runtimeState.getPort() else {
             Task { @MainActor in LocalMediaCacheProxy.shared.start() }
@@ -302,8 +353,7 @@ final class LocalMediaCacheProxy {
 
             var request = URLRequest(url: targetURL)
             request.httpMethod = method == "HEAD" ? "HEAD" : "GET"
-            let extra = storedHeaders(for: key)
-            request.setValue(WebMediaDownloader.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            let extra = sanitizedRequestHeaders(storedHeaders(for: key))
             for (hKey, hVal) in extra {
                 request.setValue(hVal, forHTTPHeaderField: hKey)
             }
@@ -320,9 +370,9 @@ final class LocalMediaCacheProxy {
                     let mime = httpResp.mimeType ?? inferredMIME(for: targetURL)
                     sendHeaderOnly(
                         connection: connection,
-                        status: "\(httpResp.statusCode) OK",
+                        status: httpStatusLine(for: httpResp.statusCode),
                         contentType: mime,
-                        contentLength: max(httpResp.expectedContentLength, 0),
+                        contentLength: httpResp.expectedContentLength >= 0 ? httpResp.expectedContentLength : nil,
                         extraHeaders: ["Accept-Ranges": httpResp.value(forHTTPHeaderField: "Accept-Ranges") ?? "bytes"]
                     )
                 }.resume()
@@ -467,7 +517,7 @@ final class LocalMediaCacheProxy {
         return (start, end)
     }
 
-    nonisolated fileprivate static func inferredMIME(for url: URL) -> String {
+    nonisolated static func inferredMIME(for url: URL) -> String {
         switch url.pathExtension.lowercased() {
         case "m3u8": return "application/vnd.apple.mpegurl"
         case "mp3": return "audio/mpeg"
@@ -478,8 +528,16 @@ final class LocalMediaCacheProxy {
         case "mkv": return "video/x-matroska"
         case "avi": return "video/x-msvideo"
         case "mov": return "video/quicktime"
-        default: return "video/mp4"
+        case "mp4", "m4v": return "video/mp4"
+        default: break
         }
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let rawMime = comps.queryItems?.first(where: { $0.name.lowercased() == "mime" })?.value?
+               .split(separator: ";").first.map({ String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }),
+           rawMime.contains("/") {
+            return rawMime
+        }
+        return "video/mp4"
     }
 
     nonisolated fileprivate static func sendSimpleResponse(connection: NWConnection, status: String, body: Data) {
@@ -490,10 +548,14 @@ final class LocalMediaCacheProxy {
         connection: NWConnection,
         status: String,
         contentType: String,
-        contentLength: Int64,
+        contentLength: Int64?,
         extraHeaders: [String: String] = [:]
     ) {
-        var header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(contentLength)\r\nConnection: close\r\n"
+        var header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\n"
+        if let contentLength {
+            header += "Content-Length: \(contentLength)\r\n"
+        }
+        header += "Connection: close\r\n"
         for (k, v) in extraHeaders {
             header += "\(k): \(v)\r\n"
         }
@@ -569,12 +631,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
                 }
             }
 
-            let statusStr: String
-            switch httpResp.statusCode {
-            case 206: statusStr = "206 Partial Content"
-            case 200...299: statusStr = "\(httpResp.statusCode) OK"
-            default: statusStr = "\(httpResp.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: httpResp.statusCode))"
-            }
+            let statusStr = LocalMediaCacheProxy.httpStatusLine(for: httpResp.statusCode)
             var header = "HTTP/1.1 \(statusStr)\r\nContent-Type: \(resolvedMime)\r\n"
             if expected >= 0 {
                 header += "Content-Length: \(expected)\r\n"

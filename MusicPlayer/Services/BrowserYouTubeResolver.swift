@@ -200,7 +200,9 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
     /// capturing `ytInitialPlayerResponse`, `/youtubei/v1/player`, and `#movie_player.getPlayerResponse()`.
     func resolveStreamsInBrowser(
         videoID: String,
-        priorityLockTimeout: Double = 3.0
+        priorityLockTimeout: Double = 3.0,
+        highPriority: Bool = false,
+        maxWaitSeconds: Double? = nil
     ) async -> (result: YouTubeResolvedResult, cookiesHeader: String?)? {
         let cleanID = videoID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanID.isEmpty,
@@ -208,7 +210,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             return nil
         }
 
-        guard await acquireLock(timeoutSeconds: priorityLockTimeout) else { return nil }
+        guard await acquireLock(timeoutSeconds: priorityLockTimeout, highPriority: highPriority) else { return nil }
         defer { releaseLock() }
 
         idleCleanupTask?.cancel()
@@ -228,7 +230,8 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         let result: YouTubeResolvedResult? = await withCheckedContinuation { continuation in
             self.activeResolveContinuation = continuation
             let isBackground = UIApplication.shared.applicationState == .background
-            let maxWaitMs = isBackground ? 6_000 : 9_000
+            let defaultMs = isBackground ? 6_000 : 9_000
+            let maxWaitMs = maxWaitSeconds.map { max(1_500, min(defaultMs, Int($0 * 1000))) } ?? defaultMs
             let stepMs = 250
             let steps = max(1, maxWaitMs / stepMs)
 
@@ -298,9 +301,14 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         scheduleIdleWebViewCleanup(afterSeconds: 20.0)
 
         let updatedCookies = await Self.youtubeCookieHeader(forceRefresh: true, timeoutSeconds: 0.6) ?? cookiesHeader
-        let patchedStreams = result.streams.map { stream -> DetectedBrowserMedia in
-            lastStreamContextByURL[stream.url.absoluteString] = watchURL
-            if let paired = stream.pairedAudioURL {
+        let patchedStreams = result.streams.compactMap { stream -> DetectedBrowserMedia? in
+            let cleanedMainURL = stream.isHLS ? stream.url : YouTubeStreamResolver.cleanGooglevideoURL(stream.url)
+            let cleanedPairedURL = stream.pairedAudioURL.map { YouTubeStreamResolver.cleanGooglevideoURL($0) }
+            if cleanedMainURL.absoluteString.lowercased().contains("ump=1") {
+                return nil
+            }
+            lastStreamContextByURL[cleanedMainURL.absoluteString] = watchURL
+            if let paired = cleanedPairedURL {
                 lastStreamContextByURL[paired.absoluteString] = watchURL
             }
             var mergedHeaders = stream.customHeaders ?? [:]
@@ -314,8 +322,8 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 mergedHeaders["Referer"] = watchURL.absoluteString
             }
             return DetectedBrowserMedia(
-                url: stream.url,
-                pairedAudioURL: stream.pairedAudioURL,
+                url: cleanedMainURL,
+                pairedAudioURL: cleanedPairedURL,
                 isHLS: stream.isHLS,
                 isAudio: stream.isAudio,
                 title: stream.title,
@@ -464,14 +472,19 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
     // MARK: - Lock & WebView Setup
 
     @discardableResult
-    private func acquireLock(timeoutSeconds: Double? = nil) async -> Bool {
+    private func acquireLock(timeoutSeconds: Double? = nil, highPriority: Bool = false) async -> Bool {
         if !isBusy {
             isBusy = true
             return true
         }
         let waiterID = UUID()
         return await withCheckedContinuation { continuation in
-            waiters.append((id: waiterID, continuation: continuation))
+            let waiter = (id: waiterID, continuation: continuation)
+            if highPriority {
+                waiters.insert(waiter, at: 0)
+            } else {
+                waiters.append(waiter)
+            }
             if let timeoutSeconds {
                 Task { @MainActor [weak self] in
                     let ns = UInt64(max(0.2, timeoutSeconds) * 1_000_000_000)

@@ -1061,13 +1061,26 @@ final class GroupPlaylistService {
             }
         }
 
+        let orderedRemote = DiscoverQueueService.prioritizedPlayableStreams(
+            from: preferred,
+            preferVideo: false
+        )
+        let primaryRemote = orderedRemote.first ?? taggedPrimary
+        let remoteFallbacks = orderedRemote.dropFirst().map {
+            RemoteStreamCandidate(
+                url: $0.url,
+                headers: $0.customHeaders,
+                isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false)
+            )
+        }
         MediaManager.shared.playRemoteStream(
-            url: taggedPrimary.url,
+            url: primaryRemote.url,
             title: track.title,
             artist: taggedPrimary.author,
-            headers: taggedPrimary.customHeaders,
-            isVideo: !taggedPrimary.isAudio,
-            keepExternalQueue: true
+            headers: primaryRemote.customHeaders,
+            isVideo: DiscoverQueueService.candidateIsVideo(primaryRemote, preferVideo: false),
+            keepExternalQueue: true,
+            fallbackCandidates: remoteFallbacks
         )
         return true
     }
