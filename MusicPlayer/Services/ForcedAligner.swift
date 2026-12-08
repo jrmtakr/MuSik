@@ -19,6 +19,11 @@ actor ForcedAligner {
     static let framesPerWindow = 2_999
     static let classes = 28
     static let frameSeconds = 0.02
+    /// Incremented when lyric romanization or word splitting changes so training scripts can stay aligned with the app.
+    /// v2: Japanese lyrics use CFStringTokenizer ("ja") with Latin transcription and particle pronunciation
+    /// (は -> wa, へ -> e, を -> o); Chinese lyrics use CFStringTokenizer ("zh") word segmentation with .toLatin;
+    /// other languages preserve the existing whitespace word splitting and .toLatin spelling.
+    static let romanizationVersion = 2
     /// Windows overlap by 10 s and only their middle is kept, so words at a window edge are never cut.
     static let hopSeconds = 50.0
     static let edgeSeconds = 5.0
@@ -301,7 +306,7 @@ actor ForcedAligner {
         }
         let started = Date()
 
-        let words = Self.wordsToAlign(lines)
+        let words = Self.wordsToAlign(lyrics)
         let tokens = words.flatMap(\.tokens)
         guard !tokens.isEmpty else { return nil }
         let lineCount = Set(words.map(\.line)).count
@@ -380,30 +385,325 @@ actor ForcedAligner {
 
     // MARK: Pure steps (tested)
 
+    enum LyricLanguage: Equatable, Sendable {
+        case japanese
+        case chinese
+        case other
+    }
+
+    struct LineWord: Equatable {
+        let text: String
+        let originalRange: Range<String.Index>?
+        let existingID: UUID?
+        let hasTrailingSpace: Bool
+        let tokens: [Int]
+    }
+
     struct AlignWord: Equatable {
         let line: Int
         let index: Int
+        let text: String
+        let originalRange: Range<String.Index>?
+        let existingID: UUID?
+        let hasTrailingSpace: Bool
         let tokens: [Int]
+    }
+
+    private nonisolated static let leadingAttachCharacters: Set<Character> = [
+        "(", "[", "{", "「", "『", "（", "【", "《", "〈", "〝"
+    ]
+
+    nonisolated static func containsJapaneseKana(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return (0x3040...0x30FF).contains(v)
+                || (0x31F0...0x31FF).contains(v)
+                || (0xFF66...0xFF9F).contains(v)
+        }
+    }
+
+    nonisolated static func containsHan(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return (0x4E00...0x9FFF).contains(v)
+                || (0x3400...0x4DBF).contains(v)
+        }
+    }
+
+    nonisolated static func detectSongLanguage(for lyrics: ResolvedTrackLyrics) -> LyricLanguage? {
+        if containsJapaneseKana(lyrics.trackTitle)
+            || containsJapaneseKana(lyrics.artistName)
+            || containsJapaneseKana(in: lyrics.lines) {
+            return .japanese
+        }
+        return nil
+    }
+
+    private nonisolated static func containsJapaneseKana(in lines: [SyncedLyricLine]) -> Bool {
+        lines.contains { containsJapaneseKana($0.text) || $0.words.contains(where: { containsJapaneseKana($0.text) }) }
+    }
+
+    nonisolated static func lineLanguage(for lineText: String, songLanguage: LyricLanguage? = nil) -> LyricLanguage {
+        if containsJapaneseKana(lineText) {
+            return .japanese
+        }
+        if songLanguage == .japanese && containsHan(lineText) {
+            return .japanese
+        }
+        if containsHan(lineText) {
+            return .chinese
+        }
+        return .other
+    }
+
+    /// Normalizes Latin text to the aligner's label alphabet: strip diacritics, lowercased, `’` mapped to `'`.
+    nonisolated static func normalizeLatinToTokens(_ romanized: String) -> [Int] {
+        let plain = (romanized.applyingTransform(.stripDiacritics, reverse: false) ?? romanized).lowercased()
+        return plain.compactMap { labels[$0 == "’" ? "'" : $0] }
     }
 
     /// Letters the model knows, for one word in any script: converted to Latin letters, accents removed, lowercased.
     nonisolated static func tokens(for word: String) -> [Int] {
         let latin = word.applyingTransform(.toLatin, reverse: false) ?? word
-        let plain = (latin.applyingTransform(.stripDiacritics, reverse: false) ?? latin).lowercased()
-        return plain.compactMap { labels[$0 == "’" ? "'" : $0] }
+        return normalizeLatinToTokens(latin)
     }
 
-    /// The words of each line, in order, with the letters to find. Lines keep their own word split when they have
-    /// one (karaoke lyrics), otherwise the text is split on spaces.
-    nonisolated static func wordsToAlign(_ lines: [SyncedLyricLine]) -> [AlignWord] {
+    private nonisolated static let tokenCharactersByID: [Int: Character] = {
+        Dictionary(uniqueKeysWithValues: labels.map { ($1, $0) })
+    }()
+
+    /// Spells aligner token IDs back into letters for diagnostics and training checks.
+    nonisolated static func letters(for tokens: [Int]) -> String {
+        String(tokens.compactMap { tokenCharactersByID[$0] })
+    }
+
+    /// Shared word-and-letter splitter used everywhere a line (timed or untimed) is prepared for alignment.
+    nonisolated static func splitLine(_ line: SyncedLyricLine, songLanguage: LyricLanguage? = nil) -> [LineWord] {
+        let sourceText: String = {
+            if !line.text.isEmpty || line.words.isEmpty {
+                return line.text
+            }
+            return line.words.enumerated().map { idx, w in
+                (idx + 1 < line.words.count && w.hasTrailingSpace) ? "\(w.text) " : w.text
+            }.joined()
+        }()
+
+        let language = lineLanguage(for: sourceText, songLanguage: songLanguage)
+        switch language {
+        case .japanese, .chinese:
+            return splitCJKLine(sourceText, language: language)
+        case .other:
+            if line.words.isEmpty {
+                return line.text.split(whereSeparator: \.isWhitespace).map { slice in
+                    let wordText = String(slice)
+                    return LineWord(
+                        text: wordText,
+                        originalRange: slice.startIndex..<slice.endIndex,
+                        existingID: nil,
+                        hasTrailingSpace: true,
+                        tokens: tokens(for: wordText)
+                    )
+                }
+            } else {
+                var searchStart = line.text.startIndex
+                return line.words.map { word in
+                    let range: Range<String.Index>?
+                    if !word.text.isEmpty, let found = line.text.range(of: word.text, range: searchStart..<line.text.endIndex) {
+                        range = found
+                        searchStart = found.upperBound
+                    } else {
+                        range = nil
+                    }
+                    return LineWord(
+                        text: word.text,
+                        originalRange: range,
+                        existingID: word.id,
+                        hasTrailingSpace: word.hasTrailingSpace,
+                        tokens: tokens(for: word.text)
+                    )
+                }
+            }
+        }
+    }
+
+    /// Convenience wrapper over the shared line splitter for plain text lines.
+    nonisolated static func splitLine(_ text: String, songLanguage: LyricLanguage? = nil) -> [LineWord] {
+        splitLine(SyncedLyricLine(startTime: 0, endTime: 0, text: text), songLanguage: songLanguage)
+    }
+
+    private nonisolated static func splitCJKLine(_ sourceText: String, language: LyricLanguage) -> [LineWord] {
+        let cfText = sourceText as CFString
+        let fullLength = CFStringGetLength(cfText)
+        guard fullLength > 0 else { return [] }
+
+        let localeID = (language == .japanese) ? "ja" : "zh"
+        let options: CFOptionFlags = (language == .japanese)
+            ? (CFOptionFlags(kCFStringTokenizerUnitWord) | CFOptionFlags(kCFStringTokenizerAttributeLatinTranscription))
+            : CFOptionFlags(kCFStringTokenizerUnitWord)
+        let tokenizer = CFStringTokenizerCreate(
+            kCFAllocatorDefault,
+            cfText,
+            CFRangeMake(0, fullLength),
+            options,
+            Locale(identifier: localeID) as CFLocale
+        )
+
+        struct RawItem {
+            var range: Range<String.Index>
+            var tokens: [Int]
+            var hasTrailingSpace: Bool = false
+        }
+
+        let apostropheID = labels["'"]
+        var alignedItems: [RawItem] = []
+        var lastEnd = sourceText.startIndex
+
+        while CFStringTokenizerAdvanceToNextToken(tokenizer) != [] {
+            let cfRange = CFStringTokenizerGetCurrentTokenRange(tokenizer)
+            guard cfRange.location != kCFNotFound, cfRange.length > 0,
+                  let swiftRange = Range(NSRange(location: cfRange.location, length: cfRange.length), in: sourceText),
+                  swiftRange.lowerBound >= lastEnd else {
+                continue
+            }
+            lastEnd = swiftRange.upperBound
+
+            let rawText = String(sourceText[swiftRange])
+            guard !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+
+            let tokenIDs: [Int]
+            if language == .japanese {
+                let romanSource: String
+                if rawText == "は" {
+                    romanSource = "wa"
+                } else if rawText == "へ" {
+                    romanSource = "e"
+                } else if rawText == "を" {
+                    romanSource = "o"
+                } else if let transcription = CFStringTokenizerCopyCurrentTokenAttribute(tokenizer, kCFStringTokenizerAttributeLatinTranscription) as? String,
+                          !transcription.isEmpty {
+                    romanSource = transcription
+                } else {
+                    romanSource = rawText.applyingTransform(.toLatin, reverse: false) ?? rawText
+                }
+                tokenIDs = normalizeLatinToTokens(romanSource)
+            } else {
+                tokenIDs = tokens(for: rawText)
+            }
+
+            // Punctuation/digits (no aligner letters) are skipped for alignment and attached to the neighbouring word below.
+            guard tokenIDs.contains(where: { $0 != apostropheID }) else { continue }
+            alignedItems.append(RawItem(range: swiftRange, tokens: tokenIDs))
+        }
+
+        guard !alignedItems.isEmpty else {
+            let trimmed = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return [] }
+            return [LineWord(
+                text: trimmed,
+                originalRange: sourceText.startIndex..<sourceText.endIndex,
+                existingID: nil,
+                hasTrailingSpace: false,
+                tokens: []
+            )]
+        }
+
+        // Attach leading skipped punctuation/digits to the first aligned word.
+        let prefix = sourceText[..<alignedItems[0].range.lowerBound]
+        if let firstNonWS = prefix.firstIndex(where: { !$0.isWhitespace }) {
+            alignedItems[0].range = firstNonWS..<alignedItems[0].range.upperBound
+        }
+
+        // Preserve any skipped punctuation/digits and spacing between consecutive aligned words.
+        for idx in 0..<(alignedItems.count - 1) {
+            let gapStart = alignedItems[idx].range.upperBound
+            let gapEnd = alignedItems[idx + 1].range.lowerBound
+            guard gapStart < gapEnd else { continue }
+            let between = sourceText[gapStart..<gapEnd]
+            if between.allSatisfy(\.isWhitespace) {
+                alignedItems[idx].hasTrailingSpace = true
+                continue
+            }
+
+            if let firstWS = between.firstIndex(where: \.isWhitespace) {
+                if gapStart < firstWS {
+                    alignedItems[idx].range = alignedItems[idx].range.lowerBound..<firstWS
+                }
+                alignedItems[idx].hasTrailingSpace = true
+
+                let afterFirstWSRun = between[firstWS...].drop(while: \.isWhitespace)
+                if !afterFirstWSRun.isEmpty {
+                    let trimmedEnd = afterFirstWSRun.lastIndex(where: { !$0.isWhitespace })
+                        .map { afterFirstWSRun.index(after: $0) } ?? afterFirstWSRun.endIndex
+                    let middleNonWS = afterFirstWSRun[..<trimmedEnd]
+                    let hadTrailingWS = trimmedEnd < afterFirstWSRun.endIndex
+                    if hadTrailingWS {
+                        let isOpeningOnly = middleNonWS.allSatisfy { leadingAttachCharacters.contains($0) }
+                        if isOpeningOnly {
+                            alignedItems[idx + 1].range = middleNonWS.startIndex..<alignedItems[idx + 1].range.upperBound
+                        } else {
+                            alignedItems[idx].range = alignedItems[idx].range.lowerBound..<middleNonWS.endIndex
+                        }
+                    } else {
+                        alignedItems[idx + 1].range = middleNonWS.startIndex..<alignedItems[idx + 1].range.upperBound
+                    }
+                }
+            } else {
+                if let firstNonOpening = between.firstIndex(where: { !leadingAttachCharacters.contains($0) }) {
+                    let splitAt = between[firstNonOpening...].lastIndex(where: { !leadingAttachCharacters.contains($0) })
+                        .map { between.index(after: $0) } ?? between.endIndex
+                    alignedItems[idx].range = alignedItems[idx].range.lowerBound..<splitAt
+                    if splitAt < gapEnd {
+                        alignedItems[idx + 1].range = splitAt..<alignedItems[idx + 1].range.upperBound
+                    }
+                } else {
+                    alignedItems[idx + 1].range = gapStart..<alignedItems[idx + 1].range.upperBound
+                }
+            }
+        }
+
+        // Attach trailing skipped punctuation/digits to the last aligned word.
+        let lastIdx = alignedItems.count - 1
+        let suffix = sourceText[alignedItems[lastIdx].range.upperBound...]
+        if let lastNonWS = suffix.lastIndex(where: { !$0.isWhitespace }) {
+            alignedItems[lastIdx].range = alignedItems[lastIdx].range.lowerBound..<suffix.index(after: lastNonWS)
+        }
+
+        return alignedItems.map { item in
+            LineWord(
+                text: String(sourceText[item.range]),
+                originalRange: item.range,
+                existingID: nil,
+                hasTrailingSpace: item.hasTrailingSpace,
+                tokens: item.tokens
+            )
+        }
+    }
+
+    /// The words of each line, in order, with the letters to find and each word's original text mapping.
+    nonisolated static func wordsToAlign(_ lines: [SyncedLyricLine], songLanguage: LyricLanguage? = nil) -> [AlignWord] {
+        let resolvedSongLanguage = songLanguage ?? (containsJapaneseKana(in: lines) ? .japanese : nil)
         var out: [AlignWord] = []
         for (lineIndex, line) in lines.enumerated() {
-            let texts = line.words.isEmpty ? line.text.split(whereSeparator: \.isWhitespace).map(String.init) : line.words.map(\.text)
-            for (wordIndex, text) in texts.enumerated() {
-                out.append(AlignWord(line: lineIndex, index: wordIndex, tokens: tokens(for: text)))
+            for (wordIndex, splitWord) in splitLine(line, songLanguage: resolvedSongLanguage).enumerated() {
+                out.append(AlignWord(
+                    line: lineIndex,
+                    index: wordIndex,
+                    text: splitWord.text,
+                    originalRange: splitWord.originalRange,
+                    existingID: splitWord.existingID,
+                    hasTrailingSpace: splitWord.hasTrailingSpace,
+                    tokens: splitWord.tokens
+                ))
             }
         }
         return out
+    }
+
+    /// The words of each lyric line in a track, carrying track-level language detection for all-kanji lines.
+    nonisolated static func wordsToAlign(_ lyrics: ResolvedTrackLyrics, songLanguage: LyricLanguage? = nil) -> [AlignWord] {
+        let songLines = lyrics.lines.filter { !$0.isInstrumentalBreak && !$0.isSpokenDialogue }
+        let resolvedSongLanguage = songLanguage ?? detectSongLanguage(for: lyrics)
+        return wordsToAlign(songLines, songLanguage: resolvedSongLanguage)
     }
 
     /// Start sample of each 60 s window: every 50 s, enough to cover `sampleCount`.
@@ -671,14 +971,14 @@ actor ForcedAligner {
                   let lineStart = starts[firstIdx], let lastEnd = ends[lastIdx] else {
                 continue
             }
-            let texts = line.words.isEmpty ? line.text.split(whereSeparator: \.isWhitespace).map(String.init) : line.words.map(\.text)
-            let timedWords = wordIdx.enumerated().map { position, i in
-                LyricWordTiming(
-                    id: position < line.words.count ? line.words[position].id : UUID(),
-                    text: texts[position],
+            let timedWords = wordIdx.map { i in
+                let w = words[i]
+                return LyricWordTiming(
+                    id: w.existingID ?? UUID(),
+                    text: w.text,
                     startTime: starts[i] ?? lineStart,
                     endTime: max(starts[i] ?? lineStart, ends[i] ?? lastEnd),
-                    hasTrailingSpace: position < line.words.count ? line.words[position].hasTrailingSpace : true
+                    hasTrailingSpace: w.hasTrailingSpace
                 )
             }
             lines.append(SyncedLyricLine(

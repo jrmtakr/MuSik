@@ -1957,4 +1957,132 @@ final class MuseJRMTests: XCTestCase {
         SongIdentificationService.setConvertingActive(false)
         XCTAssertFalse(SongIdentificationService.isImportInProgress())
     }
+
+    func testForcedAlignerLanguageDetectionAndTokenizerV2() throws {
+        XCTAssertEqual(ForcedAligner.romanizationVersion, 2)
+
+        XCTAssertEqual(ForcedAligner.lineLanguage(for: "東京の夜"), .japanese)
+        XCTAssertEqual(ForcedAligner.lineLanguage(for: "ありがとう"), .japanese)
+        XCTAssertEqual(ForcedAligner.lineLanguage(for: "東京", songLanguage: .japanese), .japanese)
+        XCTAssertEqual(ForcedAligner.lineLanguage(for: "我爱你"), .chinese)
+        XCTAssertEqual(ForcedAligner.lineLanguage(for: "사랑해요"), .other)
+        XCTAssertEqual(ForcedAligner.lineLanguage(for: "Привет, мир"), .other)
+        XCTAssertEqual(ForcedAligner.lineLanguage(for: "Café déjà vu"), .other)
+
+        // Verbatim output required for PC training parity check (printed before assertions so logs always capture it).
+        let specCases: [(label: String, line: String, songLang: ForcedAligner.LyricLanguage?)] = [
+            ("東京の夜", "東京の夜", nil),
+            ("ありがとう", "ありがとう", nil),
+            ("世界は夢を見る", "世界は夢を見る", nil),
+            ("ずっと一緒にいたい", "ずっと一緒にいたい", nil),
+            ("コーヒーを飲もう", "コーヒーを飲もう", nil),
+            ("君の名は", "君の名は", nil),
+            ("光る海に霞む船は", "光る海に霞む船は", nil),
+            ("I love you 大好き", "I love you 大好き", nil),
+            ("1000年先も", "1000年先も", nil),
+            ("我爱你 (as a Chinese line)", "我爱你", nil),
+            ("사랑해요", "사랑해요", nil),
+            ("Привет, мир", "Привет, мир", nil),
+            ("Café déjà vu", "Café déjà vu", nil)
+        ]
+        for entry in specCases {
+            let words = ForcedAligner.splitLine(entry.line, songLanguage: entry.songLang)
+            let formatted = words.map { "\($0.text) -> \(ForcedAligner.letters(for: $0.tokens))" }.joined(separator: " | ")
+            let msg = "[FORCED_ALIGNER_SEND_BACK] \(entry.label) :: \(formatted)"
+            print(msg)
+            ForcedAligner.log(msg)
+        }
+
+        // Timed LRC lines must re-split Japanese and Chinese using CFStringTokenizer just like untimed lines.
+        let untimedLine = SyncedLyricLine(startTime: 1, endTime: 4, text: "東京の夜")
+        let timedUnspacedLine = SyncedLyricLine(
+            startTime: 1,
+            endTime: 4,
+            text: "東京の夜",
+            words: [LyricWordTiming(text: "東京の夜", startTime: 1, endTime: 4)]
+        )
+        let untimedWords = ForcedAligner.splitLine(untimedLine)
+        let timedWords = ForcedAligner.splitLine(timedUnspacedLine)
+        XCTAssertEqual(untimedWords.map(\.text), timedWords.map(\.text))
+        XCTAssertEqual(untimedWords.map(\.tokens), timedWords.map(\.tokens))
+        XCTAssertGreaterThan(untimedWords.count, 1)
+
+        // Pure-kanji line inside a Japanese song uses track-level kana to choose Japanese rather than Chinese.
+        let mixedLyrics = ResolvedTrackLyrics(
+            cacheKey: "jp-test",
+            trackTitle: "東京",
+            artistName: "Artist",
+            isTimeSynced: false,
+            sourceLabel: "Lyrics",
+            attributionText: nil,
+            syncedOffsetSeconds: 0,
+            lines: [
+                SyncedLyricLine(startTime: 0, endTime: 0, text: "東京"),
+                SyncedLyricLine(startTime: 0, endTime: 0, text: "の夜")
+            ]
+        )
+        let mixedAlignWords = ForcedAligner.wordsToAlign(mixedLyrics)
+        XCTAssertEqual(mixedAlignWords.first?.text, "東京")
+        let tokyoLetters = mixedAlignWords.first.map { ForcedAligner.letters(for: $0.tokens) } ?? ""
+        XCTAssertNotEqual(tokyoLetters, "dongjing", "Kanji in Japanese song must not use Mandarin pinyin")
+        XCTAssertTrue(tokyoLetters == "tokyo" || tokyoLetters == "toukyou", "Unexpected Tokyo letters: \(tokyoLetters)")
+
+        // Chinese line keeps Han-pinyin (.toLatin) spelling while splitting Chinese words.
+        let chineseWords = ForcedAligner.splitLine("我爱你")
+        XCTAssertEqual(chineseWords.map { ForcedAligner.letters(for: $0.tokens) }.joined(), "woaini")
+
+        // Digits/punctuation left with no aligner letters are attached to the neighbouring word for display.
+        let numberedLine = "1000年先も"
+        let numberedWords = ForcedAligner.splitLine(numberedLine)
+        XCTAssertFalse(numberedWords.contains { $0.text == "1000" })
+        let reconstructed = numberedWords.enumerated().map { idx, w in
+            (idx + 1 < numberedWords.count && w.hasTrailingSpace) ? "\(w.text) " : w.text
+        }.joined()
+        XCTAssertEqual(reconstructed, numberedLine)
+        for word in numberedWords {
+            let range = try XCTUnwrap(word.originalRange)
+            XCTAssertEqual(String(numberedLine[range]), word.text)
+        }
+
+        // Particles は -> wa, へ -> e, を -> o (and applyTimings preserves Japanese word boundaries).
+        let particleWords = ForcedAligner.splitLine("家へ夢をは見る")
+        let particlePairs = Dictionary(uniqueKeysWithValues: particleWords.map { ($0.text, ForcedAligner.letters(for: $0.tokens)) })
+        XCTAssertEqual(particlePairs["へ"], "e")
+        XCTAssertEqual(particlePairs["を"], "o")
+        XCTAssertEqual(particlePairs["は"], "wa")
+
+        let jpLyrics = ResolvedTrackLyrics(
+            cacheKey: "jp-apply",
+            trackTitle: "東京の夜",
+            artistName: "Artist",
+            isTimeSynced: true,
+            sourceLabel: "Lyrics",
+            attributionText: nil,
+            syncedOffsetSeconds: 0,
+            lines: [timedUnspacedLine]
+        )
+        let jpAlignWords = ForcedAligner.wordsToAlign(jpLyrics)
+        let jpTokenCount = jpAlignWords.reduce(0) { $0 + $1.tokens.count }
+        let fakeFrames = (0..<jpTokenCount).map { 10 + $0 * 5 }
+        let jpTimed = ForcedAligner.applyTimings(to: jpLyrics, words: jpAlignWords, tokenFrames: fakeFrames)
+        XCTAssertEqual(jpTimed.lines.first?.words.count, jpAlignWords.count)
+        let jpRendered = (jpTimed.lines.first?.words ?? []).enumerated().map { idx, w in
+            (idx + 1 < (jpTimed.lines.first?.words.count ?? 0) && w.hasTrailingSpace) ? "\(w.text) " : w.text
+        }.joined()
+        XCTAssertEqual(jpRendered, "東京の夜")
+
+        // English, accented Latin, Korean, and Cyrillic must match legacy whitespace + .toLatin identically.
+        let unchangedSamples = [
+            "Hello world, I'm don’t stop!",
+            "사랑해요",
+            "Привет, мир",
+            "Café déjà vu"
+        ]
+        for sample in unchangedSamples {
+            let split = ForcedAligner.splitLine(sample)
+            let legacyParts = sample.split(whereSeparator: \.isWhitespace).map(String.init)
+            XCTAssertEqual(split.map(\.text), legacyParts, "Words must match legacy split for: \(sample)")
+            XCTAssertEqual(split.map(\.tokens), legacyParts.map { ForcedAligner.tokens(for: $0) }, "Letters must match legacy .toLatin for: \(sample)")
+        }
+    }
 }
