@@ -139,6 +139,8 @@ struct PlaylistImportTrackJob: Identifiable, Codable, Hashable, Sendable {
     var failureStage: String?
     var lastAttemptAt: Date?
     var totalAttempts: Int?
+    var uploader: String? = nil
+    var smallLabels: [String]? = nil
 }
 
 struct PlaylistImportJob: Identifiable, Codable, Sendable {
@@ -895,7 +897,9 @@ final class PlaylistImportManager {
                             status: .skippedAlreadyCached,
                             errorMessage: nil,
                             resolvedViaBrowser: false,
-                            retryCount: 0
+                            retryCount: 0,
+                            uploader: track.uploader,
+                            smallLabels: track.smallLabels.isEmpty ? nil : track.smallLabels
                         )
                     )
                     jobs[idx].skippedCount += 1
@@ -914,7 +918,9 @@ final class PlaylistImportManager {
                     status: .pending,
                     errorMessage: nil,
                     resolvedViaBrowser: false,
-                    retryCount: 0
+                    retryCount: 0,
+                    uploader: track.uploader,
+                    smallLabels: track.smallLabels.isEmpty ? nil : track.smallLabels
                 )
             )
         }
@@ -1294,7 +1300,7 @@ final class PlaylistImportManager {
             ? nil
             : (sanitizedYT?.uploader ?? track.uploader)
         let finalSmallLabels: [String] = {
-            var merged = track.smallLabels
+            var merged = track.smallLabels ?? []
             for tag in sanitizedYT?.smallLabels ?? [] where !merged.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
                 merged.append(tag)
             }
