@@ -2722,6 +2722,10 @@ final class MuseJRMTests: XCTestCase {
                 preferredFileName: "QueueTest\(idx)_\(UUID().uuidString).m4a",
                 title: "Song \(idx)",
                 artist: "Artist",
+                uploaderName: nil,
+                durationSeconds: 180,
+                sourceVideoID: nil,
+                playlistID: nil,
                 enqueueSongID: false,
                 flushState: false
             ) {

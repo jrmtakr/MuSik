@@ -789,7 +789,7 @@ enum ArtistDatabase {
         if !lenticHandled && !quoteHandled && !pipeHandled {
             var overridePair: (String, String)?
             // Dual-script repeated pair: "米津玄師 - 感電   Kenshi Yonezu - KANDEN"
-            if let dupRegex = try? NSRegularExpression(pattern: #"^(.+?)\s+[-–—]\s+(.+?)\s{2,}(.+?)\s+[-–—]\s+(.+?)$"#),
+            if let dupRegex = try? NSRegularExpression(pattern: #"^(.+?)\s+[-–—]\s+(\S+)\s+(.+?)\s+[-–—]\s+(.+?)$"#),
                let m = dupRegex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
                let r1 = Range(m.range(at: 1), in: working),
                let r2 = Range(m.range(at: 2), in: working),
@@ -1825,7 +1825,7 @@ enum ArtistDatabase {
         }
 
         // Strip bracketed/CJK/multilingual release noise FIRST so trailing `feat. Artist` isn't blocked by `[Official Audio]`.
-        let noisePattern = #"(?:[\(\[]\s*(?:[^\)\]]*(?:official|lyric|visuali[sz]er|clipe?\s+oficial|videoclipe|v[íi]deo\s+oficial|audio\s+oficial|offizielles\s+musikvideo|not\s+a\s+mv|color\s+coded|eng\s+sub|가사|官方|music\s*video)[^\)\]]*|audio|video|mv|m/v|letra|paroles|hd|4k|hq|explicit|clean|remaster(?:ed)?(?:\s*\d{4})?|live|acoustic|sped up|slowed(?:\s*\+\s*reverb)?|topic|full\s*ver\.?|original\s*ver\.?)\s*[\)\]]|【[^】]*(?:lyric|official|mv|sub|audio|full|hd|4k|和訳|歌詞)[^】]*】|\s+(?:official\s+(?:music\s+)?video|official\s+(?:audio|mv)|v[íi]deo\s+oficial|clipe\s+oficial|clip\s+officiel|m/v|mv)\s*$)"#
+        let noisePattern = #"(?:[\(\[]\s*(?:(?:[^()\[\]]|\([^()]*\))*(?:official|lyric|visuali[sz]er|clipe?\s+oficial|videoclipe|v[íi]deo\s+oficial|audio\s+oficial|offizielles\s+musikvideo|not\s+a\s+mv|color\s+coded|eng\s+sub|가사|官方|music\s*video)(?:[^()\[\]]|\([^()]*\))*|audio|video|mv|m/v|letra|paroles|hd|4k|hq|explicit|clean|remaster(?:ed)?(?:\s*\d{4})?|live|acoustic|sped up|slowed(?:\s*\+\s*reverb)?|topic|full\s*ver\.?|original\s*ver\.?)\s*[\)\]]|【[^】]*(?:lyric|official|mv|sub|audio|full|hd|4k|和訳|歌詞)[^】]*】|\s+(?:official\s+(?:music\s+)?video|official\s+(?:audio|mv)|v[íi]deo\s+oficial|clipe\s+oficial|clip\s+officiel|m/v|mv)\s*$)"#
         if let noiseRegex = try? NSRegularExpression(pattern: noisePattern, options: [.caseInsensitive]) {
             text = noiseRegex.stringByReplacingMatches(
                 in: text,
