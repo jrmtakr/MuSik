@@ -185,6 +185,7 @@ final class MediaManager {
     @ObservationIgnored private var videoIDToRelativePath: [String: String] = [:]
     @ObservationIgnored private var videoIDIndexValid = false
     @ObservationIgnored private var capturedImportPlaylistBaselines: Set<UUID> = []
+    @ObservationIgnored private var resumePlaylistTrackPath: String?
 
     init() {
         KSOptions.canBackgroundPlay = true
@@ -270,7 +271,7 @@ final class MediaManager {
             queue: .main
         ) { [weak self] _ in
             self?.isInBackground = true
-            self?.flushStateBeforeTermination()
+            self?.flushLibraryStateInBackground()
             MainThreadHangWatchdog.shared.setPaused(true)
             guard let self, self.isPlaying else { return }
             Task { @MainActor [weak self] in
@@ -601,14 +602,13 @@ final class MediaManager {
         otherFiles = loadedOthers
         folders = loadedFolders
 
-        if !previousPathSet.isEmpty, !didUserClearQueueThisSession {
-            let existingQueueSet = Set(upNextPaths)
-            let newlyAdded = loadedItems
-                .filter { !previousPathSet.contains($0.relativePath) && !existingQueueSet.contains($0.relativePath) && currentItem?.relativePath != $0.relativePath }
-                .map(\.relativePath)
-            if !newlyAdded.isEmpty {
-                upNextPaths.append(contentsOf: newlyAdded.shuffled())
-            }
+        let validPathSet = Set(loadedItems.map(\.relativePath))
+        let prunedUpNext = upNextPaths.filter { validPathSet.contains($0) }
+        let prunedManual = manualQueuePaths.filter { validPathSet.contains($0) }
+        if prunedUpNext.count != upNextPaths.count || prunedManual.count != manualQueuePaths.count {
+            upNextPaths = prunedUpNext
+            manualQueuePaths = prunedManual
+            saveLibraryState()
         }
 
         // Ensure Inbox files, newly discovered external imports, and interrupted pre-play AI tasks are all queued.
@@ -1158,6 +1158,18 @@ final class MediaManager {
         activePlaylistID = playlistID
         if let playlistID {
             lastPlaylistID = playlistID
+            if let pl = playlists.first(where: { $0.id == playlistID }),
+               playlistContains(item, in: pl) {
+                resumePlaylistTrackPath = item.relativePath
+            } else if let resumePath = resumePlaylistTrackPath,
+                      let pl = playlists.first(where: { $0.id == playlistID }),
+                      pl.itemFileNames.contains(resumePath) || pl.itemFileNames.contains((resumePath as NSString).lastPathComponent) {
+                // Keep the resume anchor while playing an externally queued song inside this playlist.
+            } else {
+                resumePlaylistTrackPath = nil
+            }
+        } else {
+            resumePlaylistTrackPath = nil
         }
         recordRecent(item.relativePath)
         ensureThumbnailLoaded(for: item, maxDimension: 600)
@@ -1847,20 +1859,30 @@ final class MediaManager {
         return "Library"
     }
 
+    private func currentQueueAnchorIndex(in queue: [MediaItem]) -> Int? {
+        if let currentItem, let idx = queue.firstIndex(where: { $0.id == currentItem.id }) {
+            return idx
+        }
+        if let resumePath = resumePlaylistTrackPath,
+           let resumeIdx = queue.firstIndex(where: { $0.relativePath == resumePath }) {
+            return resumeIdx
+        }
+        return nil
+    }
+
     var continuePlayingItems: [MediaItem] {
         let queue = activeQueue
         guard !queue.isEmpty else { return [] }
         if isShuffleEnabled {
             let order = shuffleBag.upcomingPreview(
                 queue: queue.map(\.relativePath),
-                current: currentItem?.relativePath,
+                current: currentItem?.relativePath ?? resumePlaylistTrackPath,
                 contextKey: shuffleContextKey
             )
             let byPath = Dictionary(queue.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
             return order.compactMap { byPath[$0] }
         }
-        guard let currentItem,
-              let index = queue.firstIndex(where: { $0.id == currentItem.id }) else {
+        guard let index = currentQueueAnchorIndex(in: queue) else {
             return queue
         }
         let nextIndex = index + 1
@@ -1870,8 +1892,8 @@ final class MediaManager {
         return Array(queue[nextIndex...])
     }
 
-    /// Builds a freshly randomized launch queue containing all cached audios & videos,
-    /// keeping any manually pinned queue items at the very front.
+    /// Reconciles persisted personal queue paths with files on disk without pre-filling the
+    /// whole library on launch (which would override playlists and Discover Auto-Play).
     func populateLaunchRandomizedQueue() {
         let validSet = Set(items.map(\.relativePath))
         guard !validSet.isEmpty else {
@@ -1879,14 +1901,17 @@ final class MediaManager {
             manualQueuePaths = []
             return
         }
-        let pinned = manualQueuePaths.filter { validSet.contains($0) && $0 != currentItem?.relativePath }
-        let pinnedSet = Set(pinned)
-        let remainingShuffled = items
-            .map(\.relativePath)
-            .filter { !pinnedSet.contains($0) && $0 != currentItem?.relativePath }
-            .shuffled()
+        var seenUpNext = Set<String>()
+        let validUpNext = upNextPaths.filter {
+            validSet.contains($0) && $0 != currentItem?.relativePath && seenUpNext.insert($0).inserted
+        }
+        var seenManual = Set<String>()
+        let pinned = manualQueuePaths.filter {
+            validSet.contains($0) && $0 != currentItem?.relativePath && seenManual.insert($0).inserted
+        }
+        let missingPinned = pinned.filter { !seenUpNext.contains($0) }
         manualQueuePaths = pinned
-        upNextPaths = pinned + remainingShuffled
+        upNextPaths = missingPinned + validUpNext
         saveLibraryState()
     }
 
@@ -1900,12 +1925,19 @@ final class MediaManager {
         statusMessage = "Randomized queue (\(pool.count) items)"
     }
 
-    func addToNextPlay(_ item: MediaItem) {
+    func addToNextPlay(_ item: MediaItem, afterPaths: Set<String> = []) {
         didUserClearQueueThisSession = false
         upNextPaths.removeAll { $0 == item.relativePath }
-        upNextPaths.insert(item.relativePath, at: 0)
         manualQueuePaths.removeAll { $0 == item.relativePath }
-        manualQueuePaths.insert(item.relativePath, at: 0)
+        if afterPaths.isEmpty {
+            upNextPaths.insert(item.relativePath, at: 0)
+            manualQueuePaths.insert(item.relativePath, at: 0)
+        } else {
+            let upIdx = upNextPaths.lastIndex(where: { afterPaths.contains($0) }).map { $0 + 1 } ?? 0
+            upNextPaths.insert(item.relativePath, at: min(upIdx, upNextPaths.count))
+            let manIdx = manualQueuePaths.lastIndex(where: { afterPaths.contains($0) }).map { $0 + 1 } ?? 0
+            manualQueuePaths.insert(item.relativePath, at: min(manIdx, manualQueuePaths.count))
+        }
         saveLibraryState()
         statusMessage = "Playing Next: \(item.displayTitle)"
     }
@@ -1982,7 +2014,9 @@ final class MediaManager {
     }
 
     func moveUpNext(from source: IndexSet, to destination: Int) {
+        let manualSet = Set(manualQueuePaths)
         upNextPaths.move(fromOffsets: source, toOffset: destination)
+        manualQueuePaths = upNextPaths.filter { manualSet.contains($0) }
         saveLibraryState()
     }
 
@@ -2064,8 +2098,7 @@ final class MediaManager {
             return
         }
 
-        guard let currentItem,
-              let index = queue.firstIndex(where: { $0.id == currentItem.id }) else {
+        guard let index = currentQueueAnchorIndex(in: queue) else {
             if let first = queue.first { play(first, inPlaylist: activePlaylistID) }
             return
         }
@@ -2075,14 +2108,24 @@ final class MediaManager {
             play(queue[nextIndex], inPlaylist: activePlaylistID)
         } else if !fromQueueOnly && activePlaylistID != nil && repeatMode == .off && DiscoverQueueService.isAutoPlayEnabledSync {
             let seed = currentItem
-            Task { @MainActor in
-                _ = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed)
+            isPlaying = false
+            pendingAutoDiscoverTask?.cancel()
+            pendingAutoDiscoverTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed)
+                guard !Task.isCancelled else { return }
+                if !started {
+                    self.pause()
+                    self.seek(to: 0)
+                    BackgroundWorkCoordinator.shared.refreshBackgroundState()
+                }
             }
-        } else if !fromQueueOnly, let first = queue.first {
+        } else if !fromQueueOnly && repeatMode == .all, let first = queue.first {
             play(first, inPlaylist: activePlaylistID)
         } else {
             pause()
             seek(to: 0)
+            Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
         }
     }
 
@@ -4004,9 +4047,11 @@ final class MediaManager {
             return
         }
         likedPaths = Set(state.likedPaths)
+        var seenUpNext = Set<String>()
+        upNextPaths = state.upNextPaths.filter { seenUpNext.insert($0).inserted }
+        var seenManual = Set<String>()
+        manualQueuePaths = (state.manualQueuePaths ?? []).filter { seenManual.insert($0).inserted }
         recentPaths = state.recentPaths
-        upNextPaths = state.upNextPaths
-        manualQueuePaths = state.manualQueuePaths ?? []
         customMetadataByPath = state.customMetadataByPath
         lastPlaylistID = state.lastPlaylistID
         repeatMode = state.repeatMode
@@ -4024,6 +4069,37 @@ final class MediaManager {
         loadPlaylists()
         loadLibraryState()
         loadLocalFiles()
+    }
+
+    /// Saves state asynchronously on `libraryStateSaveQueue` under a background task assertion so
+    /// locking the screen or backgrounding never stalls the main actor / audio controls.
+    private func flushLibraryStateInBackground() {
+        pendingLibraryStateSaveTask?.cancel()
+        pendingLibraryStateSaveTask = nil
+        let state = snapshotLibraryState()
+        let url = libraryStateFileURL
+        let queue = libraryStateSaveQueue
+        let playlistsSnapshot = playlists
+        let playlistsURL = playlistsFileURL
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        taskID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.FlushStateBackground") {
+            if taskID != .invalid {
+                UIApplication.shared.endBackgroundTask(taskID)
+                taskID = .invalid
+            }
+        }
+        queue.async {
+            Self.writeLibraryState(state, to: url)
+            if let data = try? JSONEncoder().encode(playlistsSnapshot) {
+                try? data.write(to: playlistsURL, options: [.atomic])
+            }
+            DispatchQueue.main.async {
+                if taskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(taskID)
+                    taskID = .invalid
+                }
+            }
+        }
     }
 
     func flushStateBeforeTermination() {
@@ -4340,6 +4416,7 @@ final class MediaManager {
                         if let currentItem = self.currentItem {
                             self.updateNowPlayingInfo(for: currentItem)
                         }
+                        BackgroundWorkCoordinator.shared.refreshBackgroundState()
                     }
                 }
             }
@@ -4375,6 +4452,7 @@ final class MediaManager {
                         if let currentItem = self.currentItem {
                             self.updateNowPlayingInfo(for: currentItem)
                         }
+                        BackgroundWorkCoordinator.shared.refreshBackgroundState()
                     }
                 }
             }
@@ -4395,6 +4473,7 @@ final class MediaManager {
             if let currentItem {
                 updateNowPlayingInfo(for: currentItem)
             }
+            Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
         }
     }
 
@@ -4504,8 +4583,7 @@ final class MediaManager {
             }
             return nil
         }
-        guard let currentItem,
-              let index = queue.firstIndex(where: { $0.id == currentItem.id }) else {
+        guard let index = currentQueueAnchorIndex(in: queue) else {
             return queue.first.map { ($0, false) }
         }
         let nextIndex = index + 1

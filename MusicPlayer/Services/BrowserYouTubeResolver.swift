@@ -515,6 +515,8 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         config.userContentController = ucc
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
+        config.allowsAirPlayForMediaPlayback = false
+        config.allowsPictureInPictureMediaPlayback = false
         config.mediaTypesRequiringUserActionForPlayback = []
 
         let wv = WKWebView(frame: CGRect(x: -400, y: -400, width: 320, height: 180), configuration: config)
@@ -615,8 +617,10 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
                 var v = document.querySelector('video');
                 if (v) {
+                    v.defaultMuted = true;
                     v.muted = true;
                     v.volume = 0;
+                    try { v.setAttribute('muted', ''); v.setAttribute('playsinline', ''); } catch (e) {}
                     if (v.paused) {
                         var pPromise = v.play();
                         if (pPromise && typeof pPromise.catch === 'function') pPromise.catch(function(){});
@@ -1216,8 +1220,11 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         var origPlay = HTMLMediaElement.prototype.play;
         HTMLMediaElement.prototype.play = function() {
             try {
+                this.defaultMuted = true;
                 this.muted = true;
                 this.volume = 0;
+                this.setAttribute('muted', '');
+                this.setAttribute('playsinline', '');
                 if (this.currentSrc || this.src) postMediaURL(this.currentSrc || this.src);
             } catch (e) {}
             try {
@@ -1235,8 +1242,10 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                     enumerable: srcDesc.enumerable,
                     get: srcDesc.get,
                     set: function(val) {
+                        this.defaultMuted = true;
                         this.muted = true;
                         this.volume = 0;
+                        try { this.setAttribute('muted', ''); this.setAttribute('playsinline', ''); } catch (e) {}
                         if (val) postMediaURL(String(val));
                         return srcDesc.set.call(this, val);
                     }

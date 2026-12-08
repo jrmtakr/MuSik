@@ -192,21 +192,28 @@ final class EqualizerAudioPlayer {
         applyPreset(.flat)
     }
 
-    private var activeFormat: AVAudioFormat? {
-        get { activeDeckIsA ? deckAFormat : deckBFormat }
-        set {
-            if activeDeckIsA { deckAFormat = newValue } else { deckBFormat = newValue }
-        }
+    private func deckFormat(isDeckA: Bool) -> AVAudioFormat? {
+        isDeckA ? deckAFormat : deckBFormat
     }
 
-    private func connectActiveDeck(format: AVAudioFormat, forceReconnect: Bool = false) throws {
+    private func setDeckFormat(_ format: AVAudioFormat?, isDeckA: Bool) {
+        if isDeckA { deckAFormat = format } else { deckBFormat = format }
+    }
+
+    private func connectDeck(isDeckA: Bool, format: AVAudioFormat, forceReconnect: Bool = false) throws {
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw NSError(domain: "EqualizerAudioPlayer", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid audio format"])
         }
         rebuildGraphIfNeeded()
-        if activeFormat == format && !forceReconnect { return }
-        engine.connect(activeNode, to: deckMixerNode, fromBus: 0, toBus: activeBus, format: format)
-        activeFormat = format
+        if deckFormat(isDeckA: isDeckA) == format && !forceReconnect { return }
+        let node = isDeckA ? deckA : deckB
+        let bus: AVAudioNodeBus = isDeckA ? 0 : 1
+        engine.connect(node, to: deckMixerNode, fromBus: 0, toBus: bus, format: format)
+        setDeckFormat(format, isDeckA: isDeckA)
+    }
+
+    private func connectActiveDeck(format: AVAudioFormat, forceReconnect: Bool = false) throws {
+        try connectDeck(isDeckA: activeDeckIsA, format: format, forceReconnect: forceReconnect)
     }
 
     private func abortCrossfade() {
@@ -269,35 +276,31 @@ final class EqualizerAudioPlayer {
             throw NSError(domain: "EqualizerAudioPlayer", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid crossfade audio format"])
         }
 
-        // Increment generation first so the outgoing deck's previous completion callback is cleanly ignored.
-        scheduleGeneration &+= 1
-
-        crossfadeTimer?.invalidate()
-        crossfadeTimer = nil
-
-        // Ensure any earlier stale third track is stopped cleanly before flipping decks.
-        outgoingNode.stop()
-        outgoingNode.volume = 1.0
-
-        let fadingOutNode = activeNode
-        let initialOutVolume = fadingOutNode.volume
-        activeDeckIsA.toggle()
-        let fadingInNode = activeNode
-
+        let incomingDeckIsA = !activeDeckIsA
+        let fadingInNode = incomingDeckIsA ? deckA : deckB
         fadingInNode.stop()
         fadingInNode.volume = 0.0
-        try connectActiveDeck(format: format, forceReconnect: false)
-
-        currentFile = newFile
-        duration = sampleRate > 0 ? Double(newFile.length) / sampleRate : 0
-        currentTime = 0
-        seekOffsetSeconds = 0
+        try connectDeck(isDeckA: incomingDeckIsA, format: format, forceReconnect: false)
 
         timePitchNode.rate = playbackRate
         if !engine.isRunning {
             engine.prepare()
             try engine.start()
         }
+
+        // Only flip active deck state once the incoming node and engine are ready.
+        scheduleGeneration &+= 1
+        crossfadeTimer?.invalidate()
+        crossfadeTimer = nil
+
+        let fadingOutNode = activeNode
+        let initialOutVolume = fadingOutNode.volume
+        activeDeckIsA = incomingDeckIsA
+
+        currentFile = newFile
+        duration = sampleRate > 0 ? Double(newFile.length) / sampleRate : 0
+        currentTime = 0
+        seekOffsetSeconds = 0
 
         scheduleSegment(fromSeconds: 0)
         fadingInNode.play()
@@ -356,7 +359,7 @@ final class EqualizerAudioPlayer {
         guard let file = currentFile else { return }
         do {
             rebuildGraphIfNeeded()
-            if activeFormat == nil {
+            if deckFormat(isDeckA: activeDeckIsA) == nil {
                 let format = file.processingFormat
                 let resumeFrom = currentTime
                 try connectActiveDeck(format: format, forceReconnect: true)

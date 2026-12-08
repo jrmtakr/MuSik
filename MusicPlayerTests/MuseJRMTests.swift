@@ -2675,4 +2675,88 @@ final class MuseJRMTests: XCTestCase {
         MediaManager.shared.delete(imported)
         XCTAssertNil(MediaManager.shared.existingMediaItem(forVideoID: secondID))
     }
+
+    func testYouTubeNamingPromptMultilingualAndChannelCases() {
+        let cases: [(title: String, channel: String?, expTitle: String, expArtist: String, expUploader: String?)] = [
+            ("SHOWTIME - YE (KANYE WEST)", "Tudor Tudor", "SHOWTIME", "Ye", "Tudor Tudor"),
+            ("周杰倫 Jay Chou【稻香 Rice Field】-Official Music Video", "周杰倫 Jay Chou", "稻香", "Jay Chou", nil),
+            ("Full Audio: Tujhe Kitna Chahne Lage | Kabir Singh | Mithoon Feat. Arijit Singh | Shahid K, Kiara A", "T-Series", "Tujhe Kitna Chahne Lage", "Arijit Singh", "T-Series"),
+            ("[MV] IU(아이유) _ Blueming(블루밍)", "1theK (원더케이)", "Blueming", "IU", "1theK (원더케이)"),
+            ("【imase】NIGHT DANCER（Official Audio）", "imase", "NIGHT DANCER", "imase", nil),
+            ("スピッツ / チェリー", "spitzclips", "チェリー", "Spitz", "spitzclips"),
+            ("Godzilla (feat. Juice WRLD) [Official Audio]", "EminemMusic", "Godzilla", "Eminem", nil),
+            ("BTS - Fake Love (Audio)", "Playlist Bts", "Fake Love", "BTS", "Playlist Bts"),
+            ("Lag Jaa Gale - Sadhana, Lata Mangeshkar, Woh Kaun Thi Romantic Song", "Ultra Bollywood", "Lag Jaa Gale", "Lata Mangeshkar", "Ultra Bollywood"),
+            ("米津玄師 - 感電   Kenshi Yonezu - KANDEN", "Kenshi Yonezu  米津玄師", "感電", "Kenshi Yonezu", nil),
+            ("【第75回NHK紅白歌合戦 歌唱曲】踊り子 / Vaundy：MUSIC VIDEO", "Vaundy", "踊り子", "Vaundy", nil),
+            ("(G)I-DLE Queencard Lyrics ((여자)아이들 퀸카 가사) (Color Coded Lyrics)", "Jaeguchi", "Queencard", "(G)I-DLE", "Jaeguchi")
+        ]
+
+        for c in cases {
+            let res = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: c.title, rawAuthor: c.channel)
+            XCTAssertEqual(res.title, c.expTitle, "Title mismatch for '\(c.title)'")
+            XCTAssertEqual(res.artist, c.expArtist, "Artist mismatch for '\(c.title)'")
+            XCTAssertEqual(res.uploader, c.expUploader, "Uploader mismatch for '\(c.title)'")
+        }
+    }
+
+    @MainActor
+    func testQueueOrderingAfterPathsAndLaunchQueueGuards() throws {
+        let mgr = MediaManager.shared
+        let savedUpNext = mgr.upNextPaths
+        let savedManual = mgr.manualQueuePaths
+        defer {
+            mgr.upNextPaths = savedUpNext
+            mgr.manualQueuePaths = savedManual
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+        var urls: [URL] = []
+        var imported: [MediaItem] = []
+        for idx in 1...3 {
+            let url = dir.appendingPathComponent("q_test_\(idx)_\(UUID().uuidString).m4a")
+            try Data("audio-\(idx)".utf8).write(to: url)
+            urls.append(url)
+            if let item = mgr.fastImportDownloadedFile(
+                from: url,
+                preferredFileName: "QueueTest\(idx)_\(UUID().uuidString).m4a",
+                title: "Song \(idx)",
+                artist: "Artist",
+                enqueueSongID: false,
+                flushState: false
+            ) {
+                imported.append(item)
+            }
+        }
+        defer {
+            for item in imported { mgr.delete(item) }
+            for u in urls { try? FileManager.default.removeItem(at: u) }
+        }
+        XCTAssertEqual(imported.count, 3)
+        let a = imported[0]
+        let b = imported[1]
+        let c = imported[2]
+
+        mgr.upNextPaths = []
+        mgr.manualQueuePaths = []
+
+        // Launch queue reconciliation does not stuff arbitrary unqueued library items into upNextPaths.
+        mgr.populateLaunchRandomizedQueue()
+        XCTAssertTrue(mgr.upNextPaths.isEmpty)
+
+        // Tap-order preservation with afterPaths: A tapped first, B after A, C ahead at front.
+        mgr.addToNextPlay(a)
+        mgr.addToNextPlay(b, afterPaths: [a.relativePath])
+        XCTAssertEqual(mgr.upNextPaths.prefix(2).map { $0 }, [a.relativePath, b.relativePath])
+        XCTAssertEqual(mgr.manualQueuePaths.prefix(2).map { $0 }, [a.relativePath, b.relativePath])
+
+        mgr.addToNextPlay(c)
+        XCTAssertEqual(mgr.upNextPaths.prefix(3).map { $0 }, [c.relativePath, a.relativePath, b.relativePath])
+        XCTAssertEqual(mgr.manualQueuePaths.prefix(3).map { $0 }, [c.relativePath, a.relativePath, b.relativePath])
+
+        // Moving C from index 0 to index 2 keeps manualQueuePaths in lockstep with upNextPaths.
+        mgr.moveUpNext(from: IndexSet(integer: 0), to: 3)
+        XCTAssertEqual(mgr.upNextPaths.prefix(3).map { $0 }, [a.relativePath, b.relativePath, c.relativePath])
+        XCTAssertEqual(mgr.manualQueuePaths.prefix(3).map { $0 }, [a.relativePath, b.relativePath, c.relativePath])
+    }
 }

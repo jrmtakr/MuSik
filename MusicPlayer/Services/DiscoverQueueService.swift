@@ -127,8 +127,25 @@ final class DiscoverQueueService {
     var isLoading: Bool = false
     var isResolvingPlayback: Bool = false
     @ObservationIgnored private var playRequestGeneration = 0
+    @ObservationIgnored private var nextPlayNextSeq = 0
+    @ObservationIgnored private var recentPlayNextCompletions: [(seq: Int, path: String)] = []
     var activePlayingID: String?
     var statusMessage: String?
+
+    private func nextPlayNextSequence() -> Int {
+        nextPlayNextSeq &+= 1
+        return nextPlayNextSeq
+    }
+
+    private func insertPlayNextPreservingTapOrder(_ item: MediaItem, sequence: Int) {
+        let laterPaths = Set(recentPlayNextCompletions.filter { $0.seq > sequence }.map(\.path))
+        MediaManager.shared.addToNextPlay(item, afterPaths: laterPaths)
+        recentPlayNextCompletions.removeAll { $0.path == item.relativePath }
+        recentPlayNextCompletions.append((sequence, item.relativePath))
+        if recentPlayNextCompletions.count > 24 {
+            recentPlayNextCompletions.removeFirst(recentPlayNextCompletions.count - 24)
+        }
+    }
 
     /// True whenever playback is actively advancing through Discover Queue instead of the user's
     /// personal Playing Next / playlist queue (preserved intact until the user switches back).
@@ -470,12 +487,13 @@ final class DiscoverQueueService {
         let hlsStreams = candidateStreams.filter { $0.isHLS }
         let audioStreams = candidateStreams.filter { $0.isAudio && !$0.isHLS }
         let directAny = candidateStreams.filter { !$0.isHLS && $0.pairedAudioURL == nil }
+        let singleFileFallback = candidateStreams.first(where: { $0.pairedAudioURL == nil })
 
         let chosenStream: DetectedBrowserMedia?
         if preferVideo {
-            chosenStream = videoProgressive.first ?? hlsStreams.first ?? directAny.first ?? candidateStreams.first
+            chosenStream = videoProgressive.first ?? hlsStreams.first ?? directAny.first ?? singleFileFallback ?? candidateStreams.first
         } else {
-            chosenStream = audioStreams.first ?? videoProgressive.first ?? hlsStreams.first ?? directAny.first ?? candidateStreams.first
+            chosenStream = audioStreams.first ?? videoProgressive.first ?? hlsStreams.first ?? directAny.first ?? singleFileFallback ?? candidateStreams.first
         }
 
         guard let stream = chosenStream else { return false }
@@ -612,7 +630,7 @@ final class DiscoverQueueService {
     func enqueueNext(_ discoverItem: DiscoverQueueItem, downloader: WebMediaDownloader) {
         let mm = MediaManager.shared
         if let local = findCachedLocalMatch(for: discoverItem, in: mm.items) {
-            mm.addToNextPlay(local)
+            insertPlayNextPreservingTapOrder(local, sequence: nextPlayNextSequence())
             return
         }
         cacheOffline(discoverItem, downloader: downloader, playNextWhenSaved: true)
@@ -637,32 +655,44 @@ final class DiscoverQueueService {
               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(videoID)") else {
             return
         }
+        let seq = playNextWhenSaved ? nextPlayNextSequence() : 0
+        let preferAudioOnly = (discoverItem.kind != .video)
         statusMessage = "Caching \(discoverItem.title)..."
         Task { @MainActor in
-            let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+            var resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
                 for: watchURL,
                 videoID: videoID,
                 titleHint: discoverItem.title,
                 authorHint: discoverItem.artist,
                 durationHint: discoverItem.durationSeconds
             )
-            guard let resolved, !resolved.streams.isEmpty,
-                  let primary = (discoverItem.kind == .video
-                    ? resolved.streams.first(where: { !$0.isAudio })
-                    : resolved.streams.first(where: { $0.isAudio })) ?? resolved.streams.first else {
+            if resolved == nil || (resolved?.streams.isEmpty ?? true) {
+                resolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(videoID: videoID)?.result
+            }
+            guard let resolved, !resolved.streams.isEmpty else {
+                MediaManager.shared.errorMessage = "Could not cache \"\(discoverItem.title)\"."
+                statusMessage = nil
+                return
+            }
+            let prioritized = WebMediaDownloader.prioritizeCandidatesForImport(
+                resolved.streams,
+                preferAudioOnly: preferAudioOnly
+            )
+            guard let primary = prioritized.first else {
                 MediaManager.shared.errorMessage = "Could not cache \"\(discoverItem.title)\"."
                 statusMessage = nil
                 return
             }
             let saved = await downloader.downloadGroupTrackOffline(
                 primary,
-                fallbackStreams: resolved.streams.filter { $0.url != primary.url },
-                sourceVideoID: videoID
+                fallbackStreams: Array(prioritized.dropFirst()),
+                sourceVideoID: videoID,
+                preferAudioOnly: preferAudioOnly
             )
             statusMessage = nil
             if let saved {
                 if playNextWhenSaved {
-                    MediaManager.shared.addToNextPlay(saved)
+                    insertPlayNextPreservingTapOrder(saved, sequence: seq)
                 } else if addToQueueWhenSaved {
                     MediaManager.shared.addToQueue(saved)
                 } else {

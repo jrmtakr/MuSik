@@ -46,15 +46,19 @@ final class ImportKeepAlive {
             player = nil
         }
 
-        // If a phone call etc. interrupts us, pick back up afterwards.
+        // If a phone call etc. interrupts us, pick back up afterwards only if music isn't already playing.
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
-            object: nil,
+            object: AVAudioSession.sharedInstance(),
             queue: .main
         ) { [weak self] note in
             guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+            let optionsRaw = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            guard options.contains(.shouldResume) else { return }
             Task { @MainActor in
+                guard !MediaManager.shared.isPlaying else { return }
                 self?.player?.play()
             }
         }

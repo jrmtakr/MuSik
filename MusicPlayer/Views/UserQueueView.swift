@@ -63,7 +63,7 @@ struct UserQueueContentView: View {
     private struct QueuedRow: Identifiable {
         let index: Int
         let item: MediaItem
-        var id: String { "\(index):\(item.relativePath)" }
+        var id: String { item.relativePath }
     }
 
     private var queuedRows: [QueuedRow] {
@@ -775,12 +775,16 @@ struct QueueSongPickerSheet: View {
     private var filteredSongs: [MediaItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let base = mediaManager.items
-        guard !q.isEmpty else { return Array(base.prefix(250)) }
+        guard !q.isEmpty else { return Array(base.prefix(500)) }
         return base.filter {
             $0.displayTitle.lowercased().contains(q)
                 || ($0.artist?.lowercased().contains(q) ?? false)
                 || $0.fileName.lowercased().contains(q)
         }
+    }
+
+    private var isUnsearchedListTruncated: Bool {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && mediaManager.items.count > 500
     }
 
     var body: some View {
@@ -880,6 +884,11 @@ struct QueueSongPickerSheet: View {
                                 .controlSize(.small)
                                 .accessibilityLabel("Add to Queue")
                             }
+                        }
+                        if isUnsearchedListTruncated {
+                            Text("Showing the 500 newest songs. Search above to filter all \(mediaManager.items.count) items.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }

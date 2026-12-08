@@ -106,8 +106,15 @@ enum ArtistDatabase {
         "worldstarhiphop", "genius", "vevo", "chillcity", "arctic empire", "david dean burkhart",
         "alexrainbirdmusic", "chilledcow", "lofi girl", "unique vibes", "royal bass", "cloud vibes",
         "hybe labels", "smtown", "jyp entertainment", "yg entertainment", "starship", "cube entertainment",
-        "sony music", "sony music japan", "universal music", "warner music", "warner music japan",
-        "avex", "aniplex", "toho animation", "king records", "lantis"
+        "sony music", "sony music japan", "sony music india", "universal music", "warner music",
+        "warner music japan", "universal music deutschland", "universal music japan",
+        "avex", "aniplex", "toho animation", "king records", "lantis",
+        "t series", "tseries", "tips official", "ultra bollywood", "superhit music", "superhit",
+        "1thek", "1thek 원더케이", "dreamer music", "太合音樂", "太合音樂 taihe music 精選",
+        "midas music", "웅키", "jaeguchi", "chaereve", "amoeba culture", "amoeba culture 아메바컬쳐",
+        "stone music", "playlist bts", "pixion", "praezone", "tudor tudor", "spitzclips",
+        "kendrick lamar spotlight", "top squad", "kishore kumar m rafi",
+        "30praum", "racionais tv"
     ]
 
     private static let channelKeywordTokens: [String] = [
@@ -115,7 +122,7 @@ enum ArtistDatabase {
         "music channel", "official channel", "top hits", "vibes", "mixes", "mixtape",
         "unofficial", "audio only", "karaoke", "instrumental", "covers", "cover",
         "fanpage", "fan page", "archive", "vault", "records", "promotions", "promo",
-        "network", "radio"
+        "network", "radio", "bollywood", "spotlight"
     ]
 
     static func isUnknownArtistPlaceholder(_ raw: String?) -> Bool {
@@ -143,7 +150,7 @@ enum ArtistDatabase {
         "news", "clips", "edits", "amv", "gmv", "uploads", "uploader", "reupload",
         "unofficial", "tribute", "covers", "karaoke",
         "unkn0wn", "bot", "vibes", "musicvideo",
-        "musicchannel", "tophits"
+        "musicchannel", "tophits", "bollywood", "superhit", "spotlight"
     ]
 
     static func looksLikeFanOrGenericUploader(_ raw: String, customIgnoredChannels: Set<String> = []) -> Bool {
@@ -158,6 +165,9 @@ enum ArtistDatabase {
                        "lyrics", "promo", "promotions", "uploads", "uploader", "reupload",
                        "unofficial", "lover", "unkn0wn", "idk"] {
             if compact.contains(marker) { return true }
+        }
+        if compact.count >= 6 && (compact.hasSuffix("clips") || compact.hasSuffix("lyrics")) {
+            return true
         }
         return false
     }
@@ -231,7 +241,30 @@ enum ArtistDatabase {
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "\u{00A0}", with: " ")
-            .replacingOccurrences(of: #"(?i)#shorts\b"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "｜", with: " | ")
+            .replacingOccurrences(of: "│", with: " | ")
+            .replacingOccurrences(of: "（", with: "(")
+            .replacingOccurrences(of: "）", with: ")")
+            .replacingOccurrences(of: "［", with: "[")
+            .replacingOccurrences(of: "］", with: "]")
+            .replacingOccurrences(of: "⧸", with: " / ")
+            .replacingOccurrences(of: "／", with: " / ")
+            .replacingOccurrences(of: "：", with: ": ")
+            .replacingOccurrences(of: "“", with: "\"")
+            .replacingOccurrences(of: "”", with: "\"")
+            .replacingOccurrences(of: "‘", with: "'")
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "｢", with: "「")
+            .replacingOccurrences(of: "｣", with: "」")
+        working = String(working.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            if (0x1F000...0x1FAFF).contains(v) || (0x2600...0x27BF).contains(v) || v == 0xFE0F || v == 0x200D {
+                return false
+            }
+            return true
+        })
+        working = working
+            .replacingOccurrences(of: #"(?i)(?:^|\s)#[^\s]+"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -254,30 +287,42 @@ enum ArtistDatabase {
             working = regex.stringByReplacingMatches(in: working, range: NSRange(location: 0, length: ns.length), withTemplate: " ")
         }
 
-        // 2) Drop uploader credits after " - by ..." (or " — by ..." / " | by ...").
+        // 2) Drop leading prefix noise (`Full Audio:`, `[MV]`, `『MV』`, `【English Lyric Video】`, `[드라마 OST Part 4]`, etc.)
+        //    while keeping artist brackets like `【Ado】` or `【imase】` untouched.
+        let leadingPrefixPatterns = [
+            #"(?i)^(?:full\s+(?:audio|video|song|mv)|official\s+(?:music\s+)?(?:video|audio|mv)|lyrical(?:\s+video)?|lyric\s+video)\s*:\s*"#,
+            #"(?i)^(?:[\[\(【『]\s*(?:mv|m/v|official(?:\s+(?:music\s+)?video|\s+audio|\s+mv)?|(?:english\s+|color\s+coded\s+)?lyric(?:s)?(?:\s+video)?|audio|visuali[sz]er|[^\]\)】』]*\bost(?:\s+part\.?\s*\d+)?[^\]\)】』]*|[^\]\)】』]*(?:紅白歌合戦|歌唱曲)[^\]\)】』]*)\s*[\]\)】』]\s*)+"#
+        ]
+        for pat in leadingPrefixPatterns {
+            working = working.replacingOccurrences(of: pat, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // 3) Drop uploader credits after " - by ..." (or " — by ..." / " | by ...").
         working = working.replacingOccurrences(
             of: #"(?i)\s+[-–—|]\s+(?:uploaded\s+|reuploaded\s+|posted\s+)?by\s+.+$"#,
             with: "",
             options: .regularExpression
         )
 
-        // 3) Drop trailing noise segments after a separator (`" - Lyrics"`, `" - Official Audio"`, `" - prod. ..."`).
-        let segmentNoisePattern = #"(?i)\s+[-–—|]\s+(?:official\s+(?:music\s+|lyric\s+)?video|official\s+(?:audio|mv|visualizer)|lyric\s+video|music\s+video|lyrics?|audio(?:\s+only)?|visualizer|m/?v|hd|hq|4k|8k|1080p|720p|prod\.?\s+.+)$"#
+        // 4) Drop trailing noise segments after a separator (`" - Lyrics"`, `"-Official Music Video"`, `": MUSIC VIDEO"`, `" - MUSiC CLiP-"`).
+        let segmentNoisePattern = #"(?i)\s*[-–—|:]\s*(?:official\s+(?:music\s+|lyric\s+)?video|official\s+(?:audio|mv|visualizer)|music\s*clip|lyric\s+video|music\s+video|clipe\s+oficial|videoclipe\s+oficial|v[íi]deo\s+oficial|offizielles\s+musikvideo|not\s+a\s+mv|lyrics?|audio(?:\s+only)?|visuali[sz]er|m/?v|hd|hq|4k|8k|1080p|720p|prod\.?\s+.+)[-–—\s]*$"#
         while true {
             let next = working.replacingOccurrences(of: segmentNoisePattern, with: "", options: .regularExpression)
             if next == working { break }
             working = next.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        // 4) Strip bracketed noise anywhere (`(Official Video)`, `[4K]`, `(Lyric Video)`, `(prod. ...)`),
+        // 5) Strip bracketed noise anywhere (`(Official Video)`, `[4K]`, `(Lyric Video)`, `(prod. ...)`, `[가사/Lyrics]`, `(華納official 官方完整版MV)`),
         //    preserving parenthesized title parts with no noise keyword like `Luv(sic)`.
         let (withoutBracketNoise, _) = extractFeaturesAndStripNoise(from: working)
         working = withoutBracketNoise
 
-        // 5) Strip unbracketed noise labels (`Lyrics`, `Lyric Video`, `HD`, `HQ`, `4K`, `Official Video`, `prod. ...`)
+        // 6) Strip unbracketed noise labels (`Lyrics`, `Lyric Video`, `HD`, `HQ`, `4K`, `Official Video`, `prod. ...`, `官方完整版 MV`, `ENG Sub`)
         //    whether at the end of the title OR at the end of either side before `" - "` / `" — "` / `" – "` / `" | "`.
         let edgeNoisePatterns = [
-            #"(?i)(?<=\S)\s+(?:official\s+(?:music\s+|lyric\s+)?video|official\s+(?:audio|mv|visualizer)|lyric\s+video|music\s+video|lyrics?|audio\s+only|visualizer|m/?v|hd|hq|4k|8k|1080p|720p)(?=\s*$|\s+[-–—|]\s+)"#,
+            #"(?i)(?<=\S)\s+(?:official\s+(?:music\s+|lyric\s+|hd\s+)?(?:video|audio|mv|visualizer)|official\s+hd\s+mv|lyric\s+video|lyrical|lyrcial|music\s+video|performance\s+video|dance\s+practice|color\s+coded\s+lyrics|not\s+a\s+mv|clipe\s+oficial|videoclipe\s+oficial|v[íi]deo\s+oficial|offizielles\s+musikvideo|eng\s+sub|lyrics?|audio\s+only|audio|visuali[sz]er|m/?v|hd|hq|4k|8k|1080p|720p|안무연습영상|官方完整版(?:\s*mv)?|官方高畫質)(?=\s*$|\s+[-–—|]\s+)"#,
+            #"(?i)(?<=\S)\s+[-–—]\s+(?:official\s+(?:music\s+|lyric\s+|hd\s+)?(?:video|audio|mv)|lyric\s+video)(?=\s*$|\s+\|\s+)"#,
             #"(?i)(?<=\S)(?:\s+|[\(\[])prod(?:\.|uced)?(?:\s+by)?\s+[^\)\]\–\—\-|]+[\)\]]?(?=\s*$|\s+[-–—|]\s+)"#
         ]
         var changed = true
@@ -292,7 +337,9 @@ enum ArtistDatabase {
             }
         }
 
+        // 7) Clean trailing empty/dangling separator left by hash/noise removal (`Song -` -> `Song`).
         working = working
+            .replacingOccurrences(of: #"\s+[-–—|]\s*$"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -328,6 +375,157 @@ enum ArtistDatabase {
         return false
     }
 
+    private static func containsCJKOrHangul(_ text: String) -> Bool {
+        text.unicodeScalars.contains { s in
+            let v = s.value
+            return (0xAC00...0xD7AF).contains(v)
+                || (0x1100...0x11FF).contains(v)
+                || (0x3130...0x318F).contains(v)
+                || (0x3040...0x30FF).contains(v)
+                || (0x4E00...0x9FFF).contains(v)
+        }
+    }
+
+    private static func canonicalizeDualScriptArtist(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.caseInsensitiveCompare("ye") == .orderedSame {
+            return "Ye"
+        }
+        if let hit = lookup(trimmed) {
+            return hit.canonicalName
+        }
+
+        // Handle "Primary (Alias)" e.g. "YE (KANYE WEST)", "아이유(IU)", "(여자)아이들((G)I-DLE)", "크러쉬 (Crush)"
+        if let regex = try? NSRegularExpression(pattern: #"^(.+?)\s*\(([^()]{1,40})\)\s*$"#),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)),
+           let r1 = Range(m.range(at: 1), in: trimmed),
+           let r2 = Range(m.range(at: 2), in: trimmed) {
+            let outer = String(trimmed[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let inner = String(trimmed[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if outer.caseInsensitiveCompare("ye") == .orderedSame {
+                return "Ye"
+            }
+            if let hitOuter = lookup(outer) {
+                return hitOuter.canonicalName
+            }
+            if let hitInner = lookup(inner) {
+                return hitInner.canonicalName
+            }
+            // Prefer non-CJK/Latin form when scripts differ (e.g. "아이유(IU)" -> "IU")
+            if containsCJKOrHangul(outer) && !containsCJKOrHangul(inner) {
+                return canonicalizeYouTubeArtist(inner)
+            }
+            if !containsCJKOrHangul(outer) && containsCJKOrHangul(inner) {
+                return canonicalizeYouTubeArtist(outer)
+            }
+        }
+
+        // Handle "Artist / Alt" e.g. "なとり / natori", "ヨルシカ / n-buna"
+        for sub in trimmed.components(separatedBy: " / ") {
+            let cleanSub = sub.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let hit = lookup(cleanSub) {
+                return hit.canonicalName
+            }
+        }
+
+        // Handle concatenated dual-script without parens: "周杰倫 Jay Chou", "米津玄師 Kenshi Yonezu", "毛不易Mao Buyi"
+        if containsCJKOrHangul(trimmed) {
+            let tokens = trimmed.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+            if tokens.count >= 2 {
+                for splitIdx in 1..<tokens.count {
+                    let prefix = tokens[..<splitIdx].joined(separator: " ")
+                    let suffix = tokens[splitIdx...].joined(separator: " ")
+                    if let hit = lookup(suffix) { return hit.canonicalName }
+                    if let hit = lookup(prefix) { return hit.canonicalName }
+                }
+            }
+            if let m = trimmed.range(of: #"[A-Za-z][A-Za-z0-9\s.&'-]{1,}$"#, options: .regularExpression) {
+                let latin = String(trimmed[m]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let head = String(trimmed[..<m.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let hit = lookup(latin) { return hit.canonicalName }
+                if let hit = lookup(head) { return hit.canonicalName }
+            }
+        }
+
+        return canonicalizeYouTubeArtist(trimmed)
+    }
+
+    private static func isDualScriptKnownArtist(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if lookup(trimmed) != nil || splitAndCanonicalize(trimmed).contains(where: { lookup($0) != nil }) {
+            return true
+        }
+        let canon = canonicalizeDualScriptArtist(trimmed)
+        return !canon.isEmpty && lookup(canon) != nil
+    }
+
+    private static func cleanDualScriptTitle(_ raw: String) -> String {
+        var title = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Strip matching outer single/double quotes when wrapping the whole title ('TOMBOY')
+        if (title.hasPrefix("'") && title.hasSuffix("'")) || (title.hasPrefix("\"") && title.hasSuffix("\"")),
+           title.count >= 3 {
+            title = String(title.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // Drop parenthetical bilingual translation/context at the end:
+        // "Blueming(블루밍)" -> "Blueming", "봄날 (Spring Day)" -> "봄날", "新時代 (ウタ from ONE PIECE FILM RED)" -> "新時代"
+        if let regex = try? NSRegularExpression(pattern: #"^(.+?)\s*\(([^()]{1,60})\)\s*$"#),
+           let m = regex.firstMatch(in: title, range: NSRange(location: 0, length: (title as NSString).length)),
+           let r1 = Range(m.range(at: 1), in: title),
+           let r2 = Range(m.range(at: 2), in: title) {
+            let outer = String(title[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let inner = String(title[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let outerHasCJK = containsCJKOrHangul(outer)
+            let innerHasCJK = containsCJKOrHangul(inner)
+            if (outerHasCJK != innerHasCJK) || (outerHasCJK && inner.lowercased().contains(" from ")) {
+                title = outer
+            }
+        }
+
+        // Drop trailing English translation after CJK title: "稻香 Rice Field" -> "稻香", "江南 River South" -> "江南"
+        if containsCJKOrHangul(title),
+           let regex = try? NSRegularExpression(pattern: #"^([^\x00-\x7F].*?)\s+([A-Za-z][A-Za-z0-9\s'!?.&,-]{2,})$"#),
+           let m = regex.firstMatch(in: title, range: NSRange(location: 0, length: (title as NSString).length)),
+           let r1 = Range(m.range(at: 1), in: title) {
+            let cjkPart = String(title[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if containsCJKOrHangul(cjkPart) && !cjkPart.isEmpty {
+                title = cjkPart
+            }
+        }
+
+        return title.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func findKnownArtistInBlurb(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Check "Feat. Artist" / "Ft. Artist" first
+        if let regex = try? NSRegularExpression(pattern: #"(?i)\b(?:feat\.?|ft\.?|featuring)\s+([^,|()\[\]]+)"#),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)),
+           let r = Range(m.range(at: 1), in: trimmed) {
+            let featName = String(trimmed[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !featName.isEmpty {
+                return canonicalizeDualScriptArtist(featName)
+            }
+        }
+
+        // Otherwise check comma-separated tokens for a known catalog artist
+        for part in trimmed.components(separatedBy: ",") {
+            let p = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !p.isEmpty else { continue }
+            if isDualScriptKnownArtist(p) {
+                return canonicalizeDualScriptArtist(p)
+            }
+        }
+        return nil
+    }
+
     private static func classifyYouTubeChannel(
         _ rawChannel: String?,
         parsedTitleArtist: String?
@@ -351,12 +549,12 @@ enum ArtistDatabase {
            let bodyRange = Range(match.range(at: 1), in: raw) {
             let body = String(raw[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !body.isEmpty && !isUnknownArtistPlaceholder(body) && !isJunkArtistString(body) && !looksLikeFanOrGenericUploader(body) {
-                return (canonicalizeYouTubeArtist(body), nil)
+                return (canonicalizeDualScriptArtist(body), nil)
             }
             return (nil, raw)
         }
 
-        // 2) VEVO channel (e.g. "FrankOceanVEVO", "KendrickLamarVEVO", "Artist - VEVO")
+        // 2) VEVO channel (e.g. "FrankOceanVEVO", "HikaruUtadaVEVO", "Artist - VEVO")
         let lowerRaw = raw.lowercased()
         if lowerRaw.hasSuffix("vevo") && lowerRaw != "vevo" {
             let stripped = raw
@@ -366,15 +564,14 @@ enum ArtistDatabase {
                 ? stripped
                 : stripped.replacingOccurrences(of: #"(?<=[a-z0-9])(?=[A-Z])"#, with: " ", options: .regularExpression)
             if !spaced.isEmpty && !isJunkArtistString(spaced) && !looksLikeFanOrGenericUploader(spaced) {
-                return (canonicalizeYouTubeArtist(spaced), nil)
+                return (canonicalizeDualScriptArtist(spaced), nil)
             }
             return (nil, raw)
         }
 
-        // 3a) Explicit Official artist channel (e.g. "Artist Official", "Artist - Official Channel")
-        // Checked before generic channel keyword filters so "... Official Channel" isn't rejected when the artist body is clean.
+        // 3a) Explicit Official artist channel (e.g. "Artist Official", "King Gnu official YouTube channel", "Jorge & Mateus Oficial")
         if let officialRegex = try? NSRegularExpression(
-            pattern: #"^(.+?)(?:\s*[-–—|]\s*|\s+)official(?:\s+(?:artist|music|channel|youtube))?$"#,
+            pattern: #"^(.+?)(?:\s*[-–—|]\s*|\s+)(?:official(?:\s+(?:artist|music|channel|youtube))+|official|ofici[ae]l)$"#,
             options: [.caseInsensitive]
         ),
            let match = officialRegex.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)),
@@ -385,7 +582,7 @@ enum ArtistDatabase {
                 && !isJunkArtistString(body)
                 && !looksLikeFanOrGenericUploader(body)
                 && !looksLikeUploaderChannel(body) {
-                return (canonicalizeYouTubeArtist(body), nil)
+                return (canonicalizeDualScriptArtist(body), nil)
             }
             return (nil, raw)
         }
@@ -395,16 +592,13 @@ enum ArtistDatabase {
             return (nil, raw)
         }
 
-        // 3b) Channel literally names a known catalog artist or matches the artist already parsed from the title
-        if let exactCatalog = lookup(raw) {
-            if exactCatalog.canonicalName.caseInsensitiveCompare("Kanye West") == .orderedSame
-                && raw.caseInsensitiveCompare("ye") == .orderedSame {
-                return ("Ye", nil)
-            }
-            return (exactCatalog.canonicalName, nil)
+        // 3b) Channel literally names a known catalog artist (including dual-script or "...Music") or matches title artist
+        let directCanon = canonicalizeDualScriptArtist(raw)
+        if !directCanon.isEmpty && (lookup(raw) != nil || lookup(directCanon) != nil) {
+            return (directCanon, nil)
         }
         let cleanedNoMusicSuffix = raw.replacingOccurrences(
-            of: #"(?i)\s+(?:music|official)$"#,
+            of: #"(?i)(?:\s+|(?<=[a-z0-9]))(?:music|official|ofici[ae]l)$"#,
             with: "",
             options: .regularExpression
         ).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -414,8 +608,9 @@ enum ArtistDatabase {
             return (catalog.canonicalName, nil)
         }
         if let titleArtist = parsedTitleArtist, !titleArtist.isEmpty,
-           normalizeLookupKey(titleArtist) == normalizeLookupKey(raw) {
-            return (canonicalizeYouTubeArtist(titleArtist), nil)
+           (normalizeLookupKey(titleArtist) == normalizeLookupKey(raw)
+            || normalizeLookupKey(canonicalizeDualScriptArtist(titleArtist)) == normalizeLookupKey(directCanon)) {
+            return (canonicalizeDualScriptArtist(titleArtist), nil)
         }
 
         // Arbitrary user / fan / uploader channel (e.g. "userunkn0wn", "CloudMusicPromotions")
@@ -446,7 +641,10 @@ enum ArtistDatabase {
             }
         }
 
-        // Check CJK brackets first (`【Ado】うっせぇわ`, `YOASOBI「アイドル」`)
+        // Check CJK brackets first:
+        // - "【imase】NIGHT DANCER", "【Ado】うっせぇわ"
+        // - "周杰倫 Jay Chou【稻香 Rice Field】"
+        // - "YOASOBI「群青」", "LiSA 『炎』", "Mrs. GREEN APPLE – 「青と夏」"
         let lenticHandled: Bool = {
             if let regex = try? NSRegularExpression(pattern: #"^【([^】]{1,40})】\s*(.+)$"#),
                let m = regex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
@@ -458,34 +656,55 @@ enum ArtistDatabase {
                 let isNoise = lowLeft.contains("official") || lowLeft.contains("lyric") || lowLeft.contains("mv")
                     || lowLeft.contains("sub") || lowLeft.contains("audio") || lowLeft.contains("full")
                 if !isNoise && !left.isEmpty && !right.isEmpty {
-                    let cArtist = canonicalizeYouTubeArtist(left)
-                    resolvedTitle = right
+                    let cArtist = canonicalizeDualScriptArtist(left)
+                    let cTitle = cleanDualScriptTitle(right)
+                    resolvedTitle = cTitle
                     resolvedArtist = cArtist
-                    appendCandidate(title: right, artist: cArtist)
-                    appendCandidate(title: left, artist: right)
+                    appendCandidate(title: cTitle, artist: cArtist)
+                    appendCandidate(title: left, artist: cTitle)
                     return true
                 }
             }
-            if let regex = try? NSRegularExpression(pattern: #"^([^\「\『]{1,40})[\「\『]([^\」\』]{1,80})[\」\』]"#),
+            if let regex = try? NSRegularExpression(pattern: #"^([^【】]{1,60})【([^】]{1,80})】\s*$"#),
+               let m = regex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
+               let r1 = Range(m.range(at: 1), in: working),
+               let r2 = Range(m.range(at: 2), in: working) {
+                let left = String(working[r1]).replacingOccurrences(of: #"\s*[-–—]\s*$"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let inside = String(working[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let lowInside = inside.lowercased()
+                let isNoise = lowInside.contains("official") || lowInside.contains("lyric") || lowInside == "mv"
+                if !isNoise && !left.isEmpty && !inside.isEmpty {
+                    let cArtist = canonicalizeDualScriptArtist(left)
+                    let cTitle = cleanDualScriptTitle(inside)
+                    resolvedTitle = cTitle
+                    resolvedArtist = cArtist
+                    appendCandidate(title: cTitle, artist: cArtist)
+                    return true
+                }
+            }
+            if let regex = try? NSRegularExpression(pattern: #"^([^「『]{1,60}?)[\s\-–—]*[「『]([^」』]{1,80})[」』]"#),
                let m = regex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
                let r1 = Range(m.range(at: 1), in: working),
                let r2 = Range(m.range(at: 2), in: working) {
                 let left = String(working[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let right = String(working[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !left.isEmpty && !right.isEmpty {
-                    let cArtist = canonicalizeYouTubeArtist(left)
-                    resolvedTitle = right
+                    let cArtist = canonicalizeDualScriptArtist(left)
+                    let cTitle = cleanDualScriptTitle(right)
+                    resolvedTitle = cTitle
                     resolvedArtist = cArtist
-                    appendCandidate(title: right, artist: cArtist)
+                    appendCandidate(title: cTitle, artist: cArtist)
                     return true
                 }
             }
             return false
         }()
 
-        // Check quoted pattern: Artist 'Title' / Artist "Title" / NewJeans (뉴진스) 'Super Shy' / Frank Ocean 'TROUBLE'
+        // Check quoted pattern: Artist 'Title' / NewJeans (뉴진스) 'Super Shy' / Frank Ocean 'TROUBLE'
+        // (Skip when separated by " - " so "다이나믹 듀오(Dynamicduo) - '죽일 놈 (Guilty)'" falls through cleanly to the dash splitter.)
         let quoteHandled: Bool = {
-            guard !lenticHandled else { return false }
+            guard !lenticHandled, !working.contains(" - ") else { return false }
             let patterns = [
                 #"^([^\s'\u2018"\u201C\(\[][^'\u2018"\u201C\(\[]{0,54}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+['\u2018](.+?)['\u2019]\s*$"#,
                 #"^([^\s'\u2018"\u201C\(\[][^'\u2018"\u201C\(\[]{0,54}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+["\u201C](.+?)["\u201D]\s*$"#
@@ -506,9 +725,9 @@ enum ArtistDatabase {
                        }) {
                         qArtist = qTokens[0]
                     }
-                    let qTitle = String(working[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let qTitle = cleanDualScriptTitle(String(working[r2]))
                     if !qArtist.isEmpty && !qTitle.isEmpty {
-                        let cArtist = canonicalizeYouTubeArtist(qArtist)
+                        let cArtist = canonicalizeDualScriptArtist(qArtist)
                         resolvedTitle = qTitle
                         resolvedArtist = cArtist
                         appendCandidate(title: qTitle, artist: cArtist)
@@ -520,103 +739,179 @@ enum ArtistDatabase {
         }()
 
         var splitTitleOnlyPriority: [String] = []
+        var pipeHandled = false
 
-        // Check "A - B" (with " - ", " — ", " – ", " | ", or tight hyphen)
-        var dashHandled = false
-        if !lenticHandled && !quoteHandled {
-            var matchedRange: Range<String.Index>?
-            for sep in [" - ", " — ", " – ", " | "] {
-                if let r = working.range(of: sep, options: .backwards) {
-                    matchedRange = r
-                    break
-                }
-            }
-            if matchedRange == nil,
-               let tightRegex = try? NSRegularExpression(pattern: #"(?<=[^\s\-])[-–—]\s+|(?<=\S)\s+[-–—](?=[^\s\-])"#),
-               let lastMatch = tightRegex.matches(in: working, range: NSRange(location: 0, length: (working as NSString).length)).last,
-               let r = Range(lastMatch.range, in: working) {
-                matchedRange = r
-            }
-
-            if let range = matchedRange {
-                let leftRaw = stripLeadingTrackNumber(String(working[..<range.lowerBound]))
-                var rightRaw = String(working[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let pipeRange = rightRaw.range(of: " | ", options: .backwards) {
-                    let beforePipe = String(rightRaw[..<pipeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !beforePipe.isEmpty {
-                        rightRaw = beforePipe
+        // Check multi-segment pipe blurb BEFORE generic backwards separator:
+        // e.g. "Tujhe Kitna Chahne Lage | Kabir Singh | Mithoon Feat. Arijit Singh | ..."
+        //      "Bad Bunny - Tití Me Preguntó | Un Verano Sin Ti"
+        //      "Tera Hone Laga Hoon - Ajab Prem Ki Ghazab Kahani | Atif Aslam | ..."
+        if !lenticHandled && !quoteHandled && working.contains(" | ") {
+            let pipeSegs = working.components(separatedBy: " | ")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if pipeSegs.count >= 2 {
+                let head = stripLeadingTrackNumber(pipeSegs[0])
+                var tailArtist: String?
+                for seg in pipeSegs.dropFirst() {
+                    if let found = findKnownArtistInBlurb(seg) {
+                        tailArtist = found
+                        break
                     }
                 }
+                let headHasDash = [" - ", " — ", " – "].first(where: { head.range(of: $0, options: .backwards) != nil })
+                if let sep = headHasDash, let r = head.range(of: sep, options: .backwards) {
+                    let hLeft = String(head[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let hRight = String(head[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if isDualScriptKnownArtist(hLeft) && !isDualScriptKnownArtist(hRight) {
+                        pipeHandled = true
+                        resolvedArtist = canonicalizeDualScriptArtist(hLeft)
+                        resolvedTitle = cleanDualScriptTitle(hRight)
+                        appendCandidate(title: resolvedTitle, artist: resolvedArtist)
+                    } else if !isDualScriptKnownArtist(hLeft) && !isDualScriptKnownArtist(hRight), let ta = tailArtist {
+                        pipeHandled = true
+                        resolvedArtist = ta
+                        resolvedTitle = cleanDualScriptTitle(hLeft)
+                        appendCandidate(title: resolvedTitle, artist: ta)
+                        appendCandidate(title: resolvedTitle, artist: nil)
+                    }
+                } else if let ta = tailArtist, !head.isEmpty {
+                    pipeHandled = true
+                    resolvedArtist = ta
+                    resolvedTitle = cleanDualScriptTitle(head)
+                    appendCandidate(title: resolvedTitle, artist: ta)
+                    appendCandidate(title: resolvedTitle, artist: nil)
+                }
+            }
+        }
+
+        // Check "A - B" (with " - ", " — ", " – ", " _ ", " / ", or tight hyphen)
+        var dashHandled = false
+        if !lenticHandled && !quoteHandled && !pipeHandled {
+            var overridePair: (String, String)?
+            // Dual-script repeated pair: "米津玄師 - 感電   Kenshi Yonezu - KANDEN"
+            if let dupRegex = try? NSRegularExpression(pattern: #"^(.+?)\s+[-–—]\s+(.+?)\s{2,}(.+?)\s+[-–—]\s+(.+?)$"#),
+               let m = dupRegex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
+               let r1 = Range(m.range(at: 1), in: working),
+               let r2 = Range(m.range(at: 2), in: working),
+               let r3 = Range(m.range(at: 3), in: working) {
+                let a1 = String(working[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let t1 = String(working[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let a2 = String(working[r3]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if normalizeLookupKey(canonicalizeDualScriptArtist(a1)) == normalizeLookupKey(canonicalizeDualScriptArtist(a2)) {
+                    overridePair = (a1, t1)
+                }
+            }
+
+            var leftSplitRaw: String?
+            var rightSplitRaw: String?
+            if let (l, r) = overridePair {
+                leftSplitRaw = l
+                rightSplitRaw = r
+            } else {
+                var matchedRange: Range<String.Index>?
+                for sep in [" - ", " — ", " – ", " _ ", " | "] {
+                    if let r = working.range(of: sep, options: .backwards) {
+                        matchedRange = r
+                        break
+                    }
+                }
+                if matchedRange == nil, let r = working.range(of: " / ", options: .backwards) {
+                    matchedRange = r
+                }
+                if matchedRange == nil,
+                   let tightRegex = try? NSRegularExpression(pattern: #"(?<=[^\s\-])[-–—]\s+|(?<=\S)\s+[-–—](?=[^\s\-])"#),
+                   let lastMatch = tightRegex.matches(in: working, range: NSRange(location: 0, length: (working as NSString).length)).last,
+                   let r = Range(lastMatch.range, in: working) {
+                    matchedRange = r
+                }
+                if let range = matchedRange {
+                    leftSplitRaw = stripLeadingTrackNumber(String(working[..<range.lowerBound]))
+                    var rRaw = String(working[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let pipeRange = rRaw.range(of: " | ", options: .backwards) {
+                        let beforePipe = String(rRaw[..<pipeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !beforePipe.isEmpty { rRaw = beforePipe }
+                    }
+                    rightSplitRaw = rRaw
+                }
+            }
+
+            if let leftRaw = leftSplitRaw, let rightRaw = rightSplitRaw {
                 let left = extractBracketedProjectTag(from: leftRaw).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
                 let right = extractBracketedProjectTag(from: rightRaw).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !left.isEmpty && !right.isEmpty {
                     dashHandled = true
-                    let leftKnown = lookup(left) != nil || splitAndCanonicalize(left).contains { lookup($0) != nil }
-                    let rightKnown = lookup(right) != nil || splitAndCanonicalize(right).contains { lookup($0) != nil }
+                    let leftKnown = isDualScriptKnownArtist(left)
+                    let rightKnown = isDualScriptKnownArtist(right)
                     let leftIsContext = isLikelyContextOrShowPrefix(left)
                     let rightIsContext = isLikelyContextOrShowPrefix(right)
                     let channelPrecheck = classifyYouTubeChannel(rawAuthor, parsedTitleArtist: nil).artist
 
-                    let leftMatchesChannel = channelPrecheck.map { normalizeLookupKey($0) == normalizeLookupKey(left) } ?? false
-                    let rightMatchesChannel = channelPrecheck.map { normalizeLookupKey($0) == normalizeLookupKey(right) } ?? false
+                    let leftMatchesChannel = channelPrecheck.map { normalizeLookupKey($0) == normalizeLookupKey(canonicalizeDualScriptArtist(left)) } ?? false
+                    let rightMatchesChannel = channelPrecheck.map { normalizeLookupKey($0) == normalizeLookupKey(canonicalizeDualScriptArtist(right)) } ?? false
 
-                    let canonLeft = left.contains("&") || left.contains(",") ? left : canonicalizeYouTubeArtist(left)
-                    let canonRight = right.contains("&") || right.contains(",") ? right : canonicalizeYouTubeArtist(right)
+                    let canonLeft = left.contains("&") || left.contains(",") ? left : canonicalizeDualScriptArtist(left)
+                    let canonRight = right.contains("&") || right.contains(",") ? right : canonicalizeDualScriptArtist(right)
 
                     if leftIsContext && !rightIsContext {
                         // e.g. "One Piece OP / Opening 9 - Jungle P" -> Title: "Jungle P", no reliable artist yet
-                        resolvedTitle = right
+                        resolvedTitle = cleanDualScriptTitle(right)
                         resolvedArtist = nil
-                        appendCandidate(title: right, artist: left)
-                        appendCandidate(title: left, artist: right)
-                        splitTitleOnlyPriority = [right, left]
+                        appendCandidate(title: resolvedTitle, artist: left)
+                        appendCandidate(title: left, artist: resolvedTitle)
+                        splitTitleOnlyPriority = [resolvedTitle, left]
                     } else if rightIsContext && !leftIsContext {
-                        resolvedTitle = left
+                        resolvedTitle = cleanDualScriptTitle(left)
                         resolvedArtist = nil
-                        appendCandidate(title: left, artist: right)
-                        appendCandidate(title: right, artist: left)
-                        splitTitleOnlyPriority = [left, right]
+                        appendCandidate(title: resolvedTitle, artist: right)
+                        appendCandidate(title: right, artist: resolvedTitle)
+                        splitTitleOnlyPriority = [resolvedTitle, right]
+                    } else if !leftKnown && !rightKnown, right.contains(","), let blurbArtist = findKnownArtistInBlurb(right) {
+                        // e.g. "Lag Jaa Gale - Sadhana, Lata Mangeshkar, Woh Kaun Thi Romantic Song"
+                        resolvedTitle = cleanDualScriptTitle(left)
+                        resolvedArtist = blurbArtist
+                        appendCandidate(title: resolvedTitle, artist: blurbArtist)
+                        splitTitleOnlyPriority = [resolvedTitle]
                     } else if (rightKnown && !leftKnown) || (rightMatchesChannel && !leftMatchesChannel) {
-                        // e.g. "TROUBLE - Frank Ocean" -> Title: "TROUBLE", Artist: "Frank Ocean"
-                        resolvedTitle = left
+                        // e.g. "TROUBLE - Frank Ocean", "踊り子 / Vaundy"
+                        resolvedTitle = cleanDualScriptTitle(left)
                         resolvedArtist = canonRight
-                        appendCandidate(title: left, artist: canonRight)
-                        appendCandidate(title: right, artist: canonLeft)
-                        splitTitleOnlyPriority = [left, right]
+                        appendCandidate(title: resolvedTitle, artist: canonRight)
+                        appendCandidate(title: cleanDualScriptTitle(right), artist: canonLeft)
+                        splitTitleOnlyPriority = [resolvedTitle, cleanDualScriptTitle(right)]
                     } else if (leftKnown && !rightKnown) || (leftMatchesChannel && !rightMatchesChannel) {
-                        // e.g. "Ye - Showtime", "Xxxtentacion - Selfish" -> Title: right, Artist: left
-                        resolvedTitle = right
+                        // e.g. "Ye - Showtime", "Xxxtentacion - Selfish", "[MV] IU(아이유) _ Blueming(블루밍)"
+                        resolvedTitle = cleanDualScriptTitle(right)
                         resolvedArtist = canonLeft
-                        appendCandidate(title: right, artist: canonLeft)
-                        appendCandidate(title: left, artist: canonRight)
-                        splitTitleOnlyPriority = [right, left]
+                        appendCandidate(title: resolvedTitle, artist: canonLeft)
+                        appendCandidate(title: cleanDualScriptTitle(left), artist: canonRight)
+                        splitTitleOnlyPriority = [resolvedTitle, cleanDualScriptTitle(left)]
                     } else if looksLikeUploaderChannel(left) || isJunkArtistString(left) {
-                        resolvedTitle = right
+                        resolvedTitle = cleanDualScriptTitle(right)
                         resolvedArtist = nil
-                        appendCandidate(title: right, artist: left)
-                        appendCandidate(title: left, artist: right)
-                        splitTitleOnlyPriority = [right, left]
+                        appendCandidate(title: resolvedTitle, artist: left)
+                        appendCandidate(title: left, artist: resolvedTitle)
+                        splitTitleOnlyPriority = [resolvedTitle, left]
                     } else if looksLikeUploaderChannel(right) || isJunkArtistString(right) {
-                        resolvedTitle = left
+                        resolvedTitle = cleanDualScriptTitle(left)
                         resolvedArtist = nil
-                        appendCandidate(title: left, artist: right)
-                        appendCandidate(title: right, artist: left)
-                        splitTitleOnlyPriority = [left, right]
+                        appendCandidate(title: resolvedTitle, artist: right)
+                        appendCandidate(title: right, artist: resolvedTitle)
+                        splitTitleOnlyPriority = [resolvedTitle, right]
                     } else {
                         // Default YouTube orientation "Artist - Song", keeping BOTH pairs in candidates for Rule 2.
-                        resolvedTitle = right
+                        resolvedTitle = cleanDualScriptTitle(right)
                         resolvedArtist = canonLeft
-                        appendCandidate(title: right, artist: canonLeft)
-                        appendCandidate(title: left, artist: canonRight)
-                        splitTitleOnlyPriority = [right, left]
+                        appendCandidate(title: resolvedTitle, artist: canonLeft)
+                        appendCandidate(title: cleanDualScriptTitle(left), artist: canonRight)
+                        splitTitleOnlyPriority = [resolvedTitle, cleanDualScriptTitle(left)]
                     }
                 }
             }
         }
 
-        // Check "Title by Artist" when no dash/CJK/quote split matched.
+        // Check "Title by Artist" when no dash/CJK/quote/pipe split matched.
         var byHandled = false
-        if !lenticHandled && !quoteHandled && !dashHandled,
+        if !lenticHandled && !quoteHandled && !pipeHandled && !dashHandled,
            let byRegex = try? NSRegularExpression(pattern: #"^(.+?)\s+by\s+(.+?)$"#, options: [.caseInsensitive]),
            let match = byRegex.matches(in: working, range: NSRange(location: 0, length: (working as NSString).length)).last,
            let r1 = Range(match.range(at: 1), in: working),
@@ -625,20 +920,36 @@ enum ArtistDatabase {
             let rhs = extractBracketedProjectTag(from: String(working[r2])).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
             if !lhs.isEmpty && !rhs.isEmpty && !isLikelyTitleByArtistPrepositionFalsePositive(lhs: lhs, rhs: rhs) {
                 byHandled = true
-                let cArtist = canonicalizeYouTubeArtist(rhs)
-                resolvedTitle = lhs
+                let cArtist = canonicalizeDualScriptArtist(rhs)
+                resolvedTitle = cleanDualScriptTitle(lhs)
                 resolvedArtist = cArtist
-                appendCandidate(title: lhs, artist: cArtist)
+                appendCandidate(title: resolvedTitle, artist: cArtist)
                 appendCandidate(title: working, artist: nil)
-                appendCandidate(title: lhs, artist: nil)
+                appendCandidate(title: resolvedTitle, artist: nil)
             }
         }
 
-        // Strip trailing project tags when nothing else split (unless whole string becomes empty)
-        if !lenticHandled && !quoteHandled && !dashHandled && !byHandled {
+        // Strip trailing project tags when nothing else split, or recover "Artist Title" unseparated uploads (e.g. "Red Velvet Red Flavor")
+        if !lenticHandled && !quoteHandled && !pipeHandled && !dashHandled && !byHandled {
             let strippedWhole = extractBracketedProjectTag(from: working).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
             if !strippedWhole.isEmpty {
-                resolvedTitle = strippedWhole
+                resolvedTitle = cleanDualScriptTitle(strippedWhole)
+            }
+            let chInfo = classifyYouTubeChannel(rawAuthor, parsedTitleArtist: nil)
+            if chInfo.artist == nil {
+                let words = resolvedTitle.split(separator: " ").map(String.init)
+                if words.count >= 2 {
+                    for prefixLen in stride(from: min(words.count - 1, 3), through: 1, by: -1) {
+                        let prefix = words[..<prefixLen].joined(separator: " ")
+                        let rest = words[prefixLen...].joined(separator: " ")
+                        if (prefixLen >= 2 || prefix.contains("-")), let hit = lookup(prefix), !rest.isEmpty {
+                            resolvedArtist = hit.canonicalName
+                            resolvedTitle = cleanDualScriptTitle(rest)
+                            appendCandidate(title: resolvedTitle, artist: hit.canonicalName)
+                            break
+                        }
+                    }
+                }
             }
         }
 
@@ -1496,7 +1807,7 @@ enum ArtistDatabase {
     }
 
     private static func extractFeaturesAndStripNoise(from raw: String) -> (cleaned: String, featured: [String]) {
-        var text = raw.replacingOccurrences(of: "_", with: " ")
+        var text = raw.replacingOccurrences(of: #"(?<!\s)_(?!\s)"#, with: " ", options: .regularExpression)
         var featured: [String] = []
 
         // Extract "(feat. Artist)" / "[ft. Artist]" / "(with Artist)"
@@ -1514,7 +1825,7 @@ enum ArtistDatabase {
         }
 
         // Strip bracketed/CJK/multilingual release noise FIRST so trailing `feat. Artist` isn't blocked by `[Official Audio]`.
-        let noisePattern = #"(?:[\(\[]\s*(?:official(?:\s+(?:music|lyric|audio|hd|4k))?\s*(?:video|audio|visualizer|mv|m/v)?|video\s+oficial|audio\s+oficial|clip\s+officiel|videoclip|letra|paroles|lyrics?|lyric video|audio|video|hd|4k|hq|explicit|clean|remaster(?:ed)?(?:\s*\d{4})?|live|acoustic|sped up|slowed(?:\s*\+\s*reverb)?|topic)\s*[\)\]]|【[^】]*(?:lyric|official|mv|sub|audio|full|hd|4k|和訳|歌詞)[^】]*】|\s+(?:official\s+(?:music\s+)?video|official\s+(?:audio|mv)|video\s+oficial|clip\s+officiel|m/v|mv)\s*$)"#
+        let noisePattern = #"(?:[\(\[]\s*(?:[^\)\]]*(?:official|lyric|visuali[sz]er|clipe?\s+oficial|videoclipe|v[íi]deo\s+oficial|audio\s+oficial|offizielles\s+musikvideo|not\s+a\s+mv|color\s+coded|eng\s+sub|가사|官方|music\s*video)[^\)\]]*|audio|video|mv|m/v|letra|paroles|hd|4k|hq|explicit|clean|remaster(?:ed)?(?:\s*\d{4})?|live|acoustic|sped up|slowed(?:\s*\+\s*reverb)?|topic|full\s*ver\.?|original\s*ver\.?)\s*[\)\]]|【[^】]*(?:lyric|official|mv|sub|audio|full|hd|4k|和訳|歌詞)[^】]*】|\s+(?:official\s+(?:music\s+)?video|official\s+(?:audio|mv)|v[íi]deo\s+oficial|clipe\s+oficial|clip\s+officiel|m/v|mv)\s*$)"#
         if let noiseRegex = try? NSRegularExpression(pattern: noisePattern, options: [.caseInsensitive]) {
             text = noiseRegex.stringByReplacingMatches(
                 in: text,
@@ -2725,5 +3036,89 @@ Masego|R&B & Soul||
 Raveena|R&B & Soul||
 Sabrina Claudio|R&B & Soul||
 Alina Baraz|R&B & Soul||
+Jay Chou|Mandopop & CJK||周杰倫;周杰伦;jay chou
+Arijit Singh|Bollywood||
+Mithoon|Bollywood||
+Lata Mangeshkar|Bollywood||
+Atif Aslam|Bollywood||
+Jubin Nautiyal|Bollywood||
+Mohit Chauhan|Bollywood||
+Sonu Nigam|Bollywood||
+Kishore Kumar|Bollywood||
+Spitz|K-Pop & J-Pop||スピッツ
+Joker Xue|Mandopop & CJK||薛之謙;薛之谦
+JJ Lin|Mandopop & CJK||林俊傑;林俊杰
+Mao Buyi|Mandopop & CJK||毛不易
+G.E.M.|Mandopop & CJK||鄧紫棋;邓紫棋;gem
+Jolin Tsai|Mandopop & CJK||蔡依林;jolin
+Wang Leehom|Mandopop & CJK||王力宏;leehom wang
+Mayday|Mandopop & CJK||五月天
+Eason Chan|Mandopop & CJK||陳奕迅;陈奕迅
+Teresa Teng|Mandopop & CJK||鄧麗君;邓丽君;テレサ・テン
+Faye Wong|Mandopop & CJK||王菲
+Hoshino Gen|K-Pop & J-Pop||星野源;gen hoshino
+King Gnu|K-Pop & J-Pop||
+Vaundy|K-Pop & J-Pop|S|
+Mrs. GREEN APPLE|K-Pop & J-Pop||
+Fujii Kaze|K-Pop & J-Pop||藤井風
+Aimer|K-Pop & J-Pop|S|
+RADWIMPS|K-Pop & J-Pop|S|
+Eve|K-Pop & J-Pop|S|
+Natori|K-Pop & J-Pop|S|なとり
+ずっと真夜中でいいのに。|K-Pop & J-Pop||zutomayo;ずっと真夜中でいいのに
+Yorushika|K-Pop & J-Pop|S|ヨルシカ;n-buna
+Yuuri|K-Pop & J-Pop|S|優里
+back number|K-Pop & J-Pop||
+Creepy Nuts|K-Pop & J-Pop||
+imase|K-Pop & J-Pop|S|
+Hikaru Utada|K-Pop & J-Pop||宇多田ヒカル
+Official髭男dism|K-Pop & J-Pop||official hige dandism
+Kenshi Yonezu|K-Pop & J-Pop||米津玄師
+YOASOBI|K-Pop & J-Pop||
+LiSA|K-Pop & J-Pop|S|
+Ado|K-Pop & J-Pop|S|
+Epik High|K-Pop & J-Pop||에픽하이
+Dynamic Duo|K-Pop & J-Pop||다이나믹 듀오;dynamicduo
+(G)I-DLE|K-Pop & J-Pop||여자아이들;여자 아이들;gidle;i-dle
+Heize|K-Pop & J-Pop|S|헤이즈
+Crush|K-Pop & J-Pop|S|크러쉬
+AKMU|K-Pop & J-Pop|S|악뮤
+aespa|K-Pop & J-Pop|S|에스파
+LE SSERAFIM|K-Pop & J-Pop||르세라핌
+Tiago Iorc|Latin & Brazilian||
+Jorge & Mateus|Latin & Brazilian||
+Marisa Monte|Latin & Brazilian||
+Gusttavo Lima|Latin & Brazilian||
+Anitta|Latin & Brazilian|S|
+Ludmilla|Latin & Brazilian|S|
+Pitty|Latin & Brazilian|S|
+Marília Mendonça|Latin & Brazilian||
+Tim Maia|Latin & Brazilian||
+Cássia Eller|Latin & Brazilian||
+Legião Urbana|Latin & Brazilian||
+Os Paralamas do Sucesso|Latin & Brazilian||
+Charlie Brown Jr.|Latin & Brazilian||
+Seu Jorge|Latin & Brazilian||
+Racionais MC's|Latin & Brazilian||racionais
+Matuê|Latin & Brazilian|S|
+Jão|Latin & Brazilian|S|
+Zé Neto & Cristiano|Latin & Brazilian||ze neto e cristiano
+Natiruts|Latin & Brazilian|S|
+Vitor Kley|Latin & Brazilian||
+Jesse & Joy|Latin & Brazilian||
+Peter Fox|European Pop & Hip-Hop||
+Mark Forster|European Pop & Hip-Hop||
+AnnenMayKantereit|European Pop & Hip-Hop||
+Tim Bendzko|European Pop & Hip-Hop||
+Helene Fischer|European Pop & Hip-Hop||
+Silbermond|European Pop & Hip-Hop|S|
+Clueso|European Pop & Hip-Hop|S|
+Philipp Poisel|European Pop & Hip-Hop||
+Andreas Bourani|European Pop & Hip-Hop||
+ROSALÍA|Latin & Brazilian||rosalia
+Busta Rhymes|Hip-Hop & Rap||
+Tech N9ne|Hip-Hop & Rap||
+Twista|Hip-Hop & Rap|S|
+JID|Hip-Hop & Rap|S|j i d
 """
 }
