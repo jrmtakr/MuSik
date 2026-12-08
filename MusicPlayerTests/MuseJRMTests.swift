@@ -2085,4 +2085,116 @@ final class MuseJRMTests: XCTestCase {
             XCTAssertEqual(split.map(\.tokens), legacyParts.map { ForcedAligner.tokens(for: $0) }, "Letters must match legacy .toLatin for: \(sample)")
         }
     }
+
+    @MainActor
+    func testLRCLIBDurationFilterAndWhisperCoverageVerification() {
+        // 1. words(text): NFKC lowercase, distinct 3+ char alphanumeric runs, or CJK adjacent character pairs.
+        XCTAssertEqual(
+            SyncedLyricsService.transcriptWords(for: "I'm RUNNING 100miles,Café\u{FF21}\u{FF22}\u{FF23}! Go."),
+            Set(["running", "100miles", "caféabc"])
+        )
+        XCTAssertEqual(
+            SyncedLyricsService.transcriptWords(for: "世界は、夢 を 見る！"),
+            Set(["世界", "界は", "は夢", "夢を", "を見", "見る"])
+        )
+
+        // 2. Duration filter: strictly <= 3.0s for LRCLIB results when audio duration is known.
+        XCTAssertTrue(SyncedLyricsService.isWithinLRCLIBDurationLimit(candidateDuration: 202.9, audioDuration: 200.0))
+        XCTAssertTrue(SyncedLyricsService.isWithinLRCLIBDurationLimit(candidateDuration: 197.0, audioDuration: 200.0))
+        XCTAssertFalse(SyncedLyricsService.isWithinLRCLIBDurationLimit(candidateDuration: 203.2, audioDuration: 200.0))
+        XCTAssertFalse(SyncedLyricsService.isWithinLRCLIBDurationLimit(candidateDuration: nil, audioDuration: 200.0))
+
+        func makeLRCLIBCand(title: String, artist: String, duration: Double, lines: [String]) -> ResolvedTrackLyrics {
+            let lyricLines = lines.enumerated().map { idx, text in
+                SyncedLyricLine(startTime: Double(idx * 4 + 2), endTime: Double(idx * 4 + 5), text: text)
+            }
+            return ResolvedTrackLyrics(
+                cacheKey: "k-\(title)-\(artist)-\(duration)",
+                trackTitle: title,
+                artistName: artist,
+                isTimeSynced: true,
+                sourceLabel: "Synced Lyrics",
+                attributionText: "Time-synced via LRCLIB",
+                syncedOffsetSeconds: 0,
+                expectedDurationSeconds: duration,
+                lines: lyricLines
+            )
+        }
+
+        let realLines = [
+            "Walking through the midnight rain together",
+            "City lights are shining down below",
+            "Every shadow fades before the morning",
+            "Holding onto memories we know",
+            "Dancing through the quiet golden hours",
+            "Listening to the distant silver chime",
+            "Following the river to the ocean",
+            "Waiting for another sign of time"
+        ]
+        let wrongLines = [
+            "Totally unrelated desert highway song",
+            "Rolling thunder crashing on the stones",
+            "Strangers talking in the empty station",
+            "Broken guitars playing out of tune",
+            "Heavy clouds are gathering above",
+            "Running faster through the winter wind"
+        ]
+        let heardWords = realLines
+            .flatMap { $0.split(separator: " ").map(String.init) }
+            .enumerated()
+            .map { idx, word in
+                HeardWord(
+                    token: SongAudioListener.normalizeToken(word),
+                    rawText: word,
+                    time: Double(idx),
+                    endTime: Double(idx) + 0.4
+                )
+            }
+        XCTAssertGreaterThanOrEqual(heardWords.count, 30)
+
+        let wrongTitleMatch = makeLRCLIBCand(title: "Target Song", artist: "Target Artist", duration: 200.2, lines: wrongLines)
+        let tooFarDuration = makeLRCLIBCand(title: "Actual Track", artist: "Real Artist", duration: 205.0, lines: realLines)
+        let goodAlternate = makeLRCLIBCand(title: "Actual Track", artist: "Real Artist", duration: 199.1, lines: realLines)
+        let closerAlternate = makeLRCLIBCand(title: "Actual Track", artist: "Real Artist", duration: 200.1, lines: realLines)
+
+        // Rejects wrong candidate (< 0.50 coverage) and >3s candidate; accepts closest-duration passing candidate even under different title/artist.
+        let selected = SyncedLyricsService.shared.selectVerifiedCandidateWithConfidence(
+            from: [wrongTitleMatch, tooFarDuration, goodAlternate, closerAlternate],
+            targetTitle: "Target Song",
+            targetArtist: "Target Artist",
+            targetDuration: 200.0,
+            heard: heardWords,
+            isNonEnglish: false,
+            englishASROnForeignTrack: false
+        )
+        XCTAssertEqual(selected?.lyrics.trackTitle, "Actual Track")
+        XCTAssertEqual(selected?.lyrics.artistName, "Real Artist")
+        XCTAssertEqual(selected?.lyrics.expectedDurationSeconds ?? 0, 200.1, accuracy: 0.01)
+
+        // Returns nil when no candidate passes coverage >= 0.50, allowing Whisper heard-lyrics fallback.
+        let nonePassed = SyncedLyricsService.shared.selectVerifiedCandidateWithConfidence(
+            from: [wrongTitleMatch, tooFarDuration],
+            targetTitle: "Target Song",
+            targetArtist: "Target Artist",
+            targetDuration: 200.0,
+            heard: heardWords,
+            isNonEnglish: false,
+            englishASROnForeignTrack: false
+        )
+        XCTAssertNil(nonePassed)
+
+        // Fewer than 30 heard words skips the coverage check even when coverage is below 0.50.
+        let shortHeard = Array(heardWords.prefix(12))
+        XCTAssertLessThan(SyncedLyricsService.heardWordsCoverage(lyrics: closerAlternate, heard: shortHeard), 0.50)
+        let skippedCheck = SyncedLyricsService.shared.selectVerifiedCandidateWithConfidence(
+            from: [closerAlternate],
+            targetTitle: "Actual Track",
+            targetArtist: "Real Artist",
+            targetDuration: 200.0,
+            heard: shortHeard,
+            isNonEnglish: false,
+            englishASROnForeignTrack: false
+        )
+        XCTAssertNotNil(skippedCheck)
+    }
 }

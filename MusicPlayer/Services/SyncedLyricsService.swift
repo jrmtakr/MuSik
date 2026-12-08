@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Observation
+import os
 @preconcurrency import Speech
 
 struct LyricWordTiming: Identifiable, Codable, Hashable, Sendable {
@@ -161,9 +162,14 @@ struct AIRecognizedTrackInfo: Equatable, Sendable {
 @Observable
 final class SyncedLyricsService {
     static let shared = SyncedLyricsService()
+    nonisolated private static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "SyncedLyricsService")
     nonisolated static let currentAlignmentVersion = 18
     /// Lyrics shown before the models finished timing them; they're timed again the next time the song plays.
     nonisolated static let pendingAlignmentVersion = currentAlignmentVersion - 1
+
+    nonisolated static let maxLRCLIBDurationDiffSeconds: Double = 3.0
+    nonisolated static let minimumHeardWordsForCoverageCheck = 30
+    nonisolated static let minimumLyricsCoverage = 0.50
 
     private func beginRefinement(_ key: String) {
         refiningKey = key
@@ -322,9 +328,28 @@ final class SyncedLyricsService {
                             return !lang.hasPrefix("en")
                         }()
                         var isContradicted = false
-                        if let heard, !disk.sourceLabel.contains("Transcribed"), !isNonEnglish,
-                           case .contradicted = await SongAudioListener.verdictOffMain(heard: heard, lyrics: disk) {
-                            isContradicted = true
+                        if let heard, !disk.sourceLabel.contains("Transcribed"),
+                           !disk.sourceLabel.contains("Full-Song"),
+                           !disk.sourceLabel.contains("Custom") {
+                            if heard.count >= Self.minimumHeardWordsForCoverageCheck {
+                                let cov = Self.heardWordsCoverage(lyrics: disk, heard: heard)
+                                if cov < Self.minimumLyricsCoverage {
+                                    Self.logRejectedLyricsMatch(
+                                        title: disk.trackTitle,
+                                        artist: disk.artistName,
+                                        durationDifference: Self.durationDifference(
+                                            candidateDuration: disk.expectedDurationSeconds,
+                                            audioDuration: item.durationSeconds
+                                        ),
+                                        coverage: cov,
+                                        reason: "cached lyrics Whisper coverage < 0.50"
+                                    )
+                                    isContradicted = true
+                                }
+                            } else if !isNonEnglish,
+                                      case .contradicted = await SongAudioListener.verdictOffMain(heard: heard, lyrics: disk) {
+                                isContradicted = true
+                            }
                         }
                         let isLegacyStudioCache = disk.sourceLabel.contains("Studio")
                             || disk.attributionText?.contains("Kugou") == true
@@ -563,6 +588,15 @@ final class SyncedLyricsService {
                     englishASROnForeignTrack: englishASROnForeignTrack,
                     vocalCurve: vocalCurve
                 )
+                if chosen == nil, let heard, heard.count >= Self.minimumHeardWordsForCoverageCheck {
+                    chosen = await findVerifiedLRCLIBCandidateFromHeard(
+                        cacheKey: key,
+                        song: rawTitle,
+                        artist: rawArtist,
+                        duration: item.durationSeconds,
+                        heard: heard
+                    )
+                }
                 if var matched = chosen {
                     matched = await SongAudioListener.autoAlign(
                         lyrics: matched,
@@ -572,7 +606,7 @@ final class SyncedLyricsService {
                     )
                     guard !Task.isCancelled, self.activeFetchToken == fetchToken else { return }
                     chosen = matched
-                } else if let heard, !heard.isEmpty, !englishASROnForeignTrack {
+                } else if let heard, !heard.isEmpty, (!englishASROnForeignTrack || heard.count >= Self.minimumHeardWordsForCoverageCheck) {
                     let split = splitArtistAndSong(rawTitle: rawTitle, rawArtist: rawArtist)
                     if let transcribed = SongAudioListener.buildSyncedLyricsFromHeard(
                         heard,
@@ -628,11 +662,11 @@ final class SyncedLyricsService {
             if var resolved {
                 resolved.alignmentVersion = Self.currentAlignmentVersion
                 if persistResolved {
-                    memoryCache[key] = resolved
-                    saveToDisk(resolved)
+                    storeAlignedLyrics(resolved, for: item, heard: nil)
+                } else {
+                    currentLyrics = resolved
+                    lastError = nil
                 }
-                currentLyrics = resolved
-                lastError = nil
             }
             if scheduleRescue {
                 self.scheduleVocalTranscriptionRescue(
@@ -827,40 +861,7 @@ final class SyncedLyricsService {
             await PlaybackStartGate.waitForPlaybackToStart()
             await SongIdentificationService.waitUntilImportsFinish()
             guard !Task.isCancelled else { return }
-            // Lyrics published for this exact recording need only the word timing model: the speech model (the
-            // biggest source of heat) is skipped.
-            // The candidate must still be chosen as this song (title, artist) before it's used without listening.
-            let lockedCandidates = candidates.filter {
-                SongAudioListener.isDurationMatchedSyncedLyrics($0, audioDuration: item.durationSeconds)
-            }
-            if !lockedCandidates.isEmpty,
-               let chosen = await selectVerifiedLyrics(
-                   from: lockedCandidates,
-                   targetTitle: rawTitle,
-                   targetArtist: rawArtist,
-                   targetDuration: item.durationSeconds,
-                   heard: nil,
-                   isNonEnglish: SongAudioListener.detectLanguageContext(
-                       title: rawTitle, artist: rawArtist.isEmpty ? nil : rawArtist).isNonEnglish,
-                   englishASROnForeignTrack: false,
-                   vocalCurve: vocalCurve
-               ),
-               let locked = Self.lyricsMadeForThisRecording([chosen], duration: item.durationSeconds) {
-                DebugLogBuffer.shared.append("MJRM lyrics fit this recording: word timing only, speech model skipped")
-                let timed = await SongAudioListener.autoAlign(
-                    lyrics: locked,
-                    heard: nil,
-                    fileURL: item.fileURL,
-                    precomputedCurve: vocalCurve,
-                    wordTimingWithoutListening: true
-                )
-                guard !Task.isCancelled else { return }
-                if let existing = memoryCache[key], existing.sourceLabel.localizedCaseInsensitiveContains("Custom") {
-                    return
-                }
-                storeAlignedLyrics(timed, for: item)
-                return
-            }
+
             let summary = await Self.listenSummaryBounded(
                 to: item.fileURL,
                 titleHint: rawTitle,
@@ -868,7 +869,41 @@ final class SyncedLyricsService {
                 maxSeconds: 15 * 60,
                 timeoutSeconds: 40.0
             )
-            guard !Task.isCancelled, !summary.words.isEmpty else { return }
+            guard !Task.isCancelled else { return }
+
+            if summary.words.isEmpty {
+                let lockedCandidates = candidates.filter {
+                    SongAudioListener.isDurationMatchedSyncedLyrics($0, audioDuration: item.durationSeconds)
+                }
+                if !lockedCandidates.isEmpty,
+                   let chosen = await selectVerifiedLyrics(
+                       from: lockedCandidates,
+                       targetTitle: rawTitle,
+                       targetArtist: rawArtist,
+                       targetDuration: item.durationSeconds,
+                       heard: nil,
+                       isNonEnglish: SongAudioListener.detectLanguageContext(
+                           title: rawTitle, artist: rawArtist.isEmpty ? nil : rawArtist).isNonEnglish,
+                       englishASROnForeignTrack: false,
+                       vocalCurve: vocalCurve
+                   ),
+                   let locked = Self.lyricsMadeForThisRecording([chosen], duration: item.durationSeconds) {
+                    DebugLogBuffer.shared.append("MJRM lyrics fit this recording (no heard words): word timing only")
+                    let timed = await SongAudioListener.autoAlign(
+                        lyrics: locked,
+                        heard: nil,
+                        fileURL: item.fileURL,
+                        precomputedCurve: vocalCurve,
+                        wordTimingWithoutListening: true
+                    )
+                    guard !Task.isCancelled else { return }
+                    if let existing = memoryCache[key], existing.sourceLabel.localizedCaseInsensitiveContains("Custom") {
+                        return
+                    }
+                    storeAlignedLyrics(timed, for: item)
+                }
+                return
+            }
 
             let heard = summary.words
             let langCtx = SongAudioListener.detectLanguageContext(
@@ -881,7 +916,7 @@ final class SyncedLyricsService {
             }()
             let englishASROnForeignTrack = isNonEnglish && (summary.detectedLanguage?.lowercased().hasPrefix("en") ?? false)
 
-            guard var refined = await selectVerifiedLyrics(
+            var refinedCandidate = await selectVerifiedLyrics(
                 from: candidates,
                 targetTitle: rawTitle,
                 targetArtist: rawArtist,
@@ -890,22 +925,51 @@ final class SyncedLyricsService {
                 isNonEnglish: isNonEnglish,
                 englishASROnForeignTrack: englishASROnForeignTrack,
                 vocalCurve: vocalCurve
-            ) else {
+            )
+            if refinedCandidate == nil, heard.count >= Self.minimumHeardWordsForCoverageCheck {
+                refinedCandidate = await findVerifiedLRCLIBCandidateFromHeard(
+                    cacheKey: key,
+                    song: rawTitle,
+                    artist: rawArtist,
+                    duration: item.durationSeconds,
+                    heard: heard
+                )
+            }
+
+            if var refined = refinedCandidate {
+                refined = await SongAudioListener.autoAlign(
+                    lyrics: refined,
+                    heard: heard,
+                    fileURL: item.fileURL,
+                    precomputedCurve: vocalCurve
+                )
+                guard !Task.isCancelled else { return }
+                if let existing = memoryCache[key],
+                   existing.sourceLabel.localizedCaseInsensitiveContains("Custom") {
+                    return
+                }
+                storeAlignedLyrics(refined, for: item, heard: heard)
                 return
             }
 
-            refined = await SongAudioListener.autoAlign(
-                lyrics: refined,
-                heard: heard,
-                fileURL: item.fileURL,
-                precomputedCurve: vocalCurve
-            )
-            guard !Task.isCancelled else { return }
-            if let existing = memoryCache[key],
-               existing.sourceLabel.localizedCaseInsensitiveContains("Custom") {
-                return
+            if heard.count >= Self.minimumHeardWordsForCoverageCheck || !englishASROnForeignTrack {
+                let split = splitArtistAndSong(rawTitle: rawTitle, rawArtist: rawArtist)
+                if let heardLines = SongAudioListener.buildSyncedLyricsFromHeard(
+                    heard,
+                    trackTitle: split.song.isEmpty ? item.displayTitle : split.song,
+                    artistName: split.artist.isEmpty ? (item.artist ?? "Unknown Artist") : split.artist,
+                    cacheKey: key,
+                    duration: item.durationSeconds
+                ) {
+                    let transcribed = await SongAudioListener.recheckedWithWordTiming(heardLines, fileURL: item.fileURL)
+                    guard !Task.isCancelled else { return }
+                    if let existing = memoryCache[key],
+                       existing.sourceLabel.localizedCaseInsensitiveContains("Custom") {
+                        return
+                    }
+                    storeAlignedLyrics(transcribed, for: item, heard: heard)
+                }
             }
-            storeAlignedLyrics(refined, for: item, heard: heard)
         }
     }
 
@@ -1371,7 +1435,7 @@ final class SyncedLyricsService {
                 artist: split.artist,
                 rawTitle: rawTitle,
                 duration: duration,
-                maxResults: 4
+                maxResults: 8
             )
         }
         let geniusTask = Task {
@@ -1420,7 +1484,7 @@ final class SyncedLyricsService {
             let sig = "\(Self.normalizeComparable(cand.trackTitle))|\(Self.normalizeComparable(cand.artistName))|\(cand.sourceLabel)|\(cand.lines.count)"
             if seen.insert(sig).inserted {
                 deduped.append(cand)
-                if deduped.count >= 8 { break }
+                if deduped.count >= 12 { break }
             }
         }
         return deduped
@@ -1503,7 +1567,105 @@ final class SyncedLyricsService {
         return !tTokens.intersection(cTokens).isEmpty && (nCand.contains(nTarget) || nTarget.contains(nCand))
     }
 
-    /// Evaluates candidate versions against metadata compatibility, acoustic phrase alignment, AND symmetric heard-audio verification.
+    nonisolated static func containsCJKCharacters(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return (0x4E00...0x9FFF).contains(v)
+                || (0x3400...0x4DBF).contains(v)
+                || (0xF900...0xFAFF).contains(v)
+                || (0x3040...0x30FF).contains(v)
+                || (0x31F0...0x31FF).contains(v)
+                || (0xFF66...0xFF9F).contains(v)
+                || (0xAC00...0xD7AF).contains(v)
+                || (0x1100...0x11FF).contains(v)
+                || (0x3130...0x318F).contains(v)
+        }
+    }
+
+    /// Lowercase NFKC distinct 3+ char alphanumeric words, or distinct adjacent character pairs (no spaces/punctuation) for CJK text.
+    nonisolated static func transcriptWords(for text: String) -> Set<String> {
+        let normalized = text.precomposedStringWithCompatibilityMapping.lowercased()
+        if containsCJKCharacters(normalized) {
+            let chars = Array(normalized.filter { $0.isLetter || $0.isNumber })
+            guard chars.count >= 2 else { return [] }
+            var pairs = Set<String>()
+            pairs.reserveCapacity(chars.count)
+            for i in 0..<(chars.count - 1) {
+                pairs.insert(String([chars[i], chars[i + 1]]))
+            }
+            return pairs
+        }
+        var out = Set<String>()
+        var current = ""
+        for ch in normalized {
+            if ch.isLetter || ch.isNumber {
+                current.append(ch)
+            } else if !current.isEmpty {
+                if current.count >= 3 {
+                    out.insert(current)
+                }
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if current.count >= 3 {
+            out.insert(current)
+        }
+        return out
+    }
+
+    nonisolated static func lyricsPlainText(_ lyrics: ResolvedTrackLyrics) -> String {
+        lyrics.lines
+            .filter { !$0.isInstrumentalBreak && !$0.isSpokenDialogue }
+            .map(\.text)
+            .joined(separator: "\n")
+    }
+
+    nonisolated static func heardPlainText(_ heard: [HeardWord]) -> String {
+        heard.map(\.rawText).joined(separator: " ")
+    }
+
+    nonisolated static func heardWordsCoverage(lyricsText: String, heardText: String) -> Double {
+        let lWords = transcriptWords(for: lyricsText)
+        guard !lWords.isEmpty else { return 0 }
+        let hWords = transcriptWords(for: heardText)
+        return Double(lWords.intersection(hWords).count) / Double(lWords.count)
+    }
+
+    nonisolated static func heardWordsCoverage(lyrics: ResolvedTrackLyrics, heard: [HeardWord]) -> Double {
+        heardWordsCoverage(lyricsText: lyricsPlainText(lyrics), heardText: heardPlainText(heard))
+    }
+
+    nonisolated static func durationDifference(candidateDuration: Double?, audioDuration: Double?) -> Double? {
+        guard let candidateDuration, let audioDuration, audioDuration > 5 else { return nil }
+        return abs(candidateDuration - audioDuration)
+    }
+
+    nonisolated static func isWithinLRCLIBDurationLimit(candidateDuration: Double?, audioDuration: Double?) -> Bool {
+        guard let audioDuration, audioDuration > 5 else { return true }
+        guard let candidateDuration else { return false }
+        return abs(candidateDuration - audioDuration) <= maxLRCLIBDurationDiffSeconds
+    }
+
+    nonisolated static func isLRCLIBCandidate(_ cand: ResolvedTrackLyrics) -> Bool {
+        (cand.attributionText ?? "").localizedCaseInsensitiveContains("LRCLIB")
+            || cand.sourceLabel.localizedCaseInsensitiveContains("LRCLIB")
+    }
+
+    nonisolated static func logRejectedLyricsMatch(
+        title: String,
+        artist: String,
+        durationDifference: Double?,
+        coverage: Double?,
+        reason: String
+    ) {
+        let durText = durationDifference.map { String(format: "%.2fs", $0) } ?? "nil"
+        let covText = coverage.map { String(format: "%.3f", $0) } ?? "skipped"
+        let message = "Rejected lyrics match [\(reason)]: title=\"\(title)\" artist=\"\(artist)\" durDiff=\(durText) coverage=\(covText)"
+        logger.notice("\(message, privacy: .public)")
+        DebugLogBuffer.shared.append(message)
+    }
+
+    /// Evaluates candidate versions against duration limits, metadata compatibility, acoustic phrase alignment, AND Whisper coverage verification.
     func selectVerifiedCandidateWithConfidence(
         from candidates: [ResolvedTrackLyrics],
         targetTitle: String,
@@ -1526,11 +1688,42 @@ final class SyncedLyricsService {
             && normTargetArtist != "various artists"
             && !ArtistDatabase.looksLikeUploaderChannel(targetArtist)
 
+        let heardCount = heard?.count ?? 0
+        let runCoverageCheck = heardCount >= Self.minimumHeardWordsForCoverageCheck
+
         var bestCandidate: ResolvedTrackLyrics?
         var bestConfirmed = false
         var bestScore = -Double.infinity
 
         for (candIndex, cand) in candidates.enumerated() {
+            let durDiff = Self.durationDifference(candidateDuration: cand.expectedDurationSeconds, audioDuration: targetDuration)
+            if Self.isLRCLIBCandidate(cand),
+               !Self.isWithinLRCLIBDurationLimit(candidateDuration: cand.expectedDurationSeconds, audioDuration: targetDuration) {
+                Self.logRejectedLyricsMatch(
+                    title: cand.trackTitle,
+                    artist: cand.artistName,
+                    durationDifference: durDiff,
+                    coverage: nil,
+                    reason: "LRCLIB duration > 3s"
+                )
+                continue
+            }
+
+            let coverage: Double? = {
+                guard runCoverageCheck, let heard else { return nil }
+                return Self.heardWordsCoverage(lyrics: cand, heard: heard)
+            }()
+            if let coverage, coverage < Self.minimumLyricsCoverage {
+                Self.logRejectedLyricsMatch(
+                    title: cand.trackTitle,
+                    artist: cand.artistName,
+                    durationDifference: durDiff,
+                    coverage: coverage,
+                    reason: "Whisper coverage < 0.50"
+                )
+                continue
+            }
+
             let pre = (precomputed?.count == candidates.count) ? precomputed?[candIndex] : nil
             let hasNativeWords = cand.lines.contains { $0.hasNativeWordTimings && !$0.words.isEmpty }
             var score = hasNativeWords ? 0.30 : (cand.isTimeSynced ? 0.25 : 0.0)
@@ -1542,9 +1735,13 @@ final class SyncedLyricsService {
             )
             score += Double(compat) * 0.015
 
+            if let durDiff, Self.isLRCLIBCandidate(cand) {
+                score += max(0, (Self.maxLRCLIBDurationDiffSeconds - durDiff)) * 0.35
+            }
+
             let artistMatch = Self.areArtistsCompatible(target: cleanTargetArtist, candidate: cand.artistName)
             if artistIsKnown {
-                score += artistMatch ? 0.45 : -0.90
+                score += artistMatch ? 0.45 : -0.35
             }
 
             if let vocalCurve, cand.isTimeSynced {
@@ -1555,12 +1752,16 @@ final class SyncedLyricsService {
             var confirmed = false
             var rejected = false
 
-            if let heard, !heard.isEmpty {
+            if let coverage {
+                // Coverage >= 0.50 with >= 30 Whisper words confirms this candidate even under a different title/artist.
+                confirmed = true
+                score += 2.2 + coverage * 2.5
+                if let preReport = pre?.report, preReport.verdict == .confirmed {
+                    score += preReport.compositeScore * 1.2
+                }
+            } else if let heard, !heard.isEmpty {
                 let report = pre?.report ?? SongAudioListener.versionAlignmentConfidence(heard: heard, lyrics: cand)
                 let foreignMismatch = englishASROnForeignTrack || (isNonEnglish && Self.containsNonLatinScript(cand))
-                // How much of what was sung these words actually match counts far more than where they came from:
-                // Nujabes "Luv(sic.) pt3" got a word-timed version with junk lines ("Luvpt3 - Nujabes", "Luva Luvo
-                // Luv Luv") that matched 12 of 68 lines, over plain versions of the real lyrics.
                 if !foreignMismatch {
                     score += report.globalMatchRatio * 1.5
                 }
@@ -1586,25 +1787,29 @@ final class SyncedLyricsService {
                 rejected = true
             }
 
-            // With no known artist, a same-titled song (file "CAN'T HURRY LOVE - rzimon" got "You Can't Hurry Love")
-            // is only used when the words heard in the audio confirm it.
             if !artistIsKnown && !confirmed, let report = pre?.report, report.totalActiveWindows >= 2 {
                 rejected = true
             }
-            // With no known artist, a recording of a very different length ("Stars" by Hum, 5:09, for a 1:55
-            // file) is a different song, not this one.
             if !artistIsKnown && !confirmed, let targetDuration, let candDur = cand.expectedDurationSeconds,
                targetDuration > 20, candDur > 20, abs(targetDuration - candDur) > 30 {
                 rejected = true
             }
-
-            // Another song by the same artist (Datfootdive "for..." and "Do You Love Me" both got the lyrics of
-            // "She Said, ...") is never used unless the audio itself confirms those words.
             if !confirmed && !Self.candidateTitleMatches(target: targetTitle, candidate: cand.trackTitle) {
                 rejected = true
             }
 
-            if !rejected && score > bestScore {
+            if rejected {
+                Self.logRejectedLyricsMatch(
+                    title: cand.trackTitle,
+                    artist: cand.artistName,
+                    durationDifference: durDiff,
+                    coverage: coverage,
+                    reason: artistIsKnown && !artistMatch ? "artist mismatch" : "metadata/audio check rejected"
+                )
+                continue
+            }
+
+            if score > bestScore {
                 bestScore = score
                 bestCandidate = cand
                 bestConfirmed = confirmed
@@ -1763,7 +1968,7 @@ final class SyncedLyricsService {
         let langHintNonEnglish = isNonEnglish || SongAudioListener.detectLanguageContext(title: title, artist: artist.isEmpty ? nil : artist).isNonEnglish
 
         // Don't lock in clearly wrong version lyrics if the audio contradicted all candidates.
-        if var selected = await selectVerifiedLyrics(
+        var verifiedSelection = await selectVerifiedLyrics(
             from: candidates,
             targetTitle: title,
             targetArtist: artist,
@@ -1772,7 +1977,17 @@ final class SyncedLyricsService {
             isNonEnglish: langHintNonEnglish,
             englishASROnForeignTrack: englishASROnForeignTrack,
             vocalCurve: vocalCurve
-        ) {
+        )
+        if verifiedSelection == nil, let heard, heard.count >= Self.minimumHeardWordsForCoverageCheck {
+            verifiedSelection = await findVerifiedLRCLIBCandidateFromHeard(
+                cacheKey: key,
+                song: split.song.isEmpty ? title : split.song,
+                artist: split.artist.isEmpty ? artist : split.artist,
+                duration: duration,
+                heard: heard
+            )
+        }
+        if var selected = verifiedSelection {
             if !item.isHLS {
                 selected = await SongAudioListener.autoAlign(
                     lyrics: selected,
@@ -1818,7 +2033,8 @@ final class SyncedLyricsService {
             rescueNote = "full-model listen heard \(rescue.words.count) words"
         }
 
-        if let words = heardForFallback, !words.isEmpty, !englishASROnForeignTrack {
+        if let words = heardForFallback, !words.isEmpty,
+           (!englishASROnForeignTrack || words.count >= Self.minimumHeardWordsForCoverageCheck) {
             if let heardLines = SongAudioListener.buildSyncedLyricsFromHeard(
                 words,
                 trackTitle: trackFinalTitle,
@@ -1880,7 +2096,42 @@ final class SyncedLyricsService {
     /// Saves lyrics that were already re-timed against this exact file, so playback uses them as-is
     /// (and the play-time auto-sync doesn't shift them a second time).
     func storeAlignedLyrics(_ lyrics: ResolvedTrackLyrics, for item: MediaItem, heard: [HeardWord]? = nil) {
-        let key = cacheKey(for: item)
+        let oldKey = cacheKey(for: item)
+        var effectiveItem = item
+        if let heard, heard.count >= Self.minimumHeardWordsForCoverageCheck {
+            let src = lyrics.sourceLabel.lowercased()
+            let isOnlineLyricMatch = !(src.contains("transcribed") || src.contains("full-song") || src.contains("instrumental") || src.contains("adlib") || src.contains("custom"))
+            let candTitle = lyrics.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candArtist = lyrics.artistName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isOnlineLyricMatch, !candTitle.isEmpty, !candArtist.isEmpty {
+                let titleChanged = Self.normalizeComparable(candTitle) != Self.normalizeComparable(item.displayTitle)
+                let artistChanged = !Self.areArtistsCompatible(target: item.artist ?? "", candidate: candArtist)
+                if titleChanged || artistChanged {
+                    let meta = MediaManager.shared.customMetadata(forRelativePath: item.relativePath)
+                    let userLocked = (meta?.isArtistVerified == true && meta?.autoIdentifiedSource == nil)
+                    if !userLocked {
+                        _ = MediaManager.shared.applyAutoIdentifiedMetadata(
+                            relativePath: item.relativePath,
+                            title: candTitle,
+                            artist: candArtist,
+                            album: meta?.album,
+                            genre: meta?.genre ?? ArtistDatabase.genre(forArtist: candArtist),
+                            isrc: meta?.isrc,
+                            coverImage: nil,
+                            source: "Whisper + LRCLIB Match",
+                            forceOverwriteVerified: true
+                        )
+                        if let updated = MediaManager.shared.items.first(where: { $0.relativePath == item.relativePath }) {
+                            effectiveItem = updated
+                        }
+                    }
+                }
+            }
+        }
+        let key = cacheKey(for: effectiveItem)
+        if oldKey != key {
+            memoryCache.removeValue(forKey: oldKey)
+        }
         let stored = ResolvedTrackLyrics(
             cacheKey: key,
             trackTitle: lyrics.trackTitle,
@@ -1890,14 +2141,14 @@ final class SyncedLyricsService {
             attributionText: lyrics.attributionText,
             syncedOffsetSeconds: lyrics.syncedOffsetSeconds,
             tempoScale: lyrics.tempoScale,
-            expectedDurationSeconds: item.durationSeconds,
+            expectedDurationSeconds: effectiveItem.durationSeconds,
             alignmentVersion: Self.currentAlignmentVersion,
             lines: lyrics.lines
         )
         memoryCache[key] = stored
         saveToDisk(stored)
-        SyncDiagnosticsService.shared.updateTrack(relativePath: item.relativePath, fileName: item.fileName) { diag in
-            diag.durationSeconds = item.durationSeconds
+        SyncDiagnosticsService.shared.updateTrack(relativePath: effectiveItem.relativePath, fileName: effectiveItem.fileName) { diag in
+            diag.durationSeconds = effectiveItem.durationSeconds
             diag.selectedLyricsSource = stored.sourceLabel
             diag.selectedLyricsTitle = stored.trackTitle
             diag.selectedLyricsArtist = stored.artistName
@@ -1910,15 +2161,18 @@ final class SyncedLyricsService {
             }
         }
         if let heard, !heard.isEmpty, Self.isScorableSyncedLyrics(stored) {
-            Task(priority: .utility) { await Self.recordSyncAccuracy(item: item, lyrics: stored, heard: heard, source: "alignment listen") }
-            syncCheckedPaths.insert(item.relativePath)
+            Task(priority: .utility) { await Self.recordSyncAccuracy(item: effectiveItem, lyrics: stored, heard: heard, source: "alignment listen") }
+            syncCheckedPaths.insert(effectiveItem.relativePath)
         }
         autoAttemptedKeys.insert(key)
-        let isCurrentlyPlayingItem = MediaManager.shared.currentItem?.relativePath == item.relativePath
-        if currentLyrics?.cacheKey == key || isCurrentlyPlayingItem {
+        let isCurrentlyPlayingItem = MediaManager.shared.currentItem?.relativePath == effectiveItem.relativePath
+        if currentLyrics?.cacheKey == oldKey || currentLyrics?.cacheKey == key || isCurrentlyPlayingItem {
             currentLyrics = stored
-            if currentLoadingKey == key {
+            if currentLoadingKey == oldKey || currentLoadingKey == key {
                 currentLoadingKey = nil
+            }
+            if finalizingKey == oldKey || finalizingKey == key {
+                finalizingKey = nil
             }
             lastError = nil
         }
@@ -2159,26 +2413,31 @@ final class SyncedLyricsService {
                 targetDuration: duration,
                 strictArtistlessGuard: false
             )
-            let compat = Self.versionCompatibilityScore(
-                targetText: "\(rawTitle) \(querySong)",
-                candidateText: "\(scoredGet.trackName) \(scoredGet.albumName ?? "")",
-                targetDuration: duration,
-                candidateDuration: scoredGet.duration,
-                includeDurationScore: false
-            )
-            let durOK: Bool = {
-                guard let dur = duration, let cDur = scoredGet.duration, dur > 5 else { return true }
-                return abs(dur - cDur) <= 12.0
-            }()
-            if scoredGet.score >= 45 && compat >= 0 && durOK {
-                if maxResults == 1, scoredGet.score >= 85,
+            let durOK = Self.isWithinLRCLIBDurationLimit(candidateDuration: scoredGet.duration, audioDuration: duration)
+            if !durOK {
+                if scoredGet.score > -100 {
+                    Self.logRejectedLyricsMatch(
+                        title: scoredGet.trackName,
+                        artist: scoredGet.artistName,
+                        durationDifference: Self.durationDifference(candidateDuration: scoredGet.duration, audioDuration: duration),
+                        coverage: nil,
+                        reason: "LRCLIB /api/get duration > 3s"
+                    )
+                }
+            } else {
+                let compat = Self.versionCompatibilityScore(
+                    targetText: "\(rawTitle) \(querySong)",
+                    candidateText: "\(scoredGet.trackName) \(scoredGet.albumName ?? "")",
+                    targetDuration: duration,
+                    candidateDuration: scoredGet.duration,
+                    includeDurationScore: false
+                )
+                if maxResults == 1 && (duration ?? 0) <= 5 && scoredGet.score >= 85 && compat >= 0,
                    let built = buildLyricsFromLRCLIBCandidate(scoredGet, cacheKey: cacheKey, duration: duration) {
                     exactQuickMatch = built
-                } else {
+                } else if scoredGet.score > 10 {
                     allCandidates.append(scoredGet)
                 }
-            } else if scoredGet.score > 10 {
-                allCandidates.append(scoredGet)
             }
         }
         if let exactQuickMatch {
@@ -2194,13 +2453,29 @@ final class SyncedLyricsService {
                 targetDuration: duration,
                 strictArtistlessGuard: false
             )
+            if !Self.isWithinLRCLIBDurationLimit(candidateDuration: candidate.duration, audioDuration: duration) {
+                if candidate.score > -100 {
+                    Self.logRejectedLyricsMatch(
+                        title: candidate.trackName,
+                        artist: candidate.artistName,
+                        durationDifference: Self.durationDifference(candidateDuration: candidate.duration, audioDuration: duration),
+                        coverage: nil,
+                        reason: "LRCLIB search duration > 3s"
+                    )
+                }
+                continue
+            }
             if candidate.score > 10 {
                 allCandidates.append(candidate)
             }
         }
 
-        // Obscure-track rescue ladder (only runs when primary queries did not yield a strong synced match)
-        let hasStrongMatch = allCandidates.contains(where: { !($0.syncedLyrics?.isEmpty ?? true) && $0.score >= 70 })
+        // Fallback queries when primary results lack an exact-title + compatible-artist synced match within 3s.
+        let hasStrongMatch = allCandidates.contains { cand in
+            !(cand.syncedLyrics?.isEmpty ?? true)
+                && Self.normalizeComparable(cand.trackName) == Self.normalizeComparable(querySong)
+                && (queryArtist.isEmpty || Self.areArtistsCompatible(target: queryArtist, candidate: cand.artistName))
+        }
         if !hasStrongMatch {
             var fallbackQueries: [(url: URL, artistless: Bool)] = []
 
@@ -2218,7 +2493,7 @@ final class SyncedLyricsService {
             }
 
             // Title-only fallback in case artist tag was a re-upload channel or mis-tagged
-            if !queryArtist.isEmpty && !allCandidates.contains(where: { $0.score >= 45 }) {
+            if !queryArtist.isEmpty {
                 let lookupTitle = coreSong.isEmpty ? querySong : coreSong
                 var cTitleOnly = URLComponents(string: "https://lrclib.net/api/search")
                 cTitleOnly?.queryItems = [URLQueryItem(name: "track_name", value: lookupTitle)]
@@ -2251,6 +2526,18 @@ final class SyncedLyricsService {
                         targetDuration: duration,
                         strictArtistlessGuard: batch.artistless
                     )
+                    if !Self.isWithinLRCLIBDurationLimit(candidateDuration: candidate.duration, audioDuration: duration) {
+                        if candidate.score > -100 {
+                            Self.logRejectedLyricsMatch(
+                                title: candidate.trackName,
+                                artist: candidate.artistName,
+                                durationDifference: Self.durationDifference(candidateDuration: candidate.duration, audioDuration: duration),
+                                coverage: nil,
+                                reason: "LRCLIB fallback duration > 3s"
+                            )
+                        }
+                        continue
+                    }
                     if candidate.score > 15 {
                         allCandidates.append(candidate)
                     }
@@ -2258,7 +2545,16 @@ final class SyncedLyricsService {
             }
         }
 
-        let sorted = allCandidates.sorted { $0.score > $1.score }
+        let sorted = allCandidates.sorted { a, b in
+            if let duration, duration > 5 {
+                let diffA = abs((a.duration ?? Double.greatestFiniteMagnitude) - duration)
+                let diffB = abs((b.duration ?? Double.greatestFiniteMagnitude) - duration)
+                if abs(diffA - diffB) > 0.05 {
+                    return diffA < diffB
+                }
+            }
+            return a.score > b.score
+        }
         var builtResults: [ResolvedTrackLyrics] = []
         var seenSignatures = Set<String>()
         for cand in sorted {
@@ -2270,6 +2566,102 @@ final class SyncedLyricsService {
             }
         }
         return builtResults
+    }
+
+    /// Searches LRCLIB by title-only and Whisper's heard phrases when earlier candidates failed duration or coverage checks.
+    private func findVerifiedLRCLIBCandidateFromHeard(
+        cacheKey: String,
+        song: String,
+        artist: String,
+        duration: Double?,
+        heard: [HeardWord]
+    ) async -> ResolvedTrackLyrics? {
+        guard heard.count >= Self.minimumHeardWordsForCoverageCheck else { return nil }
+        var urls: [URL] = []
+        let cleanSong = Self.normalizeSmartPunctuation(song).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSong.isEmpty {
+            var comps = URLComponents(string: "https://lrclib.net/api/search")
+            comps?.queryItems = [URLQueryItem(name: "track_name", value: cleanSong)]
+            if let u = comps?.url { urls.append(u) }
+        }
+
+        // Pick up to 3 evenly spaced multi-word vocal phrases transcribed by Whisper to rescue wrong titles.
+        let cleanTokens = heard.map { $0.rawText.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if cleanTokens.count >= 6 {
+            let offsets = [cleanTokens.count / 5, cleanTokens.count / 2, (cleanTokens.count * 3) / 4]
+            var seenPhrases = Set<String>()
+            for start in offsets {
+                let end = min(cleanTokens.count, start + 5)
+                guard end - start >= 3 else { continue }
+                let phrase = cleanTokens[start..<end].joined(separator: " ")
+                if seenPhrases.insert(phrase.lowercased()).inserted {
+                    var comps = URLComponents(string: "https://lrclib.net/api/search")
+                    comps?.queryItems = [URLQueryItem(name: "q", value: phrase)]
+                    if let u = comps?.url { urls.append(u) }
+                }
+            }
+        }
+        guard !urls.isEmpty else { return nil }
+
+        let capturedURLs = urls
+        let allRows: [[String: Any]] = await withTaskGroup(of: [[String: Any]].self) { group in
+            for u in capturedURLs {
+                group.addTask { await self.fetchLRCLIBSearchArray(url: u) }
+            }
+            var merged: [[String: Any]] = []
+            for await rows in group { merged.append(contentsOf: rows) }
+            return merged
+        }
+
+        // Order rows by closest audio duration first, synced before plain on ties.
+        let orderedRows = allRows.sorted { a, b in
+            let durA = (a["duration"] as? NSNumber)?.doubleValue
+            let durB = (b["duration"] as? NSNumber)?.doubleValue
+            if let duration, duration > 5 {
+                let diffA = durA.map { abs($0 - duration) } ?? Double.greatestFiniteMagnitude
+                let diffB = durB.map { abs($0 - duration) } ?? Double.greatestFiniteMagnitude
+                if abs(diffA - diffB) > 0.05 { return diffA < diffB }
+            }
+            let syncA = !((a["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let syncB = !((b["syncedLyrics"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            return syncA && !syncB
+        }
+
+        var seen = Set<String>()
+        for row in orderedRows {
+            guard (row["instrumental"] as? Bool) != true else { continue }
+            let trackName = (row["trackName"] as? String) ?? ""
+            let artistName = (row["artistName"] as? String) ?? ""
+            let dur = (row["duration"] as? NSNumber)?.doubleValue
+            let sig = "\(Self.normalizeComparable(trackName))|\(Self.normalizeComparable(artistName))|\(dur.map { Int(round($0)) } ?? 0)"
+            guard seen.insert(sig).inserted else { continue }
+
+            let durDiff = Self.durationDifference(candidateDuration: dur, audioDuration: duration)
+            guard Self.isWithinLRCLIBDurationLimit(candidateDuration: dur, audioDuration: duration) else {
+                Self.logRejectedLyricsMatch(
+                    title: trackName,
+                    artist: artistName,
+                    durationDifference: durDiff,
+                    coverage: nil,
+                    reason: "LRCLIB heard-search duration > 3s"
+                )
+                continue
+            }
+            guard let built = buildLyricsFromLRCLIBRow(row, cacheKey: cacheKey, duration: duration) else { continue }
+            let cov = Self.heardWordsCoverage(lyrics: built, heard: heard)
+            guard cov >= Self.minimumLyricsCoverage else {
+                Self.logRejectedLyricsMatch(
+                    title: trackName,
+                    artist: artistName,
+                    durationDifference: durDiff,
+                    coverage: cov,
+                    reason: "LRCLIB heard-search coverage < 0.50"
+                )
+                continue
+            }
+            return built
+        }
+        return nil
     }
 
     private func buildLyricsFromLRCLIBCandidate(

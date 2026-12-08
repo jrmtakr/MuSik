@@ -334,8 +334,24 @@ enum LiveAudioLyricsAI {
         let englishASROnForeignVerify = isNonEnglishVerify
             && (detectedListenLang?.lowercased().hasPrefix("en") ?? false)
 
-        if let existingCand = candidateLyrics, !fullHeard.isEmpty, !englishASROnForeignVerify {
-            if case .contradicted = SongAudioListener.verdict(heard: fullHeard, lyrics: existingCand) {
+        if let existingCand = candidateLyrics, !fullHeard.isEmpty {
+            if fullHeard.count >= SyncedLyricsService.minimumHeardWordsForCoverageCheck {
+                let cov = SyncedLyricsService.heardWordsCoverage(lyrics: existingCand, heard: fullHeard)
+                if cov < SyncedLyricsService.minimumLyricsCoverage {
+                    SyncedLyricsService.logRejectedLyricsMatch(
+                        title: existingCand.trackTitle,
+                        artist: existingCand.artistName,
+                        durationDifference: SyncedLyricsService.durationDifference(
+                            candidateDuration: existingCand.expectedDurationSeconds,
+                            audioDuration: item.durationSeconds
+                        ),
+                        coverage: cov,
+                        reason: "LiveAudioLyricsAI Whisper coverage < 0.50"
+                    )
+                    candidateLyrics = nil
+                }
+            } else if !englishASROnForeignVerify,
+                      case .contradicted = SongAudioListener.verdict(heard: fullHeard, lyrics: existingCand) {
                 candidateLyrics = nil
             }
         }
@@ -886,20 +902,52 @@ enum LiveAudioLyricsAI {
             )
         }
 
-        if let bestLRCLIB = rescored.max(by: { $0.score < $1.score }),
-           bestLRCLIB.textOverlapCount >= 5 && bestLRCLIB.score >= 82 {
+        let heardText = heardWords.map(\.rawWord).joined(separator: " ")
+        let runCoverageCheck = heardWords.count >= SyncedLyricsService.minimumHeardWordsForCoverageCheck
+        let orderedLRCLIB = rescored.sorted { a, b in
+            if let duration, duration > 5 {
+                let diffA = a.durationSeconds.map { abs($0 - duration) } ?? Double.greatestFiniteMagnitude
+                let diffB = b.durationSeconds.map { abs($0 - duration) } ?? Double.greatestFiniteMagnitude
+                if abs(diffA - diffB) > 0.05 { return diffA < diffB }
+            }
+            return a.score > b.score
+        }
+
+        for cand in orderedLRCLIB where cand.textOverlapCount >= 5 && cand.score >= 82 {
+            let durDiff = SyncedLyricsService.durationDifference(candidateDuration: cand.durationSeconds, audioDuration: duration)
+            if !SyncedLyricsService.isWithinLRCLIBDurationLimit(candidateDuration: cand.durationSeconds, audioDuration: duration) {
+                SyncedLyricsService.logRejectedLyricsMatch(
+                    title: cand.trackName,
+                    artist: cand.artistName,
+                    durationDifference: durDiff,
+                    coverage: nil,
+                    reason: "LiveAudioLyricsAI duration > 3s"
+                )
+                continue
+            }
+            let lyricText = cand.syncedLyrics ?? cand.plainLyrics ?? ""
+            let cleanLyricText = lyricText.replacingOccurrences(of: #"\[\d{1,3}:\d{2}(?:[\.:]\d{1,3})?\]"#, with: "", options: .regularExpression)
+            if runCoverageCheck {
+                let cov = SyncedLyricsService.heardWordsCoverage(lyricsText: cleanLyricText, heardText: heardText)
+                if cov < SyncedLyricsService.minimumLyricsCoverage {
+                    SyncedLyricsService.logRejectedLyricsMatch(
+                        title: cand.trackName,
+                        artist: cand.artistName,
+                        durationDifference: durDiff,
+                        coverage: cov,
+                        reason: "LiveAudioLyricsAI coverage < 0.50"
+                    )
+                    continue
+                }
+                return cand
+            }
             let hintArtist = (rawArtistHint ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let artistMatchesOrUnknown = hintArtist.isEmpty
                 || hintArtist == "Unknown Artist"
-                || SyncedLyricsService.areArtistsCompatible(target: hintArtist, candidate: bestLRCLIB.artistName)
-                || bestLRCLIB.textOverlapCount >= 8
-            if !artistMatchesOrUnknown {
-                return nil
-            }
-            if let dur = bestLRCLIB.durationSeconds, let localDur = duration, localDur > 10, abs(dur - localDur) > 28.0 {
-                // Duration mismatch is too wide for a confident transcript-based rename.
-            } else {
-                return bestLRCLIB
+                || SyncedLyricsService.areArtistsCompatible(target: hintArtist, candidate: cand.artistName)
+                || cand.textOverlapCount >= 8
+            if artistMatchesOrUnknown {
+                return cand
             }
         }
 

@@ -946,23 +946,48 @@ final class SongIdentificationService {
                 duration: candidate.durationSeconds ?? request.durationSeconds
             ), Self.similarity(Self.stripVersionNoise(lyrics.trackTitle, keepVersionTags: false),
                                 Self.stripVersionNoise(candidate.title, keepVersionTags: false)) >= 0.8 {
-                switch await SongAudioListener.verdictOffMain(heard: heard, lyrics: lyrics) {
-                case .confirmed:
-                    candidate.source += " + heard lyrics match"
-                    lyricsToAlign = lyrics
-                    song = candidate
-                case .contradicted:
-                    if isTitleOnlyGuess && !englishASROnForeignTrack {
-                        // A bare-title guess the audio disagrees with is dropped so the heard lyrics can find the song.
-                        song = nil
-                        lyricsToAlign = nil
-                        break
+                let coverageRejected: Bool = {
+                    guard heard.count >= SyncedLyricsService.minimumHeardWordsForCoverageCheck else { return false }
+                    let cov = SyncedLyricsService.heardWordsCoverage(lyrics: lyrics, heard: heard)
+                    if cov < SyncedLyricsService.minimumLyricsCoverage {
+                        SyncedLyricsService.logRejectedLyricsMatch(
+                            title: lyrics.trackTitle,
+                            artist: lyrics.artistName,
+                            durationDifference: SyncedLyricsService.durationDifference(
+                                candidateDuration: lyrics.expectedDurationSeconds,
+                                audioDuration: request.durationSeconds
+                            ),
+                            coverage: cov,
+                            reason: "SongID verification Whisper coverage < 0.50"
+                        )
+                        return true
                     }
-                    // Keep verified catalog/playlist/title metadata (noisy ASR on beats/skits must never
-                    // wipe out a real match); if foreign vocals were transcribed in English, don't block valid foreign lyrics.
-                    lyricsToAlign = englishASROnForeignTrack ? lyrics : nil
-                case .inconclusive:
-                    lyricsToAlign = lyrics
+                    return false
+                }()
+                if coverageRejected {
+                    if isTitleOnlyGuess && !englishASROnForeignTrack {
+                        song = nil
+                    }
+                    lyricsToAlign = nil
+                } else {
+                    switch await SongAudioListener.verdictOffMain(heard: heard, lyrics: lyrics) {
+                    case .confirmed:
+                        candidate.source += " + heard lyrics match"
+                        lyricsToAlign = lyrics
+                        song = candidate
+                    case .contradicted:
+                        if isTitleOnlyGuess && !englishASROnForeignTrack {
+                            // A bare-title guess the audio disagrees with is dropped so the heard lyrics can find the song.
+                            song = nil
+                            lyricsToAlign = nil
+                            break
+                        }
+                        // Keep verified catalog/playlist/title metadata (noisy ASR on beats/skits must never
+                        // wipe out a real match); if foreign vocals were transcribed in English, don't block valid foreign lyrics.
+                        lyricsToAlign = englishASROnForeignTrack ? lyrics : nil
+                    case .inconclusive:
+                        lyricsToAlign = lyrics
+                    }
                 }
             }
         }

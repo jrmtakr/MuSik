@@ -602,6 +602,16 @@ struct AppleMusicLyricsView: View {
                     Text(lyrics.sourceLabel)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.8))
+                    let candTitle = lyrics.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let candArtist = lyrics.artistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let titleDiff = !candTitle.isEmpty && SyncedLyricsService.normalizeComparable(candTitle) != SyncedLyricsService.normalizeComparable(item.displayTitle)
+                    let artistDiff = !candArtist.isEmpty && !SyncedLyricsService.areArtistsCompatible(target: item.artist ?? "", candidate: candArtist)
+                    if titleDiff || artistDiff {
+                        let displayMeta = candArtist.isEmpty ? candTitle : "\(candTitle) — \(candArtist)"
+                        Text(displayMeta)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
                     if let attr = lyrics.attributionText, !attr.isEmpty {
                         Text(attr)
                             .font(.caption2)
