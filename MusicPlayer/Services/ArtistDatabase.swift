@@ -140,10 +140,9 @@ enum ArtistDatabase {
         "lover", "idk", "archive", "archives", "vault", "lyrics", "lyric", "nightcore",
         "slowed", "reverb", "promo", "promotions", "nation", "playlist", "playlists",
         "records", "recordings", "label", "labels", "entertainment", "updates", "daily",
-        "news", "clips", "edit", "edits", "amv", "gmv", "uploads", "uploader", "reupload",
-        "unofficial", "tribute", "cover", "covers", "karaoke", "instrumental", "user",
-        "unkn0wn", "unknown", "bot", "central", "hub", "vibes", "radio", "station",
-        "mix", "mixes", "mixtape", "beats", "prod", "promotions", "musicvideo", "mv",
+        "news", "clips", "edits", "amv", "gmv", "uploads", "uploader", "reupload",
+        "unofficial", "tribute", "covers", "karaoke",
+        "unkn0wn", "bot", "vibes", "musicvideo",
         "musicchannel", "tophits"
     ]
 
@@ -159,10 +158,6 @@ enum ArtistDatabase {
                        "lyrics", "promo", "promotions", "uploads", "uploader", "reupload",
                        "unofficial", "lover", "unkn0wn", "idk"] {
             if compact.contains(marker) { return true }
-        }
-        // Username handles with digits (e.g. `userunkn0wn`, `reallycool83`) that aren't catalog artists.
-        if raw.rangeOfCharacter(from: .decimalDigits) != nil && lookup(raw) == nil {
-            return true
         }
         return false
     }
@@ -283,7 +278,7 @@ enum ArtistDatabase {
         //    whether at the end of the title OR at the end of either side before `" - "` / `" — "` / `" – "` / `" | "`.
         let edgeNoisePatterns = [
             #"(?i)(?<=\S)\s+(?:official\s+(?:music\s+|lyric\s+)?video|official\s+(?:audio|mv|visualizer)|lyric\s+video|music\s+video|lyrics?|audio\s+only|visualizer|m/?v|hd|hq|4k|8k|1080p|720p)(?=\s*$|\s+[-–—|]\s+)"#,
-            #"(?i)(?<=\S)(?:\s+|[\(\[])prod(?:\.|uced)?(?:\s+by)?\s+[^\)\]-–—|]+[\)\]]?(?=\s*$|\s+[-–—|]\s+)"#
+            #"(?i)(?<=\S)(?:\s+|[\(\[])prod(?:\.|uced)?(?:\s+by)?\s+[^\)\]\–\—\-|]+[\)\]]?(?=\s*$|\s+[-–—|]\s+)"#
         ]
         var changed = true
         while changed {
@@ -488,12 +483,12 @@ enum ArtistDatabase {
             return false
         }()
 
-        // Check quoted pattern: Artist 'Title' / Artist "Title" / NewJeans (뉴진스) 'Super Shy'
+        // Check quoted pattern: Artist 'Title' / Artist "Title" / NewJeans (뉴진스) 'Super Shy' / Frank Ocean 'TROUBLE'
         let quoteHandled: Bool = {
             guard !lenticHandled else { return false }
             let patterns = [
-                #"^([^\s'\u2018"\u201C\(\[]{1,55}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+['\u2018](.+?)['\u2019]\s*$"#,
-                #"^([^\s'\u2018"\u201C\(\[]{1,55}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+["\u201C](.+?)["\u201D]\s*$"#
+                #"^([^\s'\u2018"\u201C\(\[][^'\u2018"\u201C\(\[]{0,54}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+['\u2018](.+?)['\u2019]\s*$"#,
+                #"^([^\s'\u2018"\u201C\(\[][^'\u2018"\u201C\(\[]{0,54}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+["\u201C](.+?)["\u201D]\s*$"#
             ]
             for pattern in patterns {
                 if let regex = try? NSRegularExpression(pattern: pattern),
@@ -777,7 +772,7 @@ enum ArtistDatabase {
 
         // K-Pop / quoted MV title format without dash (e.g. `NewJeans (뉴진스) 'Super Shy' Official MV` or `Ye 'Showtime'`).
         if matchedSplitRange == nil,
-           let quoteRegex = try? NSRegularExpression(pattern: #"^([^\s'\u2018"\u201C\(\[]{1,55}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+['\u2018"\u201C](.+?)['\u2019"\u201D](?:\s|$)"#),
+           let quoteRegex = try? NSRegularExpression(pattern: #"^([^\s'\u2018"\u201C\(\[][^'\u2018"\u201C\(\[]{0,54}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+['\u2018"\u201C](.+?)['\u2019"\u201D](?:\s|$)"#),
            let m = quoteRegex.firstMatch(in: withoutNoise, range: NSRange(location: 0, length: (withoutNoise as NSString).length)),
            let r1 = Range(m.range(at: 1), in: withoutNoise),
            let r2 = Range(m.range(at: 2), in: withoutNoise) {
