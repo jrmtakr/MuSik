@@ -181,6 +181,10 @@ final class MediaManager {
     @ObservationIgnored private var didRepairProtectionThisLaunch = false
     @ObservationIgnored private var needsProtectionRepairRetry = false
     @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
+    @ObservationIgnored private var itemsByPath: [String: MediaItem] = [:]
+    @ObservationIgnored private var videoIDToRelativePath: [String: String] = [:]
+    @ObservationIgnored private var videoIDIndexValid = false
+    @ObservationIgnored private var capturedImportPlaylistBaselines: Set<UUID> = []
 
     init() {
         KSOptions.canBackgroundPlay = true
@@ -593,6 +597,7 @@ final class MediaManager {
 
         let previousPathSet = Set(items.map(\.relativePath))
         items = loadedItems
+        rebuildMediaLookupIndexes()
         otherFiles = loadedOthers
         folders = loadedFolders
 
@@ -2324,10 +2329,18 @@ final class MediaManager {
     }
 
     func setSourceVideoID(_ videoID: String?, for item: MediaItem) {
-        guard let videoID, !videoID.isEmpty else { return }
+        guard let raw = videoID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
         var entry = customMetadataByPath[item.relativePath] ?? CustomTrackMetadata()
-        guard entry.sourceVideoID != videoID else { return }
-        entry.sourceVideoID = videoID
+        guard entry.sourceVideoID != raw else { return }
+        if videoIDIndexValid {
+            if let oldVID = entry.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !oldVID.isEmpty,
+               videoIDToRelativePath[oldVID] == item.relativePath {
+                videoIDToRelativePath.removeValue(forKey: oldVID)
+            }
+            videoIDToRelativePath[raw] = item.relativePath
+        }
+        entry.sourceVideoID = raw
         customMetadataByPath[item.relativePath] = entry
         saveLibraryState()
     }
@@ -2734,6 +2747,9 @@ final class MediaManager {
     }
 
     func playlistContains(_ item: MediaItem, in playlist: Playlist) -> Bool {
+        if !playlist.itemFileNames.contains(item.relativePath) && !playlist.itemFileNames.contains(item.fileName) {
+            return false
+        }
         let duplicateNames = duplicateLibraryFileNames()
         return playlist.itemFileNames.contains { playlistKeyMatches($0, item: item, duplicateNames: duplicateNames) }
     }
@@ -2851,16 +2867,75 @@ final class MediaManager {
         return map
     }
 
+    private func rebuildMediaLookupIndexes() {
+        itemsByPath = Dictionary(items.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+        var vidIndex: [String: String] = [:]
+        vidIndex.reserveCapacity(customMetadataByPath.count)
+        for (relPath, meta) in customMetadataByPath {
+            if let cleanVID = meta.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !cleanVID.isEmpty,
+               itemsByPath[relPath] != nil,
+               vidIndex[cleanVID] == nil {
+                vidIndex[cleanVID] = relPath
+            }
+        }
+        videoIDToRelativePath = vidIndex
+        videoIDIndexValid = true
+    }
+
     func existingMediaItem(forVideoID videoID: String) -> MediaItem? {
         let cleanID = videoID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanID.isEmpty else { return nil }
-        for (relPath, meta) in customMetadataByPath {
-            if meta.sourceVideoID == cleanID,
-               let match = items.first(where: { $0.relativePath == relPath }) {
-                return match
-            }
+        if !videoIDIndexValid || itemsByPath.count != items.count {
+            rebuildMediaLookupIndexes()
         }
-        return nil
+        guard let relPath = videoIDToRelativePath[cleanID] else {
+            return nil
+        }
+        if customMetadataByPath[relPath]?.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID,
+           let match = itemsByPath[relPath] {
+            return match
+        }
+        // Self-heal only when a cached positive entry became stale out-of-band.
+        rebuildMediaLookupIndexes()
+        guard let refreshedPath = videoIDToRelativePath[cleanID],
+              customMetadataByPath[refreshedPath]?.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID else {
+            return nil
+        }
+        return itemsByPath[refreshedPath]
+    }
+
+    private func recordPlaylistAddition(
+        _ newItem: MediaItem,
+        relativePath relPath: String,
+        at playlistIndex: Int,
+        appendToPlaylist: Bool,
+        flushState: Bool
+    ) -> Bool {
+        guard !playlistContains(newItem, in: playlists[playlistIndex]) else { return false }
+        let targetPlaylist = playlists[playlistIndex]
+        if flushState || capturedImportPlaylistBaselines.insert(targetPlaylist.id).inserted {
+            PlaylistTimeMachineService.shared.ensurePreChangeCaptured(
+                for: targetPlaylist,
+                items: items,
+                metadataByPath: customMetadataByPath
+            )
+        }
+        if appendToPlaylist {
+            playlists[playlistIndex].itemFileNames.append(relPath)
+        } else {
+            playlists[playlistIndex].itemFileNames.insert(relPath, at: 0)
+        }
+        if flushState {
+            PlaylistTimeMachineService.shared.recordSnapshot(
+                for: playlists[playlistIndex],
+                items: items,
+                metadataByPath: customMetadataByPath,
+                trigger: .imported,
+                summary: "Downloaded \"\(newItem.displayTitle)\""
+            )
+        }
+        return true
     }
 
     @discardableResult
@@ -2954,6 +3029,10 @@ final class MediaManager {
         if let cleanTitle, !cleanTitle.isEmpty { titlesByPath[relPath] = cleanTitle }
         if let cleanArtist, !cleanArtist.isEmpty { artistsByPath[relPath] = cleanArtist }
         items.insert(newItem, at: 0)
+        itemsByPath[relPath] = newItem
+        if videoIDIndexValid, let cleanVID, !cleanVID.isEmpty, videoIDToRelativePath[cleanVID] == nil {
+            videoIDToRelativePath[cleanVID] = relPath
+        }
 
         if !folderPath.isEmpty {
             if let existingFolderIdx = folders.firstIndex(where: { $0.relativePath == folderPath }) {
@@ -2981,25 +3060,14 @@ final class MediaManager {
 
         var playlistsDirty = false
         if let playlistID, let pIdx = playlists.firstIndex(where: { $0.id == playlistID }) {
-            if !playlistContains(newItem, in: playlists[pIdx]) {
-                PlaylistTimeMachineService.shared.ensurePreChangeCaptured(
-                    for: playlists[pIdx],
-                    items: items,
-                    metadataByPath: customMetadataByPath
-                )
-                if appendToPlaylist {
-                    playlists[pIdx].itemFileNames.append(relPath)
-                } else {
-                    playlists[pIdx].itemFileNames.insert(relPath, at: 0)
-                }
+            if recordPlaylistAddition(
+                newItem,
+                relativePath: relPath,
+                at: pIdx,
+                appendToPlaylist: appendToPlaylist,
+                flushState: flushState
+            ) {
                 playlistsDirty = true
-                PlaylistTimeMachineService.shared.recordSnapshot(
-                    for: playlists[pIdx],
-                    items: items,
-                    metadataByPath: customMetadataByPath,
-                    trigger: .imported,
-                    summary: "Downloaded \"\(newItem.displayTitle)\""
-                )
             }
             if recordRecentOnSuccess || autoAddTargetPlaylist {
                 statusMessage = "Saved to \(playlists[pIdx].name): \(newItem.displayTitle)"
@@ -3016,21 +3084,14 @@ final class MediaManager {
                AppSettings.isAutoAddDownloadsToPlaylistEnabled,
                let configuredID = AppSettings.storedTargetDownloadPlaylistID,
                let pIdx = playlists.firstIndex(where: { $0.id == configuredID }) {
-                if !playlistContains(newItem, in: playlists[pIdx]) {
-                    PlaylistTimeMachineService.shared.ensurePreChangeCaptured(
-                        for: playlists[pIdx],
-                        items: items,
-                        metadataByPath: customMetadataByPath
-                    )
-                    playlists[pIdx].itemFileNames.insert(relPath, at: 0)
+                if recordPlaylistAddition(
+                    newItem,
+                    relativePath: relPath,
+                    at: pIdx,
+                    appendToPlaylist: false,
+                    flushState: flushState
+                ) {
                     playlistsDirty = true
-                    PlaylistTimeMachineService.shared.recordSnapshot(
-                        for: playlists[pIdx],
-                        items: items,
-                        metadataByPath: customMetadataByPath,
-                        trigger: .imported,
-                        summary: "Downloaded \"\(newItem.displayTitle)\""
-                    )
                 }
                 statusMessage = "Saved to Files & \(playlists[pIdx].name): \(newItem.displayTitle)"
             } else if recordRecentOnSuccess || autoAddTargetPlaylist {
@@ -3104,6 +3165,9 @@ final class MediaManager {
         savePlaylists()
         if reloadLibrary {
             loadLocalFiles()
+            capturedImportPlaylistBaselines.removeAll()
+        } else if playlistID == nil {
+            capturedImportPlaylistBaselines.removeAll()
         }
         if let playlistID,
            let playlist = playlists.first(where: { $0.id == playlistID }) {
@@ -3946,6 +4010,8 @@ final class MediaManager {
         customMetadataByPath = state.customMetadataByPath
         lastPlaylistID = state.lastPlaylistID
         repeatMode = state.repeatMode
+        videoIDIndexValid = false
+        capturedImportPlaylistBaselines.removeAll()
     }
 
     func reloadAllFromDisk() {
@@ -4035,6 +4101,8 @@ final class MediaManager {
         if let custom = customMetadataByPath.removeValue(forKey: oldPath) {
             customMetadataByPath[newPath] = custom
         }
+        itemsByPath.removeValue(forKey: oldPath)
+        videoIDIndexValid = false
         if likedPaths.remove(oldPath) != nil {
             likedPaths.insert(newPath)
         }
@@ -4085,6 +4153,8 @@ final class MediaManager {
                 try? FileManager.default.removeItem(at: coversDirectoryURL.appendingPathComponent(cover))
             }
         }
+        for key in itemsByPath.keys where predicate(key) { itemsByPath.removeValue(forKey: key) }
+        videoIDIndexValid = false
 
         let matchedPaths = Set(items.map(\.relativePath).filter(predicate))
         likedPaths = likedPaths.filter { !predicate($0) }

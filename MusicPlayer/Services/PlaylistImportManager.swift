@@ -1332,17 +1332,17 @@ final class PlaylistImportManager {
                     targetPlaylistID: job.targetPlaylistID,
                     maxDurationMinutes: 0,
                     sourceVideoID: resolvedVideoID,
-                    preferAudioOnly: job.preferredFormat == .audioOnly
+                    preferAudioOnly: job.preferredFormat == .audioOnly,
+                    flushState: false
                 ) {
-                    cachedMediaByVideoID[resolvedVideoID] = downloaded
-                    markTrackCompleted(jobID: jobID, trackID: trackID, viaBrowser: usedBrowser)
-                    SongIdentificationService.shared.enqueue(
-                        downloaded,
-                        hintTitle: finalTrackTitle,
-                        hintArtist: finalTrackArtist ?? "",
-                        sourceVideoID: resolvedVideoID,
-                        sourcePlatform: sourcePlatform(forJobID: jobID),
-                        jobID: jobID
+                    recordImportedTrackSuccess(
+                        imported: downloaded,
+                        videoID: resolvedVideoID,
+                        title: finalTrackTitle,
+                        artist: finalTrackArtist,
+                        jobID: jobID,
+                        trackID: trackID,
+                        usedBrowser: usedBrowser
                     )
                     return
                 }
@@ -1378,17 +1378,17 @@ final class PlaylistImportManager {
                     targetPlaylistID: job.targetPlaylistID,
                     maxDurationMinutes: 0,
                     sourceVideoID: resolvedVideoID,
-                    preferAudioOnly: job.preferredFormat == .audioOnly
+                    preferAudioOnly: job.preferredFormat == .audioOnly,
+                    flushState: false
                 ) {
-                    cachedMediaByVideoID[resolvedVideoID] = downloaded
-                    markTrackCompleted(jobID: jobID, trackID: trackID, viaBrowser: usedBrowser)
-                    SongIdentificationService.shared.enqueue(
-                        downloaded,
-                        hintTitle: finalTrackTitle,
-                        hintArtist: finalTrackArtist ?? "",
-                        sourceVideoID: resolvedVideoID,
-                        sourcePlatform: sourcePlatform(forJobID: jobID),
-                        jobID: jobID
+                    recordImportedTrackSuccess(
+                        imported: downloaded,
+                        videoID: resolvedVideoID,
+                        title: finalTrackTitle,
+                        artist: finalTrackArtist,
+                        jobID: jobID,
+                        trackID: trackID,
+                        usedBrowser: usedBrowser
                     )
                     return
                 }
@@ -1669,6 +1669,36 @@ final class PlaylistImportManager {
         }
     }
 
+    private func recordImportedTrackSuccess(
+        imported: MediaItem,
+        videoID: String,
+        title: String,
+        artist: String?,
+        jobID: UUID,
+        trackID: UUID,
+        usedBrowser: Bool
+    ) {
+        cachedMediaByVideoID[videoID] = imported
+        markTrackCompleted(jobID: jobID, trackID: trackID, viaBrowser: usedBrowser)
+        SongIdentificationService.shared.enqueue(
+            imported,
+            hintTitle: title,
+            hintArtist: artist ?? "",
+            sourceVideoID: videoID,
+            sourcePlatform: sourcePlatform(forJobID: jobID),
+            jobID: jobID
+        )
+        importedSinceLastLibraryFlush += 1
+        if importedSinceLastLibraryFlush >= 10 {
+            importedSinceLastLibraryFlush = 0
+            MediaManager.shared.flushBatchPlaylistImport(
+                playlistID: jobs.first(where: { $0.id == jobID })?.targetPlaylistID,
+                summary: nil,
+                reloadLibrary: false
+            )
+        }
+    }
+
     private func importStagedMediaAndAdvance(
         _ fileURL: URL,
         ext: String,
@@ -1691,25 +1721,15 @@ final class PlaylistImportManager {
         )
 
         if let imported {
-            cachedMediaByVideoID[metadata.videoID] = imported
-            markTrackCompleted(jobID: metadata.jobID, trackID: metadata.trackID, viaBrowser: metadata.resolvedViaBrowser)
-            SongIdentificationService.shared.enqueue(
-                imported,
-                hintTitle: metadata.title,
-                hintArtist: metadata.artist,
-                sourceVideoID: metadata.videoID,
-                sourcePlatform: sourcePlatform(forJobID: metadata.jobID),
-                jobID: metadata.jobID
+            recordImportedTrackSuccess(
+                imported: imported,
+                videoID: metadata.videoID,
+                title: metadata.title,
+                artist: metadata.artist.isEmpty ? nil : metadata.artist,
+                jobID: metadata.jobID,
+                trackID: metadata.trackID,
+                usedBrowser: metadata.resolvedViaBrowser
             )
-            importedSinceLastLibraryFlush += 1
-            if importedSinceLastLibraryFlush >= 10 {
-                importedSinceLastLibraryFlush = 0
-                MediaManager.shared.flushBatchPlaylistImport(
-                    playlistID: jobs.first(where: { $0.id == metadata.jobID })?.targetPlaylistID,
-                    summary: nil,
-                    reloadLibrary: false
-                )
-            }
         } else {
             try? FileManager.default.removeItem(at: fileURL)
             markTrackFailed(

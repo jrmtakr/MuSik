@@ -2592,13 +2592,38 @@ final class WebMediaDownloader {
         }
     }
 
+    /// Reorders stream candidates for audio-only imports without discarding fallbacks:
+    /// direct audio -> paired DASH audio -> non-HLS video/muxed -> HLS.
+    nonisolated static func prioritizeCandidatesForImport(
+        _ candidates: [DetectedBrowserMedia],
+        preferAudioOnly: Bool
+    ) -> [DetectedBrowserMedia] {
+        guard preferAudioOnly, candidates.count > 1 else { return candidates }
+        let tier: (DetectedBrowserMedia) -> Int = { cand in
+            if cand.isHLS { return 3 }
+            if cand.isAudio && cand.pairedAudioURL == nil { return 0 }
+            if cand.pairedAudioURL != nil { return 1 }
+            return 2
+        }
+        return candidates
+            .enumerated()
+            .sorted { lhs, rhs in
+                let lt = tier(lhs.element)
+                let rt = tier(rhs.element)
+                if lt != rt { return lt < rt }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+    }
+
     func downloadTrackIntoPlaylist(
         _ media: DetectedBrowserMedia,
         fallbackStreams: [DetectedBrowserMedia] = [],
         targetPlaylistID: UUID,
         maxDurationMinutes: Int = 0,
         sourceVideoID: String? = nil,
-        preferAudioOnly: Bool = false
+        preferAudioOnly: Bool = false,
+        flushState: Bool = true
     ) async -> MediaItem? {
         await downloadResolvedToLibrary(
             media,
@@ -2606,7 +2631,8 @@ final class WebMediaDownloader {
             targetPlaylistID: targetPlaylistID,
             maxDurationMinutes: maxDurationMinutes,
             sourceVideoID: sourceVideoID,
-            preferAudioOnly: preferAudioOnly
+            preferAudioOnly: preferAudioOnly,
+            flushState: flushState
         )
     }
 
@@ -2622,7 +2648,8 @@ final class WebMediaDownloader {
             targetPlaylistID: nil,
             maxDurationMinutes: 0,
             sourceVideoID: sourceVideoID,
-            preferAudioOnly: preferAudioOnly
+            preferAudioOnly: preferAudioOnly,
+            flushState: true
         )
     }
 
@@ -2632,16 +2659,18 @@ final class WebMediaDownloader {
         targetPlaylistID: UUID?,
         maxDurationMinutes: Int,
         sourceVideoID: String?,
-        preferAudioOnly: Bool
+        preferAudioOnly: Bool,
+        flushState: Bool
     ) async -> MediaItem? {
         var seenCandidateKeys = Set<String>()
-        var candidates: [DetectedBrowserMedia] = []
+        var rawCandidates: [DetectedBrowserMedia] = []
         for s in ([media] + fallbackStreams) {
             let key = "\(s.url.absoluteString)|\(s.pairedAudioURL?.absoluteString ?? "")|\(s.isHLS)"
             if seenCandidateKeys.insert(key).inserted {
-                candidates.append(s)
+                rawCandidates.append(s)
             }
         }
+        let candidates = Self.prioritizeCandidatesForImport(rawCandidates, preferAudioOnly: preferAudioOnly)
         let maxSec = maxDurationMinutes > 0 ? Double(maxDurationMinutes * 60) : nil
         let cleanTitle = sanitizedTitle(media.title, fallbackURL: media.url, defaultTitle: "Track")
 
@@ -2654,7 +2683,13 @@ final class WebMediaDownloader {
 
         let downloadID = UUID()
         activeDownloads.append(
-            BrowserDownloadItem(id: downloadID, title: cleanTitle, sourceURL: media.url, progress: 0.05, isHLS: media.isHLS)
+            BrowserDownloadItem(
+                id: downloadID,
+                title: cleanTitle,
+                sourceURL: candidates.first?.url ?? media.url,
+                progress: 0.05,
+                isHLS: candidates.first?.isHLS ?? media.isHLS
+            )
         )
         defer {
             activeDownloads.removeAll { $0.id == downloadID }
@@ -2691,7 +2726,7 @@ final class WebMediaDownloader {
                         appendToPlaylist: true,
                         recordRecentOnSuccess: targetPlaylistID == nil,
                         enqueueSongID: targetPlaylistID == nil,
-                        flushState: true
+                        flushState: flushState
                     ) {
                         return (saved, false)
                     }
@@ -2726,7 +2761,7 @@ final class WebMediaDownloader {
                         appendToPlaylist: true,
                         recordRecentOnSuccess: targetPlaylistID == nil,
                         enqueueSongID: targetPlaylistID == nil,
-                        flushState: true
+                        flushState: flushState
                     ) {
                         return (saved, false)
                     }
@@ -2772,7 +2807,7 @@ final class WebMediaDownloader {
                     appendToPlaylist: true,
                     recordRecentOnSuccess: targetPlaylistID == nil,
                     enqueueSongID: targetPlaylistID == nil,
-                    flushState: true
+                    flushState: flushState
                 ) {
                     return (saved, false)
                 }
@@ -2828,7 +2863,7 @@ final class WebMediaDownloader {
                     appendToPlaylist: true,
                     recordRecentOnSuccess: targetPlaylistID == nil,
                     enqueueSongID: targetPlaylistID == nil,
-                    flushState: true
+                    flushState: flushState
                 ) {
                     return (saved, false)
                 }

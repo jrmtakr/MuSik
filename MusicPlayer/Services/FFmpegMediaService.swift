@@ -101,6 +101,38 @@ enum FFmpegMediaService {
         )
     }
 
+    private static func extractEmbeddedArtwork(from ctx: UnsafeMutablePointer<AVFormatContext>) -> UIImage? {
+        for i in 0 ..< Int(ctx.pointee.nb_streams) {
+            if let stream = ctx.pointee.streams[i],
+               (stream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 {
+                let pkt = stream.pointee.attached_pic
+                if let data = pkt.data, pkt.size > 0 {
+                    let imgData = Data(bytes: data, count: Int(pkt.size))
+                    if let img = UIImage(data: imgData) {
+                        return img
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Reads only an embedded cover stream (`AV_DISPOSITION_ATTACHED_PIC`), skipping video frame decode.
+    static func extractEmbeddedArtwork(from url: URL) -> UIImage? {
+        _ = networkInitOnce
+        var fmtCtx: UnsafeMutablePointer<AVFormatContext>?
+        let target = url.isFileURL ? url.path : url.absoluteString
+        guard avformat_open_input(&fmtCtx, target, nil, nil) == 0, let ctx = fmtCtx else {
+            return nil
+        }
+        defer {
+            var mutableCtx: UnsafeMutablePointer<AVFormatContext>? = ctx
+            avformat_close_input(&mutableCtx)
+        }
+        guard avformat_find_stream_info(ctx, nil) >= 0 else { return nil }
+        return extractEmbeddedArtwork(from: ctx)
+    }
+
     static func extractArtworkOrFrame(from url: URL, at seconds: Double = 1.0, maxDimension: Int = 640) -> UIImage? {
         _ = networkInitOnce
         var fmtCtx: UnsafeMutablePointer<AVFormatContext>?
@@ -115,17 +147,8 @@ enum FFmpegMediaService {
         guard avformat_find_stream_info(ctx, nil) >= 0 else { return nil }
 
         // Check embedded album cover first
-        for i in 0 ..< Int(ctx.pointee.nb_streams) {
-            if let stream = ctx.pointee.streams[i],
-               (stream.pointee.disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 {
-                let pkt = stream.pointee.attached_pic
-                if let data = pkt.data, pkt.size > 0 {
-                    let imgData = Data(bytes: data, count: Int(pkt.size))
-                    if let img = UIImage(data: imgData) {
-                        return img
-                    }
-                }
-            }
+        if let embedded = extractEmbeddedArtwork(from: ctx) {
+            return embedded
         }
 
         var videoStreamIdx: Int32 = -1

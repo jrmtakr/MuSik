@@ -2494,4 +2494,185 @@ final class MuseJRMTests: XCTestCase {
         )
         XCTAssertEqual(selected?.lyrics.artistName, "5050")
     }
+
+    func testAsymmetricDashSplittingYouTubeAndTrackHints() {
+        let missingRightSpace = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "selfish -ye",
+            rawAuthor: "reallycool"
+        )
+        XCTAssertEqual(missingRightSpace.title, "selfish")
+        XCTAssertEqual(missingRightSpace.artist, "Ye")
+        XCTAssertEqual(missingRightSpace.uploader, "reallycool")
+
+        let missingLeftSpace = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "selfish- ye",
+            rawAuthor: "reallycool"
+        )
+        XCTAssertEqual(missingLeftSpace.title, "selfish")
+        XCTAssertEqual(missingLeftSpace.artist, "Ye")
+        XCTAssertEqual(missingLeftSpace.uploader, "reallycool")
+
+        let hintParsed = ArtistDatabase.parseTrackHints(
+            rawTitle: "selfish -ye",
+            rawArtistTag: "reallycool"
+        )
+        XCTAssertEqual(hintParsed.songTitle, "selfish")
+        XCTAssertEqual(hintParsed.artistHint, "Ye")
+
+        let hyphenatedWord = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "Spider-Man",
+            rawAuthor: "userunkn0wn"
+        )
+        XCTAssertEqual(hyphenatedWord.title, "Spider-Man")
+        XCTAssertNil(hyphenatedWord.artist)
+        XCTAssertEqual(hyphenatedWord.uploader, "userunkn0wn")
+    }
+
+    func testSongIdentificationMatchScoreDurationAndAuthorityGuards() {
+        let titleOnlyClaim = SongIdentificationService.Candidate(
+            title: "Selfish",
+            artist: "",
+            sourceName: "Video title (title only)"
+        )
+        XCTAssertNotNil(SongIdentificationService.matchScore(
+            claim: titleOnlyClaim,
+            title: "Selfish",
+            artist: "Slum Village",
+            duration: 182.8,
+            localDuration: 180.0
+        ))
+        XCTAssertNil(SongIdentificationService.matchScore(
+            claim: titleOnlyClaim,
+            title: "Selfish",
+            artist: "Slum Village",
+            duration: 184.5,
+            localDuration: 180.0
+        ))
+
+        let videoTitleClaim = SongIdentificationService.Candidate(
+            title: "Selfish",
+            artist: "Ye",
+            sourceName: "Video title"
+        )
+        XCTAssertNotNil(SongIdentificationService.matchScore(
+            claim: videoTitleClaim,
+            title: "Selfish",
+            artist: "Ye",
+            duration: 190.0,
+            localDuration: 180.0
+        ))
+        XCTAssertNil(SongIdentificationService.matchScore(
+            claim: videoTitleClaim,
+            title: "Selfish",
+            artist: "Ye",
+            duration: 200.0,
+            localDuration: 180.0
+        ))
+
+        let artTrackClaim = SongIdentificationService.Candidate(
+            title: "Selfish",
+            artist: "Ye",
+            sourceName: "YouTube Art Track"
+        )
+        XCTAssertNotNil(SongIdentificationService.matchScore(
+            claim: artTrackClaim,
+            title: "Selfish",
+            artist: "Ye",
+            duration: 210.0,
+            localDuration: 180.0
+        ))
+        XCTAssertNil(SongIdentificationService.matchScore(
+            claim: artTrackClaim,
+            title: "Selfish",
+            artist: "Ye",
+            duration: 230.0,
+            localDuration: 180.0
+        ))
+
+        XCTAssertTrue(SongIdentificationService.isAuthoritativeSource("Spotify playlist + iTunes"))
+        XCTAssertTrue(SongIdentificationService.isAuthoritativeSource("Apple Music playlist + Deezer"))
+        XCTAssertTrue(SongIdentificationService.isAuthoritativeSource("YouTube Art Track + iTunes"))
+        XCTAssertFalse(SongIdentificationService.isAuthoritativeSource("Video title + iTunes"))
+        XCTAssertFalse(SongIdentificationService.isAuthoritativeSource("YouTube Description"))
+        XCTAssertFalse(SongIdentificationService.isAuthoritativeSource("YouTube Music info"))
+
+        XCTAssertTrue(SongIdentificationService.shouldDropMatchOnWhisperRejection(
+            isTitleOnlyGuess: false,
+            source: "Video title + iTunes",
+            isNonEnglishTrack: false,
+            englishASROnForeignTrack: false
+        ))
+        XCTAssertFalse(SongIdentificationService.shouldDropMatchOnWhisperRejection(
+            isTitleOnlyGuess: false,
+            source: "YouTube Art Track + iTunes",
+            isNonEnglishTrack: false,
+            englishASROnForeignTrack: false
+        ))
+        XCTAssertFalse(SongIdentificationService.shouldDropMatchOnWhisperRejection(
+            isTitleOnlyGuess: false,
+            source: "Video title + iTunes",
+            isNonEnglishTrack: true,
+            englishASROnForeignTrack: true
+        ))
+    }
+
+    func testWebMediaDownloaderPrioritizesAudioOnlyWithoutDroppingFallbacks() {
+        let hls = DetectedBrowserMedia(url: URL(string: "https://example.com/master.m3u8")!, isHLS: true, isAudio: false)
+        let muxed = DetectedBrowserMedia(url: URL(string: "https://example.com/video.mp4")!, isHLS: false, isAudio: false)
+        let paired = DetectedBrowserMedia(
+            url: URL(string: "https://example.com/video_only.mp4")!,
+            pairedAudioURL: URL(string: "https://example.com/audio_only.m4a")!,
+            isHLS: false,
+            isAudio: false
+        )
+        let directAudio = DetectedBrowserMedia(url: URL(string: "https://example.com/direct.m4a")!, isHLS: false, isAudio: true)
+
+        let prioritized = WebMediaDownloader.prioritizeCandidatesForImport(
+            [hls, muxed, paired, directAudio],
+            preferAudioOnly: true
+        )
+        XCTAssertEqual(prioritized.map { $0.url.lastPathComponent }, ["direct.m4a", "video_only.mp4", "video.mp4", "master.m3u8"])
+
+        let unchanged = WebMediaDownloader.prioritizeCandidatesForImport(
+            [hls, muxed, paired, directAudio],
+            preferAudioOnly: false
+        )
+        XCTAssertEqual(unchanged.map { $0.url.lastPathComponent }, ["master.m3u8", "video.mp4", "video_only.mp4", "direct.m4a"])
+    }
+
+    @MainActor
+    func testMediaManagerExistingMediaItemByVideoIDIndexLifecycle() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("test_vid_\(UUID().uuidString).m4a")
+        try Data("test-audio-bytes".utf8).write(to: tempURL)
+
+        let firstID = "vidA_\(UUID().uuidString)"
+        let secondID = "vidB_\(UUID().uuidString)"
+        guard let imported = MediaManager.shared.fastImportDownloadedFile(
+            from: tempURL,
+            preferredFileName: "Selfish_Ye_\(UUID().uuidString).m4a",
+            title: "selfish",
+            artist: "Ye",
+            uploaderName: "reallycool",
+            durationSeconds: 180,
+            sourceVideoID: firstID,
+            playlistID: nil,
+            enqueueSongID: false,
+            flushState: false
+        ) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            XCTFail("Expected fastImportDownloadedFile to succeed for test file")
+            return
+        }
+        defer { MediaManager.shared.delete(imported) }
+
+        XCTAssertEqual(MediaManager.shared.existingMediaItem(forVideoID: firstID)?.relativePath, imported.relativePath)
+
+        MediaManager.shared.setSourceVideoID(secondID, for: imported)
+        XCTAssertNil(MediaManager.shared.existingMediaItem(forVideoID: firstID))
+        XCTAssertEqual(MediaManager.shared.existingMediaItem(forVideoID: secondID)?.relativePath, imported.relativePath)
+
+        MediaManager.shared.delete(imported)
+        XCTAssertNil(MediaManager.shared.existingMediaItem(forVideoID: secondID))
+    }
 }

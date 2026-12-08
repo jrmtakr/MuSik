@@ -239,7 +239,7 @@ final class SongIdentificationService {
         case deferredForVocalRecognition
     }
 
-    private struct Candidate: Sendable {
+    struct Candidate: Sendable {
         var title: String
         var artist: String
         var album: String?
@@ -253,6 +253,42 @@ final class SongIdentificationService {
     nonisolated private static let userAgent = "MuseJRM/1.0 (https://github.com/jrmtakr/music-player)"
     /// Max length difference (seconds) for two sources to count as the same recording.
     nonisolated private static let durationTolerance: Double = 4
+
+    /// Sources backed by streaming playlist metadata or distributor-supplied YouTube Art Track blocks.
+    nonisolated static func isAuthoritativeSource(_ source: String) -> Bool {
+        let lower = source.lowercased()
+        return lower.contains("spotify playlist")
+            || lower.contains("apple music playlist")
+            || lower.contains("youtube art track")
+    }
+
+    /// True when a Whisper-rejected match should be dropped rather than kept over the file's own metadata.
+    nonisolated static func shouldDropMatchOnWhisperRejection(
+        isTitleOnlyGuess: Bool,
+        source: String,
+        isNonEnglishTrack: Bool,
+        englishASROnForeignTrack: Bool
+    ) -> Bool {
+        if englishASROnForeignTrack { return false }
+        if isTitleOnlyGuess || source.localizedCaseInsensitiveContains("LRCLIB") { return true }
+        return !isNonEnglishTrack && !isAuthoritativeSource(source)
+    }
+
+    /// Prefers embedded track artwork, then the YouTube video thumbnail, then a decoded video frame.
+    private static func loadLocalOrYouTubeCover(fileURL: URL, ytThumbnailURL: URL?, allowVideoFrame: Bool = true) async -> UIImage? {
+        if let embedded = await Task.detached(priority: .utility, operation: {
+            FFmpegMediaService.extractEmbeddedArtwork(from: fileURL)
+        }).value {
+            return embedded
+        }
+        if let ytThumb = ytThumbnailURL, let downloaded = await downloadImage(ytThumb) {
+            return downloaded
+        }
+        guard allowVideoFrame else { return nil }
+        return await Task.detached(priority: .utility) {
+            FFmpegMediaService.extractArtworkOrFrame(from: fileURL, at: 2.0, maxDimension: 640)
+        }.value
+    }
 
     private init() {}
 
@@ -619,12 +655,13 @@ final class SongIdentificationService {
         lastStatus = "Analyzing \"\(request.hintTitle)\"..."
 
         async let embeddedTask = Self.readEmbeddedMetadata(from: request.fileURL)
-        async let ytInfoTask: (cards: [Candidate], languageCode: String?) = (request.sourceVideoID?.isEmpty == false)
+        async let ytInfoTask: (cards: [Candidate], languageCode: String?, thumbnailURL: URL?) = (request.sourceVideoID?.isEmpty == false)
             ? Self.fetchYouTubeVideoMetadata(videoID: request.sourceVideoID!)
-            : ([], nil)
+            : ([], nil, nil)
         let (embedded, ytInfo) = await (embeddedTask, ytInfoTask)
         let ytCards = ytInfo.cards
         let ytLangCode = ytInfo.languageCode
+        let ytThumbnailURL = ytInfo.thumbnailURL
         let seedTitle = (embedded.title?.isEmpty == false ? embedded.title! : request.hintTitle)
         let seedArtist = (embedded.artist?.isEmpty == false ? embedded.artist! : request.hintArtist)
 
@@ -734,9 +771,10 @@ final class SongIdentificationService {
                 earlyCover = await Self.downloadImage(artURL)
             }
             if earlyCover == nil && MediaManager.shared.thumbnails[request.relativePath] == nil {
-                earlyCover = await Task.detached(priority: .utility) {
-                    FFmpegMediaService.extractArtworkOrFrame(from: request.fileURL, at: 2.0, maxDimension: 640)
-                }.value
+                earlyCover = await Self.loadLocalOrYouTubeCover(
+                    fileURL: request.fileURL,
+                    ytThumbnailURL: ytThumbnailURL
+                )
             }
             earlyApplied = MediaManager.shared.applyAutoIdentifiedMetadata(
                 relativePath: request.relativePath,
@@ -941,11 +979,17 @@ final class SongIdentificationService {
                     song = candidate
                 } else if sufficientForCoverageCheck && !englishASROnForeignTrack {
                     // Initial match failed Whisper >= 0.50 coverage check (or 3s duration rule):
-                    // try replacing it from LRCLIB heard-words search, else drop unconfirmed title-only guesses.
-                    if let replacement = await identifyFromHeardLyrics(heard, localDuration: request.durationSeconds) {
+                    // try replacing it from LRCLIB heard-words search, else drop non-authoritative guesses.
+                    if let replacement = await identifyFromHeardLyrics(heard, localDuration: request.durationSeconds),
+                       bestSeedArtist.isEmpty || Self.artistsAgree(bestSeedArtist, replacement.song.artist) {
                         song = replacement.song
                         lyricsToAlign = replacement.lyrics
-                    } else if isTitleOnlyGuess || candidate.source.localizedCaseInsensitiveContains("LRCLIB") {
+                    } else if Self.shouldDropMatchOnWhisperRejection(
+                        isTitleOnlyGuess: isTitleOnlyGuess,
+                        source: candidate.source,
+                        isNonEnglishTrack: isNonEnglishTrack,
+                        englishASROnForeignTrack: englishASROnForeignTrack
+                    ) {
                         song = nil
                         lyricsToAlign = nil
                     }
@@ -987,11 +1031,17 @@ final class SongIdentificationService {
                 }()
                 if coverageRejected {
                     if !englishASROnForeignTrack,
-                       let replacement = await identifyFromHeardLyrics(heard, localDuration: request.durationSeconds) {
+                       let replacement = await identifyFromHeardLyrics(heard, localDuration: request.durationSeconds),
+                       bestSeedArtist.isEmpty || Self.artistsAgree(bestSeedArtist, replacement.song.artist) {
                         song = replacement.song
                         lyricsToAlign = replacement.lyrics
                     } else {
-                        if (isTitleOnlyGuess || candidate.source.localizedCaseInsensitiveContains("LRCLIB")) && !englishASROnForeignTrack {
+                        if Self.shouldDropMatchOnWhisperRejection(
+                            isTitleOnlyGuess: isTitleOnlyGuess,
+                            source: candidate.source,
+                            isNonEnglishTrack: isNonEnglishTrack,
+                            englishASROnForeignTrack: englishASROnForeignTrack
+                        ) {
                             song = nil
                         }
                         lyricsToAlign = nil
@@ -1003,8 +1053,8 @@ final class SongIdentificationService {
                         lyricsToAlign = lyrics
                         song = candidate
                     case .contradicted:
-                        if isTitleOnlyGuess && !englishASROnForeignTrack {
-                            // A bare-title guess the audio disagrees with is dropped so the heard lyrics can find the song.
+                        if (isTitleOnlyGuess || (sufficientForCoverageCheck && !isNonEnglishTrack && !Self.isAuthoritativeSource(candidate.source))) && !englishASROnForeignTrack {
+                            // Unconfirmed guesses contradicted by sufficient Whisper audio fall back to the file/YouTube title & artist.
                             song = nil
                             lyricsToAlign = nil
                             break
@@ -1139,8 +1189,11 @@ final class SongIdentificationService {
             }()
             let fallbackGenre = (!ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist)) ? ArtistDatabase.genre(forArtist: fallbackArtist) : nil
             let existingThumb = MediaManager.shared.thumbnails[request.relativePath]
-            let frameCover: UIImage? = (existingThumb == nil)
-                ? await Task.detached(priority: .utility) { FFmpegMediaService.extractArtworkOrFrame(from: request.fileURL, at: 2.0, maxDimension: 640) }.value
+            let frameCover: UIImage? = (existingThumb == nil || earlyCoverApplied)
+                ? await Self.loadLocalOrYouTubeCover(
+                    fileURL: request.fileURL,
+                    ytThumbnailURL: ytThumbnailURL
+                )
                 : nil
 
             if !ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist)
@@ -1201,10 +1254,11 @@ final class SongIdentificationService {
         if !sameArtURL, let artURL = finalSong.artworkURL {
             cover = await Self.downloadImage(artURL)
         }
-        if cover == nil && MediaManager.shared.thumbnails[request.relativePath] == nil {
-            cover = await Task.detached(priority: .utility) {
-                FFmpegMediaService.extractArtworkOrFrame(from: request.fileURL, at: 2.0, maxDimension: 640)
-            }.value
+        if cover == nil && (MediaManager.shared.thumbnails[request.relativePath] == nil || (earlyCoverApplied && !sameArtURL)) {
+            cover = await Self.loadLocalOrYouTubeCover(
+                fileURL: request.fileURL,
+                ytThumbnailURL: ytThumbnailURL
+            )
         }
 
         let needsMetadataUpdate = !earlyApplied
@@ -1632,7 +1686,7 @@ final class SongIdentificationService {
             if ArtistDatabase.lookup(suffix) != nil {
                 let prefix = tokens.dropLast(splitLen).joined(separator: " ")
                 if !prefix.isEmpty {
-                    return (prefix, ArtistDatabase.canonicalizeSingle(suffix))
+                    return (prefix, ArtistDatabase.canonicalizeYouTubeArtist(suffix))
                 }
             }
         }
@@ -1833,7 +1887,7 @@ final class SongIdentificationService {
         } else {
             ytCards = []
         }
-        for card in ytCards {
+        for card in ytCards where card.sourceName != "YouTube Description" {
             appendUniqueClaim(card)
         }
 
@@ -1867,6 +1921,12 @@ final class SongIdentificationService {
             }
         }
 
+        // 3b-bis) Raw "Song / Artist" description regex lines run after explicit title claims so they cannot
+        // override a video's actual title/artist when Fan/Mixer descriptions cite a different track.
+        for card in ytCards where card.sourceName == "YouTube Description" {
+            appendUniqueClaim(card)
+        }
+
         // 3c) Concatenated catalog artist at the end of a title without a separator.
         let cleanedTitle = Self.stripVersionNoise(ytDetails.title, keepVersionTags: true)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1897,12 +1957,14 @@ final class SongIdentificationService {
         }
 
         // A trusted claim that no catalog knows (indie/unreleased) is still better than a video title,
-        // but only if it came from the playlist or YouTube's Music box, never from a cleaned-up title.
+        // but only if it came from the playlist or YouTube's Music box, never from a cleaned-up title or description regex.
         if let trusted = claims.first(where: {
-            $0.sourceName != "Video title"
+            !$0.artist.isEmpty
+                && !$0.sourceName.hasPrefix("Video title")
                 && $0.sourceName != "File name"
                 && $0.sourceName != "Alternate orientation"
                 && $0.sourceName != "Catalog artist split"
+                && $0.sourceName != "YouTube Description"
         }) {
             return IdentifiedSong(
                 title: trusted.title,
@@ -2053,7 +2115,7 @@ final class SongIdentificationService {
 
     /// Queries YouTube `/next` and `/player` concurrently so track title, artist, album, artwork, and caption language
     /// come straight from YouTube's Music box, `- Topic` Art Track blocks, and description credits.
-    private static func fetchYouTubeVideoMetadata(videoID: String) async -> (cards: [Candidate], languageCode: String?) {
+    private static func fetchYouTubeVideoMetadata(videoID: String) async -> (cards: [Candidate], languageCode: String?, thumbnailURL: URL?) {
         async let nextCardsTask = fetchYouTubeNextCards(videoID: videoID)
         async let playerTask = fetchYouTubePlayerArtTrack(videoID: videoID)
         let (nextCards, playerInfo) = await (nextCardsTask, playerTask)
@@ -2069,7 +2131,8 @@ final class SongIdentificationService {
         // Keep original order within each tier: cards with explicit albums come before albumless entries.
         let withAlbum = combined.filter { !($0.album?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
         let withoutAlbum = combined.filter { ($0.album?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
-        return (withAlbum + withoutAlbum, playerInfo.languageCode)
+        let fallbackThumb = URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg")
+        return (withAlbum + withoutAlbum, playerInfo.languageCode, playerInfo.thumbnailURL ?? fallbackThumb)
     }
 
     private static func fetchYouTubeNextCards(videoID: String) async -> [Candidate] {
@@ -2097,9 +2160,9 @@ final class SongIdentificationService {
         return parseYouTubeMusicCards(json)
     }
 
-    private static func fetchYouTubePlayerArtTrack(videoID: String) async -> (cards: [Candidate], languageCode: String?) {
+    private static func fetchYouTubePlayerArtTrack(videoID: String) async -> (cards: [Candidate], languageCode: String?, thumbnailURL: URL?) {
         guard let apiURL = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
-            return ([], nil)
+            return ([], nil, nil)
         }
         let body: [String: Any] = [
             "videoId": videoID,
@@ -2119,7 +2182,7 @@ final class SongIdentificationService {
             "racyCheckOk": true
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
-            return ([], nil)
+            return ([], nil, nil)
         }
         var req = URLRequest(url: apiURL)
         req.httpMethod = "POST"
@@ -2137,7 +2200,7 @@ final class SongIdentificationService {
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return ([], nil)
+            return ([], nil, nil)
         }
 
         var langCode: String?
@@ -2154,17 +2217,20 @@ final class SongIdentificationService {
         }
 
         guard let videoDetails = dict["videoDetails"] as? [String: Any] else {
-            return ([], langCode)
+            return ([], langCode, nil)
         }
         let vdTitle = (videoDetails["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let vdAuthor = (videoDetails["author"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let vdDur = (videoDetails["lengthSeconds"] as? String).flatMap { Double($0) }
         let desc = (videoDetails["shortDescription"] as? String) ?? ""
         let artURL: URL? = {
-            guard let thumb = videoDetails["thumbnail"] as? [String: Any],
-                  let thumbs = thumb["thumbnails"] as? [[String: Any]],
-                  let lastStr = thumbs.last?["url"] as? String else { return nil }
-            return URL(string: lastStr)
+            if let thumb = videoDetails["thumbnail"] as? [String: Any],
+               let thumbs = thumb["thumbnails"] as? [[String: Any]],
+               let lastStr = thumbs.last?["url"] as? String,
+               let parsed = URL(string: lastStr) {
+                return parsed
+            }
+            return URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg")
         }()
 
         var cards: [Candidate] = []
@@ -2261,7 +2327,7 @@ final class SongIdentificationService {
             else if hasHangul { langCode = "ko" }
         }
 
-        return (cards, langCode)
+        return (cards, langCode, artURL)
     }
 
     /// Handles both layouts YouTube has used: `videoAttributeViewModel` cards (title = song,
@@ -2740,7 +2806,7 @@ final class SongIdentificationService {
     }
 
     /// nil = not the same song. Otherwise a 0...1 score (higher is better).
-    nonisolated private static func matchScore(
+    nonisolated static func matchScore(
         claim: Candidate,
         title: String,
         artist: String,
@@ -2798,13 +2864,17 @@ final class SongIdentificationService {
                 && claim.sourceName != "Alternate orientation"
                 && claim.sourceName != "Heard lyrics"
             let exact = titleSim >= 0.96 && artistSim >= 0.90
-            let trusted = claim.sourceName != "Video title" && claim.sourceName != "File name"
-            let mvIntrosAllowed = exact && !claim.artist.isEmpty && trusted && localDuration < 480 && duration < 480
+            let isAuthoritativeMV = isAuthoritativeSource(claim.sourceName) || claim.sourceName == "YouTube Music info"
+            let mvIntrosAllowed = exact && !claim.artist.isEmpty && isAuthoritativeMV && localDuration < 480 && duration < 480
             let tolerance: Double
-            if strongExplicitTitleAndArtist {
-                tolerance = mvIntrosAllowed ? 95.0 : (trusted ? 45.0 : 25.0)
+            if claim.artist.isEmpty {
+                tolerance = 3.0
+            } else if mvIntrosAllowed {
+                tolerance = 35.0
+            } else if strongExplicitTitleAndArtist {
+                tolerance = isAuthoritativeMV ? 25.0 : 12.0
             } else {
-                tolerance = exact ? (mvIntrosAllowed ? 95.0 : (trusted ? 45.0 : durationTolerance * 3)) : durationTolerance
+                tolerance = exact ? (isAuthoritativeMV ? 25.0 : durationTolerance * 3) : durationTolerance
             }
             guard diff <= tolerance else { return nil }
             durationScore = max(0.05, 1.0 - diff / (tolerance + 1.0))

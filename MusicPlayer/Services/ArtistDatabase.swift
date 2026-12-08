@@ -532,7 +532,7 @@ enum ArtistDatabase {
                 }
             }
             if matchedRange == nil,
-               let tightRegex = try? NSRegularExpression(pattern: #"(?<=[^\s\-])[-–—]\s+"#),
+               let tightRegex = try? NSRegularExpression(pattern: #"(?<=[^\s\-])[-–—]\s+|(?<=\S)\s+[-–—](?=[^\s\-])"#),
                let lastMatch = tightRegex.matches(in: working, range: NSRange(location: 0, length: (working as NSString).length)).last,
                let r = Range(lastMatch.range, in: working) {
                 matchedRange = r
@@ -716,7 +716,7 @@ enum ArtistDatabase {
             }
         }
         if matchedSplitRange == nil,
-           let tightRegex = try? NSRegularExpression(pattern: #"(?<=[^\s\-])[-–—]\s+"#),
+           let tightRegex = try? NSRegularExpression(pattern: #"(?<=[^\s\-])[-–—]\s+|(?<=\S)\s+[-–—](?=[^\s\-])"#),
            let lastMatch = tightRegex.matches(
                in: withoutNoise,
                range: NSRange(location: 0, length: (withoutNoise as NSString).length)
