@@ -865,7 +865,7 @@ enum ArtistDatabase {
                         appendCandidate(title: resolvedTitle, artist: right)
                         appendCandidate(title: right, artist: resolvedTitle)
                         splitTitleOnlyPriority = [resolvedTitle, right]
-                    } else if !leftKnown && !rightKnown, right.contains(","), let blurbArtist = findKnownArtistInBlurb(right) {
+                    } else if !leftKnown && lookup(right) == nil && right.contains(","), let blurbArtist = findKnownArtistInBlurb(right) {
                         // e.g. "Lag Jaa Gale - Sadhana, Lata Mangeshkar, Woh Kaun Thi Romantic Song"
                         resolvedTitle = cleanDualScriptTitle(left)
                         resolvedArtist = blurbArtist
@@ -2112,7 +2112,7 @@ N.W.A|Hip-Hop & Rap||nwa
 OutKast|Hip-Hop & Rap||andre 3000;big boi
 MF DOOM|Hip-Hop & Rap||mf doom;viktor vaughn;madvillain
 Denzel Curry|Hip-Hop & Rap||zeltron
-JID|Hip-Hop & Rap|S|j.i.d
+JID|Hip-Hop & Rap|S|j.i.d;j i d
 Joey Bada$$|Hip-Hop & Rap||joey badass
 Freddie Gibbs|Hip-Hop & Rap||
 Pusha T|Hip-Hop & Rap||king push
@@ -2454,9 +2454,9 @@ NewJeans|K-Pop & J-Pop||new jeans;njz
 Stray Kids|K-Pop & J-Pop||skz
 TWICE|K-Pop & J-Pop|S|twice
 SEVENTEEN|K-Pop & J-Pop|S|svt
-aespa|K-Pop & J-Pop||
+aespa|K-Pop & J-Pop|S|에스파
 IVE|K-Pop & J-Pop|S|ive
-LE SSERAFIM|K-Pop & J-Pop||le sserafim
+LE SSERAFIM|K-Pop & J-Pop||le sserafim;르세라핌
 ILLIT|K-Pop & J-Pop||
 EXO|K-Pop & J-Pop||
 NCT 127|K-Pop & J-Pop||nct;nct dream
@@ -2478,8 +2478,8 @@ JENNIE|K-Pop & J-Pop|S|jennie kim
 JISOO|K-Pop & J-Pop||
 YOASOBI|K-Pop & J-Pop||ikura;ayase
 Ado|K-Pop & J-Pop|S|
-Kenshi Yonezu|K-Pop & J-Pop||hachi
-Fujii Kaze|K-Pop & J-Pop||
+Kenshi Yonezu|K-Pop & J-Pop||hachi;米津玄師
+Fujii Kaze|K-Pop & J-Pop||藤井風
 Eve|K-Pop & J-Pop|S|
 Creepy Nuts|K-Pop & J-Pop||
 King Gnu|K-Pop & J-Pop||
@@ -3057,34 +3057,20 @@ Eason Chan|Mandopop & CJK||陳奕迅;陈奕迅
 Teresa Teng|Mandopop & CJK||鄧麗君;邓丽君;テレサ・テン
 Faye Wong|Mandopop & CJK||王菲
 Hoshino Gen|K-Pop & J-Pop||星野源;gen hoshino
-King Gnu|K-Pop & J-Pop||
-Vaundy|K-Pop & J-Pop|S|
-Mrs. GREEN APPLE|K-Pop & J-Pop||
-Fujii Kaze|K-Pop & J-Pop||藤井風
 Aimer|K-Pop & J-Pop|S|
-RADWIMPS|K-Pop & J-Pop|S|
-Eve|K-Pop & J-Pop|S|
 Natori|K-Pop & J-Pop|S|なとり
 ずっと真夜中でいいのに。|K-Pop & J-Pop||zutomayo;ずっと真夜中でいいのに
 Yorushika|K-Pop & J-Pop|S|ヨルシカ;n-buna
 Yuuri|K-Pop & J-Pop|S|優里
 back number|K-Pop & J-Pop||
-Creepy Nuts|K-Pop & J-Pop||
-imase|K-Pop & J-Pop|S|
 Hikaru Utada|K-Pop & J-Pop||宇多田ヒカル
 Official髭男dism|K-Pop & J-Pop||official hige dandism
-Kenshi Yonezu|K-Pop & J-Pop||米津玄師
-YOASOBI|K-Pop & J-Pop||
-LiSA|K-Pop & J-Pop|S|
-Ado|K-Pop & J-Pop|S|
 Epik High|K-Pop & J-Pop||에픽하이
 Dynamic Duo|K-Pop & J-Pop||다이나믹 듀오;dynamicduo
 (G)I-DLE|K-Pop & J-Pop||여자아이들;여자 아이들;gidle;i-dle
 Heize|K-Pop & J-Pop|S|헤이즈
 Crush|K-Pop & J-Pop|S|크러쉬
 AKMU|K-Pop & J-Pop|S|악뮤
-aespa|K-Pop & J-Pop|S|에스파
-LE SSERAFIM|K-Pop & J-Pop||르세라핌
 Tiago Iorc|Latin & Brazilian||
 Jorge & Mateus|Latin & Brazilian||
 Marisa Monte|Latin & Brazilian||
@@ -3115,10 +3101,7 @@ Silbermond|European Pop & Hip-Hop|S|
 Clueso|European Pop & Hip-Hop|S|
 Philipp Poisel|European Pop & Hip-Hop||
 Andreas Bourani|European Pop & Hip-Hop||
-ROSALÍA|Latin & Brazilian||rosalia
-Busta Rhymes|Hip-Hop & Rap||
 Tech N9ne|Hip-Hop & Rap||
 Twista|Hip-Hop & Rap|S|
-JID|Hip-Hop & Rap|S|j i d
 """
 }
