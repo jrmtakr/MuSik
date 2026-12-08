@@ -628,8 +628,8 @@ final class DiscoverQueueService {
     ) -> [DetectedBrowserMedia] {
         var expanded: [DetectedBrowserMedia] = []
         for candidate in candidateStreams {
+            if candidate.url.absoluteString.lowercased().contains("ump=1") { continue }
             let cleanMainURL = candidate.isHLS ? candidate.url : YouTubeStreamResolver.cleanGooglevideoURL(candidate.url)
-            if cleanMainURL.absoluteString.lowercased().contains("ump=1") { continue }
 
             if candidate.pairedAudioURL == nil {
                 expanded.append(
@@ -649,27 +649,26 @@ final class DiscoverQueueService {
                         isActivelyPlaying: candidate.isActivelyPlaying
                     )
                 )
-            } else if let paired = candidate.pairedAudioURL {
+            } else if let paired = candidate.pairedAudioURL,
+                      !paired.absoluteString.lowercased().contains("ump=1") {
                 let cleanAudio = YouTubeStreamResolver.cleanGooglevideoURL(paired)
-                if !cleanAudio.absoluteString.lowercased().contains("ump=1") {
-                    expanded.append(
-                        DetectedBrowserMedia(
-                            url: cleanAudio,
-                            pairedAudioURL: nil,
-                            isHLS: false,
-                            isAudio: true,
-                            title: candidate.title,
-                            author: candidate.author,
-                            uploader: candidate.uploader,
-                            releaseTags: candidate.releaseTags,
-                            qualityLabel: "Audio (.m4a)",
-                            referer: candidate.referer,
-                            customHeaders: candidate.customHeaders,
-                            durationSeconds: candidate.durationSeconds,
-                            isActivelyPlaying: candidate.isActivelyPlaying
-                        )
+                expanded.append(
+                    DetectedBrowserMedia(
+                        url: cleanAudio,
+                        pairedAudioURL: nil,
+                        isHLS: false,
+                        isAudio: true,
+                        title: candidate.title,
+                        author: candidate.author,
+                        uploader: candidate.uploader,
+                        releaseTags: candidate.releaseTags,
+                        qualityLabel: "Audio (.m4a)",
+                        referer: candidate.referer,
+                        customHeaders: candidate.customHeaders,
+                        durationSeconds: candidate.durationSeconds,
+                        isActivelyPlaying: candidate.isActivelyPlaying
                     )
-                }
+                )
             }
         }
 

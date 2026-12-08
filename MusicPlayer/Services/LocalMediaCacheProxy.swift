@@ -109,36 +109,39 @@ final class LocalMediaCacheProxy {
         _ headers: [String: String]?,
         userAgentFallback: String = WebMediaDownloader.browserUserAgent
     ) -> [String: String] {
+        let preferredNames: [String: String] = [
+            "user-agent": "User-Agent",
+            "referer": "Referer",
+            "origin": "Origin",
+            "cookie": "Cookie",
+            "accept": "Accept"
+        ]
         var sanitized: [String: String] = [:]
-        var canonicalKeyByLower: [String: String] = [:]
         if let headers {
-            for (rawKey, rawVal) in headers {
-                let key = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Process sorted keys so canonical-cased keys deterministically win if duplicates exist.
+            for rawKey in headers.keys.sorted() {
+                guard let rawVal = headers[rawKey] else { continue }
+                let trimmedKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
                 let val = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !key.isEmpty, !val.isEmpty else { continue }
-                let lower = key.lowercased()
-                if let existingKey = canonicalKeyByLower[lower] {
-                    sanitized.removeValue(forKey: existingKey)
+                guard !trimmedKey.isEmpty, !val.isEmpty else { continue }
+                let lower = trimmedKey.lowercased()
+                let canonical = preferredNames[lower] ?? trimmedKey
+                if sanitized[canonical] == nil || trimmedKey == canonical {
+                    sanitized[canonical] = val
                 }
-                canonicalKeyByLower[lower] = key
-                sanitized[key] = val
             }
         }
-        if canonicalKeyByLower["user-agent"] == nil {
+        if sanitized["User-Agent"] == nil {
             sanitized["User-Agent"] = userAgentFallback
-            canonicalKeyByLower["user-agent"] = "User-Agent"
         }
-        let uaKey = canonicalKeyByLower["user-agent"] ?? "User-Agent"
-        let effectiveUA = sanitized[uaKey] ?? userAgentFallback
+        let effectiveUA = sanitized["User-Agent"] ?? userAgentFallback
         // Native YouTube Android/iOS InnerTube CDN URLs reject browser Cookie/Referer/Origin headers with 403.
         if effectiveUA.hasPrefix("com.google.") {
-            for dropLower in ["cookie", "referer", "origin"] {
-                if let existing = canonicalKeyByLower[dropLower] {
-                    sanitized.removeValue(forKey: existing)
-                }
-            }
+            sanitized.removeValue(forKey: "Cookie")
+            sanitized.removeValue(forKey: "Referer")
+            sanitized.removeValue(forKey: "Origin")
         }
-        if canonicalKeyByLower["accept"] == nil {
+        if sanitized["Accept"] == nil {
             sanitized["Accept"] = "*/*"
         }
         return sanitized
