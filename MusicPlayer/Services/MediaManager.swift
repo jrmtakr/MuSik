@@ -1611,6 +1611,7 @@ final class MediaManager {
         updateNowPlayingInfo(for: item)
     }
 
+    @MainActor
     private func handleRemotePlaybackFailure(forToken token: UUID, errorDescription: String) {
         guard remoteAttemptToken == token else { return }
         remoteLoadWatchdogTask?.cancel()
@@ -1670,6 +1671,7 @@ final class MediaManager {
         finalizeRemoteTerminalFailure(forToken: token, errorDescription: errorDescription)
     }
 
+    @MainActor
     private func finalizeRemoteTerminalFailure(forToken token: UUID, errorDescription: String) {
         guard remoteAttemptToken == token else { return }
         let terminalHandler = remoteTerminalFailureHandler
@@ -1830,6 +1832,7 @@ final class MediaManager {
         downloader.downloadDirectMedia(from: sourceURL, title: title)
     }
 
+    @MainActor
     fileprivate func handleFFmpegFinish(player: any MediaPlayerProtocol, error: Error?) {
         guard isUsingFFmpegBackend, let ks = player as? KSMEPlayer, ks === ffmpegPlayer else { return }
         remoteLoadWatchdogTask?.cancel()
