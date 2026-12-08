@@ -4311,7 +4311,7 @@ final class SyncedLyricsService {
         return score
     }
 
-    nonisolated private static func normalizeComparable(_ text: String) -> String {
+    nonisolated static func normalizeComparable(_ text: String) -> String {
         let stripped = normalizeSmartPunctuation(text)
             .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
             .replacingOccurrences(
