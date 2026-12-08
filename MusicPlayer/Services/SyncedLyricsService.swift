@@ -290,6 +290,7 @@ final class SyncedLyricsService {
                 currentLoadingKey = nil
                 currentLyrics = inMem
                 lastError = nil
+                recordCachedLyricsPlaybackDiagnostics(for: item, lyrics: inMem)
                 scheduleSyncAccuracyCheckIfNeeded(item: item, lyrics: inMem)
                 return
             }
@@ -298,6 +299,7 @@ final class SyncedLyricsService {
                 memoryCache[key] = disk
                 currentLyrics = disk
                 lastError = nil
+                recordCachedLyricsPlaybackDiagnostics(for: item, lyrics: disk)
                 if disk.alignmentVersion < Self.currentAlignmentVersion, item.relativePath.hasPrefix("__remote__/") {
                     // A stream can't be timed; its lyrics show once the saved copy has been.
                     finalizingKey = key
@@ -493,6 +495,7 @@ final class SyncedLyricsService {
             }
 
             let resolved: ResolvedTrackLyrics?
+            var resolvedHeard: [HeardWord]? = nil
             var persistResolved = true
             var vocalRescueCandidates: [ResolvedTrackLyrics]?
             var scheduleRescue = false
@@ -649,6 +652,7 @@ final class SyncedLyricsService {
                     rescueNote: scheduleRescue ? "playback listen heard no words; full-model rescue scheduled" : nil
                 )
                 resolved = chosen
+                resolvedHeard = heard
             } else {
                 resolved = await fetchBestLyrics(
                     item: item,
@@ -662,7 +666,7 @@ final class SyncedLyricsService {
             if var resolved {
                 resolved.alignmentVersion = Self.currentAlignmentVersion
                 if persistResolved {
-                    storeAlignedLyrics(resolved, for: item, heard: nil)
+                    storeAlignedLyrics(resolved, for: item, heard: resolvedHeard)
                 } else {
                     currentLyrics = resolved
                     lastError = nil
@@ -2093,6 +2097,27 @@ final class SyncedLyricsService {
         return false
     }
 
+    private func recordCachedLyricsPlaybackDiagnostics(for item: MediaItem, lyrics: ResolvedTrackLyrics) {
+        guard !item.relativePath.hasPrefix("__remote__/") else { return }
+        SyncDiagnosticsService.shared.updateTrack(relativePath: item.relativePath, fileName: item.fileName) { diag in
+            diag.durationSeconds = item.durationSeconds
+            if diag.selectedLyricsSource == nil, !lyrics.sourceLabel.isEmpty {
+                diag.selectedLyricsSource = lyrics.sourceLabel
+            }
+            if diag.selectedLyricsTitle == nil, !lyrics.trackTitle.isEmpty {
+                diag.selectedLyricsTitle = lyrics.trackTitle
+            }
+            if diag.selectedLyricsArtist == nil, !lyrics.artistName.isEmpty {
+                diag.selectedLyricsArtist = lyrics.artistName
+            }
+            if diag.alignmentNote == nil {
+                diag.alignmentNote = lyrics.attributionText
+            }
+            diag.alignmentVersion = lyrics.alignmentVersion
+            diag.lineCount = lyrics.lines.count
+        }
+    }
+
     /// Saves lyrics that were already re-timed against this exact file, so playback uses them as-is
     /// (and the play-time auto-sync doesn't shift them a second time).
     func storeAlignedLyrics(_ lyrics: ResolvedTrackLyrics, for item: MediaItem, heard: [HeardWord]? = nil) {
@@ -2156,6 +2181,10 @@ final class SyncedLyricsService {
             diag.alignmentVersion = stored.alignmentVersion
             diag.alignmentNote = stored.attributionText
             diag.lineCount = stored.lines.count
+            if let heard, !heard.isEmpty {
+                diag.heardWordCount = heard.count
+                diag.heardWordsCoverage = Self.heardWordsCoverage(lyrics: stored, heard: heard)
+            }
             diag.sampleTimingLines = stored.lines.filter { !$0.isInstrumentalBreak && $0.startTime >= 0 }.prefix(6).map {
                 String(format: "[%.2f..%.2f] %@", $0.startTime, $0.endTime, String($0.text.prefix(40)))
             }

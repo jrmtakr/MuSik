@@ -48,6 +48,11 @@ final class SyncDiagnosticsService: @unchecked Sendable {
         var syncScoreSource: String?
 
         // Audio alignment & playback route
+        var playedAtISO: String?
+        var timingVerdict: String?
+        var confidenceScore: Double?
+        var heardWordsCoverage: Double?
+        var timingRejectionReason: String?
         var alignmentNote: String?
         var lineCount: Int?
         var sampleTimingLines: [String] = []
@@ -57,6 +62,36 @@ final class SyncDiagnosticsService: @unchecked Sendable {
         var playbackBackend: String?
         var latencyCompensationSeconds: Double?
     }
+
+    struct PlaybackLogEntry: Codable, Sendable, Equatable {
+        var relativePath: String
+        var fileName: String
+        var title: String
+        var artist: String
+        var playedAtISO: String
+        var durationSeconds: Double?
+        /// Timing verdict from ForcedAligner / SongAudioListener verification: "trusted", "cross-checked", or "rejected".
+        var timingVerdict: String?
+        /// Confidence score (ForcedAligner average log-probability per letter).
+        var confidenceScore: Double?
+        /// Distinct heard-words coverage vs Whisper transcript (0.0...1.0), nil if skipped (< 30 words) or no transcript.
+        var heardWordsCoverage: Double?
+        var heardWordCount: Int?
+        /// Where the displayed lyrics came from (e.g. "Synced Lyrics · Time-synced via LRCLIB", "Whisper Heard Lyrics").
+        var lyricsSource: String?
+        var lyricsTitle: String?
+        var lyricsArtist: String?
+        var rejectionReason: String?
+    }
+
+    private struct PlaybackLogEnvelope: Codable, Sendable {
+        let updatedAtISO: String
+        let appVersion: String
+        let entryCount: Int
+        let songs: [PlaybackLogEntry]
+    }
+
+    static let playbackLogFileName = "playback_timing_log.json"
 
     private struct ExportEnvelope: Codable {
         let exportedAtISO: String
@@ -68,7 +103,9 @@ final class SyncDiagnosticsService: @unchecked Sendable {
 
     private let lock = NSLock()
     private let maxEntries = 50
+    private let maxPlaybackLogEntries = 500
     private var entries: [TrackEntry] = []
+    private var playbackEntries: [PlaybackLogEntry] = []
 
     private let storageURL: URL = {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -78,12 +115,128 @@ final class SyncDiagnosticsService: @unchecked Sendable {
         return dir.appendingPathComponent("sync_diagnostics.json")
     }()
 
+    private let playbackLogURL: URL = {
+        MediaItem.documentsDirectory.appendingPathComponent(playbackLogFileName)
+    }()
+
     private init() {
         loadFromDisk()
+        loadPlaybackLogFromDisk()
     }
 
     private static func nowISO() -> String {
         ISO8601DateFormatter().string(from: Date())
+    }
+
+    static func upsertPlaybackEntry(
+        _ entry: PlaybackLogEntry,
+        into list: inout [PlaybackLogEntry],
+        maxEntries: Int = 500
+    ) {
+        if let existingIdx = list.firstIndex(where: { $0.relativePath == entry.relativePath }) {
+            let prev = list.remove(at: existingIdx)
+            var merged = entry
+            if merged.timingVerdict == nil { merged.timingVerdict = prev.timingVerdict }
+            if merged.confidenceScore == nil { merged.confidenceScore = prev.confidenceScore }
+            if merged.heardWordsCoverage == nil { merged.heardWordsCoverage = prev.heardWordsCoverage }
+            if merged.heardWordCount == nil { merged.heardWordCount = prev.heardWordCount }
+            if merged.lyricsSource == nil { merged.lyricsSource = prev.lyricsSource }
+            if merged.lyricsTitle == nil { merged.lyricsTitle = prev.lyricsTitle }
+            if merged.lyricsArtist == nil { merged.lyricsArtist = prev.lyricsArtist }
+            if merged.rejectionReason == nil && merged.timingVerdict == "rejected" {
+                merged.rejectionReason = prev.rejectionReason
+            }
+            list.insert(merged, at: 0)
+        } else {
+            list.insert(entry, at: 0)
+        }
+        if list.count > maxEntries {
+            list.removeLast(list.count - maxEntries)
+        }
+    }
+
+    static func formattedLyricsSource(sourceLabel: String?, attribution: String?) -> String? {
+        let s = (sourceLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let a = (attribution ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.isEmpty && !a.isEmpty { return "\(s) (\(a))" }
+        if !s.isEmpty { return s }
+        if !a.isEmpty { return a }
+        return nil
+    }
+
+    private static func makePlaybackEntry(from track: TrackEntry, existing: PlaybackLogEntry? = nil) -> PlaybackLogEntry? {
+        guard let playedAt = track.playedAtISO ?? existing?.playedAtISO else { return nil }
+        let title = (track.finalTitle?.isEmpty == false ? track.finalTitle : nil)
+            ?? (track.hintTitle?.isEmpty == false ? track.hintTitle : nil)
+            ?? existing?.title
+            ?? (track.fileName as NSString).deletingPathExtension
+        let artist = (track.finalArtist?.isEmpty == false ? track.finalArtist : nil)
+            ?? (track.hintArtist?.isEmpty == false ? track.hintArtist : nil)
+            ?? existing?.artist
+            ?? ""
+        let source = formattedLyricsSource(sourceLabel: track.selectedLyricsSource, attribution: track.alignmentNote)
+            ?? track.lyricsFallback
+            ?? existing?.lyricsSource
+        return PlaybackLogEntry(
+            relativePath: track.relativePath,
+            fileName: track.fileName,
+            title: title,
+            artist: artist,
+            playedAtISO: playedAt,
+            durationSeconds: track.durationSeconds ?? existing?.durationSeconds,
+            timingVerdict: track.timingVerdict ?? existing?.timingVerdict,
+            confidenceScore: track.confidenceScore ?? existing?.confidenceScore,
+            heardWordsCoverage: track.heardWordsCoverage ?? existing?.heardWordsCoverage,
+            heardWordCount: track.heardWordCount ?? existing?.heardWordCount,
+            lyricsSource: source,
+            lyricsTitle: track.selectedLyricsTitle ?? existing?.lyricsTitle,
+            lyricsArtist: track.selectedLyricsArtist ?? existing?.lyricsArtist,
+            rejectionReason: track.timingVerdict == "rejected"
+                ? (track.timingRejectionReason ?? existing?.rejectionReason)
+                : track.timingRejectionReason
+        )
+    }
+
+    func recordSongPlayed(
+        relativePath: String,
+        fileName: String,
+        title: String,
+        artist: String,
+        durationSeconds: Double?
+    ) {
+        guard !relativePath.hasPrefix("__remote__/") else { return }
+        let now = Self.nowISO()
+        var playbackSnapshot: [PlaybackLogEntry]?
+        lock.lock()
+        let idx = entries.firstIndex(where: { $0.relativePath == relativePath })
+        var entry = idx.map { entries.remove(at: $0) } ?? TrackEntry(
+            relativePath: relativePath,
+            updatedAtISO: now,
+            fileName: fileName
+        )
+        entry.fileName = fileName
+        entry.updatedAtISO = now
+        entry.playedAtISO = now
+        if !title.isEmpty { entry.hintTitle = title }
+        if !artist.isEmpty { entry.hintArtist = artist }
+        if let durationSeconds, durationSeconds > 0 { entry.durationSeconds = durationSeconds }
+        entries.insert(entry, at: 0)
+        if entries.count > maxEntries {
+            entries.removeLast(entries.count - maxEntries)
+        }
+        let diagSnapshot = entries
+
+        let existingPlayback = playbackEntries.first(where: { $0.relativePath == relativePath })
+        if let logEntry = Self.makePlaybackEntry(from: entry, existing: existingPlayback) {
+            Self.upsertPlaybackEntry(logEntry, into: &playbackEntries, maxEntries: maxPlaybackLogEntries)
+            playbackSnapshot = playbackEntries
+        }
+        lock.unlock()
+
+        saveSnapshot(diagSnapshot)
+        if let playbackSnapshot {
+            savePlaybackLogSnapshot(playbackSnapshot)
+        }
     }
 
     func updateTrack(relativePath: String, fileName: String? = nil, mutate: (inout TrackEntry) -> Void) {
@@ -104,8 +257,18 @@ final class SyncDiagnosticsService: @unchecked Sendable {
             entries.removeLast(entries.count - maxEntries)
         }
         let snapshot = entries
+
+        var playbackSnapshot: [PlaybackLogEntry]?
+        let existingPlayback = playbackEntries.first(where: { $0.relativePath == relativePath })
+        if let logEntry = Self.makePlaybackEntry(from: entry, existing: existingPlayback) {
+            Self.upsertPlaybackEntry(logEntry, into: &playbackEntries, maxEntries: maxPlaybackLogEntries)
+            playbackSnapshot = playbackEntries
+        }
         lock.unlock()
         saveSnapshot(snapshot)
+        if let playbackSnapshot {
+            savePlaybackLogSnapshot(playbackSnapshot)
+        }
         // Mirror every update to the device log so a USB log capture shows Song ID / lyrics / sync decisions live.
         let summary = Self.logSummary(for: entry)
         Self.logger.notice("\(summary, privacy: .public)")
@@ -128,6 +291,9 @@ final class SyncDiagnosticsService: @unchecked Sendable {
         }
         if let source = entry.selectedLyricsSource {
             parts.append("lyrics=\(source) '\(entry.selectedLyricsTitle ?? "?")' lines=\(entry.lineCount.map(String.init) ?? "-")")
+        }
+        if let verdict = entry.timingVerdict {
+            parts.append("verdict=\(verdict) conf=\(fmt(entry.confidenceScore)) cov=\(fmt(entry.heardWordsCoverage))")
         }
         if !entry.lyricsCandidates.isEmpty || !entry.rejectedLyricsReasons.isEmpty {
             parts.append("candidates=\(entry.lyricsCandidates.count) rejected=\(entry.rejectedLyricsReasons.count)")
@@ -162,8 +328,30 @@ final class SyncDiagnosticsService: @unchecked Sendable {
     func clearAll() {
         lock.lock()
         entries.removeAll()
+        playbackEntries.removeAll()
         lock.unlock()
         try? FileManager.default.removeItem(at: storageURL)
+        try? FileManager.default.removeItem(at: playbackLogURL)
+    }
+
+    func playbackLogData() -> Data? {
+        lock.lock()
+        let snapshot = playbackEntries
+        lock.unlock()
+        return Self.encodePlaybackLog(snapshot)
+    }
+
+    private static func encodePlaybackLog(_ snapshot: [PlaybackLogEntry]) -> Data? {
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let envelope = PlaybackLogEnvelope(
+            updatedAtISO: nowISO(),
+            appVersion: version,
+            entryCount: snapshot.count,
+            songs: snapshot
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try? encoder.encode(envelope)
     }
 
     func exportDiagnosticsFileURL() -> URL? {
@@ -197,10 +385,27 @@ final class SyncDiagnosticsService: @unchecked Sendable {
         entries = Array(decoded.prefix(maxEntries))
     }
 
+    private func loadPlaybackLogFromDisk() {
+        guard let data = try? Data(contentsOf: playbackLogURL) else { return }
+        if let envelope = try? JSONDecoder().decode(PlaybackLogEnvelope.self, from: data) {
+            playbackEntries = Array(envelope.songs.prefix(maxPlaybackLogEntries))
+        } else if let direct = try? JSONDecoder().decode([PlaybackLogEntry].self, from: data) {
+            playbackEntries = Array(direct.prefix(maxPlaybackLogEntries))
+        }
+    }
+
     private func saveSnapshot(_ snapshot: [TrackEntry]) {
         let url = storageURL
         DispatchQueue.global(qos: .utility).async {
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: url, options: [.atomic])
+        }
+    }
+
+    private func savePlaybackLogSnapshot(_ snapshot: [PlaybackLogEntry]) {
+        let url = playbackLogURL
+        DispatchQueue.global(qos: .utility).async {
+            guard let data = Self.encodePlaybackLog(snapshot) else { return }
             try? data.write(to: url, options: [.atomic])
         }
     }

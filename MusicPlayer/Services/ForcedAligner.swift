@@ -264,13 +264,30 @@ actor ForcedAligner {
         await alignWithFit(lyrics, fileURL: fileURL)?.lyrics
     }
 
+    enum AlignOutcome: Sendable {
+        case aligned(lyrics: ResolvedTrackLyrics, fit: Double)
+        case rejected(fit: Double?, skippedLines: Int, lineCount: Int, reason: String)
+    }
+
     /// The timed lyrics and how well they fit the singing (average log-probability per letter; higher is better).
     func alignWithFit(_ lyrics: ResolvedTrackLyrics, fileURL: URL) async -> (lyrics: ResolvedTrackLyrics, fit: Double)? {
-        guard AppSettings.isLyricAnalysisEnabled else { return nil }
+        guard case .aligned(let aligned, let fit) = await alignWithOutcome(lyrics, fileURL: fileURL) else {
+            return nil
+        }
+        return (aligned, fit)
+    }
+
+    /// Full outcome of running `ForcedAligner`, including exact score and reason when rejected.
+    func alignWithOutcome(_ lyrics: ResolvedTrackLyrics, fileURL: URL) async -> AlignOutcome {
+        guard AppSettings.isLyricAnalysisEnabled else {
+            return .rejected(fit: nil, skippedLines: 0, lineCount: 0, reason: "lyric analysis disabled")
+        }
         let lines = lyrics.lines.filter { !$0.isInstrumentalBreak && !$0.isSpokenDialogue }
-        guard !lines.isEmpty, FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        guard !lines.isEmpty, FileManager.default.fileExists(atPath: fileURL.path) else {
+            return .rejected(fit: nil, skippedLines: 0, lineCount: 0, reason: "no lines or missing file")
+        }
         let key = (VocalSeparator.cacheKey(for: fileURL) ?? fileURL.path) + "|" + String(lines.map(\.text).joined(separator: "\n").hashValue)
-        if let done = recent[key] { return done }
+        if let done = recent[key] { return .aligned(lyrics: done.lyrics, fit: done.fit) }
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
         activeAlignments += 1
@@ -283,13 +300,13 @@ actor ForcedAligner {
         await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
         guard let model = await loadedModel(allowDownload: false) else {
             Self.log("MJRM align skipped: model not ready file=\(fileURL.lastPathComponent)")
-            return nil
+            return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: "aligner model not ready")
         }
         // .webm and other files iOS can't open are turned into a readable copy first, the same way the speech
         // model hears them (they used to be skipped as "length 0s").
         guard let readable = SongAudioListener.prepareReadableAudioFile(for: fileURL) else {
             Self.log("MJRM align skipped: unreadable file=\(fileURL.lastPathComponent)")
-            return nil
+            return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: "unreadable audio file")
         }
         defer {
             if let cleanup = readable.cleanupURL { try? FileManager.default.removeItem(at: cleanup) }
@@ -297,18 +314,20 @@ actor ForcedAligner {
         let duration = (try? await AVURLAsset(url: readable.url).load(.duration).seconds) ?? 0
         guard duration.isFinite, duration > 5, duration <= VocalSeparator.maxSeparatedSeconds else {
             Self.log(String(format: "MJRM align skipped: length %.0fs file=%@", duration, fileURL.lastPathComponent))
-            return nil
+            return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: String(format: "duration %.0fs out of range", duration))
         }
         guard let vocals = await VocalSeparator.shared.vocals16k(from: readable.url, maxSeconds: duration + 1),
               vocals.count > Self.sampleRate * 2 else {
             Self.log("MJRM align skipped: no separated vocals file=\(fileURL.lastPathComponent)")
-            return nil
+            return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: "no separated vocals")
         }
         let started = Date()
 
         let words = Self.wordsToAlign(lyrics)
         let tokens = words.flatMap(\.tokens)
-        guard !tokens.isEmpty else { return nil }
+        guard !tokens.isEmpty else {
+            return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: "no alignable letters")
+        }
         let lineCount = Set(words.map(\.line)).count
         let result = await Task.detached(priority: Task.currentPriority) { () -> (frames: [Int], score: Double, emissionFrames: Int, skipped: Int)? in
             guard let stitched = Self.emissions(for: vocals, model: model),
@@ -332,7 +351,7 @@ actor ForcedAligner {
         }.value
         guard let result else {
             Self.log("MJRM align failed file=\(fileURL.lastPathComponent)")
-            return nil
+            return .rejected(fit: nil, skippedLines: 0, lineCount: lineCount, reason: "aligner DP failed")
         }
         let line = String(format: "MJRM align seconds=%.1f words=%ld letters=%ld avgLogP=%.2f skippedLines=%ld file=%@",
                           Date().timeIntervalSince(started), words.count, tokens.count, result.score, result.skipped,
@@ -341,12 +360,14 @@ actor ForcedAligner {
         // Lyrics that don't belong to this song (or a different version) fit poorly; keep the old timing then.
         // Most lines not found in the singing: these lyrics are for another song or a very different version.
         guard Double(result.skipped) <= Double(lineCount) * Self.maximumSkippedLineShare else {
-            Self.log("MJRM align not used: \(result.skipped) of \(lineCount) lines not found in the singing")
-            return nil
+            let reason = "\(result.skipped) of \(lineCount) lines not found in the singing"
+            Self.log("MJRM align not used: \(reason)")
+            return .rejected(fit: result.score, skippedLines: result.skipped, lineCount: lineCount, reason: reason)
         }
         guard result.score > Self.minimumAverageLogProb else {
-            Self.log(String(format: "MJRM align not used: fit %.2f below %.2f", result.score, Self.minimumAverageLogProb))
-            return nil
+            let reason = String(format: "fit %.2f below %.2f", result.score, Self.minimumAverageLogProb)
+            Self.log("MJRM align not used: \(reason)")
+            return .rejected(fit: result.score, skippedLines: result.skipped, lineCount: lineCount, reason: reason)
         }
         let aligned = Self.applyTimings(to: lyrics, words: words, tokenFrames: result.frames)
         let firstLines = aligned.lines.prefix(3).map { String(format: "%.1f", $0.startTime) }.joined(separator: ",")
@@ -356,7 +377,7 @@ actor ForcedAligner {
         recent[key] = (aligned, result.score)
         recentOrder.append(key)
         if recentOrder.count > 6 { recent[recentOrder.removeFirst()] = nil }
-        return (aligned, result.score)
+        return .aligned(lyrics: aligned, fit: result.score)
     }
 
     /// More than this share of lines left out means the lyrics don't belong to this recording.

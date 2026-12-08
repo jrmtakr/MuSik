@@ -54,6 +54,13 @@ final class MediaManager {
     var currentItem: MediaItem? {
         didSet {
             guard let item = currentItem, item.id != oldValue?.id else { return }
+            SyncDiagnosticsService.shared.recordSongPlayed(
+                relativePath: item.relativePath,
+                fileName: item.fileName,
+                title: item.displayTitle,
+                artist: item.artist ?? "",
+                durationSeconds: item.durationSeconds
+            )
             // Find lyrics and check their timing as soon as a song starts, even when it was started from the lock
             // screen, a widget or the home screen and no lyrics screen is open to ask for them.
             Task { @MainActor in
@@ -711,6 +718,9 @@ final class MediaManager {
             let values = try? url.resourceValues(forKeys: Set(keys))
             let isDir = values?.isDirectory == true
             let fileName = url.lastPathComponent
+            if !isDir && relativePrefix.isEmpty && fileName == SyncDiagnosticsService.playbackLogFileName {
+                continue
+            }
             let ext = url.pathExtension.lowercased()
             let relPath = relativePrefix.isEmpty ? fileName : "\(relativePrefix)/\(fileName)"
             let dateAdded = values?.contentModificationDate ?? values?.creationDate ?? .now

@@ -404,6 +404,15 @@ private final class HTTPConnectionSession {
             return
         }
 
+        if path == "/debug/playback_log.json" {
+            if let data = SyncDiagnosticsService.shared.playbackLogData() {
+                sendResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
+            } else {
+                sendResponse(status: "500 Internal Server Error", contentType: "text/plain", body: Data("Playback log unavailable".utf8))
+            }
+            return
+        }
+
         if path == "/api/files" {
             let requestedDir = safeRelativePath(queryParam("dir")) ?? ""
             let payload = buildDirectoryJSON(dirRelPath: requestedDir)
@@ -618,6 +627,7 @@ private final class HTTPConnectionSession {
     <body>
       <header>MuseJRM debug log <span id="status">connecting…</span>
         <a href="/debug/log.txt">log.txt</a><a href="/debug/diagnostics.json">diagnostics.json</a>
+        <a href="/debug/playback_log.json">playback_log.json</a>
         <a href="/debug/accuracy/start">Run lyric accuracy test</a><a href="/debug/accuracy.txt">accuracy results</a></header>
       <div id="log"></div>
       <script>

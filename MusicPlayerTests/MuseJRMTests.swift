@@ -2197,4 +2197,74 @@ final class MuseJRMTests: XCTestCase {
         )
         XCTAssertNotNil(skippedCheck)
     }
+
+    func testPlaybackTimingLogUpsertAndSourceFormatting() {
+        var entries: [SyncDiagnosticsService.PlaybackLogEntry] = []
+        let first = SyncDiagnosticsService.PlaybackLogEntry(
+            relativePath: "Tracks/songA.mp4",
+            fileName: "songA.mp4",
+            title: "Song A",
+            artist: "Artist A",
+            playedAtISO: "2026-12-07T23:00:00Z",
+            durationSeconds: 182.4,
+            timingVerdict: "trusted",
+            confidenceScore: -2.41,
+            heardWordsCoverage: 0.88,
+            heardWordCount: 64,
+            lyricsSource: "Synced Lyrics (Time-synced via LRCLIB · word timing model)",
+            lyricsTitle: "Song A",
+            lyricsArtist: "Artist A",
+            rejectionReason: nil
+        )
+        SyncDiagnosticsService.upsertPlaybackEntry(first, into: &entries, maxEntries: 2)
+
+        let second = SyncDiagnosticsService.PlaybackLogEntry(
+            relativePath: "Tracks/songB.mp4",
+            fileName: "songB.mp4",
+            title: "Song B",
+            artist: "Artist B",
+            playedAtISO: "2026-12-07T23:05:00Z",
+            durationSeconds: 210.0,
+            timingVerdict: "rejected",
+            confidenceScore: -6.32,
+            heardWordsCoverage: 0.24,
+            heardWordCount: 52,
+            lyricsSource: "Whisper Heard Lyrics",
+            lyricsTitle: "Song B",
+            lyricsArtist: "Artist B",
+            rejectionReason: "fit -6.32 below -6.00"
+        )
+        SyncDiagnosticsService.upsertPlaybackEntry(second, into: &entries, maxEntries: 2)
+        XCTAssertEqual(entries.map(\.relativePath), ["Tracks/songB.mp4", "Tracks/songA.mp4"])
+
+        // Replay of songA without new alignment metrics preserves its prior verdict/confidence/coverage/source and moves it to front.
+        let replay = SyncDiagnosticsService.PlaybackLogEntry(
+            relativePath: "Tracks/songA.mp4",
+            fileName: "songA.mp4",
+            title: "Song A",
+            artist: "Artist A",
+            playedAtISO: "2026-12-07T23:10:00Z",
+            durationSeconds: 182.4,
+            timingVerdict: nil,
+            confidenceScore: nil,
+            heardWordsCoverage: nil,
+            heardWordCount: nil,
+            lyricsSource: nil,
+            lyricsTitle: nil,
+            lyricsArtist: nil,
+            rejectionReason: nil
+        )
+        SyncDiagnosticsService.upsertPlaybackEntry(replay, into: &entries, maxEntries: 2)
+        XCTAssertEqual(entries.first?.relativePath, "Tracks/songA.mp4")
+        XCTAssertEqual(entries.first?.timingVerdict, "trusted")
+        XCTAssertEqual(entries.first?.confidenceScore ?? 0, -2.41, accuracy: 0.001)
+        XCTAssertEqual(entries.first?.heardWordsCoverage ?? 0, 0.88, accuracy: 0.001)
+        XCTAssertEqual(entries.first?.lyricsSource, "Synced Lyrics (Time-synced via LRCLIB · word timing model)")
+
+        XCTAssertEqual(
+            SyncDiagnosticsService.formattedLyricsSource(sourceLabel: "Synced Lyrics", attribution: "Time-synced via LRCLIB"),
+            "Synced Lyrics (Time-synced via LRCLIB)"
+        )
+        XCTAssertEqual(SyncDiagnosticsService.playbackLogFileName, "playback_timing_log.json")
+    }
 }

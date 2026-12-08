@@ -1490,16 +1490,67 @@ enum SongAudioListener {
         //    Only on the background pass (with what was heard), so lyrics still show right away when a song starts.
         let importing = await SongAudioListener.isImportBusy()
         let mayUseWordTiming = !importing && (heard != nil || (wordTimingWithoutListening && durationLocked))
-        if mayUseWordTiming, let aligned = await ForcedAligner.shared.alignWithFit(working, fileURL: fileURL),
-           heard.map({ alignerAgreesWithHeard(aligned.lyrics, heard: $0, fit: aligned.fit) })
-            ?? alignerAgreesWithPublished(aligned.lyrics, published: working, fit: aligned.fit) {
-            let timed = aligned.lyrics
-            var result = insertSpokenDialogueAndBreaks(in: timed, heard: nil, curve: curve)
-            if !importing {
-                result = await addingHeldEnding(to: result, fileURL: fileURL, heard: heard)
+        let diagRelPath = working.cacheKey.hasPrefix("accuracy-test|") ? nil : documentsRelativePath(for: fileURL)
+        let heardCoverage: Double? = {
+            guard let heard, !heard.isEmpty else { return nil }
+            return SyncedLyricsService.heardWordsCoverage(lyrics: working, heard: heard)
+        }()
+        let sourceLabel = SyncDiagnosticsService.formattedLyricsSource(
+            sourceLabel: working.sourceLabel,
+            attribution: working.attributionText
+        )
+
+        if mayUseWordTiming {
+            let alignOutcome = await ForcedAligner.shared.alignWithOutcome(working, fileURL: fileURL)
+            switch alignOutcome {
+            case .aligned(let alignedLyrics, let fit):
+                let check = heard.map {
+                    alignerHeardVerdict(alignedLyrics, heard: $0, fit: fit)
+                } ?? alignerPublishedVerdict(alignedLyrics, published: working, fit: fit)
+
+                if let diagRelPath {
+                    SyncDiagnosticsService.shared.updateTrack(relativePath: diagRelPath, fileName: fileURL.lastPathComponent) { diag in
+                        diag.timingVerdict = check.verdict
+                        diag.confidenceScore = fit
+                        if let heardCoverage { diag.heardWordsCoverage = heardCoverage }
+                        if let heard { diag.heardWordCount = heard.count }
+                        if diag.selectedLyricsSource == nil, !working.sourceLabel.isEmpty {
+                            diag.selectedLyricsSource = working.sourceLabel
+                        }
+                        if diag.alignmentNote == nil {
+                            diag.alignmentNote = working.attributionText ?? sourceLabel
+                        }
+                        diag.timingRejectionReason = check.reason
+                    }
+                }
+
+                if check.accepted {
+                    let timed = alignedLyrics
+                    var result = insertSpokenDialogueAndBreaks(in: timed, heard: nil, curve: curve)
+                    if !importing {
+                        result = await addingHeldEnding(to: result, fileURL: fileURL, heard: heard)
+                    }
+                    result.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
+                    return result
+                }
+
+            case .rejected(let fit, _, _, let reason):
+                if let diagRelPath {
+                    SyncDiagnosticsService.shared.updateTrack(relativePath: diagRelPath, fileName: fileURL.lastPathComponent) { diag in
+                        diag.timingVerdict = "rejected"
+                        diag.confidenceScore = fit
+                        if let heardCoverage { diag.heardWordsCoverage = heardCoverage }
+                        if let heard { diag.heardWordCount = heard.count }
+                        if diag.selectedLyricsSource == nil, !working.sourceLabel.isEmpty {
+                            diag.selectedLyricsSource = working.sourceLabel
+                        }
+                        if diag.alignmentNote == nil {
+                            diag.alignmentNote = working.attributionText ?? sourceLabel
+                        }
+                        diag.timingRejectionReason = reason
+                    }
+                }
             }
-            result.alignmentVersion = SyncedLyricsService.currentAlignmentVersion
-            return result
         }
         // Neither published timing for this recording nor model timing yet: show the words without timing until
         // the models have listened (never guessed times).
@@ -1556,16 +1607,41 @@ enum SongAudioListener {
         return working
     }
 
+    private nonisolated static func documentsRelativePath(for fileURL: URL) -> String? {
+        let docsPath = MediaItem.documentsDirectory.standardizedFileURL.path
+        let targetPath = fileURL.standardizedFileURL.path
+        if targetPath.hasPrefix(docsPath + "/") {
+            return String(targetPath.dropFirst(docsPath.count + 1))
+        }
+        return nil
+    }
+
     /// Word timing checked against lyrics published for this recording (no speech model): a good fit, and lines
     /// starting within 0.6 s of the published times (median over 8+ lines). Otherwise the published timing stays.
     static func alignerAgreesWithPublished(_ aligned: ResolvedTrackLyrics, published: ResolvedTrackLyrics, fit: Double?) -> Bool {
-        guard let fit, fit >= trustedAlignerFit,
-              let difference = medianLineStartDifference(aligned.lines, published.lines) else {
-            DebugLogBuffer.shared.append("MJRM align without listening not used: fit \(fit.map { String(format: "%.2f", $0) } ?? "-")")
-            return false
+        alignerPublishedVerdict(aligned, published: published, fit: fit).accepted
+    }
+
+    private static func alignerPublishedVerdict(
+        _ aligned: ResolvedTrackLyrics,
+        published: ResolvedTrackLyrics,
+        fit: Double?
+    ) -> (accepted: Bool, verdict: String, reason: String?) {
+        guard let fit, fit >= trustedAlignerFit else {
+            let reason = "fit \(fit.map { String(format: "%.2f", $0) } ?? "-") below -3.5 without listening"
+            DebugLogBuffer.shared.append("MJRM align without listening not used: \(reason)")
+            return (false, "rejected", reason)
+        }
+        guard let difference = medianLineStartDifference(aligned.lines, published.lines) else {
+            let reason = "fewer than 8 matching lines vs published timing"
+            DebugLogBuffer.shared.append("MJRM align without listening not used: \(reason)")
+            return (false, "rejected", reason)
         }
         DebugLogBuffer.shared.append(String(format: "MJRM align without listening: fit %.2f, lines %.2fs from published", fit, difference))
-        return difference <= 0.6
+        if difference <= 0.6 {
+            return (true, "cross-checked", nil)
+        }
+        return (false, "rejected", String(format: "published timing difference %.2fs > 0.60s", difference))
     }
 
     /// Median distance between the starts of the same lines in two timings (lines paired by text, in order), or nil
@@ -1943,9 +2019,17 @@ enum SongAudioListener {
     static let trustedAlignerFit = -3.5
 
     static func alignerAgreesWithHeard(_ timed: ResolvedTrackLyrics, heard: [HeardWord], fit: Double? = nil) -> Bool {
+        alignerHeardVerdict(timed, heard: heard, fit: fit).accepted
+    }
+
+    private static func alignerHeardVerdict(
+        _ timed: ResolvedTrackLyrics,
+        heard: [HeardWord],
+        fit: Double?
+    ) -> (accepted: Bool, verdict: String, reason: String?) {
         if let fit, fit >= trustedAlignerFit {
             DebugLogBuffer.shared.append(String(format: "MJRM align check skipped: fit %.2f is trusted", fit))
-            return true
+            return (true, "trusted", nil)
         }
         let once = linesSungOnce(timed.lines)
         let items = timed.lines.enumerated()
@@ -1956,7 +2040,10 @@ enum SongAudioListener {
         let median = deltas.sorted().dropFirst(deltas.count / 2).first ?? 0
         DebugLogBuffer.shared.append(String(format: "MJRM align check anchors=%ld median=%+.2fs %@",
                                             deltas.count, median, verdict ? "kept" : "not used"))
-        return verdict
+        if verdict {
+            return (true, "cross-checked", nil)
+        }
+        return (false, "rejected", String(format: "heard anchor offset rejected (median=%+.2fs, anchors=%ld)", median, deltas.count))
     }
 
     /// The word timing model's lines are trusted unless enough heard lines (6+) agree it is off by more than 1.5 s.
