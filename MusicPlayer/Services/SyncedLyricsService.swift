@@ -614,7 +614,7 @@ final class SyncedLyricsService {
                     if let transcribed = SongAudioListener.buildSyncedLyricsFromHeard(
                         heard,
                         trackTitle: split.song.isEmpty ? item.displayTitle : split.song,
-                        artistName: split.artist.isEmpty ? (item.artist ?? "Unknown Artist") : split.artist,
+                        artistName: split.artist.isEmpty ? item.displayArtist : split.artist,
                         cacheKey: key,
                         duration: item.durationSeconds
                     ) {
@@ -624,7 +624,7 @@ final class SyncedLyricsService {
                     let split = splitArtistAndSong(rawTitle: rawTitle, rawArtist: rawArtist)
                     chosen = SongAudioListener.buildInstrumentalLyricsIfNeeded(
                         trackTitle: split.song.isEmpty ? item.displayTitle : split.song,
-                        artistName: split.artist.isEmpty ? (item.artist ?? "Unknown Artist") : split.artist,
+                        artistName: split.artist.isEmpty ? item.displayArtist : split.artist,
                         cacheKey: key,
                         duration: item.durationSeconds,
                         curve: vocalCurve
@@ -961,7 +961,7 @@ final class SyncedLyricsService {
                 if let heardLines = SongAudioListener.buildSyncedLyricsFromHeard(
                     heard,
                     trackTitle: split.song.isEmpty ? item.displayTitle : split.song,
-                    artistName: split.artist.isEmpty ? (item.artist ?? "Unknown Artist") : split.artist,
+                    artistName: split.artist.isEmpty ? item.displayArtist : split.artist,
                     cacheKey: key,
                     duration: item.durationSeconds
                 ) {
@@ -1268,7 +1268,7 @@ final class SyncedLyricsService {
 
                 var autoSaved = false
                 let existingArtist = item.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let needsArtistFill = existingArtist.isEmpty || existingArtist == "Unknown Artist"
+                let needsArtistFill = ArtistDatabase.isUnknownArtistPlaceholder(existingArtist)
                 if outcome.isHighConfidence && (forceReidentify || (!MediaManager.shared.isArtistVerified(for: item) && needsArtistFill)) {
                     MediaManager.shared.confirmVerifiedArtist(
                         for: item,
@@ -2007,7 +2007,7 @@ final class SyncedLyricsService {
         // Unreleased / instrumental-adlib / alternate-version song fallback: build synced lyrics from speech transcription.
         let splitFinal = splitArtistAndSong(rawTitle: title, rawArtist: artist)
         let trackFinalTitle = splitFinal.song.isEmpty ? item.displayTitle : splitFinal.song
-        let trackFinalArtist = splitFinal.artist.isEmpty ? (item.artist ?? "Unknown Artist") : splitFinal.artist
+        let trackFinalArtist = splitFinal.artist.isEmpty ? item.displayArtist : splitFinal.artist
         let titleIsInstrumental = SongAudioListener.hasInstrumentalFilenameHint(title)
 
         // Rescue: no lyrics matched and nothing was heard, yet the vocal curve shows singing (adlibs/hooks).
@@ -4123,9 +4123,19 @@ final class SyncedLyricsService {
     // MARK: - Helpers & Genius HTML Extraction
 
     private func splitArtistAndSong(rawTitle: String, rawArtist: String) -> (song: String, artist: String) {
-        let cleaned = ArtistDatabase.cleanSongTitleForSearch(rawTitle: rawTitle, rawArtistTag: rawArtist)
-        var song = Self.stripNoisyTitleTokens(cleaned.songOnly)
-        var artist = Self.stripNoisyArtistTokens(cleaned.artistHint ?? rawArtist)
+        let ytDetails = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: rawTitle,
+            rawAuthor: rawArtist.isEmpty ? nil : rawArtist
+        )
+        var song = Self.stripNoisyTitleTokens(ytDetails.title)
+        var artist = Self.stripNoisyArtistTokens(ytDetails.artist ?? "")
+
+        if artist.isEmpty {
+            let cleaned = ArtistDatabase.cleanSongTitleForSearch(rawTitle: rawTitle, rawArtistTag: rawArtist)
+            let fallbackSong = Self.stripNoisyTitleTokens(cleaned.songOnly)
+            if !fallbackSong.isEmpty { song = fallbackSong }
+            artist = Self.stripNoisyArtistTokens(cleaned.artistHint ?? "")
+        }
 
         for sep in [" - ", " — ", " – ", " | "] {
             if artist.isEmpty, let range = song.range(of: sep) {
@@ -4142,7 +4152,7 @@ final class SyncedLyricsService {
     }
 
     private static func stripNoisyTitleTokens(_ text: String) -> String {
-        text
+        ArtistDatabase.stripSmallLabelsAndNoiseForSearch(text)
             .replacingOccurrences(
                 of: #"(?:\s*[\(\[]\s*(?:official|lyrics?|lyric video|audio|video|visualizer|mv|m/v|video\s+oficial|audio\s+oficial|clip\s+officiel|videoclip|letra|paroles|hd|4k|explicit|clean|mixed|dj\s*mix|remaster(?:ed)?(?:\s*\d{4})?)[^\)\]]*[\)\]]|【[^】]*(?:lyric|official|mv|sub|audio|full|hd|4k|和訳|歌詞)[^】]*】|\s+(?:official\s+(?:music\s+)?video|official\s+(?:audio|mv)|video\s+oficial|clip\s+officiel)\s*$)"#,
                 with: "",

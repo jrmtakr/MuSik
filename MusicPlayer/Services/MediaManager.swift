@@ -25,6 +25,10 @@ final class MediaManager {
         var isrc: String?
         /// Explicitly false while newly imported media is still undergoing whole-song AI analysis before playback.
         var aiAnalysisCompleted: Bool?
+        /// Non-artist YouTube uploader / fan / leak channel name shown as a small secondary line when unmatched.
+        var uploaderName: String?
+        /// Small UI badges extracted from video title, e.g. "(unreleased)", "(leak)", "[V1]".
+        var releaseTags: [String]?
     }
 
     private struct LibraryPersistedState: Codable, Sendable {
@@ -746,7 +750,9 @@ final class MediaManager {
                             durationSeconds: durationsByPath[relPath],
                             metadataTitle: custom?.title ?? titlesByPath[relPath],
                             artist: custom?.artist ?? artistsByPath[relPath],
-                            album: custom?.album ?? albumsByPath[relPath]
+                            album: custom?.album ?? albumsByPath[relPath],
+                            uploaderName: custom?.uploaderName,
+                            releaseTags: custom?.releaseTags
                         )
                     )
                 } else {
@@ -792,7 +798,9 @@ final class MediaManager {
                         durationSeconds: durationsByPath[relPath],
                         metadataTitle: custom?.title ?? titlesByPath[relPath],
                         artist: custom?.artist ?? artistsByPath[relPath],
-                        album: custom?.album ?? albumsByPath[relPath]
+                        album: custom?.album ?? albumsByPath[relPath],
+                        uploaderName: custom?.uploaderName,
+                        releaseTags: custom?.releaseTags
                     )
                 )
             } else {
@@ -2253,19 +2261,31 @@ final class MediaManager {
         if !forceOverwriteVerified && entry.isArtistVerified == true {
             let existingArtist = entry.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let existingTitle = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let hasRealArtist = !existingArtist.isEmpty && existingArtist != "Unknown Artist" && existingArtist != "Various Artists"
+            let hasRealArtist = !ArtistDatabase.isUnknownArtistPlaceholder(existingArtist)
             if entry.autoIdentifiedSource == nil || (hasRealArtist && !existingTitle.isEmpty) {
                 return false
             }
         }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanArtist = ArtistDatabase.canonicalizeSingle(artist.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard !cleanTitle.isEmpty, !cleanArtist.isEmpty else { return false }
+        let rawArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasKnownArtist = !ArtistDatabase.isUnknownArtistPlaceholder(rawArtist)
+        let cleanArtist: String? = hasKnownArtist ? ArtistDatabase.canonicalizeYouTubeArtist(rawArtist) : nil
+        guard !cleanTitle.isEmpty else { return false }
 
         entry.title = cleanTitle
         entry.artist = cleanArtist
-        entry.verifiedArtist = cleanArtist
-        entry.isArtistVerified = true
+        if let cleanArtist, !cleanArtist.isEmpty {
+            entry.verifiedArtist = cleanArtist
+            entry.isArtistVerified = (source != "On-File Audio Match")
+        } else {
+            entry.verifiedArtist = nil
+            entry.isArtistVerified = false
+        }
+        // Once a track matches a real catalog/LRCLIB/Shazam/Genius entry, drop any temporary uploader credit;
+        // on "On-File Audio Match" (no catalog match, Rule 5), preserve the uploader for small-line display.
+        if source != "On-File Audio Match" && cleanArtist != nil {
+            entry.uploaderName = nil
+        }
         if let album, !album.isEmpty { entry.album = album }
         if let genre, !genre.isEmpty { entry.genre = genre }
         if let isrc, !isrc.isEmpty { entry.isrc = isrc }
@@ -2287,6 +2307,9 @@ final class MediaManager {
         if let idx = items.firstIndex(where: { $0.relativePath == relativePath }) {
             items[idx].metadataTitle = cleanTitle
             items[idx].artist = cleanArtist
+            if let album, !album.isEmpty { items[idx].album = album }
+            items[idx].uploaderName = entry.uploaderName
+            items[idx].releaseTags = entry.releaseTags
             if currentItem?.relativePath == relativePath {
                 currentItem = items[idx]
                 updateNowPlayingInfo(for: items[idx])
@@ -2846,6 +2869,8 @@ final class MediaManager {
         preferredFileName: String,
         title: String?,
         artist: String?,
+        uploaderName: String? = nil,
+        releaseTags: [String]? = nil,
         durationSeconds: Double?,
         sourceVideoID: String?,
         playlistID: UUID?,
@@ -2885,14 +2910,21 @@ final class MediaManager {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArtist: String? = {
             guard let a = cleanedArtistCandidate, !a.isEmpty,
+                  !ArtistDatabase.isUnknownArtistPlaceholder(a),
                   !ArtistDatabase.isJunkArtistString(a) else { return nil }
-            return a
+            return ArtistDatabase.canonicalizeYouTubeArtist(a)
         }()
+        let cleanUploader = uploaderName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedUploader = (cleanUploader?.isEmpty == false) ? cleanUploader : nil
+        let cleanTags = releaseTags?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let resolvedTags = (cleanTags?.isEmpty == false) ? cleanTags : nil
         let cleanVID = sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         var entry = customMetadataByPath[relPath] ?? CustomTrackMetadata()
         if let cleanTitle, !cleanTitle.isEmpty { entry.title = cleanTitle }
         if let cleanArtist, !cleanArtist.isEmpty { entry.artist = cleanArtist }
+        if let resolvedUploader { entry.uploaderName = resolvedUploader }
+        if let resolvedTags { entry.releaseTags = resolvedTags }
         if let cleanVID, !cleanVID.isEmpty { entry.sourceVideoID = cleanVID }
         let autoIDEnabled = (UserDefaults.standard.object(forKey: SongIdentificationService.enabledDefaultsKey) as? Bool) ?? true
         let isHLSExt = ["m3u8", "movpkg"].contains(ext.lowercased())
@@ -2914,7 +2946,9 @@ final class MediaManager {
             dateAdded: .now,
             durationSeconds: (durationSeconds?.isFinite == true && (durationSeconds ?? 0) > 0) ? durationSeconds : nil,
             metadataTitle: (cleanTitle?.isEmpty == false ? cleanTitle : nil),
-            artist: (cleanArtist?.isEmpty == false ? cleanArtist : nil)
+            artist: (cleanArtist?.isEmpty == false ? cleanArtist : nil),
+            uploaderName: resolvedUploader,
+            releaseTags: resolvedTags
         )
         existingIDsByPath[relPath] = newItem.id
         if let cleanTitle, !cleanTitle.isEmpty { titlesByPath[relPath] = cleanTitle }
@@ -4313,7 +4347,7 @@ final class MediaManager {
     private func updateNowPlayingInfo(for item: MediaItem) {
         let custom = customMetadataByPath[item.relativePath]
         let resolvedTitle = custom?.title ?? item.metadataTitle ?? titlesByPath[item.relativePath] ?? item.name
-        let resolvedArtist = custom?.artist ?? item.artist ?? artistsByPath[item.relativePath] ?? (item.isVideo ? "MuseJRM Video" : "Unknown Artist")
+        let resolvedArtist = custom?.artist ?? item.artist ?? artistsByPath[item.relativePath] ?? (item.isVideo ? "MuseJRM Video" : "Unknown artist")
         let resolvedAlbum = custom?.album ?? item.album ?? albumsByPath[item.relativePath]
         let queue = activeQueue
         let queueIdx = queue.firstIndex(where: { $0.relativePath == item.relativePath })
@@ -4588,7 +4622,7 @@ final class MediaManager {
 
                 if !item.isVideo,
                    customMetadataByPath[path]?.artist == nil,
-                   metadata.artist != "Unknown Artist",
+                   !ArtistDatabase.isUnknownArtistPlaceholder(metadata.artist),
                    artistsByPath[path] == nil {
                     artistsByPath[path] = metadata.artist
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {

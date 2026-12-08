@@ -44,10 +44,32 @@ struct ExternalPlaylistTrack: Identifiable, Sendable {
     let id = UUID()
     let title: String
     let artist: String
+    let uploader: String?
+    let smallLabels: [String]
     let youtubeVideoID: String?
     let durationText: String?
     var isSelected: Bool = true
     var state: PlaylistTrackImportState = .pending
+
+    init(
+        title: String,
+        artist: String,
+        uploader: String? = nil,
+        smallLabels: [String] = [],
+        youtubeVideoID: String?,
+        durationText: String?,
+        isSelected: Bool = true,
+        state: PlaylistTrackImportState = .pending
+    ) {
+        self.title = title
+        self.artist = artist
+        self.uploader = uploader
+        self.smallLabels = smallLabels
+        self.youtubeVideoID = youtubeVideoID
+        self.durationText = durationText
+        self.isSelected = isSelected
+        self.state = state
+    }
 }
 
 struct LoadedExternalPlaylist {
@@ -976,7 +998,7 @@ enum PlaylistURLImporter {
                         if !cleaned.isEmpty,
                            !cleaned.lowercased().contains("views"),
                            !cleaned.lowercased().contains(" ago") {
-                            rawArtist = cleaned.replacingOccurrences(of: " - Topic", with: "")
+                            rawArtist = cleaned
                             break rowLoop
                         }
                     }
@@ -988,7 +1010,6 @@ enum PlaylistURLImporter {
            let channelLabel = a11yAvatar["a11yLabel"] as? String {
             rawArtist = channelLabel
                 .replacingOccurrences(of: "Go to channel ", with: "")
-                .replacingOccurrences(of: " - Topic", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
@@ -1008,10 +1029,12 @@ enum PlaylistURLImporter {
             }
         }
 
-        let sanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
+        let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
         return ExternalPlaylistTrack(
             title: sanitized.title,
             artist: sanitized.artist ?? "",
+            uploader: sanitized.uploader,
+            smallLabels: sanitized.smallLabels,
             youtubeVideoID: vid,
             durationText: duration
         )
@@ -1058,12 +1081,14 @@ enum PlaylistURLImporter {
                     continue
                 }
                 let rawArtist = ((item["artist"] as? String) ?? "")
-                    .replacingOccurrences(of: " - Topic", with: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let duration = (item["duration"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
                 tracks.append(ExternalPlaylistTrack(
-                    title: cleanTitle(rawTitle),
-                    artist: rawArtist,
+                    title: sanitized.title,
+                    artist: sanitized.artist ?? "",
+                    uploader: sanitized.uploader,
+                    smallLabels: sanitized.smallLabels,
                     youtubeVideoID: vid,
                     durationText: (duration?.isEmpty == false) ? duration : nil
                 ))
@@ -1107,11 +1132,13 @@ enum PlaylistURLImporter {
                seenIDs.insert(vid).inserted {
                 let rawArtist = ytText(pv["shortBylineText"]) ?? ytText(pv["longBylineText"]) ?? ""
                 let duration = ytText(pv["lengthText"])
-                let sanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
+                let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
                 tracks.append(
                     ExternalPlaylistTrack(
                         title: sanitized.title,
                         artist: sanitized.artist ?? "",
+                        uploader: sanitized.uploader,
+                        smallLabels: sanitized.smallLabels,
                         youtubeVideoID: vid,
                         durationText: duration
                     )
@@ -1128,11 +1155,13 @@ enum PlaylistURLImporter {
                seenIDs.insert(vid).inserted {
                 let rawArtist = ytText(ppv["shortBylineText"]) ?? ytText(ppv["longBylineText"]) ?? ""
                 let duration = ytText(ppv["lengthText"])
-                let sanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
+                let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
                 tracks.append(
                     ExternalPlaylistTrack(
                         title: sanitized.title,
                         artist: sanitized.artist ?? "",
+                        uploader: sanitized.uploader,
+                        smallLabels: sanitized.smallLabels,
                         youtubeVideoID: vid,
                         durationText: duration
                     )
@@ -1206,11 +1235,13 @@ enum PlaylistURLImporter {
                    seenIDs.insert(vid).inserted {
                     let rawArtist = ytText(vr["shortBylineText"]) ?? ytText(vr["longBylineText"]) ?? ytText(vr["ownerText"]) ?? ""
                     let duration = ytText(vr["lengthText"])
-                    let sanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
+                    let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
                     tracks.append(
                         ExternalPlaylistTrack(
                             title: sanitized.title,
                             artist: sanitized.artist ?? "",
+                            uploader: sanitized.uploader,
+                            smallLabels: sanitized.smallLabels,
                             youtubeVideoID: vid,
                             durationText: duration
                         )
@@ -2059,6 +2090,7 @@ enum PlaylistURLImporter {
     }
 
     private static func cleanSearchTerm(_ title: String) -> String {
+        var cleaned = ArtistDatabase.stripSmallLabelsAndNoiseForSearch(title)
         let patterns = [
             #"\s*\(Official[^)]*\)"#,
             #"\s*\[Official[^\]]*\]"#,
@@ -2068,7 +2100,6 @@ enum PlaylistURLImporter {
             #"\s*\(feat\.[^)]*\)"#,
             #"\s*\[feat\.[^\]]*\]"#
         ]
-        var cleaned = title
         for p in patterns {
             cleaned = cleaned.replacingOccurrences(of: p, with: "", options: [.regularExpression, .caseInsensitive])
         }

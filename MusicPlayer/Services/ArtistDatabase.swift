@@ -118,6 +118,55 @@ enum ArtistDatabase {
         "network", "radio"
     ]
 
+    static func isUnknownArtistPlaceholder(_ raw: String?) -> Bool {
+        guard let raw else { return true }
+        let norm = normalizeLookupKey(raw)
+        return norm.isEmpty || norm == "unknown" || norm == "unknown artist" || norm == "various" || norm == "various artists"
+    }
+
+    /// Canonicalizes known artist aliases while preserving distinct explicit stage mononyms such as `"Ye"`
+    /// when written directly in the title (while still normalizing `"Xxxtentacion"` -> `"XXXTENTACION"`).
+    static func canonicalizeYouTubeArtist(_ raw: String, customAliases: [String: String] = [:]) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.caseInsensitiveCompare("ye") == .orderedSame {
+            return "Ye"
+        }
+        return canonicalizeSingle(trimmed, customAliases: customAliases)
+    }
+
+    private static let fanLeakOrGenericUploaderTokens: Set<String> = [
+        "fan", "fans", "fanpage", "fanclub", "leak", "leaks", "leaked", "unreleased",
+        "lover", "idk", "archive", "archives", "vault", "lyrics", "lyric", "nightcore",
+        "slowed", "reverb", "promo", "promotions", "nation", "playlist", "playlists",
+        "records", "recordings", "label", "labels", "entertainment", "updates", "daily",
+        "news", "clips", "edit", "edits", "amv", "gmv", "uploads", "uploader", "reupload",
+        "unofficial", "tribute", "cover", "covers", "karaoke", "instrumental", "user",
+        "unkn0wn", "unknown", "bot", "central", "hub", "vibes", "radio", "station",
+        "mix", "mixes", "mixtape", "beats", "prod", "promotions", "musicvideo", "mv",
+        "musicchannel", "tophits"
+    ]
+
+    static func looksLikeFanOrGenericUploader(_ raw: String, customIgnoredChannels: Set<String> = []) -> Bool {
+        let norm = normalizeLookupKey(raw)
+        if norm.isEmpty { return true }
+        if customIgnoredChannels.contains(norm) { return true }
+        if builtInKnownChannels.contains(norm) { return true }
+        let tokens = norm.split(separator: " ").map(String.init)
+        if tokens.contains(where: { fanLeakOrGenericUploaderTokens.contains($0) }) { return true }
+        let compact = tokens.joined()
+        for marker in ["fanpage", "fanclub", "leaks", "leak", "unreleased", "archive", "vault",
+                       "lyrics", "promo", "promotions", "uploads", "uploader", "reupload",
+                       "unofficial", "lover", "unkn0wn", "idk"] {
+            if compact.contains(marker) { return true }
+        }
+        // Username handles with digits (e.g. `userunkn0wn`, `reallycool83`) that aren't catalog artists.
+        if raw.rangeOfCharacter(from: .decimalDigits) != nil && lookup(raw) == nil {
+            return true
+        }
+        return false
+    }
+
     static func looksLikeUploaderChannel(_ raw: String, customIgnoredChannels: Set<String> = []) -> Bool {
         let norm = normalizeLookupKey(raw)
         if norm.isEmpty { return false }
@@ -131,8 +180,36 @@ enum ArtistDatabase {
                 return true
             }
         }
+        if looksLikeFanOrGenericUploader(raw, customIgnoredChannels: customIgnoredChannels) {
+            return true
+        }
         if norm.contains("yt") && norm.count <= 14 { return true }
         return false
+    }
+
+    struct YouTubeTitleArtistCandidate: Equatable, Sendable {
+        let title: String
+        let artist: String?
+    }
+
+    struct YouTubeTrackMetadata: Equatable, Sendable {
+        let title: String
+        let artist: String?
+        /// Uploader channel name when the channel is not `- Topic`, `VEVO`, or the artist's official channel.
+        let uploader: String?
+        /// Small UI labels extracted from the video title (e.g. `"(unreleased)"`, `"(leak)"`, `"[V1]"`).
+        /// Always stripped from `title` and left out of LRCLIB searches.
+        let smallLabels: [String]
+        /// Ordered lookup pairs: `(artist, title)` candidates first, then title-only candidates.
+        let candidates: [YouTubeTitleArtistCandidate]
+
+        /// Display artist for no-match fallback: parsed artist from title if present, else `"Unknown artist"`.
+        var displayArtist: String {
+            if let artist, !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return artist
+            }
+            return "Unknown artist"
+        }
     }
 
     struct ParsedTrackHints: Sendable {
@@ -144,103 +221,469 @@ enum ArtistDatabase {
         let alternatePair: (song: String, artist: String)?
     }
 
-    /// Sanitizes raw YouTube video titles & uploader channel names into clean track metadata (`title`, `artist`).
-    /// Strips upload noise (`Official Video`, `Lyrics`, `[4K]`, `#shorts`), cleans channel suffixes (`- Topic`, `VEVO`),
-    /// drops generic third-party uploader names so they aren't stamped as the artist, and treats uncatalogued
-    /// `"Left - Right"` YouTube upload titles as `"Artist - Song"`.
-    static func sanitizeYouTubeTrackLabels(rawTitle: String, rawAuthor: String?) -> (title: String, artist: String?) {
-        let decodedTitle = rawTitle
+    /// Removes small release/version tags like `(unreleased)`, `(leak)`, `[V1]` as well as video noise
+    /// so LRCLIB search queries stay pure.
+    static func stripSmallLabelsAndNoiseForSearch(_ raw: String) -> String {
+        cleanAndExtractYouTubeTitle(raw).cleanedTitle
+    }
+
+    private static func cleanAndExtractYouTubeTitle(_ rawTitle: String) -> (cleanedTitle: String, smallLabels: [String]) {
+        var working = rawTitle
             .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&#39;", with: "'")
             .replacingOccurrences(of: "&#x27;", with: "'")
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
             .replacingOccurrences(of: #"(?i)#shorts\b"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let rawChannel = rawAuthor?
+        working = stripBrowserPageTitleSuffix(working)
+
+        // 1) Extract & remove small labels `(unreleased)`, `(leak)`, `[V1]`, `[v2]`, etc. anywhere in title.
+        var extractedLabels: [String] = []
+        var seenLabelKeys = Set<String>()
+        let smallLabelPattern = #"[\(\[]\s*(?:unreleased|leak(?:ed)?|og|snippet|rough(?:\s+(?:mix|draft))?|ref(?:erence)?(?:\s+track)?|v\d+(?:\.\d+)?|ver(?:sion)?\.?\s*\d+)(?:\s+(?:unreleased|leak(?:ed)?|v\d+(?:\.\d+)?|demo|mix|edit|master))?\s*[\)\]]"#
+        if let regex = try? NSRegularExpression(pattern: smallLabelPattern, options: [.caseInsensitive]) {
+            let ns = working as NSString
+            let matches = regex.matches(in: working, range: NSRange(location: 0, length: ns.length))
+            for m in matches {
+                let rawTag = ns.substring(with: m.range).trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = rawTag.lowercased()
+                if !rawTag.isEmpty && seenLabelKeys.insert(key).inserted {
+                    extractedLabels.append(rawTag)
+                }
+            }
+            working = regex.stringByReplacingMatches(in: working, range: NSRange(location: 0, length: ns.length), withTemplate: " ")
+        }
+
+        // 2) Drop uploader credits after " - by ..." (or " — by ..." / " | by ...").
+        working = working.replacingOccurrences(
+            of: #"(?i)\s+[-–—|]\s+(?:uploaded\s+|reuploaded\s+|posted\s+)?by\s+.+$"#,
+            with: "",
+            options: .regularExpression
+        )
+
+        // 3) Drop trailing noise segments after a separator (`" - Lyrics"`, `" - Official Audio"`, `" - prod. ..."`).
+        let segmentNoisePattern = #"(?i)\s+[-–—|]\s+(?:official\s+(?:music\s+|lyric\s+)?video|official\s+(?:audio|mv|visualizer)|lyric\s+video|music\s+video|lyrics?|audio(?:\s+only)?|visualizer|m/?v|hd|hq|4k|8k|1080p|720p|prod\.?\s+.+)$"#
+        while true {
+            let next = working.replacingOccurrences(of: segmentNoisePattern, with: "", options: .regularExpression)
+            if next == working { break }
+            working = next.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // 4) Strip bracketed noise anywhere (`(Official Video)`, `[4K]`, `(Lyric Video)`, `(prod. ...)`),
+        //    preserving parenthesized title parts with no noise keyword like `Luv(sic)`.
+        let (withoutBracketNoise, _) = extractFeaturesAndStripNoise(from: working)
+        working = withoutBracketNoise
+
+        // 5) Strip unbracketed noise labels (`Lyrics`, `Lyric Video`, `HD`, `HQ`, `4K`, `Official Video`, `prod. ...`)
+        //    whether at the end of the title OR at the end of either side before `" - "` / `" — "` / `" – "` / `" | "`.
+        let edgeNoisePatterns = [
+            #"(?i)(?<=\S)\s+(?:official\s+(?:music\s+|lyric\s+)?video|official\s+(?:audio|mv|visualizer)|lyric\s+video|music\s+video|lyrics?|audio\s+only|visualizer|m/?v|hd|hq|4k|8k|1080p|720p)(?=\s*$|\s+[-–—|]\s+)"#,
+            #"(?i)(?<=\S)(?:\s+|[\(\[])prod(?:\.|uced)?(?:\s+by)?\s+[^\)\]-–—|]+[\)\]]?(?=\s*$|\s+[-–—|]\s+)"#
+        ]
+        var changed = true
+        while changed {
+            changed = false
+            for pat in edgeNoisePatterns {
+                let next = working.replacingOccurrences(of: pat, with: "", options: .regularExpression)
+                if next != working {
+                    working = next
+                    changed = true
+                }
+            }
+        }
+
+        working = working
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return (working, extractedLabels)
+    }
+
+    private static func isLikelyContextOrShowPrefix(_ side: String) -> Bool {
+        let trimmed = side.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, lookup(trimmed) == nil else { return false }
+        let lower = trimmed.lowercased()
+        let patterns = [
+            #"\b(?:op|ed)\s*\d*\b"#,
+            #"\b(?:opening|ending)\s*\d*\b"#,
+            #"(?:^\s*ost\b|\bost\s*\d*\s*$|\bsoundtrack\b|\btheme\s+song\b|\bseason\s+\d+\b|\bepisode\s+\d+\b)"#,
+            #"^[^\-\/]+\s*/\s*(?:op|ed|opening|ending)\b"#
+        ]
+        return patterns.contains { lower.range(of: $0, options: .regularExpression) != nil }
+    }
+
+    private static func isLikelyTitleByArtistPrepositionFalsePositive(lhs: String, rhs: String) -> Bool {
+        let normRHS = normalizeLookupKey(rhs)
+        if normRHS.isEmpty || normRHS == normalizeLookupKey(lhs) { return true }
+        // If RHS is an actual artist in our catalog, allow it.
+        if lookup(rhs) != nil { return false }
+        let nonArtistRHS: Set<String> = [
+            "me", "you", "us", "her", "him", "them", "myself", "yourself", "himself", "herself",
+            "themselves", "night", "day", "side", "piece", "step", "one", "inch", "mile", "all",
+            "far", "chance", "heart", "name", "design", "dawn", "now", "then",
+            "the way", "the sea", "the river", "the ocean", "the fire", "the phone", "the window"
+        ]
+        if nonArtistRHS.contains(normRHS) { return true }
+        if looksLikeFanOrGenericUploader(rhs) || isJunkArtistString(rhs) { return true }
+        return false
+    }
+
+    private static func classifyYouTubeChannel(
+        _ rawChannel: String?,
+        parsedTitleArtist: String?
+    ) -> (artist: String?, uploader: String?) {
+        guard let raw = rawChannel?
             .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&#39;", with: "'")
             .replacingOccurrences(of: "&#x27;", with: "'")
             .replacingOccurrences(of: "&quot;", with: "\"")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return (nil, nil)
+        }
 
-        let lowerChannel = rawChannel?.lowercased() ?? ""
-        let isTopicChannel = lowerChannel.contains("- topic")
-        let isVEVOChannel = lowerChannel.contains("vevo")
-        let cleanedChannel = rawChannel.flatMap { cleanChannelOrTagNoise($0) }?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let authorBlocked: Bool = {
-            guard let cleanedChannel, !cleanedChannel.isEmpty else { return true }
-            if isJunkArtistString(cleanedChannel) { return true }
-            if isTopicChannel || isVEVOChannel { return false }
-            return looksLikeUploaderChannel(cleanedChannel)
+        // Rule 3: Channel is the artist ONLY if it is "<Artist> - Topic", a VEVO channel,
+        // or the artist's own official channel. Fan and leak channels are uploaders, never the artist.
+
+        // 1) "<Artist> - Topic"
+        if let topicRegex = try? NSRegularExpression(pattern: #"^(.+?)\s*-\s*topic$"#, options: [.caseInsensitive]),
+           let match = topicRegex.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)),
+           let bodyRange = Range(match.range(at: 1), in: raw) {
+            let body = String(raw[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty && !isUnknownArtistPlaceholder(body) && !isJunkArtistString(body) && !looksLikeFanOrGenericUploader(body) {
+                return (canonicalizeYouTubeArtist(body), nil)
+            }
+            return (nil, raw)
+        }
+
+        // 2) VEVO channel (e.g. "FrankOceanVEVO", "KendrickLamarVEVO", "Artist - VEVO")
+        let lowerRaw = raw.lowercased()
+        if lowerRaw.hasSuffix("vevo") && lowerRaw != "vevo" {
+            let stripped = raw
+                .replacingOccurrences(of: #"(?i)\s*[-–—]?\s*vevo$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let spaced = stripped.contains(" ")
+                ? stripped
+                : stripped.replacingOccurrences(of: #"(?<=[a-z0-9])(?=[A-Z])"#, with: " ", options: .regularExpression)
+            if !spaced.isEmpty && !isJunkArtistString(spaced) && !looksLikeFanOrGenericUploader(spaced) {
+                return (canonicalizeYouTubeArtist(spaced), nil)
+            }
+            return (nil, raw)
+        }
+
+        // 3a) Explicit Official artist channel (e.g. "Artist Official", "Artist - Official Channel")
+        // Checked before generic channel keyword filters so "... Official Channel" isn't rejected when the artist body is clean.
+        if let officialRegex = try? NSRegularExpression(
+            pattern: #"^(.+?)(?:\s*[-–—|]\s*|\s+)official(?:\s+(?:artist|music|channel|youtube))?$"#,
+            options: [.caseInsensitive]
+        ),
+           let match = officialRegex.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)),
+           let bodyRange = Range(match.range(at: 1), in: raw) {
+            let body = String(raw[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !body.isEmpty
+                && !isUnknownArtistPlaceholder(body)
+                && !isJunkArtistString(body)
+                && !looksLikeFanOrGenericUploader(body)
+                && !looksLikeUploaderChannel(body) {
+                return (canonicalizeYouTubeArtist(body), nil)
+            }
+            return (nil, raw)
+        }
+
+        // Reject fan, leak, archive, lyrics, promo, and generic uploader handles.
+        if isJunkArtistString(raw) || looksLikeFanOrGenericUploader(raw) || looksLikeUploaderChannel(raw) {
+            return (nil, raw)
+        }
+
+        // 3b) Channel literally names a known catalog artist or matches the artist already parsed from the title
+        if let exactCatalog = lookup(raw) {
+            if exactCatalog.canonicalName.caseInsensitiveCompare("Kanye West") == .orderedSame
+                && raw.caseInsensitiveCompare("ye") == .orderedSame {
+                return ("Ye", nil)
+            }
+            return (exactCatalog.canonicalName, nil)
+        }
+        let cleanedNoMusicSuffix = raw.replacingOccurrences(
+            of: #"(?i)\s+(?:music|official)$"#,
+            with: "",
+            options: .regularExpression
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedNoMusicSuffix.isEmpty, cleanedNoMusicSuffix != raw,
+           let catalog = lookup(cleanedNoMusicSuffix),
+           !looksLikeFanOrGenericUploader(cleanedNoMusicSuffix) {
+            return (catalog.canonicalName, nil)
+        }
+        if let titleArtist = parsedTitleArtist, !titleArtist.isEmpty,
+           normalizeLookupKey(titleArtist) == normalizeLookupKey(raw) {
+            return (canonicalizeYouTubeArtist(titleArtist), nil)
+        }
+
+        // Arbitrary user / fan / uploader channel (e.g. "userunkn0wn", "CloudMusicPromotions")
+        return (nil, raw)
+    }
+
+    /// Full YouTube video title & channel sanitizer implementing Rules 1–5:
+    /// cleans noise BEFORE splitting, extracts small labels like `(unreleased)` / `(leak)` / `[V1]`,
+    /// builds ordered `(artist, title)` and title-only candidates, and strictly separates official channels from uploaders.
+    static func sanitizeYouTubeTrackDetails(rawTitle: String, rawAuthor: String?) -> YouTubeTrackMetadata {
+        let precleaned = cleanAndExtractYouTubeTitle(rawTitle)
+        let working = precleaned.cleanedTitle
+        let smallLabels = precleaned.smallLabels
+
+        var resolvedTitle = working
+        var resolvedArtist: String?
+        var candidates: [YouTubeTitleArtistCandidate] = []
+        var seenCandKeys = Set<String>()
+
+        func appendCandidate(title: String, artist: String?) {
+            let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let a = artist?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanA = (a?.isEmpty == false && !isUnknownArtistPlaceholder(a)) ? a : nil
+            guard !t.isEmpty else { return }
+            let key = t.lowercased() + "||" + (cleanA?.lowercased() ?? "")
+            if seenCandKeys.insert(key).inserted {
+                candidates.append(YouTubeTitleArtistCandidate(title: t, artist: cleanA))
+            }
+        }
+
+        // Check CJK brackets first (`【Ado】うっせぇわ`, `YOASOBI「アイドル」`)
+        let lenticHandled: Bool = {
+            if let regex = try? NSRegularExpression(pattern: #"^【([^】]{1,40})】\s*(.+)$"#),
+               let m = regex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
+               let r1 = Range(m.range(at: 1), in: working),
+               let r2 = Range(m.range(at: 2), in: working) {
+                let left = String(working[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = String(working[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let lowLeft = left.lowercased()
+                let isNoise = lowLeft.contains("official") || lowLeft.contains("lyric") || lowLeft.contains("mv")
+                    || lowLeft.contains("sub") || lowLeft.contains("audio") || lowLeft.contains("full")
+                if !isNoise && !left.isEmpty && !right.isEmpty {
+                    let cArtist = canonicalizeYouTubeArtist(left)
+                    resolvedTitle = right
+                    resolvedArtist = cArtist
+                    appendCandidate(title: right, artist: cArtist)
+                    appendCandidate(title: left, artist: right)
+                    return true
+                }
+            }
+            if let regex = try? NSRegularExpression(pattern: #"^([^\「\『]{1,40})[\「\『]([^\」\』]{1,80})[\」\』]"#),
+               let m = regex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
+               let r1 = Range(m.range(at: 1), in: working),
+               let r2 = Range(m.range(at: 2), in: working) {
+                let left = String(working[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = String(working[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !left.isEmpty && !right.isEmpty {
+                    let cArtist = canonicalizeYouTubeArtist(left)
+                    resolvedTitle = right
+                    resolvedArtist = cArtist
+                    appendCandidate(title: right, artist: cArtist)
+                    return true
+                }
+            }
+            return false
         }()
 
-        let parsed = parseTrackHints(
-            rawTitle: decodedTitle,
-            rawArtistTag: authorBlocked ? nil : cleanedChannel,
-            fileName: nil
-        )
-
-        var resolvedTitle = parsed.songTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        var resolvedArtist = parsed.artistHint?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        // When neither side of `"Left - Right"` matched our offline ArtistDatabase or the channel artist tag,
-        // YouTube uploads follow `"Artist - Song Title"` (including when titles contain commas or `feat.`).
-        if let alt = parsed.alternatePair {
-            let leftKnown = lookup(alt.artist) != nil
-                || splitAndCanonicalize(alt.artist).contains { lookup($0) != nil }
-            let rightKnown = lookup(alt.song) != nil
-                || splitAndCanonicalize(alt.song).contains { lookup($0) != nil }
-            let channelMatchesRight = cleanedChannel.map {
-                normalizeLookupKey($0) == normalizeLookupKey(resolvedArtist ?? "")
-            } ?? false
-            if !leftKnown && !rightKnown && !channelMatchesRight {
-                let flippedTitle = alt.song.trimmingCharacters(in: .whitespacesAndNewlines)
-                let flippedArtist = alt.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !flippedTitle.isEmpty && !flippedArtist.isEmpty
-                    && !looksLikeUploaderChannel(flippedArtist)
-                    && !isJunkArtistString(flippedArtist) {
-                    resolvedTitle = flippedTitle
-                    resolvedArtist = flippedArtist
+        // Check quoted pattern: Artist 'Title' / Artist "Title" / NewJeans (뉴진스) 'Super Shy'
+        let quoteHandled: Bool = {
+            guard !lenticHandled else { return false }
+            let patterns = [
+                #"^([^\s'\u2018"\u201C\(\[]{1,55}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+['\u2018](.+?)['\u2019]\s*$"#,
+                #"^([^\s'\u2018"\u201C\(\[]{1,55}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+["\u201C](.+?)["\u201D]\s*$"#
+            ]
+            for pattern in patterns {
+                if let regex = try? NSRegularExpression(pattern: pattern),
+                   let m = regex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
+                   let r1 = Range(m.range(at: 1), in: working),
+                   let r2 = Range(m.range(at: 2), in: working) {
+                    var qArtist = String(working[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let qTokens = qArtist.split(separator: " ").map(String.init)
+                    if qTokens.count == 2,
+                       let second = qTokens.last,
+                       second.unicodeScalars.contains(where: {
+                           (0xAC00...0xD7AF).contains($0.value)
+                           || (0x3040...0x30FF).contains($0.value)
+                           || (0x4E00...0x9FFF).contains($0.value)
+                       }) {
+                        qArtist = qTokens[0]
+                    }
+                    let qTitle = String(working[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !qArtist.isEmpty && !qTitle.isEmpty {
+                        let cArtist = canonicalizeYouTubeArtist(qArtist)
+                        resolvedTitle = qTitle
+                        resolvedArtist = cArtist
+                        appendCandidate(title: qTitle, artist: cArtist)
+                        return true
+                    }
                 }
             }
-        } else {
-            let (withoutNoise, _) = extractFeaturesAndStripNoise(from: stripBrowserPageTitleSuffix(decodedTitle))
-            if let sep = [" - ", " — ", " – "].compactMap({ s in withoutNoise.range(of: s, options: .backwards) }).first {
-                let leftSide = stripLeadingTrackNumber(extractBracketedProjectTag(from: String(withoutNoise[..<sep.lowerBound])).cleaned)
-                let rightSide = extractBracketedProjectTag(from: String(withoutNoise[sep.upperBound...])).cleaned
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let leftKnown = !leftSide.isEmpty && (lookup(leftSide) != nil || splitAndCanonicalize(leftSide).contains { lookup($0) != nil })
-                let rightKnown = !rightSide.isEmpty && (lookup(rightSide) != nil || splitAndCanonicalize(rightSide).contains { lookup($0) != nil })
-                let channelMatchesRight = cleanedChannel.map {
-                    normalizeLookupKey($0) == normalizeLookupKey(rightSide)
-                } ?? false
-                if !leftSide.isEmpty && !rightSide.isEmpty && !leftKnown && !rightKnown && !channelMatchesRight
-                    && !looksLikeUploaderChannel(leftSide) && !isJunkArtistString(leftSide) {
-                    resolvedTitle = rightSide
-                    resolvedArtist = leftSide
+            return false
+        }()
+
+        var splitTitleOnlyPriority: [String] = []
+
+        // Check "A - B" (with " - ", " — ", " – ", " | ", or tight hyphen)
+        var dashHandled = false
+        if !lenticHandled && !quoteHandled {
+            var matchedRange: Range<String.Index>?
+            for sep in [" - ", " — ", " – ", " | "] {
+                if let r = working.range(of: sep, options: .backwards) {
+                    matchedRange = r
+                    break
+                }
+            }
+            if matchedRange == nil,
+               let tightRegex = try? NSRegularExpression(pattern: #"(?<=[^\s\-])[-–—]\s+"#),
+               let lastMatch = tightRegex.matches(in: working, range: NSRange(location: 0, length: (working as NSString).length)).last,
+               let r = Range(lastMatch.range, in: working) {
+                matchedRange = r
+            }
+
+            if let range = matchedRange {
+                let leftRaw = stripLeadingTrackNumber(String(working[..<range.lowerBound]))
+                var rightRaw = String(working[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let pipeRange = rightRaw.range(of: " | ", options: .backwards) {
+                    let beforePipe = String(rightRaw[..<pipeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !beforePipe.isEmpty {
+                        rightRaw = beforePipe
+                    }
+                }
+                let left = extractBracketedProjectTag(from: leftRaw).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = extractBracketedProjectTag(from: rightRaw).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !left.isEmpty && !right.isEmpty {
+                    dashHandled = true
+                    let leftKnown = lookup(left) != nil || splitAndCanonicalize(left).contains { lookup($0) != nil }
+                    let rightKnown = lookup(right) != nil || splitAndCanonicalize(right).contains { lookup($0) != nil }
+                    let leftIsContext = isLikelyContextOrShowPrefix(left)
+                    let rightIsContext = isLikelyContextOrShowPrefix(right)
+                    let channelPrecheck = classifyYouTubeChannel(rawAuthor, parsedTitleArtist: nil).artist
+
+                    let leftMatchesChannel = channelPrecheck.map { normalizeLookupKey($0) == normalizeLookupKey(left) } ?? false
+                    let rightMatchesChannel = channelPrecheck.map { normalizeLookupKey($0) == normalizeLookupKey(right) } ?? false
+
+                    let canonLeft = left.contains("&") || left.contains(",") ? left : canonicalizeYouTubeArtist(left)
+                    let canonRight = right.contains("&") || right.contains(",") ? right : canonicalizeYouTubeArtist(right)
+
+                    if leftIsContext && !rightIsContext {
+                        // e.g. "One Piece OP / Opening 9 - Jungle P" -> Title: "Jungle P", no reliable artist yet
+                        resolvedTitle = right
+                        resolvedArtist = nil
+                        appendCandidate(title: right, artist: left)
+                        appendCandidate(title: left, artist: right)
+                        splitTitleOnlyPriority = [right, left]
+                    } else if rightIsContext && !leftIsContext {
+                        resolvedTitle = left
+                        resolvedArtist = nil
+                        appendCandidate(title: left, artist: right)
+                        appendCandidate(title: right, artist: left)
+                        splitTitleOnlyPriority = [left, right]
+                    } else if (rightKnown && !leftKnown) || (rightMatchesChannel && !leftMatchesChannel) {
+                        // e.g. "TROUBLE - Frank Ocean" -> Title: "TROUBLE", Artist: "Frank Ocean"
+                        resolvedTitle = left
+                        resolvedArtist = canonRight
+                        appendCandidate(title: left, artist: canonRight)
+                        appendCandidate(title: right, artist: canonLeft)
+                        splitTitleOnlyPriority = [left, right]
+                    } else if (leftKnown && !rightKnown) || (leftMatchesChannel && !rightMatchesChannel) {
+                        // e.g. "Ye - Showtime", "Xxxtentacion - Selfish" -> Title: right, Artist: left
+                        resolvedTitle = right
+                        resolvedArtist = canonLeft
+                        appendCandidate(title: right, artist: canonLeft)
+                        appendCandidate(title: left, artist: canonRight)
+                        splitTitleOnlyPriority = [right, left]
+                    } else if looksLikeUploaderChannel(left) || isJunkArtistString(left) {
+                        resolvedTitle = right
+                        resolvedArtist = nil
+                        appendCandidate(title: right, artist: left)
+                        appendCandidate(title: left, artist: right)
+                        splitTitleOnlyPriority = [right, left]
+                    } else if looksLikeUploaderChannel(right) || isJunkArtistString(right) {
+                        resolvedTitle = left
+                        resolvedArtist = nil
+                        appendCandidate(title: left, artist: right)
+                        appendCandidate(title: right, artist: left)
+                        splitTitleOnlyPriority = [left, right]
+                    } else {
+                        // Default YouTube orientation "Artist - Song", keeping BOTH pairs in candidates for Rule 2.
+                        resolvedTitle = right
+                        resolvedArtist = canonLeft
+                        appendCandidate(title: right, artist: canonLeft)
+                        appendCandidate(title: left, artist: canonRight)
+                        splitTitleOnlyPriority = [right, left]
+                    }
                 }
             }
         }
 
-        if resolvedArtist?.isEmpty == false, let art = resolvedArtist,
-           isJunkArtistString(art) || looksLikeUploaderChannel(art) {
+        // Check "Title by Artist" when no dash/CJK/quote split matched.
+        var byHandled = false
+        if !lenticHandled && !quoteHandled && !dashHandled,
+           let byRegex = try? NSRegularExpression(pattern: #"^(.+?)\s+by\s+(.+?)$"#, options: [.caseInsensitive]),
+           let match = byRegex.matches(in: working, range: NSRange(location: 0, length: (working as NSString).length)).last,
+           let r1 = Range(match.range(at: 1), in: working),
+           let r2 = Range(match.range(at: 2), in: working) {
+            let lhs = extractBracketedProjectTag(from: String(working[r1])).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rhs = extractBracketedProjectTag(from: String(working[r2])).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !lhs.isEmpty && !rhs.isEmpty && !isLikelyTitleByArtistPrepositionFalsePositive(lhs: lhs, rhs: rhs) {
+                byHandled = true
+                let cArtist = canonicalizeYouTubeArtist(rhs)
+                resolvedTitle = lhs
+                resolvedArtist = cArtist
+                appendCandidate(title: lhs, artist: cArtist)
+                appendCandidate(title: working, artist: nil)
+                appendCandidate(title: lhs, artist: nil)
+            }
+        }
+
+        // Strip trailing project tags when nothing else split (unless whole string becomes empty)
+        if !lenticHandled && !quoteHandled && !dashHandled && !byHandled {
+            let strippedWhole = extractBracketedProjectTag(from: working).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !strippedWhole.isEmpty {
+                resolvedTitle = strippedWhole
+            }
+        }
+
+        // Rule 3: Classify channel (- Topic, VEVO, official artist channel vs fan/leak/uploader).
+        let channelInfo = classifyYouTubeChannel(rawAuthor, parsedTitleArtist: resolvedArtist)
+        if resolvedArtist == nil, let channelArtist = channelInfo.artist, !channelArtist.isEmpty {
+            resolvedArtist = channelArtist
+            appendCandidate(title: resolvedTitle, artist: channelArtist)
+        }
+
+        if let artist = resolvedArtist, isUnknownArtistPlaceholder(artist) || isJunkArtistString(artist) {
             resolvedArtist = nil
         }
-        if let art = resolvedArtist, !art.isEmpty {
-            resolvedArtist = canonicalizeSingle(art)
+
+        if !splitTitleOnlyPriority.isEmpty {
+            for t in splitTitleOnlyPriority {
+                appendCandidate(title: t, artist: nil)
+            }
         } else {
-            resolvedArtist = nil
+            appendCandidate(title: resolvedTitle, artist: resolvedArtist)
+            appendCandidate(title: resolvedTitle, artist: nil)
         }
 
         if resolvedTitle.isEmpty {
-            resolvedTitle = decodedTitle
+            resolvedTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return (resolvedTitle, resolvedArtist)
+
+        return YouTubeTrackMetadata(
+            title: resolvedTitle,
+            artist: resolvedArtist,
+            uploader: channelInfo.uploader,
+            smallLabels: smallLabels,
+            candidates: candidates
+        )
+    }
+
+    /// Sanitizes raw YouTube video titles & uploader channel names into clean track metadata (`title`, `artist`).
+    static func sanitizeYouTubeTrackLabels(rawTitle: String, rawAuthor: String?) -> (title: String, artist: String?) {
+        let details = sanitizeYouTubeTrackDetails(rawTitle: rawTitle, rawAuthor: rawAuthor)
+        return (details.title, details.artist)
     }
 
     /// Parses filenames/tags like `"Always - Ye (Bully).mp4"`, `"Babe - HyunA.mp4"`, `"Crank That (Soulja Boy).webm"`,
@@ -254,10 +697,14 @@ enum ArtistDatabase {
         let baseRaw = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (fileName ?? rawTitle)
             : rawTitle
-        let trimmed = stripBrowserPageTitleSuffix(
+        let precleaned = cleanAndExtractYouTubeTitle(
             stripFileExtension(baseRaw).trimmingCharacters(in: .whitespacesAndNewlines)
         )
-        let (withoutNoise, featuredFromBrackets) = extractFeaturesAndStripNoise(from: trimmed)
+        let trimmed = precleaned.cleanedTitle
+        let (_, featuredFromBrackets) = extractFeaturesAndStripNoise(
+            from: stripBrowserPageTitleSuffix(stripFileExtension(baseRaw).trimmingCharacters(in: .whitespacesAndNewlines))
+        )
+        let withoutNoise = trimmed
         let (wholeStripped, wholeAlbum, wholeExplicitSingle, wholeParenArtist) = extractBracketedProjectTag(from: withoutNoise)
 
         let cleanedArtistTag = rawArtistTag.flatMap { cleanChannelOrTagNoise($0) }
@@ -296,7 +743,7 @@ enum ArtistDatabase {
                 || lowLArt.contains("sub") || lowLArt.contains("audio") || lowLArt.contains("full")
                 || lowLArt.contains("歌詞") || lowLArt.contains("和訳")
             if !isNoiseTag, !lArtRaw.isEmpty, !lSong.isEmpty {
-                let cArt = canonicalizeSingle(lArtRaw)
+                let cArt = canonicalizeYouTubeArtist(lArtRaw)
                 return ParsedTrackHints(
                     songTitle: lSong,
                     artistHint: cArt,
@@ -314,7 +761,7 @@ enum ArtistDatabase {
            let m = cjkRegex.firstMatch(in: withoutNoise, range: NSRange(location: 0, length: (withoutNoise as NSString).length)),
            let r1 = Range(m.range(at: 1), in: withoutNoise),
            let r2 = Range(m.range(at: 2), in: withoutNoise) {
-            let cjkArtist = canonicalizeSingle(String(withoutNoise[r1]).trimmingCharacters(in: .whitespacesAndNewlines))
+            let cjkArtist = canonicalizeYouTubeArtist(String(withoutNoise[r1]).trimmingCharacters(in: .whitespacesAndNewlines))
             let cjkSong = String(withoutNoise[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !cjkArtist.isEmpty && !cjkSong.isEmpty {
                 return ParsedTrackHints(
@@ -328,9 +775,9 @@ enum ArtistDatabase {
             }
         }
 
-        // K-Pop / quoted MV title format without dash (e.g. `NewJeans (뉴진스) 'Super Shy' Official MV`).
+        // K-Pop / quoted MV title format without dash (e.g. `NewJeans (뉴진스) 'Super Shy' Official MV` or `Ye 'Showtime'`).
         if matchedSplitRange == nil,
-           let quoteRegex = try? NSRegularExpression(pattern: #"^([^'\u2018\u2019"\u201C\u201D\(\[]{2,45}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s*['\u2018"\u201C]([^'\u2019"\u201D]{1,80})['\u2019"\u201D]"#),
+           let quoteRegex = try? NSRegularExpression(pattern: #"^([^\s'\u2018"\u201C\(\[]{1,55}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+['\u2018"\u201C](.+?)['\u2019"\u201D](?:\s|$)"#),
            let m = quoteRegex.firstMatch(in: withoutNoise, range: NSRange(location: 0, length: (withoutNoise as NSString).length)),
            let r1 = Range(m.range(at: 1), in: withoutNoise),
            let r2 = Range(m.range(at: 2), in: withoutNoise) {
@@ -341,7 +788,7 @@ enum ArtistDatabase {
                second.unicodeScalars.contains(where: { (0xAC00...0xD7AF).contains($0.value) || (0x3040...0x30FF).contains($0.value) || (0x4E00...0x9FFF).contains($0.value) }) {
                 qArtist = qTokens[0]
             }
-            let cArtist = canonicalizeSingle(qArtist)
+            let cArtist = canonicalizeYouTubeArtist(qArtist)
             let qSong = String(withoutNoise[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !cArtist.isEmpty && !qSong.isEmpty {
                 return ParsedTrackHints(
@@ -403,6 +850,29 @@ enum ArtistDatabase {
                     )
                 }
 
+                if isLikelyContextOrShowPrefix(left) && !isLikelyContextOrShowPrefix(right) {
+                    let tagArtists = (!tagIsChannel ? cleanedArtistTag.map { splitAndCanonicalize($0) } : nil) ?? []
+                    return ParsedTrackHints(
+                        songTitle: right,
+                        artistHint: tagArtists.first,
+                        allArtists: mergeUniqueArtists(tagArtists, featuredFromBrackets),
+                        albumHint: resolvedAlbum,
+                        isExplicitSingle: explicitSingle,
+                        alternatePair: (song: left, artist: right)
+                    )
+                }
+                if isLikelyContextOrShowPrefix(right) && !isLikelyContextOrShowPrefix(left) {
+                    let tagArtists = (!tagIsChannel ? cleanedArtistTag.map { splitAndCanonicalize($0) } : nil) ?? []
+                    return ParsedTrackHints(
+                        songTitle: left,
+                        artistHint: tagArtists.first,
+                        allArtists: mergeUniqueArtists(tagArtists, featuredFromBrackets),
+                        albumHint: resolvedAlbum,
+                        isExplicitSingle: explicitSingle,
+                        alternatePair: (song: right, artist: left)
+                    )
+                }
+
                 let leftArtists = splitAndCanonicalize(left)
                 let rightArtists = splitAndCanonicalize(right)
                 let leftKnown = !left.isEmpty && (lookup(left) != nil || leftArtists.contains { lookup($0) != nil })
@@ -410,9 +880,10 @@ enum ArtistDatabase {
 
                 if rightKnown && !leftKnown {
                     let all = mergeUniqueArtists(rightArtists, featuredFromBrackets)
+                    let primary = (right.caseInsensitiveCompare("ye") == .orderedSame) ? "Ye" : (all.first ?? right)
                     return ParsedTrackHints(
                         songTitle: left,
-                        artistHint: all.first ?? right,
+                        artistHint: primary,
                         allArtists: all,
                         albumHint: resolvedAlbum,
                         isExplicitSingle: explicitSingle,
@@ -421,9 +892,10 @@ enum ArtistDatabase {
                 }
                 if leftKnown && !rightKnown {
                     let all = mergeUniqueArtists(leftArtists, featuredFromBrackets)
+                    let primary = (left.caseInsensitiveCompare("ye") == .orderedSame) ? "Ye" : (all.first ?? left)
                     return ParsedTrackHints(
                         songTitle: right,
-                        artistHint: all.first ?? left,
+                        artistHint: primary,
                         allArtists: all,
                         albumHint: resolvedAlbum,
                         isExplicitSingle: explicitSingle,
@@ -437,7 +909,7 @@ enum ArtistDatabase {
                     let all = mergeUniqueArtists(tagArtists, featuredFromBrackets)
                     return ParsedTrackHints(
                         songTitle: right,
-                        artistHint: all.first ?? canonicalizeSingle(left),
+                        artistHint: all.first ?? canonicalizeYouTubeArtist(left),
                         allArtists: all,
                         albumHint: resolvedAlbum,
                         isExplicitSingle: explicitSingle,
@@ -445,22 +917,19 @@ enum ArtistDatabase {
                     )
                 }
 
-                // When neither side matched the offline catalog cleanly (indie/SoundCloud/YouTube `"Song - Artist"`),
-                // keep left as Song Title and right as Artist (preserves unique song names when one artist has many tracks!)
-                // while storing the reversed pair in `alternatePair` for dual-orientation online verification.
                 let resolvedArtist: String
                 let resolvedSong: String
                 let alt: (song: String, artist: String)?
                 if let cleanedArtistTag, !tagIsChannel,
                    normalizeLookupKey(cleanedArtistTag) == normalizeLookupKey(right) {
                     resolvedSong = left
-                    resolvedArtist = rightArtists.first ?? canonicalizeSingle(cleanedArtistTag)
+                    resolvedArtist = rightArtists.first ?? canonicalizeYouTubeArtist(cleanedArtistTag)
                     alt = nil
                 } else {
                     resolvedSong = left
                     resolvedArtist = right.contains("&") || right.contains(",")
                         ? right
-                        : (rightArtists.first ?? canonicalizeSingle(right))
+                        : (rightArtists.first ?? canonicalizeYouTubeArtist(right))
                     alt = (rightArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: right, artist: left) : nil
                 }
                 let all = mergeUniqueArtists(rightArtists, featuredFromBrackets)
@@ -475,12 +944,32 @@ enum ArtistDatabase {
             }
         }
 
+        // Check "Title by Artist" when no dash/CJK/quote split matched.
+        if let byRegex = try? NSRegularExpression(pattern: #"^(.+?)\s+by\s+(.+?)$"#, options: [.caseInsensitive]),
+           let match = byRegex.matches(in: withoutNoise, range: NSRange(location: 0, length: (withoutNoise as NSString).length)).last,
+           let r1 = Range(match.range(at: 1), in: withoutNoise),
+           let r2 = Range(match.range(at: 2), in: withoutNoise) {
+            let lhs = extractBracketedProjectTag(from: String(withoutNoise[r1])).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rhs = extractBracketedProjectTag(from: String(withoutNoise[r2])).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !lhs.isEmpty && !rhs.isEmpty && !isLikelyTitleByArtistPrepositionFalsePositive(lhs: lhs, rhs: rhs) {
+                let cArtist = canonicalizeYouTubeArtist(rhs)
+                return ParsedTrackHints(
+                    songTitle: lhs,
+                    artistHint: cArtist,
+                    allArtists: mergeUniqueArtists([cArtist], featuredFromBrackets),
+                    albumHint: wholeAlbum,
+                    isExplicitSingle: wholeExplicitSingle,
+                    alternatePair: nil
+                )
+            }
+        }
+
         let tagArtists = (!tagIsChannel ? cleanedArtistTag.map { splitAndCanonicalize($0) } : nil) ?? []
         let cleanTitle = stripLeadingTrackNumber(wholeStripped.isEmpty ? trimmed : wholeStripped)
         if tagArtists.isEmpty, let wholeParenArtist, !wholeParenArtist.isEmpty {
             let pArtists = splitAndCanonicalize(wholeParenArtist)
             let knownParen = lookup(wholeParenArtist) != nil || pArtists.contains { lookup($0) != nil }
-            let primaryParen = pArtists.first ?? canonicalizeSingle(wholeParenArtist)
+            let primaryParen = pArtists.first ?? canonicalizeYouTubeArtist(wholeParenArtist)
             let allParen = mergeUniqueArtists(pArtists, featuredFromBrackets)
             return ParsedTrackHints(
                 songTitle: cleanTitle.isEmpty ? trimmed : cleanTitle,

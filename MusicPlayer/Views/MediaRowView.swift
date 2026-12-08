@@ -81,6 +81,18 @@ struct MediaRowView: View {
                                 .foregroundStyle(isCurrent ? Color.accentColor : .primary)
                                 .lineLimit(1)
 
+                            if let tags = item.releaseTags, !tags.isEmpty {
+                                ForEach(tags, id: \.self) { tag in
+                                    Text(tag)
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+
                             if isFavorite {
                                 Image(systemName: "heart.fill")
                                     .font(.caption2)
@@ -88,18 +100,23 @@ struct MediaRowView: View {
                             }
                         }
 
-                        if let artist = item.artist, !artist.isEmpty {
-                            HStack(spacing: 4) {
-                                Text(artist)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                if mediaManager.isArtistVerified(for: item) {
-                                    Image(systemName: "checkmark.seal.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(.green)
-                                }
+                        HStack(spacing: 4) {
+                            Text(item.displayArtist)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            if mediaManager.isArtistVerified(for: item) {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
                             }
+                        }
+
+                        if let uploader = item.uploaderName, !uploader.isEmpty {
+                            Text(uploader)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary.opacity(0.85))
+                                .lineLimit(1)
                         }
 
                         HStack(spacing: 6) {

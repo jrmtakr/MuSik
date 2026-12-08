@@ -664,8 +664,14 @@ final class SongIdentificationService {
             (fileParsed.artistHint == nil && fileHintParsed.artistHint != nil)
         )
         let effectiveParsed = preferFileHint ? fileHintParsed : fileParsed
-        let bestSeedTitle = effectiveParsed.songTitle.isEmpty ? seedTitle : effectiveParsed.songTitle
-        let bestSeedArtist = (effectiveParsed.artistHint ?? (seedArtist.isEmpty ? nil : ArtistDatabase.canonicalizeSingle(seedArtist))) ?? ""
+        let rawTitleForSeed = effectiveParsed.songTitle.isEmpty ? seedTitle : effectiveParsed.songTitle
+        let bestSeedTitle = ArtistDatabase.stripSmallLabelsAndNoiseForSearch(rawTitleForSeed)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty
+            ? rawTitleForSeed
+            : ArtistDatabase.stripSmallLabelsAndNoiseForSearch(rawTitleForSeed)
+        let rawSeedArtist = effectiveParsed.artistHint ?? (seedArtist.isEmpty ? nil : ArtistDatabase.canonicalizeYouTubeArtist(seedArtist))
+        let bestSeedArtist = (rawSeedArtist.flatMap { ArtistDatabase.isUnknownArtistPlaceholder($0) ? nil : $0 }) ?? ""
         let fileAlbumOrProject = (embedded.album?.isEmpty == false ? embedded.album : nil) ?? effectiveParsed.albumHint ?? fileHintParsed.albumHint
 
         SyncDiagnosticsService.shared.updateTrack(relativePath: request.relativePath, fileName: request.fileURL.lastPathComponent) { diag in
@@ -903,6 +909,7 @@ final class SongIdentificationService {
         var lyricsToAlign: ResolvedTrackLyrics?
 
         if var candidate = song, let heard, !listenSummary.isMostlyInstrumental, !titleHasInstrumentalHint {
+            let sufficientForCoverageCheck = heard.count >= SyncedLyricsService.minimumHeardWordsForCoverageCheck
             if let prefetchedCandidates, !prefetchedCandidates.isEmpty {
                 let titleMatched = prefetchedCandidates.filter { cand in
                     Self.similarity(Self.stripVersionNoise(cand.trackTitle, keepVersionTags: false),
@@ -918,7 +925,31 @@ final class SongIdentificationService {
                     isNonEnglish: isNonEnglishTrack,
                     englishASROnForeignTrack: englishASROnForeignTrack
                 )
-                if isTitleOnlyGuess, !englishASROnForeignTrack, verified?.confirmedByAudio != true {
+                if let verified {
+                    let candTitle = verified.lyrics.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let candArtist = verified.lyrics.artistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !candTitle.isEmpty && !candArtist.isEmpty && !ArtistDatabase.isUnknownArtistPlaceholder(candArtist)
+                        && (candTitle.caseInsensitiveCompare(candidate.title) != .orderedSame
+                            || candArtist.caseInsensitiveCompare(candidate.artist) != .orderedSame) {
+                        candidate.title = candTitle
+                        candidate.artist = candArtist
+                    }
+                    if verified.confirmedByAudio {
+                        candidate.source += " + heard lyrics match"
+                    }
+                    lyricsToAlign = verified.lyrics
+                    song = candidate
+                } else if sufficientForCoverageCheck && !englishASROnForeignTrack {
+                    // Initial match failed Whisper >= 0.50 coverage check (or 3s duration rule):
+                    // try replacing it from LRCLIB heard-words search, else drop unconfirmed title-only guesses.
+                    if let replacement = await identifyFromHeardLyrics(heard, localDuration: request.durationSeconds) {
+                        song = replacement.song
+                        lyricsToAlign = replacement.lyrics
+                    } else if isTitleOnlyGuess || candidate.source.localizedCaseInsensitiveContains("LRCLIB") {
+                        song = nil
+                        lyricsToAlign = nil
+                    }
+                } else if isTitleOnlyGuess, !englishASROnForeignTrack {
                     var allContradicted = !pool.isEmpty
                     for cand in pool {
                         if case .contradicted = await SongAudioListener.verdictOffMain(heard: heard, lyrics: cand) { continue }
@@ -926,19 +957,9 @@ final class SongIdentificationService {
                         break
                     }
                     if allContradicted {
-                        // The audio says this is a different song with the same title; look it up by what was heard.
                         song = nil
                         lyricsToAlign = nil
-                    } else if let verified {
-                        lyricsToAlign = verified.lyrics
-                        song = candidate
                     }
-                } else if let verified {
-                    if verified.confirmedByAudio {
-                        candidate.source += " + heard lyrics match"
-                    }
-                    lyricsToAlign = verified.lyrics
-                    song = candidate
                 }
             } else if let lyrics = await SyncedLyricsService.shared.fetchLyricsForVerification(
                 title: candidate.title,
@@ -947,7 +968,7 @@ final class SongIdentificationService {
             ), Self.similarity(Self.stripVersionNoise(lyrics.trackTitle, keepVersionTags: false),
                                 Self.stripVersionNoise(candidate.title, keepVersionTags: false)) >= 0.8 {
                 let coverageRejected: Bool = {
-                    guard heard.count >= SyncedLyricsService.minimumHeardWordsForCoverageCheck else { return false }
+                    guard sufficientForCoverageCheck else { return false }
                     let cov = SyncedLyricsService.heardWordsCoverage(lyrics: lyrics, heard: heard)
                     if cov < SyncedLyricsService.minimumLyricsCoverage {
                         SyncedLyricsService.logRejectedLyricsMatch(
@@ -965,10 +986,16 @@ final class SongIdentificationService {
                     return false
                 }()
                 if coverageRejected {
-                    if isTitleOnlyGuess && !englishASROnForeignTrack {
-                        song = nil
+                    if !englishASROnForeignTrack,
+                       let replacement = await identifyFromHeardLyrics(heard, localDuration: request.durationSeconds) {
+                        song = replacement.song
+                        lyricsToAlign = replacement.lyrics
+                    } else {
+                        if (isTitleOnlyGuess || candidate.source.localizedCaseInsensitiveContains("LRCLIB")) && !englishASROnForeignTrack {
+                            song = nil
+                        }
+                        lyricsToAlign = nil
                     }
-                    lyricsToAlign = nil
                 } else {
                     switch await SongAudioListener.verdictOffMain(heard: heard, lyrics: lyrics) {
                     case .confirmed:
@@ -1102,7 +1129,7 @@ final class SongIdentificationService {
                 ? (request.fileURL.deletingPathExtension().lastPathComponent)
                 : bestSeedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             let fallbackArtist = bestSeedArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "Unknown Artist"
+                ? "Unknown artist"
                 : bestSeedArtist.trimmingCharacters(in: .whitespacesAndNewlines)
             let fallbackAlbum: String = {
                 if let explicitProj = fileAlbumOrProject, !explicitProj.isEmpty {
@@ -1110,13 +1137,17 @@ final class SongIdentificationService {
                 }
                 return effectiveParsed.isExplicitSingle ? "Single" : "Unknown Single"
             }()
-            let fallbackGenre = (fallbackArtist != "Unknown Artist") ? ArtistDatabase.genre(forArtist: fallbackArtist) : nil
+            let fallbackGenre = (!ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist)) ? ArtistDatabase.genre(forArtist: fallbackArtist) : nil
             let existingThumb = MediaManager.shared.thumbnails[request.relativePath]
             let frameCover: UIImage? = (existingThumb == nil)
                 ? await Task.detached(priority: .utility) { FFmpegMediaService.extractArtworkOrFrame(from: request.fileURL, at: 2.0, maxDimension: 640) }.value
                 : nil
 
-            if fallbackArtist != "Unknown Artist" || fallbackTitle != request.hintTitle || frameCover != nil || !fallbackAlbum.isEmpty {
+            if !ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist)
+                || fallbackTitle != request.hintTitle
+                || frameCover != nil
+                || !fallbackAlbum.isEmpty
+                || earlyApplied {
                 _ = MediaManager.shared.applyAutoIdentifiedMetadata(
                     relativePath: request.relativePath,
                     title: fallbackTitle,
@@ -1126,7 +1157,7 @@ final class SongIdentificationService {
                     isrc: nil,
                     coverImage: frameCover,
                     source: "On-File Audio Match",
-                    forceOverwriteVerified: allowOverwriteVerified
+                    forceOverwriteVerified: allowOverwriteVerified || earlyApplied
                 )
             }
 
@@ -1136,7 +1167,7 @@ final class SongIdentificationService {
                 alignedDuringImport = await SyncedLyricsService.shared.fetchAndAlignDuringImport(
                     item: item,
                     title: fallbackTitle,
-                    artist: fallbackArtist == "Unknown Artist" ? "" : fallbackArtist,
+                    artist: ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist) ? "" : fallbackArtist,
                     duration: request.durationSeconds,
                     heard: heard
                 )
@@ -1180,6 +1211,7 @@ final class SongIdentificationService {
             || allowOverwriteVerified
             || (!earlyCoverApplied && cover != nil)
             || finalSong.source != prefetchSeedSong?.source
+            || finalSong.title.caseInsensitiveCompare(prefetchSeedSong?.title ?? "") != .orderedSame
             || finalSong.artist.caseInsensitiveCompare(prefetchSeedSong?.artist ?? "") != .orderedSame
             || (finalSong.album ?? "").caseInsensitiveCompare(prefetchSeedSong?.album ?? "") != .orderedSame
 
@@ -1442,9 +1474,9 @@ final class SongIdentificationService {
                       let artist = row["artistName"] as? String else { continue }
                 let text = (row["syncedLyrics"] as? String) ?? (row["plainLyrics"] as? String) ?? ""
                 guard !text.isEmpty else { continue }
-                let duration = row["duration"] as? Double
-                if let localDuration, localDuration > 10, let duration, abs(localDuration - duration) > 25 {
-                    continue
+                let duration = (row["duration"] as? NSNumber)?.doubleValue
+                if let localDuration, localDuration > 10 {
+                    guard let duration, abs(localDuration - duration) <= 3.0 else { continue }
                 }
                 let parsed = SyncedLyricsService.parseLRCOrPlain(text: text, duration: duration)
                 let lyrics = ResolvedTrackLyrics(
@@ -1458,10 +1490,24 @@ final class SongIdentificationService {
                     expectedDurationSeconds: duration,
                     lines: parsed.lines
                 )
-                guard case .confirmed(let ratio) = await SongAudioListener.verdictOffMain(heard: heard, lyrics: lyrics),
-                      ratio >= 0.45,
-                      await SongAudioListener.hasOrderedPhraseMatchOffMain(heard: heard, lyrics: lyrics) else {
-                    continue
+                if heard.count >= SyncedLyricsService.minimumHeardWordsForCoverageCheck {
+                    let cov = SyncedLyricsService.heardWordsCoverage(lyrics: lyrics, heard: heard)
+                    guard cov >= SyncedLyricsService.minimumLyricsCoverage else {
+                        SyncedLyricsService.logRejectedLyricsMatch(
+                            title: title,
+                            artist: artist,
+                            durationDifference: SyncedLyricsService.durationDifference(candidateDuration: duration, audioDuration: localDuration),
+                            coverage: cov,
+                            reason: "Heard lyrics LRCLIB search coverage < 0.50"
+                        )
+                        continue
+                    }
+                } else {
+                    guard case .confirmed(let ratio) = await SongAudioListener.verdictOffMain(heard: heard, lyrics: lyrics),
+                          ratio >= 0.45,
+                          await SongAudioListener.hasOrderedPhraseMatchOffMain(heard: heard, lyrics: lyrics) else {
+                        continue
+                    }
                 }
                 // Lyrics match strongly. Pull album/cover from a catalog when one agrees.
                 let claim = Candidate(title: title, artist: artist, album: row["albumName"] as? String,
@@ -1515,13 +1561,16 @@ final class SongIdentificationService {
         bareFileName: String,
         ignoredChannels: Set<String>
     ) -> String? {
-        let raw = ArtistDatabase.parseTrackHints(
+        let ytDetails = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: bareFileName, rawAuthor: nil)
+        let parsed = ArtistDatabase.parseTrackHints(
             rawTitle: bareFileName,
             rawArtistTag: nil,
             fileName: bareFileName,
             ignoredChannels: ignoredChannels
-        ).artistHint
-        guard !isTitleHidingFanUpload(bareFileName) || (raw.flatMap { ArtistDatabase.lookup($0) } != nil) else {
+        )
+        let raw = ytDetails.artist ?? parsed.artistHint
+        guard let raw, !ArtistDatabase.isUnknownArtistPlaceholder(raw) else { return nil }
+        guard !isTitleHidingFanUpload(bareFileName) || (ArtistDatabase.lookup(raw) != nil) else {
             return nil
         }
         return raw
@@ -1788,43 +1837,56 @@ final class SongIdentificationService {
             appendUniqueClaim(card)
         }
 
-        // 3) Cleaned-up song title + artist ("Song - Artist (Official Video)" → "Song" / "Artist").
-        let cleaned = ArtistDatabase.cleanSongTitleForSearch(
+        // 3) Structured YouTube & file candidates (clean before splitting, both "A - B" pairs,
+        //    "Title by Artist", "Artist 'Title'", omitting small labels like (unreleased)/(leak)/[V1]).
+        let ytDetails = ArtistDatabase.sanitizeYouTubeTrackDetails(
             rawTitle: hintTitle,
-            rawArtistTag: hintArtist.isEmpty ? nil : hintArtist
+            rawAuthor: hintArtist.isEmpty ? nil : hintArtist
         )
-        let cleanedTitle = Self.stripVersionNoise(cleaned.songOnly, keepVersionTags: true)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        // A channel name like "SomeUploader" or "ArtistVEVO" / "Artist - Topic" isn't a reliable artist.
-        let channel = hintArtist
-            .replacingOccurrences(of: #"(?i)\s*-\s*topic$|vevo$|\s+official$"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let channelIsUploader = ArtistDatabase.looksLikeUploaderChannel(hintArtist)
-        let cleanedArtist = (cleaned.artistHint ?? (channelIsUploader ? "" : channel))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanedTitle.isEmpty {
-            appendUniqueClaim(Candidate(title: cleanedTitle, artist: cleanedArtist, sourceName: "Video title"))
+        let cleanedArtist = ytDetails.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        for (idx, cand) in ytDetails.candidates.enumerated() {
+            let cleanT = Self.stripVersionNoise(cand.title, keepVersionTags: false)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanT.isEmpty else { continue }
+            if let a = cand.artist, !a.isEmpty {
+                let src = idx == 0 ? "Video title" : "Alternate orientation"
+                appendUniqueClaim(Candidate(title: cleanT, artist: a, sourceName: src))
+            }
         }
 
-        // 3b) Direct bare-filename claim if it differs from video metadata (helps when embedded/import tags are generic or wrong).
+        // 3b) Direct bare-filename claim if it differs from video metadata.
         if let altFile = alternateFileParsed, !altFile.songTitle.isEmpty {
             let bareClean = Self.stripVersionNoise(altFile.songTitle, keepVersionTags: true)
-            appendUniqueClaim(Candidate(
-                title: bareClean,
-                artist: altFile.artistHint ?? cleanedArtist,
-                sourceName: "File name"
-            ))
+            let bareA = altFile.artistHint ?? cleanedArtist
+            if !bareA.isEmpty {
+                appendUniqueClaim(Candidate(
+                    title: bareClean,
+                    artist: bareA,
+                    sourceName: "File name"
+                ))
+            }
         }
 
-        // 3c) Concatenated catalog artist at the end of a title without a separator (e.g. "Puzzle Roundtable (feat. Ning)" → "Puzzle" + "ROUND TABLE").
+        // 3c) Concatenated catalog artist at the end of a title without a separator.
+        let cleanedTitle = Self.stripVersionNoise(ytDetails.title, keepVersionTags: true)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanedArtist.isEmpty, let split = Self.splitTrailingCatalogArtist(cleanedTitle) {
             appendUniqueClaim(Candidate(title: split.title, artist: split.artist, sourceName: "Catalog artist split"))
         }
 
-        // 3d) Alternate orientation fallback ("Artist - Song" ↔ "Song - Artist", or "Song (Artist)").
+        // 3d) Alternate orientation fallback ("Artist - Song" <-> "Song - Artist").
         if let pair = fileParsed?.alternatePair ?? alternateFileParsed?.alternatePair {
             let cleanAltSong = Self.stripVersionNoise(pair.song, keepVersionTags: true)
             appendUniqueClaim(Candidate(title: cleanAltSong, artist: pair.artist, sourceName: "Alternate orientation"))
+        }
+
+        // 3e) Title-only candidates LAST (after all track + artist claims), per Rule 4.
+        for cand in ytDetails.candidates where cand.artist == nil {
+            let cleanT = Self.stripVersionNoise(cand.title, keepVersionTags: false)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanT.isEmpty {
+                appendUniqueClaim(Candidate(title: cleanT, artist: "", sourceName: "Video title (title only)"))
+            }
         }
 
         // --- Confirm each claim against catalogs, strongest claim first -----------------------
@@ -1896,6 +1958,35 @@ final class SongIdentificationService {
     /// A claim is confirmed when a catalog (iTunes, Deezer, or MusicBrainz) or an exact LRCLIB lyrics entry
     /// has the same title + artist and — when we know the file length — the same length.
     private func confirm(_ claim: Candidate, localDuration: Double?) async -> IdentifiedSong? {
+        // Title-only claims (Rule 4): check LRCLIB within 3 s before falling back to open-ended iTunes/Deezer guesses.
+        if claim.artist.isEmpty,
+           claim.sourceName == "Video title (title only)",
+           let duration = localDuration,
+           !Self.isGenericTitleHint(claim.title) {
+            if let lrc = await Self.lrclibTitleMatch(title: claim.title, duration: duration) {
+                let enriched = Candidate(title: lrc.title, artist: lrc.artist, sourceName: claim.sourceName)
+                async let eItunesTask = Self.itunesMatch(for: enriched, localDuration: localDuration)
+                async let eDeezerTask = Self.deezerMatch(for: enriched, localDuration: localDuration)
+                let (eItunes, eDeezer) = await (eItunesTask, eDeezerTask)
+                if let hit = eItunes {
+                    return Self.merge(claim: claim, catalog: Candidate(
+                        title: lrc.title, artist: lrc.artist, album: hit.album, genre: hit.genre,
+                        isrc: hit.isrc, artworkURL: hit.artworkURL, durationSeconds: lrc.durationSeconds ?? hit.durationSeconds,
+                        sourceName: hit.sourceName
+                    ), catalogName: "LRCLIB + iTunes")
+                }
+                if let hit = eDeezer {
+                    return Self.merge(claim: claim, catalog: Candidate(
+                        title: lrc.title, artist: lrc.artist, album: hit.album, genre: hit.genre,
+                        isrc: hit.isrc, artworkURL: hit.artworkURL, durationSeconds: lrc.durationSeconds ?? hit.durationSeconds,
+                        sourceName: hit.sourceName
+                    ), catalogName: "LRCLIB + Deezer")
+                }
+                return Self.merge(claim: claim, catalog: lrc, catalogName: "LRCLIB")
+            }
+            return nil
+        }
+
         async let itunesTask = Self.itunesMatchScored(for: claim, localDuration: localDuration)
         async let deezerTask = Self.deezerMatchScored(for: claim, localDuration: localDuration)
         let (itunesHit, deezerHit) = await (itunesTask, deezerTask)
@@ -1921,7 +2012,6 @@ final class SongIdentificationService {
                 return Self.merge(claim: claim, catalog: lrc, catalogName: "LRCLIB")
             }
             if claim.artist.isEmpty,
-               claim.sourceName != "Alternate orientation",
                !Self.isGenericTitleHint(claim.title),
                let lrc = await Self.lrclibTitleMatch(title: claim.title, duration: duration) {
                 let enriched = Candidate(title: lrc.title, artist: lrc.artist, sourceName: claim.sourceName)
@@ -2447,85 +2537,190 @@ final class SongIdentificationService {
         return best?.hit
     }
 
-    // MARK: - Lyrics: LRCLIB exact match
+    // MARK: - Lyrics: LRCLIB candidate lookup (Rule 4)
 
-    private static func lrclibExact(title: String, artist: String, duration: Double) async -> Candidate? {
-        var comps = URLComponents(string: "https://lrclib.net/api/get")
-        comps?.queryItems = [
-            URLQueryItem(name: "track_name", value: stripVersionNoise(title, keepVersionTags: false)),
-            URLQueryItem(name: "artist_name", value: artist),
-            URLQueryItem(name: "duration", value: String(Int(duration.rounded())))
-        ]
-        guard let url = comps?.url,
-              let row = await fetchJSON(url),
-              let name = row["trackName"] as? String,
-              let rowArtist = row["artistName"] as? String else { return nil }
-        let rowDuration = (row["duration"] as? NSNumber)?.doubleValue
-        if let rowDuration, abs(rowDuration - duration) > durationTolerance { return nil }
-        return Candidate(
-            title: name,
-            artist: rowArtist,
-            album: row["albumName"] as? String,
-            durationSeconds: rowDuration,
-            sourceName: "LRCLIB"
-        )
+    struct LRCLIBTrackRow: Sendable, Equatable {
+        let trackName: String
+        let artistName: String
+        let albumName: String?
+        let duration: Double?
+        let isSynced: Bool
     }
 
-    /// Resolves a title-only file (e.g. "STARS.mp4" @ 115.2s) via LRCLIB only when exact title + tight duration uniquely identifies one artist.
-    private static func lrclibTitleMatch(title: String, duration: Double) async -> Candidate? {
-        let stripped = stripVersionNoise(title, keepVersionTags: false)
-        guard !stripped.isEmpty else { return nil }
+    nonisolated private static func fetchLRCLIBRows(trackName: String, artistName: String?) async -> [LRCLIBTrackRow] {
         var comps = URLComponents(string: "https://lrclib.net/api/search")
-        comps?.queryItems = [
-            URLQueryItem(name: "track_name", value: stripped)
-        ]
-        guard let url = comps?.url else { return nil }
+        var items = [URLQueryItem(name: "track_name", value: trackName)]
+        if let artistName, !artistName.isEmpty {
+            items.append(URLQueryItem(name: "artist_name", value: artistName))
+        }
+        comps?.queryItems = items
+        guard let url = comps?.url else { return [] }
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
-
-        var matches: [(diff: Double, artistKey: String, hit: Candidate)] = []
-        for row in rows {
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return rows.compactMap { row in
             guard let name = row["trackName"] as? String,
-                  let rowArtist = row["artistName"] as? String,
-                  !rowArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let rowDuration = (row["duration"] as? NSNumber)?.doubleValue else { continue }
-            let diff = abs(rowDuration - duration)
-            guard diff <= 3.0 else { continue }
-            guard similarity(stripped, stripVersionNoise(name, keepVersionTags: false)) >= 0.92,
-                  versionTags(stripVersionNoise(title, keepVersionTags: true)) == versionTags(stripVersionNoise(name, keepVersionTags: true)) else {
-                continue
+                  let artist = row["artistName"] as? String,
+                  !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            let synced = ((row["syncedLyrics"] as? String) ?? "").isEmpty == false
+            return LRCLIBTrackRow(
+                trackName: name,
+                artistName: artist,
+                albumName: row["albumName"] as? String,
+                duration: (row["duration"] as? NSNumber)?.doubleValue,
+                isSynced: synced
+            )
+        }
+    }
+
+    /// Rule 4: Checks `(track + artist)` candidates first, then `title` only, accepting the first LRCLIB match
+    /// whose duration is within `3 s` of the audio and returning LRCLIB's exact track and artist names.
+    nonisolated static func resolveYouTubeCandidatesOnLRCLIB(
+        candidates: [ArtistDatabase.YouTubeTitleArtistCandidate],
+        audioDuration: Double,
+        searchHandler: (@Sendable (_ track: String, _ artist: String?) async -> [LRCLIBTrackRow])? = nil
+    ) async -> IdentifiedSong? {
+        let performSearch: @Sendable (_ track: String, _ artist: String?) async -> [LRCLIBTrackRow] = searchHandler ?? { track, artist in
+            await fetchLRCLIBRows(trackName: track, artistName: artist)
+        }
+
+        func pickBestWithin3s(_ rows: [LRCLIBTrackRow], title: String, expectedArtist: String?) -> LRCLIBTrackRow? {
+            let stripped = stripVersionNoise(title, keepVersionTags: false)
+            guard !stripped.isEmpty else { return nil }
+            let expectedVer = versionTags(stripVersionNoise(title, keepVersionTags: true))
+            let valid = rows.compactMap { row -> (row: LRCLIBTrackRow, diff: Double)? in
+                guard let dur = row.duration else { return nil }
+                let diff = abs(dur - audioDuration)
+                guard diff <= 3.0 else { return nil }
+                let rowStripped = stripVersionNoise(row.trackName, keepVersionTags: false)
+                guard similarity(stripped, rowStripped) >= 0.88 else { return nil }
+                guard expectedVer == versionTags(stripVersionNoise(row.trackName, keepVersionTags: true)) else { return nil }
+                if let expectedArtist, !expectedArtist.isEmpty,
+                   !artistsAgree(expectedArtist, row.artistName) {
+                    return nil
+                }
+                return (row, diff)
             }
-            let artistKey = normalize(rowArtist).joined(separator: " ")
-            guard !artistKey.isEmpty else { continue }
-            matches.append((
-                diff,
-                artistKey,
-                Candidate(
+            return valid.min { lhs, rhs in
+                if abs(lhs.diff - rhs.diff) > 0.25 { return lhs.diff < rhs.diff }
+                return lhs.row.isSynced && !rhs.row.isSynced
+            }?.row
+        }
+
+        // 1) Track + artist candidates first
+        for cand in candidates {
+            guard let rawArtist = cand.artist?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawArtist.isEmpty else { continue }
+            let cleanTitle = stripVersionNoise(cand.title, keepVersionTags: false)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanTitle.isEmpty else { continue }
+            let rows = await performSearch(cleanTitle, rawArtist)
+            if let hit = pickBestWithin3s(rows, title: cleanTitle, expectedArtist: rawArtist) {
+                return IdentifiedSong(
+                    title: hit.trackName,
+                    artist: hit.artistName,
+                    album: hit.albumName,
+                    durationSeconds: hit.duration,
+                    source: "LRCLIB"
+                )
+            }
+        }
+
+        // 2) Title-only fallback in candidate priority order
+        var seenTitles = Set<String>()
+        let orderedTitles = candidates.map {
+            stripVersionNoise($0.title, keepVersionTags: false).trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty && seenTitles.insert($0.lowercased()).inserted }
+
+        for titleOnly in orderedTitles {
+            let rows = await performSearch(titleOnly, nil)
+            if let hit = pickBestWithin3s(rows, title: titleOnly, expectedArtist: nil) {
+                return IdentifiedSong(
+                    title: hit.trackName,
+                    artist: hit.artistName,
+                    album: hit.albumName,
+                    durationSeconds: hit.duration,
+                    source: "LRCLIB"
+                )
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func lrclibExact(title: String, artist: String, duration: Double) async -> Candidate? {
+        let cleanTitle = stripVersionNoise(title, keepVersionTags: false)
+        guard !cleanTitle.isEmpty, !artist.isEmpty else { return nil }
+        var comps = URLComponents(string: "https://lrclib.net/api/get")
+        comps?.queryItems = [
+            URLQueryItem(name: "track_name", value: cleanTitle),
+            URLQueryItem(name: "artist_name", value: artist),
+            URLQueryItem(name: "duration", value: String(Int(duration.rounded())))
+        ]
+        if let url = comps?.url,
+           let row = await fetchJSON(url),
+           let name = row["trackName"] as? String,
+           let rowArtist = row["artistName"] as? String {
+            let rowDuration = (row["duration"] as? NSNumber)?.doubleValue
+            if rowDuration == nil || abs((rowDuration ?? duration) - duration) <= 3.0 {
+                return Candidate(
                     title: name,
                     artist: rowArtist,
                     album: row["albumName"] as? String,
                     durationSeconds: rowDuration,
                     sourceName: "LRCLIB"
                 )
-            ))
-        }
-        guard !matches.isEmpty else { return nil }
-        let sorted = matches.sorted { $0.diff < $1.diff }
-        let uniqueArtists = Set(sorted.map(\.artistKey))
-        if uniqueArtists.count == 1 {
-            return sorted.first?.hit
-        }
-        if let best = sorted.first, best.diff <= 1.2 {
-            let runnerUpOtherArtist = sorted.first(where: { $0.artistKey != best.artistKey })
-            if runnerUpOtherArtist == nil || runnerUpOtherArtist!.diff > 2.8 {
-                return best.hit
             }
         }
-        return nil
+        let rows = await fetchLRCLIBRows(trackName: cleanTitle, artistName: artist)
+        let valid = rows.compactMap { row -> (row: LRCLIBTrackRow, diff: Double)? in
+            guard let dur = row.duration else { return nil }
+            let diff = abs(dur - duration)
+            guard diff <= 3.0 else { return nil }
+            guard similarity(cleanTitle, stripVersionNoise(row.trackName, keepVersionTags: false)) >= 0.88,
+                  artistsAgree(artist, row.artistName) else { return nil }
+            return (row, diff)
+        }
+        guard let best = valid.min(by: { $0.diff < $1.diff })?.row else { return nil }
+        return Candidate(
+            title: best.trackName,
+            artist: best.artistName,
+            album: best.albumName,
+            durationSeconds: best.duration,
+            sourceName: "LRCLIB"
+        )
+    }
+
+    /// Resolves a title-only file via LRCLIB accepting the closest match whose duration is within 3 s of the audio.
+    nonisolated private static func lrclibTitleMatch(title: String, duration: Double) async -> Candidate? {
+        let stripped = stripVersionNoise(title, keepVersionTags: false)
+        guard !stripped.isEmpty else { return nil }
+        let rows = await fetchLRCLIBRows(trackName: stripped, artistName: nil)
+        let valid = rows.compactMap { row -> (row: LRCLIBTrackRow, diff: Double)? in
+            guard let rowDuration = row.duration else { return nil }
+            let diff = abs(rowDuration - duration)
+            guard diff <= 3.0 else { return nil }
+            guard similarity(stripped, stripVersionNoise(row.trackName, keepVersionTags: false)) >= 0.88,
+                  versionTags(stripVersionNoise(title, keepVersionTags: true)) == versionTags(stripVersionNoise(row.trackName, keepVersionTags: true)) else {
+                return nil
+            }
+            return (row, diff)
+        }
+        guard let best = valid.min(by: { lhs, rhs in
+            if abs(lhs.diff - rhs.diff) > 0.25 { return lhs.diff < rhs.diff }
+            return lhs.row.isSynced && !rhs.row.isSynced
+        })?.row else { return nil }
+        return Candidate(
+            title: best.trackName,
+            artist: best.artistName,
+            album: best.albumName,
+            durationSeconds: best.duration,
+            sourceName: "LRCLIB"
+        )
     }
 
     // MARK: - Matching
@@ -2707,6 +2902,9 @@ final class SongIdentificationService {
     /// With `keepVersionTags`, parenthesised version info like "(Live)" or "(Remix)" is kept.
     nonisolated static func stripVersionNoise(_ title: String, keepVersionTags: Bool) -> String {
         var result = title
+        if !keepVersionTags {
+            result = ArtistDatabase.stripSmallLabelsAndNoiseForSearch(result)
+        }
         let noisePatterns = [
             #"(?i)[\(\[][^\)\]]*(official|video|audio|lyric|visualizer|hd|4k|mv|m/v|music video|video oficial|audio oficial|clip officiel|videoclip|letra|paroles|explicit|clean)[^\)\]]*[\)\]]"#,
             #"(?i)【[^】]*(lyric|official|mv|sub|audio|full|hd|4k|和訳|歌詞)[^】]*】"#,

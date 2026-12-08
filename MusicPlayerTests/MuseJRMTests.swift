@@ -2267,4 +2267,231 @@ final class MuseJRMTests: XCTestCase {
         )
         XCTAssertEqual(SyncDiagnosticsService.playbackLogFileName, "playback_timing_log.json")
     }
+
+    // MARK: - YouTube Title & Channel Naming (Rules 1-6)
+
+    func testYouTubeNamingPlaylistExamplesAndRules1To3And5() {
+        // Example 1: "Ye - Showtime - by reallycool83 or Some Kanye Lover idk" -> Showtime / Ye
+        let ex1 = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "Ye - Showtime - by reallycool83 or Some Kanye Lover idk",
+            rawAuthor: nil
+        )
+        XCTAssertEqual(ex1.title, "Showtime")
+        XCTAssertEqual(ex1.artist, "Ye")
+        XCTAssertEqual(ex1.displayArtist, "Ye")
+        XCTAssertTrue(ex1.smallLabels.isEmpty)
+
+        // Example 2: "TROUBLE - Frank Ocean Lyrics" -> TROUBLE / Frank Ocean
+        let ex2 = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "TROUBLE - Frank Ocean Lyrics",
+            rawAuthor: nil
+        )
+        XCTAssertEqual(ex2.title, "TROUBLE")
+        XCTAssertEqual(ex2.artist, "Frank Ocean")
+        XCTAssertEqual(ex2.displayArtist, "Frank Ocean")
+
+        // Example 3: "(unreleased) Xxxtentacion - Selfish" -> Selfish / XXXTENTACION + (unreleased) small label
+        let ex3 = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "(unreleased) Xxxtentacion - Selfish",
+            rawAuthor: nil
+        )
+        XCTAssertEqual(ex3.title, "Selfish")
+        XCTAssertEqual(ex3.artist, "XXXTENTACION")
+        XCTAssertEqual(ex3.smallLabels, ["(unreleased)"])
+        XCTAssertEqual(
+            SongIdentificationService.stripVersionNoise("(unreleased) Selfish (leak) [V1]", keepVersionTags: false),
+            "Selfish"
+        )
+
+        // Example 4: "One Piece OP / Opening 9 - Jungle P" -> dual candidates + "Jungle P" prioritized for title-only LRCLIB
+        let ex4 = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "One Piece OP / Opening 9 - Jungle P",
+            rawAuthor: nil
+        )
+        XCTAssertEqual(ex4.title, "Jungle P")
+        XCTAssertNil(ex4.artist)
+        XCTAssertTrue(ex4.candidates.contains(ArtistDatabase.YouTubeTitleArtistCandidate(title: "Jungle P", artist: "One Piece OP / Opening 9")))
+        XCTAssertTrue(ex4.candidates.contains(ArtistDatabase.YouTubeTitleArtistCandidate(title: "One Piece OP / Opening 9", artist: "Jungle P")))
+        XCTAssertTrue(ex4.candidates.contains(ArtistDatabase.YouTubeTitleArtistCandidate(title: "Jungle P", artist: nil)))
+
+        // Example 5: "WORlD WAR 3" on channel userunkn0wn -> WORlD WAR 3 / Unknown artist + uploader line
+        let ex5 = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "WORlD WAR 3",
+            rawAuthor: "userunkn0wn"
+        )
+        XCTAssertEqual(ex5.title, "WORlD WAR 3")
+        XCTAssertNil(ex5.artist)
+        XCTAssertEqual(ex5.displayArtist, "Unknown artist")
+        XCTAssertEqual(ex5.uploader, "userunkn0wn")
+
+        let noMatchItem = MediaItem(
+            id: UUID(),
+            name: "WORlD WAR 3",
+            fileName: "WORlD WAR 3.m4a",
+            relativePath: "WORlD WAR 3.m4a",
+            metadataTitle: ex5.title,
+            artist: ex5.artist,
+            uploaderName: ex5.uploader,
+            releaseTags: ["(leak)", "[V1]"]
+        )
+        XCTAssertEqual(noMatchItem.displayTitle, "WORlD WAR 3")
+        XCTAssertEqual(noMatchItem.displayArtist, "Unknown artist")
+        XCTAssertEqual(noMatchItem.uploaderName, "userunkn0wn")
+        XCTAssertEqual(noMatchItem.releaseTags, ["(leak)", "[V1]"])
+
+        // Rule 1 extra labels: Lyric Video, Official Video/Audio/MV, HD/HQ/4K, prod. ..., (leak), [V1]
+        let noisy = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "ArtistName - TrackName (leak) [V1] (Official MV) Lyric Video HD 4K prod. ProducerX",
+            rawAuthor: "ArtistFanArchive"
+        )
+        XCTAssertEqual(noisy.title, "TrackName")
+        XCTAssertEqual(noisy.artist, "ArtistName")
+        XCTAssertEqual(noisy.smallLabels, ["(leak)", "[V1]"])
+        XCTAssertEqual(noisy.uploader, "ArtistFanArchive")
+
+        // Rule 2: "Title by Artist" and "Artist 'Title'"
+        let byFormat = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "Showtime by Ye Lyrics",
+            rawAuthor: "YeLeaks"
+        )
+        XCTAssertEqual(byFormat.title, "Showtime")
+        XCTAssertEqual(byFormat.artist, "Ye")
+        XCTAssertEqual(byFormat.uploader, "YeLeaks")
+
+        let quotedFormat = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "Frank Ocean 'TROUBLE' (Official Audio)",
+            rawAuthor: "SomeFanChannel"
+        )
+        XCTAssertEqual(quotedFormat.title, "TROUBLE")
+        XCTAssertEqual(quotedFormat.artist, "Frank Ocean")
+        XCTAssertEqual(quotedFormat.uploader, "SomeFanChannel")
+
+        // Idioms with "by" like "Stand by Me" are not falsely split.
+        let idiom = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "Stand by Me",
+            rawAuthor: "userunkn0wn"
+        )
+        XCTAssertEqual(idiom.title, "Stand by Me")
+        XCTAssertNil(idiom.artist)
+
+        // Rule 3: Only "- Topic", VEVO, or artist's official channel sets artist; fan/leak channels remain uploaders.
+        let vevo = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: "Pyramids", rawAuthor: "FrankOceanVEVO")
+        XCTAssertEqual(vevo.artist, "Frank Ocean")
+        XCTAssertNil(vevo.uploader)
+
+        let officialChannel = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: "Nightfall", rawAuthor: "IndieAct Official Channel")
+        XCTAssertEqual(officialChannel.artist, "IndieAct")
+        XCTAssertNil(officialChannel.uploader)
+
+        let leakOfficial = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: "Showtime", rawAuthor: "Kanye Leaks Official")
+        XCTAssertNil(leakOfficial.artist)
+        XCTAssertEqual(leakOfficial.uploader, "Kanye Leaks Official")
+    }
+
+    func testYouTubeNamingRule4LRCLIBLookupAndRule6WhisperVerification() async {
+        // Rule 4: "One Piece OP / Opening 9 - Jungle P" checks (track + artist) both ways, then title-only within 3 s -> "Jungle P" / "5050"
+        let details = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "One Piece OP / Opening 9 - Jungle P (unreleased) [V1]",
+            rawAuthor: "AnimeUploads"
+        )
+        XCTAssertEqual(details.smallLabels, ["(unreleased)", "[V1]"])
+
+        final class QueryLog: @unchecked Sendable {
+            var queries: [(track: String, artist: String?)] = []
+        }
+        let queryLog = QueryLog()
+
+        let resolved = await SongIdentificationService.resolveYouTubeCandidatesOnLRCLIB(
+            candidates: details.candidates,
+            audioDuration: 205.0
+        ) { track, artist in
+            queryLog.queries.append((track, artist))
+            // Ensure (unreleased) and [V1] are omitted from every LRCLIB search.
+            XCTAssertFalse(track.lowercased().contains("unreleased"))
+            XCTAssertFalse(track.lowercased().contains("v1"))
+            if artist == nil && track == "Jungle P" {
+                return [
+                    // Outside 3 s tolerance (5.0 s off): must be ignored even if earlier.
+                    SongIdentificationService.LRCLIBTrackRow(
+                        trackName: "Jungle P",
+                        artistName: "Wrong Duration Cover",
+                        albumName: nil,
+                        duration: 210.0,
+                        isSynced: true
+                    ),
+                    // Within 3 s tolerance (0.6 s off): must be selected with LRCLIB's exact track & artist names.
+                    SongIdentificationService.LRCLIBTrackRow(
+                        trackName: "Jungle P",
+                        artistName: "5050",
+                        albumName: "One Piece",
+                        duration: 205.6,
+                        isSynced: true
+                    )
+                ]
+            }
+            return []
+        }
+
+        XCTAssertEqual(resolved?.title, "Jungle P")
+        XCTAssertEqual(resolved?.artist, "5050")
+        XCTAssertGreaterThanOrEqual(queryLog.queries.count, 3)
+        // First two searches are track + artist orientations, followed by title-only "Jungle P".
+        XCTAssertNotNil(queryLog.queries[0].artist)
+        XCTAssertNotNil(queryLog.queries[1].artist)
+        XCTAssertEqual(queryLog.queries.last?.track, "Jungle P")
+        XCTAssertNil(queryLog.queries.last?.artist)
+
+        // Rule 6: Once Whisper listens (>= 30 words), wrong candidate fails < 0.50 coverage and matching replacement wins.
+        let heardSentence = """
+        stand up for the grand line pirate crew sailing across every ocean wave tonight
+        freedom rings when the sunny ship sets sail under golden skies and open seas
+        we run together through the storm never backing down from any fight ahead
+        """
+        let heardWords = heardSentence
+            .split(whereSeparator: \.isWhitespace)
+            .enumerated()
+            .map { idx, tok in
+                HeardWord(token: SongAudioListener.normalizeToken(String(tok)), rawText: String(tok), time: Double(idx) * 0.4, endTime: Double(idx) * 0.4 + 0.3)
+            }
+        let wrongCand = ResolvedTrackLyrics(
+            cacheKey: "wrong",
+            trackTitle: "Jungle P",
+            artistName: "Wrong Act",
+            isTimeSynced: true,
+            sourceLabel: "Synced Lyrics",
+            attributionText: "Time-synced via LRCLIB",
+            syncedOffsetSeconds: 0,
+            expectedDurationSeconds: 205.0,
+            lines: [
+                SyncedLyricLine(startTime: 1, endTime: 5, text: "different words entirely about city traffic and midnight rain", words: [], isInstrumentalBreak: false)
+            ]
+        )
+        let rightCand = ResolvedTrackLyrics(
+            cacheKey: "right",
+            trackTitle: "Jungle P",
+            artistName: "5050",
+            isTimeSynced: true,
+            sourceLabel: "Synced Lyrics",
+            attributionText: "Time-synced via LRCLIB",
+            syncedOffsetSeconds: 0,
+            expectedDurationSeconds: 205.4,
+            lines: [
+                SyncedLyricLine(startTime: 1, endTime: 6, text: "stand up for the grand line pirate crew sailing across every ocean wave tonight", words: [], isInstrumentalBreak: false),
+                SyncedLyricLine(startTime: 7, endTime: 12, text: "freedom rings when the sunny ship sets sail under golden skies and open seas", words: [], isInstrumentalBreak: false)
+            ]
+        )
+        XCTAssertLessThan(SyncedLyricsService.heardWordsCoverage(lyrics: wrongCand, heard: heardWords), 0.50)
+        XCTAssertGreaterThanOrEqual(SyncedLyricsService.heardWordsCoverage(lyrics: rightCand, heard: heardWords), 0.50)
+
+        let selected = await SyncedLyricsService.shared.selectVerifiedCandidateOffMain(
+            from: [wrongCand, rightCand],
+            targetTitle: "Jungle P",
+            targetArtist: "",
+            targetDuration: 205.0,
+            heard: heardWords,
+            isNonEnglish: false,
+            englishASROnForeignTrack: false
+        )
+        XCTAssertEqual(selected?.lyrics.artistName, "5050")
+    }
 }

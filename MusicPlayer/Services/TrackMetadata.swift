@@ -11,7 +11,7 @@ struct TrackMetadata {
 func extractMetadata(from url: URL) async -> TrackMetadata {
     let asset = AVURLAsset(url: url)
     var title = url.deletingPathExtension().lastPathComponent
-    var artist = "Unknown Artist"
+    var artist = "Unknown artist"
     var album: String?
     var artwork: UIImage?
 
@@ -51,7 +51,7 @@ func extractMetadata(from url: URL) async -> TrackMetadata {
         }
     }
 
-    if artwork == nil || title == url.deletingPathExtension().lastPathComponent || artist == "Unknown Artist" || album == nil {
+    if artwork == nil || title == url.deletingPathExtension().lastPathComponent || ArtistDatabase.isUnknownArtistPlaceholder(artist) || album == nil {
         let info = await Task.detached(priority: .utility) {
             let meta = FFmpegMediaService.probeMetadata(for: url)
             let img = artwork == nil ? FFmpegMediaService.extractArtworkOrFrame(from: url, at: 1.0, maxDimension: 480) : nil
@@ -61,7 +61,7 @@ func extractMetadata(from url: URL) async -> TrackMetadata {
             if let metaTitle = meta.title, !metaTitle.isEmpty, title == url.deletingPathExtension().lastPathComponent {
                 title = metaTitle
             }
-            if let metaArtist = meta.artist, !metaArtist.isEmpty, artist == "Unknown Artist" {
+            if let metaArtist = meta.artist, !metaArtist.isEmpty, ArtistDatabase.isUnknownArtistPlaceholder(artist) {
                 artist = metaArtist
             }
             if let metaAlbum = meta.album, !metaAlbum.isEmpty, album == nil {

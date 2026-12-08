@@ -2916,7 +2916,7 @@ struct BrowserTabView: View {
             activeCacheVideoID = nil
             return
         }
-        let sanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(
+        let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(
             rawTitle: result.title,
             rawAuthor: result.author ?? rawPrimary.author
         )
@@ -2927,6 +2927,8 @@ struct BrowserTabView: View {
             isAudio: rawPrimary.isAudio,
             title: sanitized.title,
             author: sanitized.artist,
+            uploader: sanitized.uploader,
+            releaseTags: sanitized.smallLabels.isEmpty ? nil : sanitized.smallLabels,
             qualityLabel: rawPrimary.qualityLabel,
             referer: rawPrimary.referer,
             customHeaders: rawPrimary.customHeaders,

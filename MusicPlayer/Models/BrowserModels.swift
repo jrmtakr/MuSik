@@ -82,6 +82,8 @@ struct DetectedBrowserMedia: Identifiable, Equatable, Sendable {
     let isAudio: Bool
     let title: String?
     let author: String?
+    let uploader: String?
+    let releaseTags: [String]?
     let qualityLabel: String?
     let referer: String?
     let customHeaders: [String: String]?
@@ -95,6 +97,8 @@ struct DetectedBrowserMedia: Identifiable, Equatable, Sendable {
         isAudio: Bool,
         title: String? = nil,
         author: String? = nil,
+        uploader: String? = nil,
+        releaseTags: [String]? = nil,
         qualityLabel: String? = nil,
         referer: String? = nil,
         customHeaders: [String: String]? = nil,
@@ -107,6 +111,8 @@ struct DetectedBrowserMedia: Identifiable, Equatable, Sendable {
         self.isAudio = isAudio
         self.title = title
         self.author = author
+        self.uploader = uploader
+        self.releaseTags = releaseTags
         self.qualityLabel = qualityLabel
         self.referer = referer
         self.customHeaders = customHeaders

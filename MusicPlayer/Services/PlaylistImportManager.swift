@@ -197,6 +197,8 @@ private struct BackgroundDownloadTaskMetadata: Codable, Sendable {
     let videoID: String
     let title: String
     let artist: String
+    let uploader: String?
+    let smallLabels: [String]?
     let durationSeconds: Double?
     let fileExtension: String
     let stage: Stage
@@ -1275,16 +1277,29 @@ final class PlaylistImportManager {
         // While the app is open, the first try uses it too: it downloads in pieces, several at once, which YouTube
         // serves far faster than one long download (the background download stays as the fallback).
         let rawTitleForImport = track.title.isEmpty ? resolvedResult.title : track.title
-        let rawArtistForImport = track.artist.isEmpty ? (resolvedResult.author ?? "") : track.artist
-        let needsYouTubeSanitize = track.title.isEmpty
-            || track.artist.isEmpty
-            || ArtistDatabase.looksLikeUploaderChannel(rawArtistForImport)
-            || rawTitleForImport.range(of: #"(?i)\((?:official|lyric|visualizer|audio|video)|\[(?:official|lyric|hd|4k)|#shorts"#, options: .regularExpression) != nil
-        let sanitized: (title: String, artist: String?) = needsYouTubeSanitize
-            ? ArtistDatabase.sanitizeYouTubeTrackLabels(rawTitle: rawTitleForImport, rawAuthor: rawArtistForImport)
-            : (rawTitleForImport, rawArtistForImport)
-        let finalTrackTitle = sanitized.title.isEmpty ? rawTitleForImport : sanitized.title
-        let finalTrackArtist = sanitized.artist
+        let rawChannelForImport = resolvedResult.author ?? (track.uploader ?? track.artist)
+        let platform = sourcePlatform(forJobID: jobID)
+        let isCatalogPlaylist = (platform == .spotify || platform == .appleMusic)
+        let sanitizedYT: ArtistDatabase.YouTubeTrackMetadata? = isCatalogPlaylist
+            ? nil
+            : ArtistDatabase.sanitizeYouTubeTrackDetails(
+                rawTitle: rawTitleForImport,
+                rawAuthor: rawChannelForImport.isEmpty ? nil : rawChannelForImport
+            )
+        let finalTrackTitle = sanitizedYT?.title.isEmpty == false ? sanitizedYT!.title : rawTitleForImport
+        let finalTrackArtist: String? = isCatalogPlaylist
+            ? (track.artist.isEmpty ? sanitizedYT?.artist : track.artist)
+            : sanitizedYT?.artist
+        let finalUploader: String? = isCatalogPlaylist
+            ? nil
+            : (sanitizedYT?.uploader ?? track.uploader)
+        let finalSmallLabels: [String] = {
+            var merged = track.smallLabels
+            for tag in sanitizedYT?.smallLabels ?? [] where !merged.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                merged.append(tag)
+            }
+            return merged
+        }()
 
         if track.retryCount > 0 || UIApplication.shared.applicationState == .active {
             setTrackStatus(jobID: jobID, trackID: trackID, status: .downloading)
@@ -1296,7 +1311,9 @@ final class PlaylistImportManager {
                     isHLS: primaryCandidate.isHLS,
                     isAudio: primaryCandidate.isAudio,
                     title: finalTrackTitle,
-                    author: finalTrackArtist ?? resolvedResult.author,
+                    author: finalTrackArtist,
+                    uploader: finalUploader,
+                    releaseTags: finalSmallLabels.isEmpty ? nil : finalSmallLabels,
                     qualityLabel: primaryCandidate.qualityLabel,
                     referer: primaryCandidate.referer,
                     customHeaders: primaryCandidate.customHeaders,
@@ -1340,7 +1357,9 @@ final class PlaylistImportManager {
                     isHLS: rawHLS.isHLS,
                     isAudio: rawHLS.isAudio,
                     title: finalTrackTitle,
-                    author: finalTrackArtist ?? resolvedResult.author,
+                    author: finalTrackArtist,
+                    uploader: finalUploader,
+                    releaseTags: finalSmallLabels.isEmpty ? nil : finalSmallLabels,
                     qualityLabel: rawHLS.qualityLabel,
                     referer: rawHLS.referer,
                     customHeaders: rawHLS.customHeaders,
@@ -1396,6 +1415,8 @@ final class PlaylistImportManager {
             videoID: resolvedVideoID,
             resolvedTitle: finalTrackTitle,
             resolvedArtist: finalTrackArtist ?? "",
+            resolvedUploader: finalUploader,
+            resolvedSmallLabels: finalSmallLabels.isEmpty ? nil : finalSmallLabels,
             durationSeconds: resolvedResult.durationSeconds,
             primaryURL: picked.primaryURL,
             pairedAudioURL: picked.pairedAudioURL,
@@ -1452,6 +1473,8 @@ final class PlaylistImportManager {
         videoID: String,
         resolvedTitle: String,
         resolvedArtist: String,
+        resolvedUploader: String? = nil,
+        resolvedSmallLabels: [String]? = nil,
         durationSeconds: Double?,
         primaryURL: URL,
         pairedAudioURL: URL?,
@@ -1470,6 +1493,8 @@ final class PlaylistImportManager {
             videoID: videoID,
             title: resolvedTitle,
             artist: resolvedArtist,
+            uploader: resolvedUploader,
+            smallLabels: resolvedSmallLabels,
             durationSeconds: durationSeconds,
             fileExtension: stage == .pairedAudio ? "m4a" : fileExtension,
             stage: stage,
@@ -1651,6 +1676,8 @@ final class PlaylistImportManager {
             preferredFileName: preferredName,
             title: metadata.title,
             artist: metadata.artist.isEmpty ? nil : metadata.artist,
+            uploaderName: metadata.uploader,
+            releaseTags: metadata.smallLabels,
             durationSeconds: metadata.durationSeconds,
             sourceVideoID: metadata.videoID,
             playlistID: jobs.first(where: { $0.id == metadata.jobID })?.targetPlaylistID,

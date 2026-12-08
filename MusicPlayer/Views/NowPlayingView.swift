@@ -399,9 +399,23 @@ struct NowPlayingView: View {
                 .buttonStyle(.plain)
             }
 
+            if let tags = item.releaseTags, !tags.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(tags, id: \.self) { tag in
+                        Text(tag)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
             if !item.relativePath.hasPrefix("__remote__/") {
                 let verified = mediaManager.isArtistVerified(for: item)
-                let artistLabel = item.artist ?? "Confirm Artist for Wrapped"
+                let artistLabel = item.displayArtist
                 Button {
                     verifyArtistItem = item
                 } label: {
@@ -416,10 +430,17 @@ struct NowPlayingView: View {
                     }
                 }
                 .buttonStyle(.plain)
-            } else if let artist = item.artist, !artist.isEmpty {
-                Text(artist)
+            } else {
+                Text(item.displayArtist)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            if let uploader = item.uploaderName, !uploader.isEmpty {
+                Text(uploader)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary.opacity(0.85))
                     .lineLimit(1)
             }
 
@@ -861,11 +882,24 @@ struct NowPlayingView: View {
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.displayTitle)
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                let subtitle = [item.artist ?? "Unknown Artist", item.album]
+                HStack(spacing: 5) {
+                    Text(item.displayTitle)
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if let tags = item.releaseTags, !tags.isEmpty {
+                        ForEach(tags, id: \.self) { tag in
+                            Text(tag)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.8))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(.white.opacity(0.16)))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                let subtitle = [Optional(item.displayArtist), item.album]
                     .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
                     .joined(separator: " • ")
@@ -873,6 +907,12 @@ struct NowPlayingView: View {
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.72))
                     .lineLimit(1)
+                if let uploader = item.uploaderName, !uploader.isEmpty {
+                    Text(uploader)
+                        .font(.caption2)
+                        .foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1)
+                }
             }
 
             Spacer()

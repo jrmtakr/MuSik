@@ -11,12 +11,30 @@ struct MediaItem: Identifiable, Hashable, Codable {
     var metadataTitle: String?
     var artist: String?
     var album: String? = nil
+    var uploaderName: String? = nil
+    var releaseTags: [String]? = nil
 
     var displayTitle: String {
         if let metadataTitle, !metadataTitle.isEmpty {
             return metadataTitle
         }
         return name
+    }
+
+    var displayArtist: String {
+        if let artist {
+            let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !ArtistDatabase.isUnknownArtistPlaceholder(trimmed) {
+                return trimmed
+            }
+        }
+        return "Unknown artist"
+    }
+
+    var hasKnownArtist: Bool {
+        guard let artist else { return false }
+        let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && !ArtistDatabase.isUnknownArtistPlaceholder(trimmed)
     }
 
     static let appleNativeAudioExtensions: Set<String> = [
