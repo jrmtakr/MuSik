@@ -132,12 +132,18 @@ enum YouTubeStreamResolver {
     static func cleanGooglevideoURL(_ url: URL) -> URL {
         guard let host = url.host?.lowercased(), host.contains("googlevideo.com"),
               var comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let items = comps.queryItems, !items.isEmpty else {
+              let rawQuery = comps.percentEncodedQuery, !rawQuery.isEmpty else {
             return url
         }
         let dropParams: Set<String> = ["range", "rn", "rbuf", "ump", "srfvp"]
-        let filtered = items.filter { !dropParams.contains($0.name.lowercased()) }
-        comps.queryItems = filtered.isEmpty ? nil : filtered
+        let pairs = rawQuery.split(separator: "&", omittingEmptySubsequences: false)
+        let filtered = pairs.filter { pair in
+            let rawName = pair.split(separator: "=", maxSplits: 1).first.map(String.init) ?? String(pair)
+            let name = (rawName.removingPercentEncoding ?? rawName).lowercased()
+            return !dropParams.contains(name)
+        }
+        guard filtered.count != pairs.count else { return url }
+        comps.percentEncodedQuery = filtered.isEmpty ? nil : filtered.joined(separator: "&")
         return comps.url ?? url
     }
 
