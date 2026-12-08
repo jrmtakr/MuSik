@@ -1756,7 +1756,7 @@ final class SyncedLyricsService {
                 // Coverage >= 0.50 with >= 30 Whisper words confirms this candidate even under a different title/artist.
                 confirmed = true
                 score += 2.2 + coverage * 2.5
-                if let preReport = pre?.report, preReport.verdict == .confirmed {
+                if let preReport = pre?.report, case .confirmed = preReport.verdict {
                     score += preReport.compositeScore * 1.2
                 }
             } else if let heard, !heard.isEmpty {
