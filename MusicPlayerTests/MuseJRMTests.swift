@@ -3295,9 +3295,9 @@ final class MuseJRMTests: XCTestCase {
             isVideo: false,
             appInBackground: true
         )
-        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect"], "1")
-        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect_streamed"], "1")
-        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect_delay_max"], "2")
+        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect"] as? String, "1")
+        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect_streamed"] as? String, "1")
+        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect_delay_max"] as? String, "2")
         XCTAssertTrue(loopbackOptions.videoDisable)
         XCTAssertNotEqual(loopbackOptions.userAgent, "SentinelUpstreamUA/1.0")
 
