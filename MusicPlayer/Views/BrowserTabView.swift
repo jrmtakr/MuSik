@@ -3027,7 +3027,7 @@ struct BrowserTabView: View {
     private func streamDetectedMedia(_ media: DetectedBrowserMedia) {
         Task {
             let headers = await resolvedHeaders(for: media)
-            let otherDetected = browser.detectedMedia.filter { $0.url != media.url }
+            let otherDetected = browser.detectedStreams.filter { $0.url != media.url }
             var fallbacks: [RemoteStreamCandidate] = []
             for other in otherDetected {
                 let h = await resolvedHeaders(for: other)
