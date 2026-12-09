@@ -8,6 +8,8 @@ struct YouTubeResolvedResult: Sendable {
     let durationSeconds: Double?
     let streams: [DetectedBrowserMedia]
     let errorReason: String?
+    var shortDescription: String? = nil
+    var channelID: String? = nil
 }
 
 enum YouTubeStreamResolver {
@@ -223,7 +225,9 @@ enum YouTubeStreamResolver {
                 author: entry.result.author,
                 durationSeconds: entry.result.durationSeconds,
                 streams: validStreams,
-                errorReason: nil
+                errorReason: nil,
+                shortDescription: entry.result.shortDescription,
+                channelID: entry.result.channelID
             )
         }
 
@@ -265,12 +269,13 @@ enum YouTubeStreamResolver {
         skipReachabilityProbe: Bool = false,
         bypassCache: Bool = false,
         interactiveFast: Bool = false,
-        preferAudio: Bool = false
+        preferAudio: Bool = false,
+        preferAlternateClients: Bool = false
     ) async -> YouTubeResolvedResult? {
         guard let videoID = extractVideoID(from: url) else { return nil }
         let hasCookies = hasSignedInCookies(cookiesHeader)
         let pathGen = NetworkStatus.shared.pathGeneration
-        if bypassCache {
+        if bypassCache || preferAlternateClients {
             await resolvedStreamCache.invalidate(videoID: videoID)
         } else if !skipReachabilityProbe,
            let cached = await resolvedStreamCache.get(videoID: videoID, hasCookies: hasCookies, pathGen: pathGen) {
@@ -282,7 +287,7 @@ enum YouTubeStreamResolver {
             case timedOut
         }
 
-        let raceTimeoutNs: UInt64 = interactiveFast ? 7_500_000_000 : 14_000_000_000
+        let raceTimeoutNs: UInt64 = interactiveFast ? 8_500_000_000 : 14_000_000_000
         return await withTaskGroup(of: ResolveRaceOutcome.self) { group in
             group.addTask {
                 let result = await performResolveStreams(
@@ -293,7 +298,8 @@ enum YouTubeStreamResolver {
                     visitorData: visitorData,
                     skipReachabilityProbe: skipReachabilityProbe,
                     interactiveFast: interactiveFast,
-                    preferAudio: preferAudio
+                    preferAudio: preferAudio,
+                    preferAlternateClients: preferAlternateClients
                 )
                 return .resolved(result)
             }
@@ -333,7 +339,8 @@ enum YouTubeStreamResolver {
         visitorData: String?,
         skipReachabilityProbe: Bool,
         interactiveFast: Bool,
-        preferAudio: Bool
+        preferAudio: Bool,
+        preferAlternateClients: Bool = false
     ) async -> YouTubeResolvedResult? {
         var resolvedVisitorData: String?
         if let visitorData, !visitorData.isEmpty {
@@ -373,7 +380,9 @@ enum YouTubeStreamResolver {
                         author: candidate.author,
                         durationSeconds: candidate.durationSeconds,
                         streams: reachable,
-                        errorReason: candidate.errorReason
+                        errorReason: candidate.errorReason,
+                        shortDescription: candidate.shortDescription,
+                        channelID: candidate.channelID
                     )
                 )
                 return true
@@ -382,46 +391,96 @@ enum YouTubeStreamResolver {
             return false
         }
 
-        // 1. ANDROID client first (fast without blocking upfront HTML fetch or cookies).
-        let androidResult = await fetchInnerTube(
-            videoID: videoID,
-            sourcePageURL: url,
-            clientName: "ANDROID",
-            clientHeaderID: "3",
-            clientVersion: androidClientVersion,
-            userAgent: androidClientUserAgent,
-            extraClientFields: [
-                "osName": "Android",
-                "osVersion": "14",
-                "androidSdkVersion": 34
-            ],
-            visitorData: visitorDataForRequests,
-            cookiesHeader: nil
-        )
-        _ = await evaluateCandidate(androidResult)
+        // 1. ANDROID (+ concurrent IOS when interactiveFast so Discover/Trending always carry IOS HLS fallback).
+        //    When retrying after playback failure (`preferAlternateClients`), skip ANDROID Stage 1 and escalate directly
+        //    to IOS / ANDROID_VR / MWEB / MobileWeb instead of repeating the same CDN URLs.
+        if !preferAlternateClients {
+            if interactiveFast {
+                await withTaskGroup(of: (Int, YouTubeResolvedResult?).self) { stage1 in
+                    stage1.addTask {
+                        (0, await fetchInnerTube(
+                            videoID: videoID,
+                            sourcePageURL: url,
+                            clientName: "ANDROID",
+                            clientHeaderID: "3",
+                            clientVersion: androidClientVersion,
+                            userAgent: androidClientUserAgent,
+                            extraClientFields: [
+                                "osName": "Android",
+                                "osVersion": "14",
+                                "androidSdkVersion": 34
+                            ],
+                            visitorData: visitorDataForRequests,
+                            cookiesHeader: nil
+                        ))
+                    }
+                    stage1.addTask {
+                        (1, await fetchInnerTube(
+                            videoID: videoID,
+                            sourcePageURL: url,
+                            clientName: "IOS",
+                            clientHeaderID: "5",
+                            clientVersion: iosClientVersion,
+                            userAgent: iosClientUserAgent,
+                            extraClientFields: [
+                                "deviceMake": "Apple",
+                                "deviceModel": "iPhone16,2",
+                                "osName": "iPhone",
+                                "osVersion": "18.3.2"
+                            ],
+                            visitorData: visitorDataForRequests,
+                            cookiesHeader: nil
+                        ))
+                    }
+                    var resultsByIndex: [(Int, YouTubeResolvedResult)] = []
+                    for await (idx, res) in stage1 {
+                        if let res { resultsByIndex.append((idx, res)) }
+                    }
+                    for (_, res) in resultsByIndex.sorted(by: { $0.0 < $1.0 }) {
+                        _ = await evaluateCandidate(res)
+                    }
+                }
+            } else {
+                let androidResult = await fetchInnerTube(
+                    videoID: videoID,
+                    sourcePageURL: url,
+                    clientName: "ANDROID",
+                    clientHeaderID: "3",
+                    clientVersion: androidClientVersion,
+                    userAgent: androidClientUserAgent,
+                    extraClientFields: [
+                        "osName": "Android",
+                        "osVersion": "14",
+                        "androidSdkVersion": 34
+                    ],
+                    visitorData: visitorDataForRequests,
+                    cookiesHeader: nil
+                )
+                _ = await evaluateCandidate(androidResult)
 
-        // If Web visitorData caused ANDROID to fail/require login, retry cleanly without visitorData.
-        // In interactive mode, run clean ANDROID in parallel with Stage 2 instead of stacking sequential delays.
-        if !interactiveFast, workingResults.isEmpty, !Task.isCancelled, visitorDataForRequests != nil {
-            let cleanAndroid = await fetchInnerTube(
-                videoID: videoID,
-                sourcePageURL: url,
-                clientName: "ANDROID",
-                clientHeaderID: "3",
-                clientVersion: androidClientVersion,
-                userAgent: androidClientUserAgent,
-                extraClientFields: [
-                    "osName": "Android",
-                    "osVersion": "14",
-                    "androidSdkVersion": 34
-                ],
-                visitorData: nil,
-                cookiesHeader: nil
-            )
-            _ = await evaluateCandidate(cleanAndroid)
+                // If Web visitorData caused ANDROID to fail/require login, retry cleanly without visitorData.
+                if workingResults.isEmpty, !Task.isCancelled, visitorDataForRequests != nil {
+                    let cleanAndroid = await fetchInnerTube(
+                        videoID: videoID,
+                        sourcePageURL: url,
+                        clientName: "ANDROID",
+                        clientHeaderID: "3",
+                        clientVersion: androidClientVersion,
+                        userAgent: androidClientUserAgent,
+                        extraClientFields: [
+                            "osName": "Android",
+                            "osVersion": "14",
+                            "androidSdkVersion": 34
+                        ],
+                        visitorData: nil,
+                        cookiesHeader: nil
+                    )
+                    _ = await evaluateCandidate(cleanAndroid)
+                }
+            }
         }
 
-        // 2. IOS + authenticated WEB/MWEB/TVHTML5 fallbacks concurrently when ANDROID yields no reachable streams.
+        // 2. IOS + authenticated WEB/MWEB/TVHTML5 fallbacks concurrently when Stage 1 yields no reachable streams (or on alternate retry).
         if workingResults.isEmpty, !Task.isCancelled {
             let resolvedCookies: String?
             if let cookiesHeader, !cookiesHeader.isEmpty {
@@ -438,7 +497,7 @@ enum YouTubeStreamResolver {
             }
 
             await withTaskGroup(of: YouTubeResolvedResult?.self) { group in
-                if interactiveFast, visitorDataForRequests != nil {
+                if !preferAlternateClients, interactiveFast, visitorDataForRequests != nil {
                     group.addTask {
                         await fetchInnerTube(
                             videoID: videoID,
@@ -552,10 +611,13 @@ enum YouTubeStreamResolver {
                         )
                     }
                 }
+                var collectedAny = false
                 for await candidate in group {
-                    if await evaluateCandidate(candidate) {
+                    if await evaluateCandidate(candidate), !collectedAny {
+                        collectedAny = true
+                        // Collect one fast companion client if nearly ready (~350ms), giving multiple distinct CDNs/HLS.
+                        try? await Task.sleep(nanoseconds: 350_000_000)
                         group.cancelAll()
-                        break
                     }
                 }
                 if workingResults.isEmpty && signedIn {
@@ -590,7 +652,9 @@ enum YouTubeStreamResolver {
                 author: primaryMeta.author ?? chosen.compactMap(\.author).first,
                 durationSeconds: primaryMeta.durationSeconds ?? chosen.compactMap(\.durationSeconds).first,
                 streams: mergedStreams,
-                errorReason: nil
+                errorReason: nil,
+                shortDescription: primaryMeta.shortDescription ?? chosen.compactMap(\.shortDescription).first,
+                channelID: primaryMeta.channelID ?? chosen.compactMap(\.channelID).first
             )
         }
 
@@ -600,7 +664,9 @@ enum YouTubeStreamResolver {
             author: fallbackMeta?.author,
             durationSeconds: fallbackMeta?.durationSeconds,
             streams: [],
-            errorReason: lastErrorReason ?? "Could not resolve direct YouTube stream for this video."
+            errorReason: lastErrorReason ?? "Could not resolve direct YouTube stream for this video.",
+            shortDescription: fallbackMeta?.shortDescription,
+            channelID: fallbackMeta?.channelID
         )
     }
 
@@ -1243,6 +1309,8 @@ enum YouTubeStreamResolver {
         let rawTitle = (videoDetails?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = (rawTitle?.isEmpty == false ? rawTitle! : "YouTube Video")
         let author = (videoDetails?["author"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortDescription = (videoDetails?["shortDescription"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let channelID = (videoDetails?["channelId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let durStr = videoDetails?["lengthSeconds"] as? String
         let durNum = videoDetails?["lengthSeconds"] as? NSNumber
         let durationSeconds = durNum?.doubleValue ?? durStr.flatMap(Double.init)
@@ -1258,7 +1326,9 @@ enum YouTubeStreamResolver {
                 author: author,
                 durationSeconds: durationSeconds,
                 streams: [],
-                errorReason: (status != "OK" ? reason : nil) ?? "No playable streams exposed for this video."
+                errorReason: (status != "OK" ? reason : nil) ?? "No playable streams exposed for this video.",
+                shortDescription: shortDescription,
+                channelID: channelID
             )
         }
 
@@ -1415,7 +1485,9 @@ enum YouTubeStreamResolver {
             author: author,
             durationSeconds: durationSeconds,
             streams: streams,
-            errorReason: streams.isEmpty ? reason : nil
+            errorReason: streams.isEmpty ? reason : nil,
+            shortDescription: shortDescription,
+            channelID: channelID
         )
     }
 
@@ -1461,7 +1533,8 @@ enum YouTubeStreamResolver {
         allowBrowserResolver: Bool = true,
         bypassCache: Bool = false,
         interactiveFast: Bool = false,
-        preferAudio: Bool = false
+        preferAudio: Bool = false,
+        preferAlternateClients: Bool = false
     ) async -> YouTubeResolvedResult? {
         var resolved = await resolveStreams(
             for: watchURL,
@@ -1471,7 +1544,8 @@ enum YouTubeStreamResolver {
             skipReachabilityProbe: skipReachabilityProbe,
             bypassCache: bypassCache,
             interactiveFast: interactiveFast,
-            preferAudio: preferAudio
+            preferAudio: preferAudio,
+            preferAlternateClients: preferAlternateClients
         )
         if let res = resolved, !res.streams.isEmpty {
             return res

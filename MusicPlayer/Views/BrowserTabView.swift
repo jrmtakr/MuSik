@@ -1519,11 +1519,17 @@ struct BrowserTabView: View {
                             downloadStatus = "Stream cannot be cached directly (DRM or oversized buffer)."
                         },
                         onWKDownloadImported: { tempURL, fileName in
+                            let baseName = (fileName as NSString).deletingPathExtension
+                            let sanitizedName = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: baseName, rawAuthor: nil)
                             if let imported = mediaManager.importTemporaryFile(from: tempURL, preferredFileName: fileName) {
-                                let updated = mediaManager.applyDownloadedMetadataAndPlaylist(for: imported, title: nil, artist: nil)
+                                let updated = mediaManager.applyDownloadedMetadataAndPlaylist(
+                                    for: imported,
+                                    title: sanitizedName.title.isEmpty ? nil : sanitizedName.title,
+                                    artist: sanitizedName.artist
+                                )
                                 offlineReadyItem = updated
                             }
-                            downloadStatus = "Saved: \(fileName)"
+                            downloadStatus = "Saved: \(sanitizedName.title.isEmpty ? fileName : sanitizedName.title)"
                         },
                         onWKDownloadFailed: { error in
                             downloadStatus = "Download failed."
@@ -2918,7 +2924,8 @@ struct BrowserTabView: View {
         }
         let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(
             rawTitle: result.title,
-            rawAuthor: result.author ?? rawPrimary.author
+            rawAuthor: result.author ?? rawPrimary.author,
+            shortDescription: result.shortDescription
         )
         let primary = DetectedBrowserMedia(
             url: rawPrimary.url,
@@ -3020,11 +3027,49 @@ struct BrowserTabView: View {
     private func streamDetectedMedia(_ media: DetectedBrowserMedia) {
         Task {
             let headers = await resolvedHeaders(for: media)
+            let otherDetected = browser.detectedMedia.filter { $0.url != media.url }
+            var fallbacks: [RemoteStreamCandidate] = []
+            for other in otherDetected {
+                let h = await resolvedHeaders(for: other)
+                fallbacks.append(RemoteStreamCandidate(url: other.url, headers: h, isVideo: !other.isAudio))
+            }
+            let ytVID = currentYouTubeVideoID ?? media.url.host.flatMap { _ in YouTubeStreamResolver.extractVideoID(from: browser.currentURL ?? media.url) }
+            let preferVideo = !media.isAudio
             mediaManager.playRemoteStream(
                 url: media.url,
                 title: media.title ?? (browser.pageTitle.isEmpty ? media.url.lastPathComponent : browser.pageTitle),
+                artist: media.author,
                 headers: headers,
-                isVideo: !media.isAudio
+                isVideo: !media.isAudio,
+                sourceVideoID: ytVID,
+                durationSeconds: media.durationSeconds,
+                fallbackCandidates: fallbacks,
+                onRetryResolve: ytVID.flatMap { vid in
+                    let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)")
+                    let rawTitle = media.title ?? browser.pageTitle
+                    let rawAuthor = media.uploader ?? media.author
+                    return {
+                        guard let watchURL,
+                              let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                                  for: watchURL,
+                                  videoID: vid,
+                                  titleHint: rawTitle,
+                                  authorHint: rawAuthor,
+                                  durationHint: media.durationSeconds,
+                                  bypassCache: true,
+                                  interactiveFast: true,
+                                  preferAudio: !preferVideo,
+                                  preferAlternateClients: true
+                              ) else { return nil }
+                        return DiscoverQueueService.prioritizedPlayableStreams(from: fresh.streams, preferVideo: preferVideo).map {
+                            RemoteStreamCandidate(
+                                url: $0.url,
+                                headers: $0.customHeaders,
+                                isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: preferVideo)
+                            )
+                        }
+                    }
+                }
             )
             showPlayerSheet = true
         }
@@ -3187,10 +3232,17 @@ struct BrowserTabView: View {
                 mimeType: mimeType
             )
 
+            let baseName = (resolvedFileName as NSString).deletingPathExtension
+            let sanitizedName = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: baseName, rawAuthor: nil)
             if let saved = mediaManager.importTemporaryFile(from: tempURL, preferredFileName: resolvedFileName) {
-                offlineReadyItem = saved
+                let updated = mediaManager.applyDownloadedMetadataAndPlaylist(
+                    for: saved,
+                    title: sanitizedName.title.isEmpty ? nil : sanitizedName.title,
+                    artist: sanitizedName.artist
+                )
+                offlineReadyItem = updated
             }
-            downloadStatus = "Saved: \(resolvedFileName)"
+            downloadStatus = "Saved: \(sanitizedName.title.isEmpty ? resolvedFileName : sanitizedName.title)"
         } catch {
             downloadStatus = "Download failed."
             mediaManager.errorMessage = "Download failed: \(error.localizedDescription)"

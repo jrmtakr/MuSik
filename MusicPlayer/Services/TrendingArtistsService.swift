@@ -727,13 +727,47 @@ final class TrendingArtistsService {
             ? (videoDirect.isEmpty ? resolved.streams : (videoDirect + resolved.streams.filter(\.isHLS)))
             : (audioOnly.isEmpty ? videoDirect : (audioOnly + videoDirect))
 
-        guard let stream = preferred.first else { return false }
+        let ordered = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: isVideo)
+        guard let stream = ordered.first else { return false }
+        let fallbackCandidates = ordered.dropFirst().map {
+            RemoteStreamCandidate(
+                url: $0.url,
+                headers: $0.customHeaders,
+                isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: isVideo)
+            )
+        }
+        let resolvedVID = resolved.videoID
+        let watchURL = URL(string: "https://www.youtube.com/watch?v=\(resolvedVID)")
         MediaManager.shared.playRemoteStream(
             url: stream.url,
             title: title,
             artist: artist,
             headers: stream.customHeaders,
-            isVideo: isVideo || !stream.isAudio
+            isVideo: DiscoverQueueService.candidateIsVideo(stream, preferVideo: isVideo),
+            sourceVideoID: resolvedVID,
+            durationSeconds: resolved.durationSeconds,
+            fallbackCandidates: fallbackCandidates,
+            onRetryResolve: {
+                guard let watchURL,
+                      let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                          for: watchURL,
+                          videoID: resolvedVID,
+                          titleHint: title,
+                          authorHint: artist,
+                          durationHint: resolved.durationSeconds,
+                          bypassCache: true,
+                          interactiveFast: true,
+                          preferAudio: !isVideo,
+                          preferAlternateClients: true
+                      ) else { return nil }
+                return DiscoverQueueService.prioritizedPlayableStreams(from: fresh.streams, preferVideo: isVideo).map {
+                    RemoteStreamCandidate(
+                        url: $0.url,
+                        headers: $0.customHeaders,
+                        isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: isVideo)
+                    )
+                }
+            }
         )
         return true
     }
@@ -1342,17 +1376,56 @@ final class TrendingArtistsService {
         }
         guard let stream = chosenStream else { return false }
 
+        let ordered = DiscoverQueueService.prioritizedPlayableStreams(
+            from: candidateStreams,
+            preferVideo: (isVideo && usesListedVideo)
+        )
+        let primaryStream = stream
+        let fallbacks = ordered.filter { $0.url != primaryStream.url }.map {
+            RemoteStreamCandidate(
+                url: $0.url,
+                headers: $0.customHeaders,
+                isVideo: (usesListedVideo && !$0.isAudio)
+            )
+        }
+        let resolvedVID = resolved.videoID
+        let watchURL = URL(string: "https://www.youtube.com/watch?v=\(resolvedVID)")
         mm.playRemoteStream(
-            url: stream.url,
+            url: primaryStream.url,
             title: song.title,
             artist: song.artist,
-            headers: stream.customHeaders,
-            isVideo: (usesListedVideo && !stream.isAudio),
-            sourceVideoID: resolved.videoID,
+            headers: primaryStream.customHeaders,
+            isVideo: (usesListedVideo && !primaryStream.isAudio),
+            sourceVideoID: resolvedVID,
             artworkURL: song.artworkURL,
             durationSeconds: usesListedVideo
                 ? (song.durationSeconds ?? resolved.durationSeconds)
-                : (resolved.durationSeconds ?? song.durationSeconds)
+                : (resolved.durationSeconds ?? song.durationSeconds),
+            fallbackCandidates: fallbacks,
+            onRetryResolve: {
+                guard let watchURL,
+                      let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                          for: watchURL,
+                          videoID: resolvedVID,
+                          titleHint: song.title,
+                          authorHint: song.artist,
+                          durationHint: song.durationSeconds,
+                          bypassCache: true,
+                          interactiveFast: true,
+                          preferAudio: !(isVideo && usesListedVideo),
+                          preferAlternateClients: true
+                      ) else { return nil }
+                return DiscoverQueueService.prioritizedPlayableStreams(
+                    from: fresh.streams,
+                    preferVideo: (isVideo && usesListedVideo)
+                ).map {
+                    RemoteStreamCandidate(
+                        url: $0.url,
+                        headers: $0.customHeaders,
+                        isVideo: (usesListedVideo && !$0.isAudio)
+                    )
+                }
+            }
         )
         // Save a copy in the background, the way tapping a YouTube video does, without stopping the stream: the
         // song then shows up in Last Played, and its lyrics and timing are analysed from the saved file.

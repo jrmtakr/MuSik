@@ -380,11 +380,11 @@ final class SongIdentificationService {
                     self.pendingCount = 0
                     return
                 }
-                if Self.isImportInProgress() {
+                if !self.queue.isEmpty && !self.queue.contains(where: { !$0.isVocalDeferredPass }) && Self.isImportInProgress() {
                     self.isWaitingForImports = true
                     await ForcedAligner.shared.releaseModelKeepingReadyStatus()
                     await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
-                    while Self.isImportInProgress() && !self.queue.isEmpty {
+                    while Self.isImportInProgress() && !self.queue.isEmpty && !self.queue.contains(where: { !$0.isVocalDeferredPass }) {
                         if Task.isCancelled { return }
                         let sleepTask = Task<Void, Never> {
                             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -400,21 +400,27 @@ final class SongIdentificationService {
                         return
                     }
                 }
-                // Check all unverified metadata passes first before running slower per-song vocal recognition;
-                // once every queued song's info is settled, vocal analysis runs with the playing song first.
+                // Run lightweight metadata & YouTube/LRCLIB/catalog identification immediately (even while imports run),
+                // reserving heavier vocal transcription/alignment for after imports finish and within thermal budget.
                 self.movePlayingSongToFront()
                 if let firstMetaIdx = self.queue.firstIndex(where: { !$0.isVocalDeferredPass }), firstMetaIdx > 0 {
                     let metaReq = self.queue.remove(at: firstMetaIdx)
                     self.queue.insert(metaReq, at: 0)
                 }
-                if self.queue.first?.relativePath != MediaManager.shared.currentItem?.relativePath {
+                guard !self.queue.isEmpty else { continue }
+                let nextNeedsVocal = self.queue[0].isVocalDeferredPass || !self.queue.dropFirst().contains(where: { !$0.isVocalDeferredPass })
+                if nextNeedsVocal && self.queue[0].relativePath != MediaManager.shared.currentItem?.relativePath {
+                    if Self.isImportInProgress() {
+                        // Wait only for vocal passes; keep pumping if any metadata pass arrives.
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        continue
+                    }
                     await self.waitUntilBackgroundWorkIsAllowed()
-                    if Self.isImportInProgress() { continue }
                 }
                 guard !self.queue.isEmpty else { continue }
                 let request = self.queue.removeFirst()
                 let hasRemainingMetadataPasses = self.queue.contains { !$0.isVocalDeferredPass }
-                let allowVocal = request.isVocalDeferredPass || !hasRemainingMetadataPasses
+                let allowVocal = (request.isVocalDeferredPass || !hasRemainingMetadataPasses) && !Self.isImportInProgress()
                 self.pendingCount = self.queue.count
                 self.activePath = request.relativePath
                 Self.syncStateBox.setPending(request.relativePath, pending: true)
@@ -707,8 +713,15 @@ final class SongIdentificationService {
             .isEmpty
             ? rawTitleForSeed
             : ArtistDatabase.stripSmallLabelsAndNoiseForSearch(rawTitleForSeed)
-        let rawSeedArtist = effectiveParsed.artistHint ?? (seedArtist.isEmpty ? nil : ArtistDatabase.canonicalizeYouTubeArtist(seedArtist))
-        let bestSeedArtist = (rawSeedArtist.flatMap { ArtistDatabase.isUnknownArtistPlaceholder($0) ? nil : $0 }) ?? ""
+        let rawSeedArtist: String? = effectiveParsed.artistHint ?? {
+            guard !seedArtist.isEmpty,
+                  !ArtistDatabase.isUnknownArtistPlaceholder(seedArtist),
+                  !ArtistDatabase.looksLikeUploaderChannel(seedArtist, customIgnoredChannels: ListeningWrappedService.shared.ignoredChannels) else {
+                return nil
+            }
+            return ArtistDatabase.canonicalizeYouTubeArtist(seedArtist)
+        }()
+        let bestSeedArtist = rawSeedArtist ?? ""
         let fileAlbumOrProject = (embedded.album?.isEmpty == false ? embedded.album : nil) ?? effectiveParsed.albumHint ?? fileHintParsed.albumHint
 
         SyncDiagnosticsService.shared.updateTrack(relativePath: request.relativePath, fileName: request.fileURL.lastPathComponent) { diag in
@@ -1647,12 +1660,17 @@ final class SongIdentificationService {
 
         let cleanExistingArtist = existingArtist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let lowerExistingArtist = cleanExistingArtist.lowercased()
+        let lowerSrc = source.lowercased()
+        let isStrongCorrectionSource = Self.isAuthoritativeSource(source)
+            || lowerSrc.contains("youtube music")
+            || lowerSrc.contains("topic description")
+            || lowerSrc.contains("lrclib")
         let hasKnownArtist = !cleanExistingArtist.isEmpty
             && lowerExistingArtist != "unknown artist"
             && lowerExistingArtist != "various artists"
             && !ArtistDatabase.looksLikeUploaderChannel(cleanExistingArtist, customIgnoredChannels: ignoredChannels)
             && ArtistDatabase.lookup(cleanExistingArtist) != nil
-        if hasKnownArtist && !artistsAgree(cleanExistingArtist, candidateArtist) {
+        if hasKnownArtist && !artistsAgree(cleanExistingArtist, candidateArtist) && !isStrongCorrectionSource {
             return false
         }
 
@@ -1661,7 +1679,7 @@ final class SongIdentificationService {
         guard !cleanCand.isEmpty else { return false }
 
         let seedLooksReal = !cleanSeed.isEmpty && !isGenericTitleHint(cleanSeed) && !isGenericTitleHint(bareFileName)
-        if seedLooksReal && !isTitleHidingFanUpload(bareFileName) {
+        if seedLooksReal && !isTitleHidingFanUpload(bareFileName) && !isStrongCorrectionSource {
             let titleMatch = similarity(cleanSeed, cleanCand)
             if titleMatch < 0.45 {
                 return false
@@ -1701,14 +1719,24 @@ final class SongIdentificationService {
         return !artistsAgree(named, candidateArtist)
     }
 
-    /// Whether two artist credits name at least one of the same artists ("Frank Ocean" vs "Frank Ocean, André 3000").
+    /// Whether two artist credits name at least one of the same artists ("Frank Ocean" vs "Frank Ocean, André 3000",
+    /// or cross-script "周杰倫" vs "Jay Chou" / "아이유" vs "IU").
     nonisolated static func artistsAgree(_ a: String, _ b: String) -> Bool {
         let split: (String) -> [String] = { credit in
             credit.replacingOccurrences(
                 of: #"\s*(/|&|,|\+|\bx\b|\bfeat\.?|\bft\.?|\band\b|\bwith\b)\s*"#,
                 with: "|",
                 options: [.regularExpression, .caseInsensitive]
-            ).split(separator: "|").map { normalize(String($0)).joined(separator: " ") }.filter { !$0.isEmpty }
+            ).split(separator: "|").flatMap { rawPart -> [String] in
+                let part = String(rawPart).trimmingCharacters(in: .whitespacesAndNewlines)
+                let canon = ArtistDatabase.canonicalizeYouTubeArtist(part)
+                var forms = [normalize(part).joined(separator: " ")]
+                let canonNorm = normalize(canon).joined(separator: " ")
+                if !canonNorm.isEmpty && canonNorm != forms[0] {
+                    forms.append(canonNorm)
+                }
+                return forms
+            }.filter { !$0.isEmpty }
         }
         let left = split(a)
         let right = split(b)
@@ -1761,11 +1789,16 @@ final class SongIdentificationService {
         // The file's own name credits an artist ("frank ocean - american wedding"). A result credited to someone
         // else ("american wedding (Hotel California)" by dopuu) is another upload or a remix, so it's only taken
         // when the audio itself confirmed it; otherwise the file keeps its own title and artist.
+        let lowerAcceptSrc = candidate.source.lowercased()
+        let isAuthoritativeYTOrLRCLIB = Self.isAuthoritativeSource(candidate.source)
+            || lowerAcceptSrc.contains("youtube music")
+            || lowerAcceptSrc.contains("topic description")
+            || lowerAcceptSrc.contains("lrclib")
         let fileNamedArtist = Self.effectiveFileNamedArtist(
             bareFileName: bareFileTitle,
             ignoredChannels: ListeningWrappedService.shared.ignoredChannels
         )
-        if Self.contradictsFileNamedArtist(fileNamedArtist: fileNamedArtist, candidateArtist: candidate.artist, source: candidate.source) {
+        if !isAuthoritativeYTOrLRCLIB && Self.contradictsFileNamedArtist(fileNamedArtist: fileNamedArtist, candidateArtist: candidate.artist, source: candidate.source) {
             return false
         }
         let cleanCand = Self.stripVersionNoise(candidate.title, keepVersionTags: false)
@@ -1803,7 +1836,8 @@ final class SongIdentificationService {
             }
 
             let cleanSeedA = seedArtist.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanSeedA.isEmpty,
+            if !isAuthoritativeYTOrLRCLIB,
+               !cleanSeedA.isEmpty,
                ArtistDatabase.lookup(cleanSeedA) != nil,
                !Self.artistsAgree(cleanSeedA, candidate.artist) {
                 return false
@@ -2136,12 +2170,18 @@ final class SongIdentificationService {
     }
 
     private static func fetchYouTubeNextCards(videoID: String) async -> [Candidate] {
-        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/next?prettyPrint=false") else { return [] }
+        await fetchYouTubeNextMusicAndBadge(videoID: videoID).cards
+    }
+
+    private static func fetchYouTubeNextMusicAndBadge(videoID: String) async -> (cards: [Candidate], isOfficialArtistChannel: Bool) {
+        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/next?prettyPrint=false") else {
+            return ([], false)
+        }
         let body: [String: Any] = [
             "videoId": videoID,
             "context": ["client": ["clientName": "WEB", "clientVersion": "2.20250220.01.00", "hl": "en", "gl": "US"]]
         ]
-        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return [] }
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return ([], false) }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = bodyData
@@ -2151,13 +2191,41 @@ final class SongIdentificationService {
         request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
         request.setValue("1", forHTTPHeaderField: "X-YouTube-Client-Name")
         request.setValue("2.20250220.01.00", forHTTPHeaderField: "X-YouTube-Client-Version")
-        if let cookies = await BrowserYouTubeResolver.youtubeCookieHeader() {
+        if let cookies = await BrowserYouTubeResolver.youtubeCookieHeader(timeoutSeconds: 0.4) {
             request.setValue(cookies, forHTTPHeaderField: "Cookie")
         }
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) else { return [] }
-        return parseYouTubeMusicCards(json)
+              let json = try? JSONSerialization.jsonObject(with: data) else {
+            return ([], false)
+        }
+        return (parseYouTubeMusicCards(json), hasOfficialArtistBadge(in: json))
+    }
+
+    nonisolated static func hasOfficialArtistBadge(in json: Any) -> Bool {
+        var found = false
+        func walk(_ node: Any, depth: Int) {
+            guard !found, depth < 35 else { return }
+            if let dict = node as? [String: Any] {
+                if let badge = dict["metadataBadgeRenderer"] as? [String: Any] {
+                    if let icon = badge["icon"] as? [String: Any],
+                       (icon["iconType"] as? String) == "OFFICIAL_ARTIST_BADGE" {
+                        found = true
+                        return
+                    }
+                    if let tip = badge["tooltip"] as? String,
+                       tip.localizedCaseInsensitiveContains("Official Artist Channel") {
+                        found = true
+                        return
+                    }
+                }
+                for val in dict.values { walk(val, depth: depth + 1) }
+            } else if let arr = node as? [Any] {
+                for val in arr { walk(val, depth: depth + 1) }
+            }
+        }
+        walk(json, depth: 0)
+        return found
     }
 
     private static func fetchYouTubePlayerArtTrack(videoID: String) async -> (cards: [Candidate], languageCode: String?, thumbnailURL: URL?) {
@@ -2332,7 +2400,7 @@ final class SongIdentificationService {
 
     /// Handles both layouts YouTube has used: `videoAttributeViewModel` cards (title = song,
     /// subtitle = artist, secondarySubtitle = album) and older `infoRowRenderer` rows (SONG / ARTIST / ALBUM).
-    nonisolated private static func parseYouTubeMusicCards(_ json: Any) -> [Candidate] {
+    nonisolated static func parseYouTubeMusicCards(_ json: Any) -> [Candidate] {
         var attributeCards: [[String: Any]] = []
         var infoRows: [(label: String, value: String)] = []
 
@@ -2412,6 +2480,41 @@ final class SongIdentificationService {
         let withoutAlbum = results.filter { ($0.album?.isEmpty ?? true) }
         if !withAlbum.isEmpty || !withoutAlbum.isEmpty {
             return withAlbum + withoutAlbum
+        }
+
+        // Scan each carouselLockupRenderer separately first so multi-card Music sections don't bleed rows across cards.
+        var lockupCards: [Candidate] = []
+        func collectLockups(_ node: Any, depth: Int) {
+            guard depth < 60 else { return }
+            if let dict = node as? [String: Any] {
+                if let rows = (dict["carouselLockupRenderer"] as? [String: Any])?["infoRows"] as? [[String: Any]] {
+                    var localRows: [(label: String, value: String)] = []
+                    for rowWrap in rows {
+                        if let row = rowWrap["infoRowRenderer"] as? [String: Any],
+                           let label = text(row["title"]),
+                           let value = text(row["defaultMetadata"]) ?? text(row["expandedMetadata"]) {
+                            localRows.append((label.uppercased(), value))
+                        }
+                    }
+                    if let song = localRows.first(where: { $0.label == "SONG" || $0.label == "TITLE" })?.value,
+                       let artist = localRows.first(where: { $0.label == "ARTIST" || $0.label == "ARTISTS" })?.value,
+                       !song.isEmpty, !artist.isEmpty {
+                        lockupCards.append(Candidate(
+                            title: song,
+                            artist: artist,
+                            album: localRows.first(where: { $0.label == "ALBUM" })?.value,
+                            sourceName: "YouTube Music info"
+                        ))
+                    }
+                }
+                for val in dict.values { collectLockups(val, depth: depth + 1) }
+            } else if let arr = node as? [Any] {
+                for val in arr { collectLockups(val, depth: depth + 1) }
+            }
+        }
+        collectLockups(json, depth: 0)
+        if !lockupCards.isEmpty {
+            return lockupCards
         }
 
         let song = infoRows.first(where: { $0.label == "SONG" })?.value
@@ -2613,46 +2716,241 @@ final class SongIdentificationService {
         let isSynced: Bool
     }
 
-    nonisolated private static func fetchLRCLIBRows(trackName: String, artistName: String?) async -> [LRCLIBTrackRow] {
-        var comps = URLComponents(string: "https://lrclib.net/api/search")
-        var items = [URLQueryItem(name: "track_name", value: trackName)]
-        if let artistName, !artistName.isEmpty {
-            items.append(URLQueryItem(name: "artist_name", value: artistName))
+    struct ResolvedYouTubeName: Sendable {
+        let title: String
+        let artist: String?
+        let uploader: String?
+        let smallLabels: [String]
+        let nameSource: String
+        let isVerified: Bool
+    }
+
+    private actor LRCLIBQueryCoordinator {
+        static let shared = LRCLIBQueryCoordinator()
+        private var cache: [String: [LRCLIBTrackRow]] = [:]
+        private var nextAllowedAt = Date.distantPast
+        private var backoffSeconds: TimeInterval = 0
+
+        func cached(for key: String) -> [LRCLIBTrackRow]? {
+            cache[key]
         }
-        comps?.queryItems = items
-        guard let url = comps?.url else { return [] }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 12
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return []
+
+        func store(_ rows: [LRCLIBTrackRow], for key: String) {
+            if cache.count > 600 { cache.removeAll(keepingCapacity: true) }
+            cache[key] = rows
         }
-        return rows.compactMap { row in
-            guard let name = row["trackName"] as? String,
-                  let artist = row["artistName"] as? String,
-                  !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            let synced = ((row["syncedLyrics"] as? String) ?? "").isEmpty == false
-            return LRCLIBTrackRow(
-                trackName: name,
-                artistName: artist,
-                albumName: row["albumName"] as? String,
-                duration: (row["duration"] as? NSNumber)?.doubleValue,
-                isSynced: synced
-            )
+
+        func waitTurn() async {
+            let now = Date()
+            if nextAllowedAt > now {
+                let ns = UInt64(nextAllowedAt.timeIntervalSince(now) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: min(ns, 15_000_000_000))
+            }
+            // Cap at ~3.5 requests/second (285ms spacing) + any active HTTP 429 backoff.
+            nextAllowedAt = Date().addingTimeInterval(max(0.285, backoffSeconds))
+        }
+
+        func noteSuccess() {
+            backoffSeconds = 0
+        }
+
+        func noteRateLimit(retryAfterSeconds: TimeInterval?) {
+            let wait = max(retryAfterSeconds ?? 0, max(2.0, backoffSeconds * 2))
+            backoffSeconds = min(wait, 15.0)
+            nextAllowedAt = Date().addingTimeInterval(backoffSeconds)
         }
     }
 
-    /// Rule 4: Checks `(track + artist)` candidates first, then `title` only, accepting the first LRCLIB match
-    /// whose duration is within `3 s` of the audio and returning LRCLIB's exact track and artist names.
+    nonisolated private static func fetchLRCLIBRows(trackName: String, artistName: String?, useFreeTextQuery: Bool = false) async -> [LRCLIBTrackRow] {
+        var comps = URLComponents(string: "https://lrclib.net/api/search")
+        var items: [URLQueryItem] = []
+        if useFreeTextQuery {
+            let q = [trackName, artistName ?? ""].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
+            items.append(URLQueryItem(name: "q", value: q))
+        } else {
+            items.append(URLQueryItem(name: "track_name", value: trackName))
+            if let artistName, !artistName.isEmpty {
+                items.append(URLQueryItem(name: "artist_name", value: artistName))
+            }
+        }
+        comps?.queryItems = items
+        guard let url = comps?.url else { return [] }
+        let cacheKey = url.absoluteString
+        if let hit = await LRCLIBQueryCoordinator.shared.cached(for: cacheKey) {
+            return hit
+        }
+
+        for attempt in 0..<2 {
+            await LRCLIBQueryCoordinator.shared.waitTurn()
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 10
+            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  let http = response as? HTTPURLResponse else {
+                return []
+            }
+            if http.statusCode == 429 {
+                let retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
+                await LRCLIBQueryCoordinator.shared.noteRateLimit(retryAfterSeconds: retryAfter)
+                if attempt == 0 { continue }
+                return []
+            }
+            guard (200...299).contains(http.statusCode),
+                  let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                return []
+            }
+            await LRCLIBQueryCoordinator.shared.noteSuccess()
+            let parsed = rows.compactMap { row -> LRCLIBTrackRow? in
+                guard let name = row["trackName"] as? String,
+                      let artist = row["artistName"] as? String,
+                      !artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                let synced = ((row["syncedLyrics"] as? String) ?? "").isEmpty == false
+                return LRCLIBTrackRow(
+                    trackName: name,
+                    artistName: artist,
+                    albumName: row["albumName"] as? String,
+                    duration: (row["duration"] as? NSNumber)?.doubleValue,
+                    isSynced: synced
+                )
+            }
+            await LRCLIBQueryCoordinator.shared.store(parsed, for: cacheKey)
+            return parsed
+        }
+        return []
+    }
+
+    /// Unified YouTube naming pipeline implementing Rules 1-7 across playlist, browser, URL, and Discover imports:
+    /// 1) "- Topic" / "Provided to YouTube by" Art-Track metadata
+    /// 2) YouTube watch "Music" card & OFFICIAL_ARTIST_BADGE check (optional network)
+    /// 3) Multilingual parser + strict channel allowlist
+    /// 4) LRCLIB verification within 3 s (using track+artist then q=, cached & rate-limited <= 3.5 req/s)
+    /// 5) Clean unverified fallback — never assigning a label/fan/uploader channel as the artist.
+    nonisolated static func resolveYouTubeTrackName(
+        rawTitle: String,
+        rawChannel: String?,
+        shortDescription: String? = nil,
+        durationSeconds: Double? = nil,
+        videoID: String? = nil,
+        allowNetwork: Bool = true
+    ) async -> ResolvedYouTubeName {
+        let initial = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: rawTitle,
+            rawAuthor: rawChannel,
+            shortDescription: shortDescription,
+            isTopicChannel: rawChannel?.lowercased().hasSuffix("- topic") == true,
+            isOfficialArtistChannel: false
+        )
+
+        // Authoritative Art-Track / Topic description match doesn't need extra YouTube /next calls.
+        if let artTrack = ArtistDatabase.parseProvidedToYouTubeDescription(shortDescription),
+           !artTrack.title.isEmpty,
+           let firstArtist = artTrack.artists.first {
+            return ResolvedYouTubeName(
+                title: initial.title,
+                artist: ArtistDatabase.canonicalizeYouTubeArtist(firstArtist),
+                uploader: nil,
+                smallLabels: initial.smallLabels,
+                nameSource: "Topic description",
+                isVerified: true
+            )
+        }
+
+        var workingDetails = initial
+        var badgeSource: String?
+
+        if allowNetwork, let vid = videoID?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+            let needMusicCardOrBadge = workingDetails.artist == nil || workingDetails.uploader != nil
+            let nextInfo = needMusicCardOrBadge ? await fetchYouTubeNextMusicAndBadge(videoID: vid) : (cards: [], isOfficialArtistChannel: false)
+
+            if nextInfo.isOfficialArtistChannel && (workingDetails.artist == nil || workingDetails.uploader != nil) {
+                workingDetails = ArtistDatabase.sanitizeYouTubeTrackDetails(
+                    rawTitle: rawTitle,
+                    rawAuthor: rawChannel,
+                    shortDescription: shortDescription,
+                    isTopicChannel: rawChannel?.lowercased().hasSuffix("- topic") == true,
+                    isOfficialArtistChannel: true
+                )
+                if workingDetails.artist != nil && workingDetails.uploader == nil {
+                    badgeSource = "Official Artist Channel"
+                }
+            }
+
+            if let musicCard = nextInfo.cards.first(where: {
+                !ArtistDatabase.isUnknownArtistPlaceholder($0.artist)
+                    && !ArtistDatabase.looksLikeUploaderChannel($0.artist)
+                    && !ArtistDatabase.isJunkArtistString($0.artist)
+            }) {
+                let cardTitle = ArtistDatabase.stripSmallLabelsAndNoiseForSearch(musicCard.title)
+                let cleanTitle = cardTitle.isEmpty ? musicCard.title : cardTitle
+                let cleanArtist = ArtistDatabase.canonicalizeYouTubeArtist(musicCard.artist)
+                let durOK = durationSeconds == nil || musicCard.durationSeconds == nil
+                    || abs((durationSeconds ?? 0) - (musicCard.durationSeconds ?? 0)) <= 20.0
+                if durOK && !cleanTitle.isEmpty && !cleanArtist.isEmpty {
+                    let uploader = (workingDetails.uploader?.isEmpty == false) ? workingDetails.uploader : rawChannel
+                    let isOfficial = workingDetails.uploader == nil
+                    return ResolvedYouTubeName(
+                        title: cleanTitle,
+                        artist: cleanArtist,
+                        uploader: isOfficial ? nil : uploader,
+                        smallLabels: initial.smallLabels,
+                        nameSource: "YouTube Music info",
+                        isVerified: true
+                    )
+                }
+            }
+
+            if let dur = durationSeconds, dur > 5, dur < 900,
+               let lrcHit = await resolveYouTubeCandidatesOnLRCLIB(
+                   candidates: workingDetails.candidates,
+                   audioDuration: dur
+               ) {
+                let cleanLRCTitle = lrcHit.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanLRCArtist = ArtistDatabase.canonicalizeYouTubeArtist(lrcHit.artist)
+                if !cleanLRCTitle.isEmpty && !cleanLRCArtist.isEmpty
+                    && !ArtistDatabase.looksLikeUploaderChannel(cleanLRCArtist) {
+                    return ResolvedYouTubeName(
+                        title: cleanLRCTitle,
+                        artist: cleanLRCArtist,
+                        uploader: workingDetails.uploader,
+                        smallLabels: workingDetails.smallLabels,
+                        nameSource: "LRCLIB",
+                        isVerified: true
+                    )
+                }
+            }
+        }
+
+        let isTopic = rawChannel?.lowercased().hasSuffix("- topic") == true
+        let isVEVO = rawChannel?.lowercased().hasSuffix("vevo") == true
+        let sourceLabel: String = {
+            if isTopic { return "Topic channel" }
+            if isVEVO { return "VEVO channel" }
+            if let badgeSource { return badgeSource }
+            if workingDetails.artist != nil { return "Parsed title" }
+            return "Unverified parse"
+        }()
+
+        return ResolvedYouTubeName(
+            title: workingDetails.title,
+            artist: workingDetails.artist,
+            uploader: workingDetails.uploader,
+            smallLabels: workingDetails.smallLabels,
+            nameSource: sourceLabel,
+            isVerified: isTopic || isVEVO || badgeSource != nil
+        )
+    }
+
+    /// Rule 4: Checks `(track + artist)` candidates first, then `title` only (`track_name` and `q=`), accepting
+    /// the closest LRCLIB match whose duration is within `3 s` of the audio and returning LRCLIB's exact track and artist names.
     nonisolated static func resolveYouTubeCandidatesOnLRCLIB(
         candidates: [ArtistDatabase.YouTubeTitleArtistCandidate],
         audioDuration: Double,
         searchHandler: (@Sendable (_ track: String, _ artist: String?) async -> [LRCLIBTrackRow])? = nil
     ) async -> IdentifiedSong? {
         let performSearch: @Sendable (_ track: String, _ artist: String?) async -> [LRCLIBTrackRow] = searchHandler ?? { track, artist in
-            await fetchLRCLIBRows(trackName: track, artistName: artist)
+            let structured = await fetchLRCLIBRows(trackName: track, artistName: artist, useFreeTextQuery: false)
+            if !structured.isEmpty { return structured }
+            return await fetchLRCLIBRows(trackName: track, artistName: artist, useFreeTextQuery: true)
         }
 
         func pickBestWithin3s(_ rows: [LRCLIBTrackRow], title: String, expectedArtist: String?) -> LRCLIBTrackRow? {

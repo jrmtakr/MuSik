@@ -536,12 +536,19 @@ final class DiscoverQueueService {
                     durationHint: capturedItem.durationSeconds,
                     bypassCache: true,
                     interactiveFast: true,
-                    preferAudio: !capturedPreferVideo
+                    preferAudio: !capturedPreferVideo,
+                    preferAlternateClients: true
                 ) else { return nil }
-                let freshOrdered = Self.prioritizedPlayableStreams(
+                var freshOrdered = Self.prioritizedPlayableStreams(
                     from: fresh.streams,
                     preferVideo: capturedPreferVideo
                 )
+                if freshOrdered.isEmpty && capturedPreferVideo {
+                    freshOrdered = Self.prioritizedPlayableStreams(
+                        from: fresh.streams,
+                        preferVideo: false
+                    )
+                }
                 return freshOrdered.map {
                     RemoteStreamCandidate(
                         url: $0.url,
@@ -1697,16 +1704,30 @@ final class DiscoverQueueService {
             let musicCfg = configs?["watchEndpointMusicConfig"] as? [String: Any]
             let mvType = (musicCfg?["musicVideoType"] as? String) ?? ""
             let isVideo = mvType == "MUSIC_VIDEO_TYPE_OMV" || mvType == "MUSIC_VIDEO_TYPE_UGC"
+            let isAudioCatalogTrack = (mvType == "MUSIC_VIDEO_TYPE_ATV") || (mvType == "MUSIC_VIDEO_TYPE_OMV" && album != nil && !ArtistDatabase.looksLikeUploaderChannel(artist))
+            let sanitizedYT: ArtistDatabase.YouTubeTrackMetadata? = isAudioCatalogTrack
+                ? nil
+                : ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: title, rawAuthor: artist.isEmpty ? nil : artist)
+            let displayTitle = sanitizedYT?.title.isEmpty == false ? sanitizedYT!.title : title
+            let displayArtist: String = {
+                if isAudioCatalogTrack {
+                    return artist.isEmpty ? "YouTube Music" : artist
+                }
+                if let parsed = sanitizedYT?.artist, !parsed.isEmpty {
+                    return parsed
+                }
+                return "Unknown Artist"
+            }()
 
             let thumbArr = (panel["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]
             let artURL = (thumbArr?.last?["url"] as? String).flatMap(URL.init(string:))
 
-            let reason = isVideo ? "Related Music Video" : "Related • \(artist.isEmpty ? "Up Next" : artist)"
+            let reason = isVideo ? "Related Music Video" : "Related • \(displayArtist)"
             out.append(DiscoverQueueItem(
                 id: vid,
                 videoID: vid,
-                title: title,
-                artist: artist.isEmpty ? "YouTube Music" : artist,
+                title: displayTitle,
+                artist: displayArtist,
                 album: album,
                 artworkURL: artURL,
                 durationSeconds: durSec,
@@ -1735,8 +1756,13 @@ final class DiscoverQueueService {
             let durSec = hit.durationSeconds
             if let durSec, (durSec < 50 || durSec > 720) { continue }
 
-            let artist = hit.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultArtist : hit.artist
-            let norm = normalizedTrackKey(title: hit.title, artist: artist)
+            let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(
+                rawTitle: hit.title,
+                rawAuthor: hit.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultArtist : hit.artist
+            )
+            let artist = sanitized.artist ?? "Unknown Artist"
+            let title = sanitized.title.isEmpty ? hit.title : sanitized.title
+            let norm = normalizedTrackKey(title: title, artist: artist)
             if excludedNorms.contains(norm) { continue }
 
             let artURL = URL(string: "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg")
@@ -1744,8 +1770,8 @@ final class DiscoverQueueService {
             out.append(DiscoverQueueItem(
                 id: vid,
                 videoID: vid,
-                title: hit.title,
-                artist: artist.isEmpty ? "YouTube Video" : artist,
+                title: title,
+                artist: artist,
                 album: nil,
                 artworkURL: artURL,
                 durationSeconds: durSec,

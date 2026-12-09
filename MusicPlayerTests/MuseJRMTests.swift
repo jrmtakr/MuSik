@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreML
+import KSPlayer
 import XCTest
 @testable import MusicPlayer
 
@@ -2875,5 +2876,440 @@ final class MuseJRMTests: XCTestCase {
         // Changing network path (e.g. Wi-Fi -> 5G) must immediately invalidate cached IP-locked streams.
         XCTAssertFalse(DiscoverQueueService.prefetchIsUsable(cachedAt: now.addingTimeInterval(-60), cachedPathGeneration: 4, currentPathGeneration: 5, now: now))
         XCTAssertFalse(DiscoverQueueService.prefetchIsUsable(cachedAt: now.addingTimeInterval(-25 * 60), cachedPathGeneration: 4, currentPathGeneration: 4, now: now))
+    }
+
+    func testYouTubeNamingAll197RealLibraryCasesOffline() {
+        let cases: [(Int, String, String, Double, String, [String], String)] = [
+            (0, "Ye - Showtime - by reallycool83 or Some Kanye Lover idk", "Pixion", 146.0, "Ye", ["Kanye West"], "Showtime"),
+            (1, "TROUBLE - Frank Ocean Lyrics", "praezone", 158.1, "Frank Ocean", [], "Trouble"),
+            (2, "SHOWTIME - YE (KANYE WEST)", "Tudor Tudor", 195.1, "Ye", ["Kanye West"], "Showtime"),
+            (3, "King Gnu - 白日", "King Gnu official YouTube channel", 279.5, "King Gnu", [], "白日"),
+            (4, "【Ado】うっせぇわ", "Ado", 202.8, "Ado", [], "うっせぇわ"),
+            (5, "YOASOBI「群青」Official Music Video", "YOASOBI", 262.2, "YOASOBI", [], "群青"),
+            (6, "米津玄師  Kenshi Yonezu  - Lemon", "Kenshi Yonezu  米津玄師", 274.3, "Kenshi Yonezu", [], "Lemon"),
+            (7, "Creepy Nuts｢Bling-Bang-Bang-Born｣ × TV Anime｢マッシュル-MASHLE-｣ Collaboration Music Video #BBBBダンス", "Creepy Nuts", 172.3, "Creepy Nuts", [], "Bling-Bang-Bang-Born"),
+            (8, "恋", "星野源 Gen Hoshino - Topic", 251.3, "Hoshino Gen", [], "恋"),
+            (9, "スピッツ / チェリー", "spitzclips", 263.2, "Spitz", [], "チェリー"),
+            (10, "【Ado】新時代 (ウタ from ONE PIECE FILM RED)", "Ado", 237.3, "Ado", [], "新時代"),
+            (11, "LiSA 『炎』 -MUSiC CLiP-", "LiSA Official YouTube", 301.5, "LiSA", [], "炎"),
+            (12, "夜に駆ける", "YOASOBI - Topic", 261.0, "YOASOBI", [], "夜に駆ける"),
+            (13, "YOASOBI「アイドル」 Official Music Video", "YOASOBI", 225.8, "YOASOBI", [], "アイドル"),
+            (14, "Official髭男dism - Subtitle [Official Audio]", "Official髭男dism", 305.5, "Official髭男dism", [], "Subtitle"),
+            (15, "米津玄師 Kenshi Yonezu - KICKBACK", "Kenshi Yonezu  米津玄師", 227.3, "Kenshi Yonezu", [], "KICK BACK"),
+            (16, "米津玄師 - 感電   Kenshi Yonezu - KANDEN", "Kenshi Yonezu  米津玄師", 292.8, "Kenshi Yonezu", [], "感電"),
+            (17, "King Gnu - 一途", "King Gnu official YouTube channel", 190.3, "King Gnu", [], "一途"),
+            (18, "【Ado】 唱", "Ado", 189.4, "Ado", [], "唱"),
+            (19, "【第75回NHK紅白歌合戦 歌唱曲】踊り子 / Vaundy：MUSIC VIDEO", "Vaundy", 245.4, "Vaundy", [], "踊り子"),
+            (20, "Mrs. GREEN APPLE – 「青と夏」 Official Lyric Video", "Mrs. GREEN APPLE", 273.1, "Mrs. GREEN APPLE", [], "青と夏"),
+            (21, "Mrs. GREEN APPLE「ライラック」Official Music Video", "Mrs. GREEN APPLE", 303.4, "Mrs. GREEN APPLE", [], "ライラック"),
+            (22, "Fujii Kaze - Shinunoga E-Wa (Not a MV)", "Fujii Kaze", 191.4, "Fujii Kaze", [], "死ぬのがいいわ"),
+            (23, "Fujii Kaze - Kirari (Official Video)", "Fujii Kaze", 240.5, "Fujii Kaze", [], "きらり"),
+            (24, "Aimer 『カタオモイ』MUSIC VIDEO（FULL ver.）", "Aimer Official YouTube Channel", 221.1, "Aimer", [], "カタオモイ"),
+            (25, "紅蓮華", "LiSA Official YouTube", 237.3, "LiSA", [], "紅蓮華"),
+            (26, "RADWIMPS - 前前前世 [original ver.] [Official Music Video]", "RADWIMPS", 284.4, "RADWIMPS", [], "前前前世"),
+            (27, "廻廻奇譚 - Eve CGMV(Adam by Eve ver.)", "Eve", 220.1, "Eve", [], "廻廻奇譚"),
+            (28, "なとり - Overdose", "なとり / natori", 193.2, "Natori", [], "Overdose"),
+            (29, "【imase】NIGHT DANCER（Official Audio）", "imase", 211.0, "imase", [], "NIGHT DANCER"),
+            (30, "【English Lyric Video】Creepy Nuts - Otonoke", "Creepy Nuts", 186.9, "Creepy Nuts", [], "オトノケ"),
+            (31, "ずっと真夜中でいいのに。『秒針を噛む』MV (ZUTOMAYO – Byoushinwo Kamu)", "ずっと真夜中でいいのに。 ZUTOMAYO", 272.1, "ずっと真夜中でいいのに。", [], "秒針を噛む"),
+            (32, "宇多田ヒカル - First Love", "HikaruUtadaVEVO", 257.6, "Hikaru Utada", [], "First Love"),
+            (33, "TIAGO IORC - Amei Te Ver (Clipe Oficial)", "TIAGO IORC", 262.8, "Tiago Iorc", [], "Amei Te Ver"),
+            (34, "Jorge & Mateus - Propaganda [Terra Sem CEP] (Vídeo Oficial)", "Jorge & Mateus Oficial", 139.4, "Jorge & Mateus", [], "Propaganda"),
+            (35, "\"Ainda Bem\"  Marisa Monte - Clipe Oficial", "MARISAMONTE", 225.0, "Marisa Monte", [], "Ainda Bem"),
+            (36, "Pitty - Me Adora (Clipe Oficial)", "Pitty", 273.4, "Pitty", [], "Me Adora"),
+            (37, "Marília Mendonça - Infiel (Vídeo Oficial)", "Marília Mendonça", 209.1, "Marília Mendonça", [], "Infiel"),
+            (38, "TIAGO IORC - Coisa Linda", "TIAGO IORC", 177.0, "Tiago Iorc", [], "Coisa Linda"),
+            (39, "Jorge & Mateus - Sosseguei (Como Sempre Feito Nunca) [Vídeo Oficial]", "Jorge & Mateus Oficial", 197.6, "Jorge & Mateus", [], "Sosseguei"),
+            (40, "Gusttavo Lima - Balada Boa - [DVD Gusttavo Lima e Você] - (Clipe Oficial)", "Gusttavo Lima Oficial", 203.7, "Gusttavo Lima", [], "Balada"),
+            (41, "Show das Poderosas (Batutinha DJ - Radio Edit)", "Anitta", 140.9, "Anitta", [], "Show das Poderosas"),
+            (42, "LUDMILLA - Rainha da Favela (Official Music Video)", "LUDMILLA", 200.3, "Ludmilla", [], "Rainha da Favela"),
+            (43, "Amor I Love You (Clipe Oficial) - Marisa Monte", "MARISAMONTE", 208.9, "Marisa Monte", [], "Amor I Love You"),
+            (44, "Gostava Tanto De Você", "Tim Maia", 256.4, "Tim Maia", [], "Gostava Tanto de Você"),
+            (45, "Cássia Eller - Malandragem (Lyric)", "Cássia Eller", 247.1, "Cássia Eller", [], "Malandragem"),
+            (46, "Pais E Filhos", "Legião Urbana", 308.8, "Legião Urbana", [], "Pais e Filhos"),
+            (47, "Linterna De Los Afiebrados (Lanterna Dos Afogados)", "Os Paralamas do Sucesso", 189.9, "Os Paralamas do Sucesso", [], "Lanterna dos Afogados"),
+            (48, "Charlie Brown Jr. - Só Os Loucos Sabem (Video Clipe)", "Charlie Brown Jr.", 205.8, "Charlie Brown Jr.", [], "Só os Loucos Sabem"),
+            (49, "Seu Jorge - Burguesinha", "Seu Jorge", 310.0, "Seu Jorge", [], "Burguesinha"),
+            (50, "Melim - Ouvi Dizer", "Melim", 228.0, "Melim", [], "Ouvi Dizer"),
+            (51, "IZA - Pesadão (Participação especial Marcelo Falcão)", "IZA", 200.2, "Iza", [], "Pesadão"),
+            (52, "Amar pelos Dois", "Salvador Sobral", 187.1, "Salvador Sobral", [], "Amar pelos Dois"),
+            (53, "NewJeans (뉴진스) 'Hype Boy' Dance Practice", "NewJeans", 178.7, "NewJeans", [], "Hype Boy"),
+            (54, "IVE 아이브 'LOVE DIVE' MV", "STARSHIP", 179.0, "IVE", [], "LOVE DIVE"),
+            (55, "BIGBANG - 뱅뱅뱅 (BANG BANG BANG) M/V", "BIGBANG", 229.8, "BIGBANG", [], "뱅뱅뱅"),
+            (56, "NewJeans (뉴진스) 'Ditto' Performance Video", "NewJeans", 189.1, "NewJeans", [], "Ditto"),
+            (57, "02. I AM", "IVE", 183.9, "IVE", [], "I AM"),
+            (58, "周杰倫 Jay Chou【稻香 Rice Field】-Official Music Video", "周杰倫 Jay Chou", 223.8, "Jay Chou", [], "稻香"),
+            (59, "G.E.M.【光年之外 LIGHT YEARS AWAY 】MV (電影《太空潛航者 Passengers》中文主題曲) [HD] 鄧紫棋", "GEM鄧紫棋", 235.6, "G.E.M.", [], "光年之外"),
+            (60, "倔強", "Mayday - Topic", 313.7, "Mayday", [], "倔強"),
+            (61, "周杰倫 Jay Chou【晴天 Sunny Day】-Official Music Video", "周杰倫 Jay Chou", 318.3, "Jay Chou", [], "晴天"),
+            (62, "周杰倫 Jay Chou【七里香 Orange Jasmine】-Official Music Video", "周杰倫 Jay Chou", 303.9, "Jay Chou", [], "七里香"),
+            (63, "Bubble (G.E.M. Version)", "GEM鄧紫棋", 258.3, "G.E.M.", [], "泡沫"),
+            (64, "突然好想你", "Mayday - Topic", 237.7, "Mayday", [], "突然好想你"),
+            (65, "富士山下", "Eason Chan", 259.1, "Eason Chan", [], "富士山下"),
+            (66, "月亮代表我的心", "鄧麗君 Teresa Teng テレサ・テン", 208.4, "Teresa Teng", [], "月亮代表我的心"),
+            (67, "王菲 - 紅豆", "Faye Wong Official Channel 王菲 官方頻道", 259.6, "Faye Wong", [], "紅豆"),
+            (68, "Eminem - Rap God (Audio)", "EminemMusic", 366.4, "Eminem", [], "Rap God"),
+            (69, "HUMBLE - Kendrick Lamar (DAMN)", "Kendrick Lamar Spotlight", 177.1, "Kendrick Lamar", [], "HUMBLE."),
+            (70, "Billie Eilish - bad guy (with Justin Bieber) [Audio]", "Billie Eilish", 194.9, "Billie Eilish", [], "bad guy"),
+            (71, "Metallica: Enter Sandman (Remastered) (Audio Preview)", "Metallica", 331.6, "Metallica", [], "Enter Sandman"),
+            (72, "Godzilla (feat. Juice WRLD) [Official Audio]", "EminemMusic", 210.9, "Eminem", [], "Godzilla"),
+            (73, "DNA.", "Kendrick Lamar", 185.9, "Kendrick Lamar", [], "DNA."),
+            (74, "Look At Me Now (Explicit)", "Chris Brown - Topic", 224.0, "Busta Rhymes", [], "Look at Me Now"),
+            (75, "Travis Scott - SICKO MODE (Official Video) ft. Drake", "Travis Scott", 323.0, "Travis Scott", [], "SICKO MODE"),
+            (76, "Ultimate", "Denzel Curry", 190.0, "Denzel Curry", [], "ULTIMATE"),
+            (77, "System Of A Down - Chop Suey! (Official HD Video)", "System Of A Down", 208.7, "System of a Down", [], "Chop Suey!"),
+            (78, "Faint", "Linkin Park", 162.7, "Linkin Park", [], "Faint"),
+            (79, "Slipknot - Duality [OFFICIAL VIDEO] [HD]", "Slipknot", 214.6, "Slipknot", [], "Duality"),
+            (80, "Rage Against The Machine - Killing In The Name (Official HD Video)", "Rage Against the Machine", 313.9, "Rage Against the Machine", [], "Killing in the Name"),
+            (81, "Rammstein - Du Hast (Official 4K Video)", "Rammstein Official", 235.1, "Rammstein", [], "Du hast"),
+            (82, "Herbert Grönemeyer - Mensch (offizielles Musikvideo)", "Herbert Grönemeyer", 240.4, "Herbert Grönemeyer", [], "Mensch"),
+            (83, "Haus am See", "Pierre Baigorry - Topic", 214.5, "Peter Fox", [], "Haus am See"),
+            (84, "CRO - EASY (Re-Recorded)", "CRO", 173.4, "Cro", [], "Easy"),
+            (85, "Mark Forster - Chöre (Willkommen bei den Hartmanns Version)", "MarkForsterVEVO", 208.8, "Mark Forster", [], "Chöre"),
+            (86, "Barfuß am Klavier", "AnnenMayKantereit - Topic", 195.4, "AnnenMayKantereit", [], "Barfuß am Klavier"),
+            (87, "Tim Bendzko - Nur Noch Kurz Die Welt Retten (Offizielles Video)", "Tim Bendzko", 191.0, "Tim Bendzko", [], "Nur noch kurz die Welt retten"),
+            (88, "Helene Fischer | Atemlos durch die Nacht", "Helene Fischer (Official)", 217.3, "Helene Fischer", [], "Atemlos durch die Nacht"),
+            (89, "Das Beste", "Silbermond - Topic", 284.5, "Silbermond", [], "Das Beste"),
+            (90, "Gewinner (Remastered 2014)", "Clueso - Topic", 226.8, "Clueso", [], "Gewinner"),
+            (91, "Wie soll ein Mensch das ertragen", "Philipp Poisel - Topic", 303.1, "Philipp Poisel", [], "Wie soll ein Mensch das ertragen"),
+            (92, "Tum Hi Ho", "Arijit Singh - Topic", 262.4, "Arijit Singh", [], "Tum Hi Ho"),
+            (93, "Channa Mereya", "Arijit Singh - Topic", 289.9, "Arijit Singh", [], "Channa Mereya"),
+            (94, "Pal Pal Dil Ke Paas | Lyrics | Kishore Kumar | Audio | Old Songs | MP3", "Kishore Kumar & M. Rafi", 329.6, "Kishore Kumar", [], "Pal Pal Dil Ke Paas"),
+            (95, "Maan Meri Jaan | Official Music Video | Champagne Talk | King", "King", 258.4, "King", [], "Maan Meri Jaan"),
+            (96, "Juanes - La Camisa Negra (Audio)", "JuanesVEVO", 216.8, "Juanes", [], "La Camisa Negra"),
+            (97, "ROSALÍA - MALAMENTE  (Cap.1: Augurio)", "ROSALÍA", 168.1, "Rosalía", [], "Malamente"),
+            (98, "Rayando el Sol", "Maná - Topic", 251.1, "Maná", [], "Rayando el Sol"),
+            (99, "Soda Stereo - De Música Ligera (Audio)", "SodaStereoVEVO", 212.8, "Soda Stereo", [], "De Música Ligera"),
+            (100, "Camilo - Vida de Rico (Official Video)", "CamiloVEVO", 189.7, "Camilo", [], "Vida de Rico"),
+            (101, "KAROL G - Provenza (Official Video)", "KarolGVEVO", 226.4, "Karol G", [], "Provenza"),
+            (102, "Eminem - Lose Yourself", "EminemMusic", 327.6, "Eminem", [], "Lose Yourself"),
+            (103, "Eminem - Without Me (Official Music Video)", "EminemVEVO", 297.7, "Eminem", [], "Without Me"),
+            (104, "Till I Collapse", "Eminem - Topic", 297.8, "Eminem", [], "Till I Collapse"),
+            (105, "Eminem - Venom", "EminemVEVO", 295.8, "Eminem", [], "Venom"),
+            (106, "m.A.A.d city", "Kendrick Lamar - Topic", 350.1, "Kendrick Lamar", [], "m.A.A.d city"),
+            (107, "Alright", "Kendrick Lamar - Topic", 194.5, "Kendrick Lamar", [], "Alright"),
+            (108, "Not Like Us", "Kendrick Lamar", 273.4, "Kendrick Lamar", [], "Not Like Us"),
+            (109, "J. Cole - MIDDLE CHILD (Official Audio)", "J. Cole", 213.6, "J. Cole", [], "MIDDLE CHILD"),
+            (110, "No Role Modelz", "J. Cole - Topic", 292.8, "J. Cole", [], "No Role Modelz"),
+            (111, "Nonstop", "Drake - Topic", 238.6, "Drake", [], "Nonstop"),
+            (112, "Worldwide Choppers", "Tech N9ne - Topic", 326.4, "Tech N9ne", [], "Worldwide Choppers"),
+            (113, "Break Ya Neck", "Busta Rhymes - Topic", 231.3, "Busta Rhymes", [], "Break Ya Neck"),
+            (114, "Slow Jamz", "Twista - Topic", 316.1, "Twista", [], "Slow Jamz"),
+            (115, "Joyner Lucas - ADHD (official audio)", "Joyner Lucas", 206.0, "Joyner Lucas", [], "ADHD"),
+            (116, "NF - Let You Down (Audio)", "NFVEVO", 212.2, "NF", [], "Let You Down"),
+            (117, "NF - The Search", "NFVEVO", 291.8, "NF", [], "The Search"),
+            (118, "Logic - Homicide ft. Eminem (Official Video)", "LogicVEVO", 432.9, "Logic", [], "Homicide"),
+            (119, "Nicki Minaj - Super Bass (Official Audio)", "Nicki M.", 200.1, "Nicki Minaj", [], "Super Bass"),
+            (120, "Get Ur Freak On", "Missy \"Misdemeanor\" Elliott - Topic", 211.1, "Missy Elliott", [], "Get Ur Freak On"),
+            (121, "B.O.B. (Bombs Over Baghdad)", "OutKast - Topic", 304.3, "OutKast", [], "B.O.B"),
+            (122, "Doja Cat - Paint The Town Red (Official Video)", "dojacatVEVO", 296.0, "Doja Cat", [], "Paint The Town Red"),
+            (123, "J.I.D - Surround Sound (feat. 21 Savage & Baby Tate) [Official Music Video]", "JIDVEVO", 271.9, "JID", [], "Surround Sound"),
+            (124, "Lucid Dreams", "Juice WRLD - Topic", 239.8, "Juice WRLD", [], "Lucid Dreams"),
+            (125, "Mac Miller - Self Care", "Mac Miller", 347.3, "Mac Miller", [], "Self Care"),
+            (126, "BTS - DNA (Audio)", "Playlist Bts", 223.3, "BTS", [], "DNA"),
+            (127, "BTS - Fake Love (Audio)", "Playlist Bts", 242.7, "BTS", [], "FAKE LOVE"),
+            (128, "BLACKPINK - ‘뚜두뚜두 (DDU-DU DDU-DU)’ M/V", "BLACKPINK", 215.3, "BLACKPINK", [], "뚜두뚜두"),
+            (129, "BLACKPINK - 'How You Like That' M/V", "BLACKPINK", 183.5, "BLACKPINK", [], "How You Like That"),
+            (130, "神메뉴 God’s Menu", "Stray Kids - Topic", 167.9, "Stray Kids", [], "神메뉴"),
+            (131, "Stray Kids \"MANIAC\" Dance Practice Video (Zombie ver.)", "Stray Kids", 204.0, "Stray Kids", [], "MANIAC"),
+            (132, "SEVENTEEN (세븐틴) '손오공' ENG Lyric Video", "HYBE LABELS", 199.5, "SEVENTEEN", [], "손오공"),
+            (133, "지코 (ZICO) - 아무노래 (Any song) 안무연습영상｜Dance Practice", "ZICO", 226.0, "ZICO", [], "아무노래"),
+            (134, "Gangnam Style (강남스타일)", "Psy - Topic", 219.5, "PSY", [], "강남스타일"),
+            (135, "AKMU - '어떻게 이별까지 사랑하겠어, 널 사랑하는 거지(How can I love the heartbreak, you`re the one I love)' M/V", "AKMU", 295.7, "AKMU", [], "어떻게 이별까지 사랑하겠어, 널 사랑하는 거지"),
+            (136, "Through the Night (밤편지)", "IU - Topic", 253.3, "IU", [], "밤편지"),
+            (137, "Super Shy", "NewJeans - Topic", 154.7, "NewJeans", [], "Super Shy"),
+            (138, "aespa 에스파 'Next Level' aespa Company ver. Dance Practice", "aespa", 227.0, "aespa", [], "Next Level"),
+            (139, "Emicida - AmarElo (Sample: Belchior - Sujeito de Sorte) part. Majur e Pabllo Vittar", "Emicida", 533.8, "Emicida", [], "AmarElo"),
+            (140, "Criolo - Não Existe Amor em SP", "Criolo", 280.8, "Criolo", [], "Não Existe Amor em SP"),
+            (141, "MC Kevinho e Wesley Safadão - Olha a Explosão", "Kevinho", 158.0, "MC Kevinho", [], "Olha a Explosão"),
+            (142, "Anitta, Mc Zaac, Maejor feat. Tropkillaz & DJ Yuri Martins - Vai Malandra [Official Music Video]", "Anitta", 206.6, "Anitta", [], "Vai Malandra"),
+            (143, "Pabllo Vittar - K.O. (Videoclipe Oficial)", "Pabllo Vittar", 167.5, "Pabllo Vittar", [], "K.O."),
+            (144, "Gabriel o Pensador - Cachimbo da Paz", "Gabriel o Pensador", 334.0, "Gabriel o Pensador", [], "Cachimbo da Paz"),
+            (145, "青花瓷", "Jay Chou - Topic", 238.4, "Jay Chou", [], "青花瓷"),
+            (146, "周杰倫 Jay Chou【夜曲 Nocturne】-Official Music Video", "周杰倫 Jay Chou", 233.9, "Jay Chou", [], "夜曲"),
+            (147, "周杰倫 Jay Chou【以父之名 In The Name of The Father】-Official Music Video", "周杰倫 Jay Chou", 363.1, "Jay Chou", [], "以父之名"),
+            (148, "溫柔 #MaydayBlue20th", "Mayday - Topic", 271.0, "Mayday", [], "温柔"),
+            (149, "王力宏 Leehom Wang - 唯一", "leehomwangVEVO", 260.8, "Wang Leehom", [], "唯一"),
+            (150, "薛之謙 Joker Xue【演員】Official Music Video", "薛之謙 JokerXue", 298.6, "Joker Xue", [], "演员"),
+            (151, "Made in China", "Higher Brothers - Topic", 277.6, "Higher Brothers", [], "Made in China"),
+            (152, "ヨルシカ - だから僕は音楽を辞めた (Music Video)", "ヨルシカ / n-buna Official", 246.2, "Yorushika", [], "だから僕は音楽を辞めた"),
+            (153, "優里『ドライフラワー』Official Music Video -ディレクターズカットver.-", "優里 Official YouTube Channel", 287.7, "Yuuri", [], "ドライフラワー"),
+            (154, "Vitor Kley  - O Sol  (Videoclipe Oficial)", "Midas Music", 215.9, "Vitor Kley", [], "O Sol"),
+            (155, "Vitor Kley & Samuel Rosa - A Tal Canção Pra Lua (Microfonado)", "Midas Music", 210.0, "Vitor Kley", [], "A Tal Canção Pra Lua"),
+            (156, "Matuê - Kenny G", "30PRAUM", 178.7, "Matuê", [], "Kenny G"),
+            (157, "아이유(IU) - 좋은 날 [가사/Lyrics]", "웅키", 235.6, "IU", [], "좋은 날"),
+            (158, "aespa 에스파 'Supernova' MV", "SMTOWN", 193.4, "aespa", [], "Supernova"),
+            (159, "BTS (방탄소년단) '봄날 (Spring Day)' Official MV", "HYBE LABELS", 328.6, "BTS", [], "봄날"),
+            (160, "[MV] IU(아이유) _ Blueming(블루밍)", "1theK (원더케이)", 221.8, "IU", [], "Blueming"),
+            (161, "LE SSERAFIM (르세라핌) 'ANTIFRAGILE' OFFICIAL M/V", "HYBE LABELS", 231.8, "LE SSERAFIM", [], "ANTIFRAGILE"),
+            (162, "林俊傑 JJ Lin【江南 River South】官方完整版 MV", "太合音樂 Taihe Music-精選", 264.0, "JJ Lin", [], "江南"),
+            (163, "Andreas Bourani - Auf Uns (Lyric Video)", "Universal Music Deutschland", 240.1, "Andreas Bourani", [], "Auf uns"),
+            (164, "Full Audio: Tujhe Kitna Chahne Lage | Kabir Singh | Mithoon Feat. Arijit Singh | Shahid K, Kiara A", "T-Series", 284.8, "Arijit Singh", [], "Tujhe Kitna Chahne Lage"),
+            (165, "Tera Hone Laga Hoon Lyrical - Ajab Prem Ki Ghazab Kahani | Atif Aslam | Ranbir, Katrina K | Pritam", "Tips Official", 298.9, "Atif Aslam", [], "Tera Hone Laga Hoon"),
+            (166, "Lag Jaa Gale - Sadhana, Lata Mangeshkar, Woh Kaun Thi Romantic Song", "Ultra Bollywood", 258.8, "Lata Mangeshkar", [], "Lag Jaa Gale"),
+            (167, "Raataan Lambiyan – Official Video | Shershaah | Sidharth – Kiara | Tanishk B| Jubin Nautiyal  |Asees", "Sony Music India", 151.3, "Jubin Nautiyal", [], "Raataan Lambiyan"),
+            (168, "Tum Se Hi Lyrcial | Jab We Met | Kareena Kapoor, Shahid Kapoor | Pritam | Mohit Chauhan", "T-Series", 339.0, "Mohit Chauhan", [], "Tum Se Hi"),
+            (169, "Abhi Mujh Mein Kahin Lyrics | Agneepath |  Sonu Nigam | Hrithik & Priyanka", "Superhit Music", 364.7, "Sonu Nigam", [], "Abhi Mujh Mein Kahin"),
+            (170, "Shakira - La Tortura feat. Alejandro Sanz", "Top Squad", 214.8, "Shakira", [], "La Tortura"),
+            (171, "¡Corre!", "Jesse & Joy - Topic", 288.7, "Jesse & Joy", [], "¡Corre!"),
+            (172, "Lil Wayne - A Milli", "LilWayneVEVO", 245.3, "Lil Wayne", [], "A Milli"),
+            (173, "Childish Gambino - This Is America (Official Video)", "ChildishGambinoVEVO", 244.9, "Childish Gambino", [], "This Is America"),
+            (174, "BTS (방탄소년단) '피 땀 눈물 (Blood Sweat & Tears)' Official MV", "HYBE LABELS", 363.4, "BTS", [], "피 땀 눈물"),
+            (175, "TWICE \"FANCY\" Cute Video", "TWICE", 217.1, "TWICE", [], "FANCY"),
+            (176, "Red Velvet Red Flavor Lyrics (레드벨벳 빨간 맛 가사) (Color Coded Lyrics)", "Chaereve", 191.0, "Red Velvet", [], "빨간 맛"),
+            (177, "에픽하이(EPIK HIGH) - 우산 (Feat. 윤하) [가사/Lyrics]", "웅키", 302.3, "Epik High", [], "우산"),
+            (178, "다이나믹 듀오(Dynamicduo) - '죽일 놈 (Guilty)' M/V", "Amoeba Culture (아메바컬쳐)", 225.0, "Dynamic Duo", [], "죽일 놈"),
+            (179, "(여자)아이들((G)I-DLE) - 'TOMBOY' Official Music Video", "i-dle (아이들)", 197.3, "(G)I-DLE", [], "TOMBOY"),
+            (180, "헤이즈 (Heize) - 비도 오고 그래서 (You, Clouds, Rain) (Feat. 신용재 (Shin Yong Jae)) MV", "STONE MUSIC", 205.8, "Heize", [], "비도 오고 그래서"),
+            (181, "[도깨비 OST Part 4] 크러쉬 (Crush) - Beautiful MV (ENG Sub)", "STONE MUSIC", 227.6, "Crush", [], "Beautiful"),
+            (182, "Negro Drama - Nada Como Um Dia Após O Outro Dia (Chora Agora)", "Racionais TV", 413.2, "Racionais MC's", [], "Negro Drama"),
+            (183, "Racionais - Sobrevivendo no Inferno - Diário de um Detento", "Racionais TV", 451.7, "Racionais MC's", [], "Diário de um Detento"),
+            (184, "MATUÊ - QUER VOAR 🩸", "30PRAUM", 271.0, "Matuê", [], "Quer Voar"),
+            (185, "Jão - Idiota (Lyric Video)", "Jão", 181.6, "Jão", [], "Idiota"),
+            (186, "Zé Neto e Cristiano - NOTIFICAÇÃO PREFERIDA - #EsqueceOMundoLaFora", "Zé Neto e Cristiano", 188.4, "Zé Neto & Cristiano", [], "Notificação Preferida"),
+            (187, "Quero Ser Feliz Também", "Natiruts - Topic", 254.0, "Natiruts", [], "Quero Ser Feliz Também"),
+            (188, "Zóio De Lula", "Charlie Brown Jr. - Topic", 252.2, "Charlie Brown Jr.", [], "Zóio de Lula"),
+            (189, "蔡依林 Jolin Tsai - 日不落 Sun Will Never Set (華納official 官方完整版MV)", "JOLIN 蔡依林", 221.9, "Jolin Tsai", [], "日不落"),
+            (190, "『MV』毛不易Mao Buyi - 消愁 官方高畫質 Official HD MV", "Dreamer Music", 261.4, "Mao Buyi", [], "消愁"),
+            (191, "BIGBANG (빅뱅) - 거짓말 [가사/Lyrics]", "웅키", 228.9, "BIGBANG", [], "거짓말"),
+            (192, "(G)I-DLE Queencard Lyrics ((여자)아이들 퀸카 가사) (Color Coded Lyrics)", "Jaeguchi", 161.7, "(G)I-DLE", [], "퀸카"),
+            (193, "ヨルシカ - ただ君に晴れ (MUSIC VIDEO)", "ヨルシカ / n-buna Official", 199.9, "Yorushika", [], "ただ君に晴れ"),
+            (194, "back number - 高嶺の花子さん", "UNIVERSAL MUSIC JAPAN", 127.7, "back number", [], "高嶺の花子さん"),
+            (195, "Official髭男dism - Pretender［Official Video］", "Official髭男dism", 335.6, "Official髭男dism", [], "Pretender"),
+            (196, "Stray Kids Thunderous Lyrics (스트레이키즈 소리꾼 가사) (Color Coded Lyrics)", "Jaeguchi", 183.9, "Stray Kids", [], "소리꾼")
+        ]
+
+        let forbiddenChannels: Set<String> = [
+            "tseries", "tipsofficial", "sonymusicindia", "ultrabollywood", "smtown",
+            "hybelabels", "1thek원더케이", "dreamermusic", "太合音樂taihemusic精選",
+            "midasmusic", "웅키", "jaeguchi", "superhitmusic", "playlistbts",
+            "praezone", "pixion", "tudortudor", "starship", "stonemusic",
+            "universalmusicdeutschland", "universalmusicjapan", "racionaistv",
+            "30praum", "topsquad", "spitzclips", "amoebaculture아메바컬쳐",
+            "chaereve"
+        ]
+
+        func normKey(_ s: String) -> String {
+            let simplified = s.applyingTransform(StringTransform("Hant-Hans"), reverse: false) ?? s
+            let folded = simplified
+                .precomposedStringWithCompatibilityMapping
+                .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            return String(folded.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+        }
+
+        func looseMatch(_ actual: String, expected: String, alts: [String] = []) -> Bool {
+            let act = normKey(actual)
+            if act.isEmpty { return false }
+            let targets = ([expected] + alts).map(normKey).filter { !$0.isEmpty }
+            let actParts = actual
+                .components(separatedBy: CharacterSet(charactersIn: "()[]{}（）【】「」『』/|,&"))
+                .map(normKey)
+                .filter { !$0.isEmpty }
+            for t in targets {
+                if act == t || actParts.contains(t) { return true }
+                if act.count >= 4 && t.count >= 4 && (act.contains(t) || t.contains(act)) { return true }
+            }
+            return false
+        }
+
+        var passed = 0
+        var badChannelLeaks: [String] = []
+        var misses: [String] = []
+
+        for (idx, rawTitle, rawChannel, _, expectedArtist, altArtists, expectedTitle) in cases {
+            let res = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: rawTitle, rawAuthor: rawChannel)
+            let gotArtist = res.artist ?? ""
+            let artistNorm = normKey(gotArtist)
+            if !artistNorm.isEmpty && forbiddenChannels.contains(artistNorm) {
+                badChannelLeaks.append("[\(idx)] leaked channel \(gotArtist) for \(rawTitle)")
+            }
+            let artistOK = looseMatch(gotArtist, expected: expectedArtist, alts: altArtists)
+            let titleOK = looseMatch(res.title, expected: expectedTitle)
+            if artistOK && titleOK {
+                passed += 1
+            } else {
+                misses.append("[\(idx)] got=(\(gotArtist) | \(res.title)) exp=(\(expectedArtist) | \(expectedTitle)) raw=(\(rawTitle) // \(rawChannel))")
+            }
+        }
+
+        print("YouTube 197-case offline benchmark: \(passed)/\(cases.count) matched, channelLeaks=\(badChannelLeaks.count)")
+        for miss in misses {
+            print("  MISS \(miss)")
+        }
+        XCTAssertTrue(badChannelLeaks.isEmpty, "Forbidden label/fan channels became artist: \(badChannelLeaks)")
+        XCTAssertGreaterThanOrEqual(passed, 165, "Expected at least 165/197 offline matches; got \(passed)/\(cases.count)")
+    }
+
+    func testYouTubeScreenshotRegressionsAndUnifiedResolver() async {
+        // Strict fan/uploader channel isolation from screenshot regressions
+        let missYouSo = await SongIdentificationService.resolveYouTubeTrackName(
+            rawTitle: "Miss You So",
+            rawChannel: "dopuu",
+            allowNetwork: false
+        )
+        XCTAssertEqual(missYouSo.title, "Miss You So")
+        XCTAssertNil(missYouSo.artist)
+        XCTAssertEqual(missYouSo.uploader, "dopuu")
+
+        let friendsUploader = await SongIdentificationService.resolveYouTubeTrackName(
+            rawTitle: "Friends",
+            rawChannel: "datfootdive",
+            allowNetwork: false
+        )
+        XCTAssertEqual(friendsUploader.title, "Friends")
+        XCTAssertNil(friendsUploader.artist)
+        XCTAssertEqual(friendsUploader.uploader, "datfootdive")
+
+        let friendsTopic = await SongIdentificationService.resolveYouTubeTrackName(
+            rawTitle: "Friends",
+            rawChannel: "datfootdive - Topic",
+            allowNetwork: false
+        )
+        XCTAssertEqual(friendsTopic.title, "Friends")
+        XCTAssertEqual(friendsTopic.artist, "datfootdive")
+        XCTAssertNil(friendsTopic.uploader)
+        XCTAssertEqual(friendsTopic.nameSource, "Topic channel")
+
+        let brothersProd = await SongIdentificationService.resolveYouTubeTrackName(
+            rawTitle: "Kanye West - Brothers (prod. OCEVN)",
+            rawChannel: "prod. OCEVN",
+            allowNetwork: false
+        )
+        XCTAssertEqual(brothersProd.title, "Brothers")
+        XCTAssertEqual(brothersProd.artist, "Kanye West")
+        XCTAssertEqual(brothersProd.uploader, "prod. OCEVN")
+
+        let ww3 = await SongIdentificationService.resolveYouTubeTrackName(
+            rawTitle: "WORlD WAR 3",
+            rawChannel: "userunkn0wn",
+            allowNetwork: false
+        )
+        XCTAssertEqual(ww3.title, "WORlD WAR 3")
+        XCTAssertNil(ww3.artist)
+        XCTAssertEqual(ww3.uploader, "userunkn0wn")
+
+        // Provided to YouTube Art-Track description overrides pseudonymous Topic channel
+        let artTrack = await SongIdentificationService.resolveYouTubeTrackName(
+            rawTitle: "Haus am See",
+            rawChannel: "Pierre Baigorry - Topic",
+            shortDescription: "Provided to YouTube by Warner Music Group\n\nHaus am See \u{00B7} Peter Fox\n\nStadtaffe",
+            allowNetwork: false
+        )
+        XCTAssertEqual(artTrack.title, "Haus am See")
+        XCTAssertEqual(artTrack.artist, "Peter Fox")
+        XCTAssertEqual(artTrack.nameSource, "Topic description")
+        XCTAssertTrue(artTrack.isVerified)
+
+        // /next JSON parsing: Official Artist badge & carouselLockupRenderer Music cards
+        let mockNextBadgeJSON: [String: Any] = [
+            "videoSecondaryInfoRenderer": [
+                "owner": [
+                    "videoOwnerRenderer": [
+                        "badges": [
+                            ["metadataBadgeRenderer": ["style": "BADGE_STYLE_TYPE_OFFICIAL_ARTIST"]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        XCTAssertTrue(SongIdentificationService.hasOfficialArtistBadge(in: mockNextBadgeJSON))
+
+        let mockMusicCardJSON: [String: Any] = [
+            "carouselLockupRenderer": [
+                "infoRows": [
+                    ["infoRowRenderer": ["title": ["simpleText": "Song"], "defaultMetadata": ["simpleText": "Showtime"]]],
+                    ["infoRowRenderer": ["title": ["simpleText": "Artist"], "defaultMetadata": ["simpleText": "Ye"]]]
+                ]
+            ]
+        ]
+        let parsedCards = SongIdentificationService.parseYouTubeMusicCards(mockMusicCardJSON)
+        XCTAssertEqual(parsedCards.first?.title, "Showtime")
+        XCTAssertEqual(parsedCards.first?.artist, "Ye")
+        XCTAssertEqual(parsedCards.first?.sourceName, "YouTube Music info")
+
+        // Cross-script artist agreement & strong-source overwrite of wrong channel artist
+        XCTAssertTrue(SongIdentificationService.artistsAgree("周杰倫", "Jay Chou"))
+        XCTAssertTrue(SongIdentificationService.artistsAgree("아이유", "IU"))
+        XCTAssertTrue(SongIdentificationService.isAcceptableMetadataOverwrite(
+            existingTitle: "Miss You So",
+            existingArtist: "dopuu",
+            candidateTitle: "Miss You So",
+            candidateArtist: "Ye",
+            bareFileName: "Miss You So",
+            source: "LRCLIB"
+        ))
+    }
+
+    func testLocalMediaCacheProxyPoisonRejectionAndFastImportHTMLGuard() throws {
+        let remoteURL = URL(string: "https://example.com/audio_test_\(UUID().uuidString).m4a")!
+        let key = LocalMediaCacheProxy.cacheKey(for: remoteURL.absoluteString)
+        LocalMediaCacheProxy.recordUpstreamFailure(statusCode: 403, forKey: key)
+        XCTAssertEqual(LocalMediaCacheProxy.upstreamFailureStatus(for: remoteURL), 403)
+        LocalMediaCacheProxy.clearUpstreamFailure(for: remoteURL)
+        XCTAssertNil(LocalMediaCacheProxy.upstreamFailureStatus(for: remoteURL))
+
+        try FileManager.default.createDirectory(at: LocalMediaCacheProxy.proxyCacheDirectory, withIntermediateDirectories: true)
+        let binURL = LocalMediaCacheProxy.proxyCacheDirectory.appendingPathComponent("\(key).bin")
+        let metaURL = LocalMediaCacheProxy.proxyCacheDirectory.appendingPathComponent("\(key).meta")
+        defer {
+            try? FileManager.default.removeItem(at: binURL)
+            try? FileManager.default.removeItem(at: metaURL)
+        }
+
+        // Undersized < 2048 B cache entry must be treated as poisoned and deleted
+        try Data(repeating: 0x41, count: 512).write(to: binURL)
+        try Data("audio/mp4".utf8).write(to: metaURL)
+        XCTAssertNil(LocalMediaCacheProxy.cachedMetadata(for: remoteURL))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: binURL.path))
+
+        // >= 2048 B cache entry with text/html MIME must also be rejected and deleted
+        try Data(repeating: 0x42, count: 4096).write(to: binURL)
+        try Data("text/html; charset=utf-8".utf8).write(to: metaURL)
+        XCTAssertNil(LocalMediaCacheProxy.cachedMetadata(for: remoteURL))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: binURL.path))
+
+        // fastImportDownloadedFile must reject HTML error pages saved with .m4a extension
+        let htmlTempURL = FileManager.default.temporaryDirectory.appendingPathComponent("html_error_\(UUID().uuidString).m4a")
+        try Data("<!DOCTYPE html><html><body>403 Forbidden</body></html>".utf8).write(to: htmlTempURL)
+        defer { try? FileManager.default.removeItem(at: htmlTempURL) }
+        XCTAssertNil(MediaManager.shared.fastImportDownloadedFile(
+            from: htmlTempURL,
+            preferredFileName: "html_error.m4a",
+            title: "Friends",
+            artist: nil,
+            uploaderName: "datfootdive",
+            durationSeconds: 68,
+            sourceVideoID: nil,
+            playlistID: nil,
+            enqueueSongID: false,
+            flushState: false
+        ))
+
+        // configureKSOptions skips re-appending upstream headers on 127.0.0.1 loopback proxy and enables reconnect
+        let loopbackOptions = KSOptions()
+        let loopbackURL = URL(string: "http://127.0.0.1:54321/stream?k=1")!
+        MediaManager.configureKSOptions(
+            loopbackOptions,
+            url: loopbackURL,
+            headers: ["User-Agent": "SentinelUpstreamUA/1.0"],
+            isVideo: false,
+            appInBackground: true
+        )
+        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect"], "1")
+        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect_streamed"], "1")
+        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect_delay_max"], "2")
+        XCTAssertTrue(loopbackOptions.videoDisable)
+        XCTAssertNotEqual(loopbackOptions.userAgent, "SentinelUpstreamUA/1.0")
+
+        let directOptions = KSOptions()
+        let directURL = URL(string: "https://rr1---sn-example.googlevideo.com/videoplayback")!
+        MediaManager.configureKSOptions(
+            directOptions,
+            url: directURL,
+            headers: ["User-Agent": "SentinelUpstreamUA/1.0"],
+            isVideo: false,
+            appInBackground: false
+        )
+        XCTAssertEqual(directOptions.userAgent, "SentinelUpstreamUA/1.0")
     }
 }

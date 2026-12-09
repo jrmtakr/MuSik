@@ -1303,18 +1303,32 @@ final class WebMediaDownloader {
                 let videoStreams = ytResult.streams.filter { !$0.isAudio }
                 let ordered = videoStreams.isEmpty ? ytResult.streams : videoStreams
                 if let primary = ordered.first {
-                    let ytSanitized = (title?.isEmpty == false)
-                        ? nil
-                        : ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: ytResult.title, rawAuthor: ytResult.author ?? primary.author)
+                    let rawYTTitle: String = {
+                        if !ytResult.title.isEmpty && ytResult.title != "YouTube Video" {
+                            return ytResult.title
+                        }
+                        if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                            return t
+                        }
+                        return primary.title ?? "YouTube Video"
+                    }()
+                    let resolvedName = await SongIdentificationService.resolveYouTubeTrackName(
+                        rawTitle: rawYTTitle,
+                        rawChannel: ytResult.author ?? primary.author,
+                        shortDescription: ytResult.shortDescription,
+                        durationSeconds: ytResult.durationSeconds ?? primary.durationSeconds,
+                        videoID: videoID,
+                        allowNetwork: true
+                    )
                     let patchedPrimary = DetectedBrowserMedia(
                         url: primary.url,
                         pairedAudioURL: primary.pairedAudioURL,
                         isHLS: primary.isHLS,
                         isAudio: primary.isAudio,
-                        title: ytSanitized?.title ?? title!,
-                        author: ytSanitized != nil ? ytSanitized?.artist : (ytResult.author ?? primary.author),
-                        uploader: ytSanitized?.uploader,
-                        releaseTags: ytSanitized?.smallLabels.isEmpty == false ? ytSanitized?.smallLabels : nil,
+                        title: resolvedName.title,
+                        author: resolvedName.artist,
+                        uploader: resolvedName.uploader,
+                        releaseTags: resolvedName.smallLabels.isEmpty ? nil : resolvedName.smallLabels,
                         qualityLabel: primary.qualityLabel,
                         referer: primary.referer,
                         customHeaders: primary.customHeaders,
@@ -2672,7 +2686,28 @@ final class WebMediaDownloader {
         }
         let candidates = Self.prioritizeCandidatesForImport(rawCandidates, preferAudioOnly: preferAudioOnly)
         let maxSec = maxDurationMinutes > 0 ? Double(maxDurationMinutes * 60) : nil
-        let cleanTitle = sanitizedTitle(media.title, fallbackURL: media.url, defaultTitle: "Track")
+        let resolvedYTName: SongIdentificationService.ResolvedYouTubeName?
+        if let vid = sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !vid.isEmpty,
+           targetPlaylistID == nil || (media.uploader == nil && media.releaseTags == nil && (media.author.map { ArtistDatabase.looksLikeUploaderChannel($0) } ?? false)) {
+            resolvedYTName = await SongIdentificationService.resolveYouTubeTrackName(
+                rawTitle: media.title ?? (media.url.deletingPathExtension().lastPathComponent),
+                rawChannel: media.uploader ?? media.author,
+                durationSeconds: media.durationSeconds,
+                videoID: vid,
+                allowNetwork: true
+            )
+        } else {
+            resolvedYTName = nil
+        }
+        let resolvedTitleForImport = resolvedYTName?.title ?? media.title
+        let resolvedArtistForImport: String? = resolvedYTName != nil ? resolvedYTName?.artist : media.author
+        let resolvedUploaderForImport = resolvedYTName?.uploader ?? media.uploader
+        let resolvedTagsForImport: [String]? = {
+            if let tags = resolvedYTName?.smallLabels, !tags.isEmpty { return tags }
+            return media.releaseTags
+        }()
+        let cleanTitle = sanitizedTitle(resolvedTitleForImport, fallbackURL: media.url, defaultTitle: "Track")
 
         if let maxSec,
            let known = media.durationSeconds,
@@ -2716,10 +2751,10 @@ final class WebMediaDownloader {
                     if let saved = MediaManager.shared.fastImportDownloadedFile(
                         from: tempURL,
                         preferredFileName: "\(cleanTitle).\(hlsOut.ext)",
-                        title: candidate.title ?? cleanTitle,
-                        artist: candidate.author,
-                        uploaderName: candidate.uploader,
-                        releaseTags: candidate.releaseTags,
+                        title: resolvedTitleForImport ?? candidate.title ?? cleanTitle,
+                        artist: resolvedArtistForImport,
+                        uploaderName: resolvedUploaderForImport,
+                        releaseTags: resolvedTagsForImport,
                         durationSeconds: candidate.durationSeconds,
                         sourceVideoID: sourceVideoID,
                         playlistID: targetPlaylistID,
@@ -2797,10 +2832,10 @@ final class WebMediaDownloader {
                 if let saved = MediaManager.shared.fastImportDownloadedFile(
                     from: muxedTemp,
                     preferredFileName: "\(cleanTitle).mp4",
-                    title: candidate.title ?? cleanTitle,
-                    artist: candidate.author,
-                    uploaderName: candidate.uploader,
-                    releaseTags: candidate.releaseTags,
+                    title: resolvedTitleForImport ?? candidate.title ?? cleanTitle,
+                    artist: resolvedArtistForImport,
+                    uploaderName: resolvedUploaderForImport,
+                    releaseTags: resolvedTagsForImport,
                     durationSeconds: candidate.durationSeconds,
                     sourceVideoID: sourceVideoID,
                     playlistID: targetPlaylistID,
@@ -2853,10 +2888,10 @@ final class WebMediaDownloader {
                 if let saved = MediaManager.shared.fastImportDownloadedFile(
                     from: finalTemp,
                     preferredFileName: "\(cleanTitle).\(finalExt)",
-                    title: candidate.title ?? cleanTitle,
-                    artist: candidate.author,
-                    uploaderName: candidate.uploader,
-                    releaseTags: candidate.releaseTags,
+                    title: resolvedTitleForImport ?? candidate.title ?? cleanTitle,
+                    artist: resolvedArtistForImport,
+                    uploaderName: resolvedUploaderForImport,
+                    releaseTags: resolvedTagsForImport,
                     durationSeconds: candidate.durationSeconds,
                     sourceVideoID: sourceVideoID,
                     playlistID: targetPlaylistID,

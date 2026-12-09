@@ -141,6 +141,8 @@ struct PlaylistImportTrackJob: Identifiable, Codable, Hashable, Sendable {
     var totalAttempts: Int?
     var uploader: String? = nil
     var smallLabels: [String]? = nil
+    var rawVideoTitle: String? = nil
+    var rawChannelName: String? = nil
 }
 
 struct PlaylistImportJob: Identifiable, Codable, Sendable {
@@ -899,7 +901,9 @@ final class PlaylistImportManager {
                             resolvedViaBrowser: false,
                             retryCount: 0,
                             uploader: track.uploader,
-                            smallLabels: track.smallLabels.isEmpty ? nil : track.smallLabels
+                            smallLabels: track.smallLabels.isEmpty ? nil : track.smallLabels,
+                            rawVideoTitle: track.rawTitle,
+                            rawChannelName: track.rawChannel
                         )
                     )
                     jobs[idx].skippedCount += 1
@@ -920,7 +924,9 @@ final class PlaylistImportManager {
                     resolvedViaBrowser: false,
                     retryCount: 0,
                     uploader: track.uploader,
-                    smallLabels: track.smallLabels.isEmpty ? nil : track.smallLabels
+                    smallLabels: track.smallLabels.isEmpty ? nil : track.smallLabels,
+                    rawVideoTitle: track.rawTitle,
+                    rawChannelName: track.rawChannel
                 )
             )
         }
@@ -1282,26 +1288,43 @@ final class PlaylistImportManager {
         // single blocked CDN URL never fails the whole track.
         // While the app is open, the first try uses it too: it downloads in pieces, several at once, which YouTube
         // serves far faster than one long download (the background download stays as the fallback).
-        let rawTitleForImport = track.title.isEmpty ? resolvedResult.title : track.title
-        let rawChannelForImport = resolvedResult.author ?? (track.uploader ?? track.artist)
         let platform = sourcePlatform(forJobID: jobID)
         let isCatalogPlaylist = (platform == .spotify || platform == .appleMusic)
-        let sanitizedYT: ArtistDatabase.YouTubeTrackMetadata? = isCatalogPlaylist
-            ? nil
-            : ArtistDatabase.sanitizeYouTubeTrackDetails(
+        let rawTitleForImport: String = {
+            if !resolvedResult.title.isEmpty && resolvedResult.title != "YouTube Video" {
+                return resolvedResult.title
+            }
+            return track.rawVideoTitle?.isEmpty == false ? track.rawVideoTitle! : track.title
+        }()
+        let rawChannelForImport: String? = resolvedResult.author
+            ?? (track.rawChannelName?.isEmpty == false ? track.rawChannelName : nil)
+            ?? track.uploader
+            ?? (track.artist.isEmpty ? nil : track.artist)
+
+        let ytResolvedName: SongIdentificationService.ResolvedYouTubeName?
+        if isCatalogPlaylist {
+            ytResolvedName = nil
+        } else {
+            ytResolvedName = await SongIdentificationService.resolveYouTubeTrackName(
                 rawTitle: rawTitleForImport,
-                rawAuthor: rawChannelForImport.isEmpty ? nil : rawChannelForImport
+                rawChannel: rawChannelForImport,
+                shortDescription: resolvedResult.shortDescription,
+                durationSeconds: resolvedResult.durationSeconds,
+                videoID: resolvedVideoID,
+                allowNetwork: true
             )
-        let finalTrackTitle = sanitizedYT?.title.isEmpty == false ? sanitizedYT!.title : rawTitleForImport
+            guard stillValid() else { return }
+        }
+        let finalTrackTitle = ytResolvedName?.title.isEmpty == false ? ytResolvedName!.title : rawTitleForImport
         let finalTrackArtist: String? = isCatalogPlaylist
-            ? (track.artist.isEmpty ? sanitizedYT?.artist : track.artist)
-            : sanitizedYT?.artist
+            ? (track.artist.isEmpty ? nil : track.artist)
+            : ytResolvedName?.artist
         let finalUploader: String? = isCatalogPlaylist
             ? nil
-            : (sanitizedYT?.uploader ?? track.uploader)
+            : (ytResolvedName?.uploader ?? track.uploader)
         let finalSmallLabels: [String] = {
             var merged = track.smallLabels ?? []
-            for tag in sanitizedYT?.smallLabels ?? [] where !merged.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+            for tag in ytResolvedName?.smallLabels ?? [] where !merged.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
                 merged.append(tag)
             }
             return merged
@@ -1576,7 +1599,14 @@ final class PlaylistImportManager {
 
         let fileSize = (try? stagedFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         let hasBadHTTPStatus = httpStatusCode.map { !(200...299).contains($0) } ?? false
-        if hasBadHTTPStatus || fileSize < 2048 {
+        let looksLikeHTMLPayload: Bool = {
+            guard let fh = try? FileHandle(forReadingFrom: stagedFileURL),
+                  let headData = try? fh.read(upToCount: 256) else { return false }
+            try? fh.close()
+            let lower = String(decoding: headData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lower.hasPrefix("<!doctype html") || lower.hasPrefix("<html") || lower.hasPrefix("{\"error\"")
+        }()
+        if hasBadHTTPStatus || fileSize < 2048 || looksLikeHTMLPayload {
             try? FileManager.default.removeItem(at: stagedFileURL)
             removePairedVideoURL(forTrackID: metadata.trackID)
             let reason: PlaylistImportFailureReason

@@ -1080,7 +1080,28 @@ final class GroupPlaylistService {
             headers: primaryRemote.customHeaders,
             isVideo: DiscoverQueueService.candidateIsVideo(primaryRemote, preferVideo: false),
             keepExternalQueue: true,
-            fallbackCandidates: remoteFallbacks
+            sourceVideoID: vid,
+            fallbackCandidates: remoteFallbacks,
+            onRetryResolve: {
+                guard let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                    for: watchURL,
+                    videoID: vid,
+                    titleHint: track.title,
+                    authorHint: track.artist,
+                    durationHint: track.durationSeconds,
+                    bypassCache: true,
+                    interactiveFast: true,
+                    preferAudio: true,
+                    preferAlternateClients: true
+                ) else { return nil }
+                return DiscoverQueueService.prioritizedPlayableStreams(from: fresh.streams, preferVideo: false).map {
+                    RemoteStreamCandidate(
+                        url: $0.url,
+                        headers: $0.customHeaders,
+                        isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false)
+                    )
+                }
+            }
         )
         return true
     }

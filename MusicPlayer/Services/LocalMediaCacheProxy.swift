@@ -7,6 +7,7 @@ private final class ProxyRuntimeState: @unchecked Sendable {
     private let lock = NSLock()
     var port: UInt16?
     var storedHeadersByKey: [String: [String: String]] = [:]
+    var upstreamFailuresByKey: [String: (statusCode: Int, at: Date)] = [:]
 
     func setPort(_ port: UInt16?) {
         lock.lock()
@@ -32,9 +33,37 @@ private final class ProxyRuntimeState: @unchecked Sendable {
         return storedHeadersByKey[key] ?? [:]
     }
 
+    func recordUpstreamFailure(statusCode: Int, forKey key: String) {
+        lock.lock()
+        upstreamFailuresByKey[key] = (statusCode, Date())
+        if upstreamFailuresByKey.count > 256 {
+            let cutoff = Date().addingTimeInterval(-90)
+            upstreamFailuresByKey = upstreamFailuresByKey.filter { $0.value.at > cutoff }
+        }
+        lock.unlock()
+    }
+
+    func upstreamFailureStatus(forKey key: String) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = upstreamFailuresByKey[key] else { return nil }
+        if Date().timeIntervalSince(entry.at) > 90 {
+            upstreamFailuresByKey.removeValue(forKey: key)
+            return nil
+        }
+        return entry.statusCode
+    }
+
+    func clearUpstreamFailure(forKey key: String) {
+        lock.lock()
+        upstreamFailuresByKey.removeValue(forKey: key)
+        lock.unlock()
+    }
+
     func clearHeaders() {
         lock.lock()
         storedHeadersByKey.removeAll()
+        upstreamFailuresByKey.removeAll()
         lock.unlock()
     }
 }
@@ -183,17 +212,40 @@ final class LocalMediaCacheProxy {
         cachedMetadata(for: remoteURL)?.dataURL
     }
 
+    nonisolated static func upstreamFailureStatus(for remoteURL: URL) -> Int? {
+        let key = cacheKey(for: remoteURL.absoluteString)
+        return runtimeState.upstreamFailureStatus(forKey: key)
+    }
+
+    nonisolated static func clearUpstreamFailure(for remoteURL: URL) {
+        let key = cacheKey(for: remoteURL.absoluteString)
+        runtimeState.clearUpstreamFailure(forKey: key)
+    }
+
+    nonisolated static func recordUpstreamFailure(statusCode: Int, forKey key: String) {
+        runtimeState.recordUpstreamFailure(statusCode: statusCode, forKey: key)
+    }
+
     nonisolated static func cachedMetadata(for remoteURL: URL) -> (dataURL: URL, mimeType: String?)? {
         let key = cacheKey(for: remoteURL.absoluteString)
         let bin = proxyCacheDirectory.appendingPathComponent("\(key).bin")
+        let meta = proxyCacheDirectory.appendingPathComponent("\(key).meta")
         guard FileManager.default.fileExists(atPath: bin.path),
               let attrs = try? FileManager.default.attributesOfItem(atPath: bin.path),
               let size = (attrs[.size] as? NSNumber)?.int64Value,
-              size > 0 else {
+              size >= 2048 else {
+            if FileManager.default.fileExists(atPath: bin.path) {
+                try? FileManager.default.removeItem(at: bin)
+                try? FileManager.default.removeItem(at: meta)
+            }
             return nil
         }
-        let meta = proxyCacheDirectory.appendingPathComponent("\(key).meta")
         let savedMime = (try? String(contentsOf: meta, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let lowerMime = savedMime?.lowercased(), lowerMime.hasPrefix("text/") || lowerMime.contains("html") {
+            try? FileManager.default.removeItem(at: bin)
+            try? FileManager.default.removeItem(at: meta)
+            return nil
+        }
         return (bin, savedMime?.isEmpty == false ? savedMime : nil)
     }
 
@@ -220,7 +272,7 @@ final class LocalMediaCacheProxy {
         cachedBytes = 0
     }
 
-    nonisolated private static func cacheKey(for urlString: String) -> String {
+    nonisolated static func cacheKey(for urlString: String) -> String {
         let digest = SHA256.hash(data: Data(urlString.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
@@ -290,9 +342,13 @@ final class LocalMediaCacheProxy {
             if FileManager.default.fileExists(atPath: cacheBin.path),
                let attrs = try? FileManager.default.attributesOfItem(atPath: cacheBin.path),
                let totalSize = (attrs[.size] as? NSNumber)?.int64Value,
-               totalSize > 0 {
+               totalSize >= 2048 {
                 let savedMime = (try? String(contentsOf: cacheMeta, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let mime = (savedMime?.isEmpty == false ? savedMime! : inferredMIME(for: targetURL))
+                if let lowerSaved = savedMime?.lowercased(), lowerSaved.hasPrefix("text/") || lowerSaved.contains("html") {
+                    try? FileManager.default.removeItem(at: cacheBin)
+                    try? FileManager.default.removeItem(at: cacheMeta)
+                } else {
+                    let mime = (savedMime?.isEmpty == false ? savedMime! : inferredMIME(for: targetURL))
 
                 if method == "HEAD" {
                     sendHeaderOnly(
@@ -340,18 +396,22 @@ final class LocalMediaCacheProxy {
                     }
                 }
 
-                if let fh = try? FileHandle(forReadingFrom: cacheBin) {
-                    streamFileRange(
-                        handle: fh,
-                        startOffset: 0,
-                        length: totalSize,
-                        connection: connection,
-                        status: "200 OK",
-                        contentType: mime,
-                        extraHeaders: ["Accept-Ranges": "bytes"]
-                    )
-                    return
+                    if let fh = try? FileHandle(forReadingFrom: cacheBin) {
+                        streamFileRange(
+                            handle: fh,
+                            startOffset: 0,
+                            length: totalSize,
+                            connection: connection,
+                            status: "200 OK",
+                            contentType: mime,
+                            extraHeaders: ["Accept-Ranges": "bytes"]
+                        )
+                        return
+                    }
                 }
+            } else if FileManager.default.fileExists(atPath: cacheBin.path) {
+                try? FileManager.default.removeItem(at: cacheBin)
+                try? FileManager.default.removeItem(at: cacheMeta)
             }
 
             var request = URLRequest(url: targetURL)
@@ -370,6 +430,11 @@ final class LocalMediaCacheProxy {
                         sendSimpleResponse(connection: connection, status: "502 Bad Gateway", body: Data())
                         return
                     }
+                    if httpResp.statusCode >= 400 {
+                        recordUpstreamFailure(statusCode: httpResp.statusCode, forKey: key)
+                    } else {
+                        runtimeState.clearUpstreamFailure(forKey: key)
+                    }
                     let mime = httpResp.mimeType ?? inferredMIME(for: targetURL)
                     sendHeaderOnly(
                         connection: connection,
@@ -386,6 +451,7 @@ final class LocalMediaCacheProxy {
             let context = ProxyStreamContext(
                 connection: connection,
                 targetURL: targetURL,
+                cacheKey: key,
                 cacheBin: cacheBin,
                 cacheMeta: cacheMeta
             )
@@ -592,20 +658,23 @@ private final class ProxyStreamContext: @unchecked Sendable {
     let queue = DispatchQueue(label: "com.personal.musicplayer.proxy.upstream", qos: .userInitiated)
     let connection: NWConnection
     let targetURL: URL
+    let cacheKey: String
     let cacheBin: URL
     let cacheMeta: URL
 
     var didSendHeader = false
     var mime = "video/mp4"
     var canCache = false
+    var expectedLength: Int64 = -1
     var tempCacheURL: URL?
     var tempHandle: FileHandle?
     var writtenBytes: Int64 = 0
     private static let maxCacheBytes: Int64 = 250 * 1024 * 1024
 
-    init(connection: NWConnection, targetURL: URL, cacheBin: URL, cacheMeta: URL) {
+    init(connection: NWConnection, targetURL: URL, cacheKey: String, cacheBin: URL, cacheMeta: URL) {
         self.connection = connection
         self.targetURL = targetURL
+        self.cacheKey = cacheKey
         self.cacheBin = cacheBin
         self.cacheMeta = cacheMeta
     }
@@ -616,21 +685,29 @@ private final class ProxyStreamContext: @unchecked Sendable {
             self.didSendHeader = true
             let resolvedMime = httpResp.mimeType ?? LocalMediaCacheProxy.inferredMIME(for: self.targetURL)
             self.mime = resolvedMime
+            let lowerMime = resolvedMime.lowercased()
             let contentRange = httpResp.value(forHTTPHeaderField: "Content-Range")
             let isCompleteZero = LocalMediaCacheProxy.isCompleteRangeFromZero(statusCode: httpResp.statusCode, contentRange: contentRange)
             let expected = httpResp.expectedContentLength
+            self.expectedLength = expected
 
-            if (httpResp.statusCode == 200 || isCompleteZero),
-               expected <= Self.maxCacheBytes,
-               !FileManager.default.fileExists(atPath: self.cacheBin.path) {
-                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("proxy_\(UUID().uuidString).tmp")
-                FileManager.default.createFile(atPath: tmp.path, contents: nil)
-                if let handle = try? FileHandle(forWritingTo: tmp) {
-                    self.tempCacheURL = tmp
-                    self.tempHandle = handle
-                    self.canCache = true
-                } else {
-                    try? FileManager.default.removeItem(at: tmp)
+            if httpResp.statusCode >= 400 {
+                LocalMediaCacheProxy.recordUpstreamFailure(statusCode: httpResp.statusCode, forKey: self.cacheKey)
+            } else if (200...299).contains(httpResp.statusCode) {
+                if (httpResp.statusCode == 200 || isCompleteZero),
+                   !lowerMime.hasPrefix("text/"),
+                   !lowerMime.contains("html"),
+                   expected <= Self.maxCacheBytes,
+                   !FileManager.default.fileExists(atPath: self.cacheBin.path) {
+                    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("proxy_\(UUID().uuidString).tmp")
+                    FileManager.default.createFile(atPath: tmp.path, contents: nil)
+                    if let handle = try? FileHandle(forWritingTo: tmp) {
+                        self.tempCacheURL = tmp
+                        self.tempHandle = handle
+                        self.canCache = true
+                    } else {
+                        try? FileManager.default.removeItem(at: tmp)
+                    }
                 }
             }
 
@@ -669,11 +746,22 @@ private final class ProxyStreamContext: @unchecked Sendable {
     func handleCompletion(error: Error?) {
         queue.async {
             let tmp = self.tempCacheURL
-            let canCommit = self.canCache && error == nil && self.writtenBytes > 0
+            let lengthMatches = self.expectedLength <= 0 || self.writtenBytes >= self.expectedLength
+            var canCommit = self.canCache && error == nil && self.writtenBytes >= 2048 && lengthMatches
             try? self.tempHandle?.close()
             self.tempHandle = nil
             self.tempCacheURL = nil
             self.canCache = false
+
+            if canCommit, let tmp,
+               let readFH = try? FileHandle(forReadingFrom: tmp),
+               let head = try? readFH.read(upToCount: 256) {
+                try? readFH.close()
+                let headLower = String(decoding: head, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if headLower.hasPrefix("<!doctype html") || headLower.hasPrefix("<html") || headLower.hasPrefix("{\"error\"") {
+                    canCommit = false
+                }
+            }
 
             if canCommit, let tmp {
                 try? FileManager.default.createDirectory(at: LocalMediaCacheProxy.proxyCacheDirectory, withIntermediateDirectories: true)

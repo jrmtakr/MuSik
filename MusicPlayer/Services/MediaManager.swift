@@ -1037,6 +1037,24 @@ final class MediaManager {
         conflictAction: DuplicateConflictAction = .keepBoth
     ) -> MediaItem? {
         let targetName = preferredFileName ?? tempURL.lastPathComponent
+        let lowerExt = (targetName as NSString).pathExtension.lowercased()
+        let nonMediaPayloadExts: Set<String> = ["m3u8", "movpkg", "jpg", "jpeg", "png", "heic", "webp", "gif", "pdf", "epub", "cbz", "txt", "json"]
+        if !lowerExt.isEmpty && !nonMediaPayloadExts.contains(lowerExt) {
+            let srcSize = (try? tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let looksBad: Bool = {
+                guard srcSize > 0 else { return true }
+                guard let fh = try? FileHandle(forReadingFrom: tempURL),
+                      let head = try? fh.read(upToCount: 256) else { return false }
+                try? fh.close()
+                let headLower = String(decoding: head, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return headLower.hasPrefix("<!doctype html") || headLower.hasPrefix("<html") || headLower.hasPrefix("{\"error\"")
+            }()
+            if looksBad {
+                try? FileManager.default.removeItem(at: tempURL)
+                errorMessage = "Downloaded file was corrupted or blocked by server."
+                return nil
+            }
+        }
         let targetDir = folderURL(for: folderPath)
         let destURL = conflictAction == .overwrite
             ? targetDir.appendingPathComponent(targetName)
@@ -1294,13 +1312,21 @@ final class MediaManager {
         options.videoDisable = !isVideo || appInBackground
 
         guard !url.isFileURL else { return }
-        let resolved = resolvedFFmpegOptionValues(headers: headers)
-        options.userAgent = resolved.userAgent
-        if !resolved.extraHeaders.isEmpty {
-            options.appendHeader(resolved.extraHeaders)
+        let isLoopbackProxy = (url.host == "127.0.0.1" || url.host == "localhost")
+        if !isLoopbackProxy {
+            let resolved = resolvedFFmpegOptionValues(headers: headers)
+            options.userAgent = resolved.userAgent
+            if !resolved.extraHeaders.isEmpty {
+                options.appendHeader(resolved.extraHeaders)
+            }
         }
         if options.formatContextOptions["rw_timeout"] == nil {
-            options.formatContextOptions["rw_timeout"] = resolved.rwTimeout
+            options.formatContextOptions["rw_timeout"] = resolvedFFmpegOptionValues(headers: headers).rwTimeout
+        }
+        if options.formatContextOptions["reconnect"] == nil {
+            options.formatContextOptions["reconnect"] = "1"
+            options.formatContextOptions["reconnect_streamed"] = "1"
+            options.formatContextOptions["reconnect_delay_max"] = "2"
         }
     }
 
@@ -1469,14 +1495,20 @@ final class MediaManager {
                     }
                 } else if itemObj.status == .failed {
                     let underlyingErr = itemObj.error?.localizedDescription ?? "unknown"
+                    let upstreamErr = LocalMediaCacheProxy.upstreamFailureStatus(for: candidate.url)
                     DispatchQueue.main.async {
                         guard let self,
                               self.remoteAttemptToken == token,
                               self.player?.currentItem === itemObj else { return }
                         self.remoteLoadWatchdogTask?.cancel()
                         self.remoteLoadWatchdogTask = nil
-                        DebugLogBuffer.shared.append("MJRM remote AVPlayer failed (\(underlyingErr)); trying FFmpeg")
-                        self.playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token)
+                        if upstreamErr != nil && (!self.remotePlaybackFallbackQueue.isEmpty || self.remoteFallbackRetryHandler != nil) {
+                            DebugLogBuffer.shared.append("MJRM remote AVPlayer failed with HTTP \(upstreamErr!); skipping FFmpeg for fallback")
+                            self.handleRemotePlaybackFailure(forToken: token, errorDescription: "HTTP \(upstreamErr!)")
+                        } else {
+                            DebugLogBuffer.shared.append("MJRM remote AVPlayer failed (\(underlyingErr)); trying FFmpeg via proxy")
+                            self.playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token)
+                        }
                     }
                 }
             }
@@ -1495,7 +1527,7 @@ final class MediaManager {
                     return
                 }
                 DebugLogBuffer.shared.append("MJRM remote AVPlayer stalled loading stream; trying fallback")
-                if !self.remotePlaybackFallbackQueue.isEmpty {
+                if !self.remotePlaybackFallbackQueue.isEmpty || self.remoteFallbackRetryHandler != nil {
                     self.handleRemotePlaybackFailure(forToken: token, errorDescription: "Timed out loading remote stream.")
                 } else {
                     self.playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token)
@@ -1570,12 +1602,27 @@ final class MediaManager {
         remoteLoadWatchdogTask?.cancel()
         remoteLoadWatchdogTask = nil
 
+        let resolvedPlayURL: URL = {
+            guard !url.isFileURL else { return url }
+            let lower = url.absoluteString.lowercased()
+            let ext = url.pathExtension.lowercased()
+            if ext == "m3u8" || lower.contains(".m3u8") {
+                return url
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
+            } else {
+                Task { @MainActor in LocalMediaCacheProxy.shared.start() }
+            }
+            return LocalMediaCacheProxy.proxiedURL(for: url, headers: headers)
+        }()
+
         let options = KSOptions()
         let appInBackground = isInBackground || (Thread.isMainThread && MainActor.assumeIsolated { UIApplication.shared.applicationState == .background })
-        Self.configureKSOptions(options, url: url, headers: headers, isVideo: item.isVideo, appInBackground: appInBackground)
+        Self.configureKSOptions(options, url: resolvedPlayURL, headers: headers, isVideo: item.isVideo, appInBackground: appInBackground)
 
         let bridge = KSMEPlayerBridge(manager: self)
-        let ksPlayer = KSMEPlayer(url: url, options: options)
+        let ksPlayer = KSMEPlayer(url: resolvedPlayURL, options: options)
         ksPlayer.delegate = bridge
         ksPlayer.playbackRate = playbackRate
 
@@ -3298,6 +3345,26 @@ final class MediaManager {
     ) -> MediaItem? {
         let cleanBase = sanitizeName((preferredFileName as NSString).deletingPathExtension)
         let ext = (preferredFileName as NSString).pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerExt = ext.lowercased()
+        let nonErrorCheckExts: Set<String> = ["m3u8", "movpkg", "jpg", "jpeg", "png", "heic", "webp", "gif"]
+        if !nonErrorCheckExts.contains(lowerExt) {
+            let srcSize = (try? tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let looksLikeErrorPayload: Bool = {
+                guard srcSize > 0 else { return true }
+                guard let fh = try? FileHandle(forReadingFrom: tempURL),
+                      let head = try? fh.read(upToCount: 256) else { return false }
+                try? fh.close()
+                let headLower = String(decoding: head, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return headLower.hasPrefix("<!doctype html")
+                    || headLower.hasPrefix("<html")
+                    || headLower.hasPrefix("{\"error\"")
+                    || headLower.hasPrefix("<error>")
+            }()
+            if looksLikeErrorPayload {
+                try? FileManager.default.removeItem(at: tempURL)
+                return nil
+            }
+        }
         let resolvedBase = cleanBase.isEmpty ? "Track_\(Int(Date().timeIntervalSince1970))" : String(cleanBase.prefix(120))
         let targetName = ext.isEmpty ? "\(resolvedBase).m4a" : "\(resolvedBase).\(ext)"
         let destURL = uniqueDestinationURL(for: targetName, inFolder: folderPath)
@@ -3323,14 +3390,21 @@ final class MediaManager {
         let cleanedArtistCandidate = artist?
             .replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let artistWasChannel: Bool = {
+            guard let a = cleanedArtistCandidate, !a.isEmpty else { return false }
+            return ArtistDatabase.looksLikeUploaderChannel(a)
+        }()
         let cleanArtist: String? = {
             guard let a = cleanedArtistCandidate, !a.isEmpty,
                   !ArtistDatabase.isUnknownArtistPlaceholder(a),
-                  !ArtistDatabase.isJunkArtistString(a) else { return nil }
+                  !ArtistDatabase.isJunkArtistString(a),
+                  !artistWasChannel else { return nil }
             return ArtistDatabase.canonicalizeYouTubeArtist(a)
         }()
         let cleanUploader = uploaderName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedUploader = (cleanUploader?.isEmpty == false) ? cleanUploader : nil
+        let resolvedUploader = (cleanUploader?.isEmpty == false)
+            ? cleanUploader
+            : (artistWasChannel ? cleanedArtistCandidate : nil)
         let cleanTags = releaseTags?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let resolvedTags = (cleanTags?.isEmpty == false) ? cleanTags : nil
         let cleanVID = sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5052,29 +5126,48 @@ final class MediaManager {
                     shouldRefreshNowPlaying = true
                 }
 
+                let sanitizedLocal = (!item.isVideo && !isArtistVerified(for: item))
+                    ? ArtistDatabase.sanitizeYouTubeTrackDetails(
+                        rawTitle: metadata.title,
+                        rawAuthor: ArtistDatabase.isUnknownArtistPlaceholder(metadata.artist) ? nil : metadata.artist
+                    )
+                    : nil
+
+                let effectiveMetaTitle = (sanitizedLocal?.title.isEmpty == false ? sanitizedLocal!.title : metadata.title)
                 if customMetadataByPath[path]?.title == nil,
                    titlesByPath[path] == nil,
-                   metadata.title != item.name {
-                    titlesByPath[path] = metadata.title
+                   effectiveMetaTitle != item.name {
+                    titlesByPath[path] = effectiveMetaTitle
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {
-                        items[idx].metadataTitle = metadata.title
+                        items[idx].metadataTitle = effectiveMetaTitle
                     }
                     if currentItem?.relativePath == path {
-                        currentItem?.metadataTitle = metadata.title
+                        currentItem?.metadataTitle = effectiveMetaTitle
                         shouldRefreshNowPlaying = true
                     }
                 }
 
+                let rawMetaArtist: String? = {
+                    if let sanitizedArtist = sanitizedLocal?.artist, !sanitizedArtist.isEmpty {
+                        return sanitizedArtist
+                    }
+                    guard !ArtistDatabase.isUnknownArtistPlaceholder(metadata.artist),
+                          !ArtistDatabase.isJunkArtistString(metadata.artist),
+                          !ArtistDatabase.looksLikeUploaderChannel(metadata.artist) else {
+                        return nil
+                    }
+                    return metadata.artist
+                }()
                 if !item.isVideo,
                    customMetadataByPath[path]?.artist == nil,
-                   !ArtistDatabase.isUnknownArtistPlaceholder(metadata.artist),
+                   let cleanMetaArtist = rawMetaArtist,
                    artistsByPath[path] == nil {
-                    artistsByPath[path] = metadata.artist
+                    artistsByPath[path] = cleanMetaArtist
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {
-                        items[idx].artist = metadata.artist
+                        items[idx].artist = cleanMetaArtist
                     }
                     if currentItem?.relativePath == path {
-                        currentItem?.artist = metadata.artist
+                        currentItem?.artist = cleanMetaArtist
                         shouldRefreshNowPlaying = true
                     }
                 }

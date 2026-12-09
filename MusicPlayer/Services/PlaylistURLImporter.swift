@@ -44,6 +44,8 @@ struct ExternalPlaylistTrack: Identifiable, Sendable {
     let id = UUID()
     let title: String
     let artist: String
+    let rawTitle: String
+    let rawChannel: String
     let uploader: String?
     let smallLabels: [String]
     let youtubeVideoID: String?
@@ -54,6 +56,8 @@ struct ExternalPlaylistTrack: Identifiable, Sendable {
     init(
         title: String,
         artist: String,
+        rawTitle: String? = nil,
+        rawChannel: String? = nil,
         uploader: String? = nil,
         smallLabels: [String] = [],
         youtubeVideoID: String?,
@@ -63,6 +67,8 @@ struct ExternalPlaylistTrack: Identifiable, Sendable {
     ) {
         self.title = title
         self.artist = artist
+        self.rawTitle = rawTitle ?? title
+        self.rawChannel = rawChannel ?? artist
         self.uploader = uploader
         self.smallLabels = smallLabels
         self.youtubeVideoID = youtubeVideoID
@@ -1029,10 +1035,13 @@ enum PlaylistURLImporter {
             }
         }
 
-        let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
+        let cleanedRawTitle = cleanTitle(rawTitle)
+        let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanedRawTitle, rawAuthor: rawArtist)
         return ExternalPlaylistTrack(
             title: sanitized.title,
             artist: sanitized.artist ?? "",
+            rawTitle: cleanedRawTitle,
+            rawChannel: rawArtist,
             uploader: sanitized.uploader,
             smallLabels: sanitized.smallLabels,
             youtubeVideoID: vid,
@@ -1083,10 +1092,13 @@ enum PlaylistURLImporter {
                 let rawArtist = ((item["artist"] as? String) ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let duration = (item["duration"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
+                let cleanedRawTitle = cleanTitle(rawTitle)
+                let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanedRawTitle, rawAuthor: rawArtist)
                 tracks.append(ExternalPlaylistTrack(
                     title: sanitized.title,
                     artist: sanitized.artist ?? "",
+                    rawTitle: cleanedRawTitle,
+                    rawChannel: rawArtist,
                     uploader: sanitized.uploader,
                     smallLabels: sanitized.smallLabels,
                     youtubeVideoID: vid,
@@ -1132,11 +1144,14 @@ enum PlaylistURLImporter {
                seenIDs.insert(vid).inserted {
                 let rawArtist = ytText(pv["shortBylineText"]) ?? ytText(pv["longBylineText"]) ?? ""
                 let duration = ytText(pv["lengthText"])
-                let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
+                let cleanedRawTitle = cleanTitle(rawTitle)
+                let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanedRawTitle, rawAuthor: rawArtist)
                 tracks.append(
                     ExternalPlaylistTrack(
                         title: sanitized.title,
                         artist: sanitized.artist ?? "",
+                        rawTitle: cleanedRawTitle,
+                        rawChannel: rawArtist,
                         uploader: sanitized.uploader,
                         smallLabels: sanitized.smallLabels,
                         youtubeVideoID: vid,
@@ -1155,11 +1170,14 @@ enum PlaylistURLImporter {
                seenIDs.insert(vid).inserted {
                 let rawArtist = ytText(ppv["shortBylineText"]) ?? ytText(ppv["longBylineText"]) ?? ""
                 let duration = ytText(ppv["lengthText"])
-                let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
+                let cleanedRawTitle = cleanTitle(rawTitle)
+                let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanedRawTitle, rawAuthor: rawArtist)
                 tracks.append(
                     ExternalPlaylistTrack(
                         title: sanitized.title,
                         artist: sanitized.artist ?? "",
+                        rawTitle: cleanedRawTitle,
+                        rawChannel: rawArtist,
                         uploader: sanitized.uploader,
                         smallLabels: sanitized.smallLabels,
                         youtubeVideoID: vid,
@@ -1193,10 +1211,25 @@ enum PlaylistURLImporter {
                        let fixed0 = (fixedColumns.first?["musicResponsiveListItemFixedColumnRenderer"] as? [String: Any])?["text"] {
                         duration = ytText(fixed0)
                     }
+                    let cleanedRawTitle = cleanTitle(rawTitle)
+                    let mliVideoType = (((overlayVid?["playNavigationEndpoint"] as? [String: Any])?["watchEndpoint"] as? [String: Any])?["watchEndpointMusicSupportedConfigs"] as? [String: Any]).flatMap { ($0["watchEndpointMusicConfig"] as? [String: Any])?["musicVideoType"] as? String }
+                        ?? (((mli["navigationEndpoint"] as? [String: Any])?["watchEndpoint"] as? [String: Any])?["watchEndpointMusicSupportedConfigs"] as? [String: Any]).flatMap { ($0["watchEndpointMusicConfig"] as? [String: Any])?["musicVideoType"] as? String }
+                    let isMusicCatalogItem = (mliVideoType == "MUSIC_VIDEO_TYPE_ATV")
+                    let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(
+                        rawTitle: cleanedRawTitle,
+                        rawAuthor: rawArtist,
+                        isTopicChannel: isMusicCatalogItem
+                    )
                     tracks.append(
                         ExternalPlaylistTrack(
-                            title: cleanTitle(rawTitle),
-                            artist: rawArtist,
+                            title: isMusicCatalogItem ? cleanedRawTitle : sanitized.title,
+                            artist: isMusicCatalogItem
+                                ? (rawArtist.isEmpty ? (sanitized.artist ?? "") : ArtistDatabase.canonicalizeYouTubeArtist(rawArtist))
+                                : (sanitized.artist ?? ""),
+                            rawTitle: cleanedRawTitle,
+                            rawChannel: rawArtist,
+                            uploader: isMusicCatalogItem ? nil : sanitized.uploader,
+                            smallLabels: sanitized.smallLabels,
                             youtubeVideoID: vid,
                             durationText: duration
                         )
@@ -1212,10 +1245,24 @@ enum PlaylistURLImporter {
                let rawTitle = ytText(mtri["title"]),
                seenIDs.insert(vid).inserted {
                 let rawArtist = ytArtistFromRuns(mtri["subtitle"])
+                let cleanedRawTitle = cleanTitle(rawTitle)
+                let mtriVideoType = (((mtri["navigationEndpoint"] as? [String: Any])?["watchEndpoint"] as? [String: Any])?["watchEndpointMusicSupportedConfigs"] as? [String: Any]).flatMap { ($0["watchEndpointMusicConfig"] as? [String: Any])?["musicVideoType"] as? String }
+                let isMusicCatalogItem = (mtriVideoType == "MUSIC_VIDEO_TYPE_ATV")
+                let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(
+                    rawTitle: cleanedRawTitle,
+                    rawAuthor: rawArtist,
+                    isTopicChannel: isMusicCatalogItem
+                )
                 tracks.append(
                     ExternalPlaylistTrack(
-                        title: cleanTitle(rawTitle),
-                        artist: rawArtist,
+                        title: isMusicCatalogItem ? cleanedRawTitle : sanitized.title,
+                        artist: isMusicCatalogItem
+                            ? (rawArtist.isEmpty ? (sanitized.artist ?? "") : ArtistDatabase.canonicalizeYouTubeArtist(rawArtist))
+                            : (sanitized.artist ?? ""),
+                        rawTitle: cleanedRawTitle,
+                        rawChannel: rawArtist,
+                        uploader: isMusicCatalogItem ? nil : sanitized.uploader,
+                        smallLabels: sanitized.smallLabels,
                         youtubeVideoID: vid,
                         durationText: nil
                     )
@@ -1235,11 +1282,14 @@ enum PlaylistURLImporter {
                    seenIDs.insert(vid).inserted {
                     let rawArtist = ytText(vr["shortBylineText"]) ?? ytText(vr["longBylineText"]) ?? ytText(vr["ownerText"]) ?? ""
                     let duration = ytText(vr["lengthText"])
-                    let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanTitle(rawTitle), rawAuthor: rawArtist)
+                    let cleanedRawTitle = cleanTitle(rawTitle)
+                    let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: cleanedRawTitle, rawAuthor: rawArtist)
                     tracks.append(
                         ExternalPlaylistTrack(
                             title: sanitized.title,
                             artist: sanitized.artist ?? "",
+                            rawTitle: cleanedRawTitle,
+                            rawChannel: rawArtist,
                             uploader: sanitized.uploader,
                             smallLabels: sanitized.smallLabels,
                             youtubeVideoID: vid,
@@ -1713,10 +1763,14 @@ enum PlaylistURLImporter {
                    let rawTitle = ytText(vr["title"]),
                    seen.insert(vid).inserted {
                     let owner = (ytText(vr["ownerText"]) ?? ytText(vr["longBylineText"]) ?? "")
-                        .replacingOccurrences(of: " - Topic", with: "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanedRaw = cleanTitle(rawTitle)
+                    let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(
+                        rawTitle: cleanedRaw,
+                        rawAuthor: owner.isEmpty ? nil : owner
+                    )
                     let durSec = parseDurationSeconds(ytText(vr["lengthText"]) ?? "").map { Double($0) }
-                    results.append((vid, cleanTitle(rawTitle), owner, durSec))
+                    results.append((vid, sanitized.title, sanitized.artist ?? "", durSec))
                     return
                 }
                 for (_, val) in dict {

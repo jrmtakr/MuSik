@@ -985,7 +985,28 @@ final class PartyQueueService {
             headers: primaryRemote.customHeaders,
             isVideo: DiscoverQueueService.candidateIsVideo(primaryRemote, preferVideo: false),
             keepExternalQueue: true,
-            fallbackCandidates: remoteFallbacks
+            sourceVideoID: vid,
+            fallbackCandidates: remoteFallbacks,
+            onRetryResolve: {
+                guard let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                    for: watchURL,
+                    videoID: vid,
+                    titleHint: targetEntry.title,
+                    authorHint: targetEntry.artist,
+                    durationHint: targetEntry.durationSeconds,
+                    bypassCache: true,
+                    interactiveFast: true,
+                    preferAudio: true,
+                    preferAlternateClients: true
+                ) else { return nil }
+                return DiscoverQueueService.prioritizedPlayableStreams(from: fresh.streams, preferVideo: false).map {
+                    RemoteStreamCandidate(
+                        url: $0.url,
+                        headers: $0.customHeaders,
+                        isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false)
+                    )
+                }
+            }
         )
         lastGuestSyncedTrackID = targetEntry.id
         return true
