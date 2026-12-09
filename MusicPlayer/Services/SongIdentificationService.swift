@@ -1679,7 +1679,10 @@ final class SongIdentificationService {
         guard !cleanCand.isEmpty else { return false }
 
         let seedLooksReal = !cleanSeed.isEmpty && !isGenericTitleHint(cleanSeed) && !isGenericTitleHint(bareFileName)
-        if seedLooksReal && !isTitleHidingFanUpload(bareFileName) && !isStrongCorrectionSource {
+        let allowCrossTitleReplacement = Self.isAuthoritativeSource(source)
+            || lowerSrc.contains("youtube music")
+            || lowerSrc.contains("topic description")
+        if seedLooksReal && !isTitleHidingFanUpload(bareFileName) && !allowCrossTitleReplacement {
             let titleMatch = similarity(cleanSeed, cleanCand)
             if titleMatch < 0.45 {
                 return false
@@ -1688,6 +1691,7 @@ final class SongIdentificationService {
                 && lowerExistingArtist != "unknown artist"
                 && lowerExistingArtist != "various artists"
                 && !ArtistDatabase.looksLikeUploaderChannel(cleanExistingArtist, customIgnoredChannels: ignoredChannels)
+                && !isStrongCorrectionSource
                 && !artistsAgree(cleanExistingArtist, candidateArtist) {
                 return false
             }
@@ -1731,8 +1735,14 @@ final class SongIdentificationService {
                 let part = String(rawPart).trimmingCharacters(in: .whitespacesAndNewlines)
                 let canon = ArtistDatabase.canonicalizeYouTubeArtist(part)
                 var forms = [normalize(part).joined(separator: " ")]
+                if let hit = ArtistDatabase.lookup(part) {
+                    let hitNorm = normalize(hit.canonicalName).joined(separator: " ")
+                    if !hitNorm.isEmpty && !forms.contains(hitNorm) {
+                        forms.append(hitNorm)
+                    }
+                }
                 let canonNorm = normalize(canon).joined(separator: " ")
-                if !canonNorm.isEmpty && canonNorm != forms[0] {
+                if !canonNorm.isEmpty && !forms.contains(canonNorm) {
                     forms.append(canonNorm)
                 }
                 return forms
@@ -2210,6 +2220,10 @@ final class SongIdentificationService {
                 if let badge = dict["metadataBadgeRenderer"] as? [String: Any] {
                     if let icon = badge["icon"] as? [String: Any],
                        (icon["iconType"] as? String) == "OFFICIAL_ARTIST_BADGE" {
+                        found = true
+                        return
+                    }
+                    if (badge["style"] as? String) == "BADGE_STYLE_TYPE_OFFICIAL_ARTIST" {
                         found = true
                         return
                     }

@@ -3137,7 +3137,7 @@ final class MuseJRMTests: XCTestCase {
             print("  MISS \(miss)")
         }
         XCTAssertTrue(badChannelLeaks.isEmpty, "Forbidden label/fan channels became artist: \(badChannelLeaks)")
-        XCTAssertGreaterThanOrEqual(passed, 165, "Expected at least 165/197 offline matches; got \(passed)/\(cases.count)")
+        XCTAssertGreaterThanOrEqual(passed, 180, "Expected at least 180/197 offline matches; got \(passed)/\(cases.count)")
     }
 
     func testYouTubeScreenshotRegressionsAndUnifiedResolver() async {
@@ -3295,9 +3295,9 @@ final class MuseJRMTests: XCTestCase {
             isVideo: false,
             appInBackground: true
         )
-        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect"] as? String, "1")
-        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect_streamed"] as? String, "1")
-        XCTAssertEqual(loopbackOptions.formatContextOptions["reconnect_delay_max"] as? String, "2")
+        XCTAssertEqual(String(describing: loopbackOptions.formatContextOptions["reconnect"] ?? ""), "1")
+        XCTAssertEqual(String(describing: loopbackOptions.formatContextOptions["reconnect_streamed"] ?? ""), "1")
+        XCTAssertEqual(String(describing: loopbackOptions.formatContextOptions["reconnect_delay_max"] ?? ""), "2")
         XCTAssertTrue(loopbackOptions.videoDisable)
         XCTAssertNotEqual(loopbackOptions.userAgent, "SentinelUpstreamUA/1.0")
 

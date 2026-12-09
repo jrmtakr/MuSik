@@ -1324,9 +1324,13 @@ final class MediaManager {
             options.formatContextOptions["rw_timeout"] = resolvedFFmpegOptionValues(headers: headers).rwTimeout
         }
         if options.formatContextOptions["reconnect"] == nil {
-            options.formatContextOptions["reconnect"] = "1"
-            options.formatContextOptions["reconnect_streamed"] = "1"
-            options.formatContextOptions["reconnect_delay_max"] = "2"
+            options.formatContextOptions["reconnect"] = 1
+        }
+        if options.formatContextOptions["reconnect_streamed"] == nil {
+            options.formatContextOptions["reconnect_streamed"] = 1
+        }
+        if options.formatContextOptions["reconnect_delay_max"] == nil {
+            options.formatContextOptions["reconnect_delay_max"] = 2
         }
     }
 

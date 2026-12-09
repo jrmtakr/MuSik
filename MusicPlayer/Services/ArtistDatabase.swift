@@ -120,7 +120,7 @@ enum ArtistDatabase {
 
     private static let channelKeywordTokens: [String] = [
         "lyrics", "lyric", "nightcore", "slowed", "reverb", "playlists", "playlist",
-        "music channel", "official channel", "top hits", "vibes", "mixes", "mixtape",
+        "music channel", "top hits", "vibes", "mixes", "mixtape",
         "unofficial", "audio only", "karaoke", "instrumental", "covers", "cover",
         "fanpage", "fan page", "archive", "vault", "records", "promotions", "promo",
         "network", "radio", "bollywood", "spotlight"
@@ -329,8 +329,13 @@ enum ArtistDatabase {
         // 5) Strip bracketed noise anywhere (`(Official Video)`, `[4K]`, `(Lyric Video)`, `(prod. ...)`, `[가사/Lyrics]`, `(華納official 官方完整版MV)`, `(電影《...》...)`),
         //    preserving parenthesized title parts with no noise keyword like `Luv(sic)`.
         working = working.replacingOccurrences(
-            of: #"(?i)[\(\[]\s*(?:(?:[^()\[\]]|\([^()]*\))*(?:official|clipe?\s+oficial|videoclipe|v[íi]deo\s+oficial|audio\s+oficial|offizielles\s+(?:musik)?video|not\s+a\s+mv|color\s+coded|eng\s+sub|가사|官方|music\s*video|ao\s+vivo|電影《[^》]+》)(?:[^()\[\]]|\([^()]*\))*|audio\s+preview|microfonado|re-recorded|explicit|clean|topic|full\s*ver\.?|original\s*ver\.?|video\s+clipe|from\s+"[^"]+"|aespa\s+Company\s+ver\.|G\.E\.M\.\s+Version|Willkommen[^)\]]*Version)\s*[\)\]]"#,
+            of: #"(?i)[\(\[]\s*(?:(?:[^()\[\]]|\([^()]*\))*(?:official|clipe?\s+oficial|videoclipe|v[íi]deo\s+oficial|audio\s+oficial|offizielles\s+(?:musik)?video|not\s+a\s+mv|color\s+coded|eng\s+sub|가사|官方|music\s*video|ao\s+vivo|電影《[^》]+》)(?:[^()\[\]]|\([^()]*\))*|dvd\s+[^)\]]+|audio\s+preview|microfonado|re-recorded|explicit|clean|topic|full\s*ver\.?|original\s*ver\.?|video\s+clipe|from\s+"[^"]+"|aespa\s+Company\s+ver\.|G\.E\.M\.\s+Version|Willkommen[^)\]]*Version)\s*[\)\]]"#,
             with: " ",
+            options: .regularExpression
+        )
+        working = working.replacingOccurrences(
+            of: #"(?i)\s*\bCGMV\b(?:\s*\([^\)]*\))?"#,
+            with: "",
             options: .regularExpression
         )
         let (withoutBracketNoise, _) = extractFeaturesAndStripNoise(from: working)
@@ -355,9 +360,9 @@ enum ArtistDatabase {
             }
         }
 
-        // 7) Clean trailing empty/dangling separator left by hash/noise removal (`Song -` -> `Song`).
+        // 7) Clean trailing empty/dangling separator left by hash/noise removal (`Song -` / `Song - -` -> `Song`).
         working = working
-            .replacingOccurrences(of: #"\s+[-–—|]\s*$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?:\s+[-–—|])+\s*$"#, with: "", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -623,13 +628,10 @@ enum ArtistDatabase {
             return (nil, raw)
         }
 
-        // Reject fan, leak, archive, lyrics, label, and generic uploader handles unconditionally.
-        if isJunkArtistString(raw) || looksLikeFanOrGenericUploader(raw) || looksLikeUploaderChannel(raw) {
-            return (nil, raw)
-        }
-
-        // 3) Explicit Official artist channel suffix or YouTube Official Artist badge
-        if let officialRegex = try? NSRegularExpression(
+        // 3) Explicit Official artist channel suffix or YouTube Official Artist badge (checked before channelKeywordTokens
+        //    so "<Artist> Official Channel" is recognized, while labels/fan channels remain blocked).
+        if !builtInKnownChannels.contains(normalizeLookupKey(raw)),
+           let officialRegex = try? NSRegularExpression(
             pattern: #"^(.+?)(?:\s*[-–—|]\s*|\s+)(?:official(?:\s+(?:artist|music|channel|youtube))+|official|ofici[ae]l)$"#,
             options: [.caseInsensitive]
         ),
@@ -643,6 +645,11 @@ enum ArtistDatabase {
                 && !looksLikeUploaderChannel(body) {
                 return (canonicalizeDualScriptArtist(body), nil)
             }
+            return (nil, raw)
+        }
+
+        // Reject fan, leak, archive, lyrics, label, and generic uploader handles unconditionally.
+        if isJunkArtistString(raw) || looksLikeFanOrGenericUploader(raw) || looksLikeUploaderChannel(raw) {
             return (nil, raw)
         }
 
@@ -947,6 +954,24 @@ enum ArtistDatabase {
                     }
                 }
             }
+            // Also handle `"Title" Artist` (e.g. `"Ainda Bem" Marisa Monte`) when trailing part is known or matches channel.
+            if let trailRegex = try? NSRegularExpression(pattern: #"^["\u201C]([^"\u201D]{1,80})["\u201D]\s+(.+)$"#),
+               let m = trailRegex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
+               let r1 = Range(m.range(at: 1), in: working),
+               let r2 = Range(m.range(at: 2), in: working) {
+                let qTitle = cleanDualScriptTitle(String(working[r1]))
+                let qTrail = String(working[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !qTitle.isEmpty && !qTrail.isEmpty && !isJunkArtistString(qTrail) && !looksLikeUploaderChannel(qTrail) {
+                    let chMatch = rawAuthor.map { normalizeLookupKey(qTrail) == normalizeLookupKey($0) } ?? false
+                    if isDualScriptKnownArtist(qTrail) || chMatch {
+                        let cArtist = canonicalizeDualScriptArtist(qTrail)
+                        resolvedTitle = qTitle
+                        resolvedArtist = cArtist
+                        appendCandidate(title: qTitle, artist: cArtist)
+                        return true
+                    }
+                }
+            }
             return false
         }()
 
@@ -958,12 +983,15 @@ enum ArtistDatabase {
         //      "Bad Bunny - Tití Me Preguntó | Un Verano Sin Ti"
         //      "Tera Hone Laga Hoon - Ajab Prem Ki Ghazab Kahani | Atif Aslam | ..."
         //      "Maan Meri Jaan | Official Music Video | Champagne Talk | King"
-        if !lenticHandled && !quoteHandled && working.contains(" | ") {
-            let pipeSegs = working.components(separatedBy: " | ")
+        //      "Raataan Lambiyan – Official Video | Shershaah | Sidharth – Kiara | Tanishk B| Jubin Nautiyal |Asees"
+        if !lenticHandled && !quoteHandled && working.contains("|") {
+            let pipeSegs = working
+                .replacingOccurrences(of: #"\s*\|\s*"#, with: "\u{001F}", options: .regularExpression)
+                .components(separatedBy: "\u{001F}")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             if pipeSegs.count >= 2 {
-                let head = stripLeadingTrackNumber(pipeSegs[0])
+                let head = cleanAndExtractYouTubeTitle(stripLeadingTrackNumber(pipeSegs[0])).cleanedTitle
                 var tailArtist: String?
                 var fallbackComposer: String?
                 for seg in pipeSegs.dropFirst() {
@@ -1189,7 +1217,9 @@ enum ArtistDatabase {
                 }
             }
 
-            let strippedWhole = extractBracketedProjectTag(from: working).cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            let strippedWhole = extractBracketedProjectTag(from: working).cleaned
+                .replacingOccurrences(of: #"^\d{1,2}\.\s+"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             if !strippedWhole.isEmpty {
                 resolvedTitle = cleanDualScriptTitle(stripTrailingArtistCreditsFromSongTitle(strippedWhole))
             }
@@ -2395,7 +2425,7 @@ Gunna|Hip-Hop & Rap||
 J. Cole|Hip-Hop & Rap||j cole;jermaine cole
 Eminem|Hip-Hop & Rap||slim shady;marshall mathers
 Lil Wayne|Hip-Hop & Rap||lil' wayne;weezy;tunechi
-Nicki Minaj|Hip-Hop & Rap||onikas;nicki
+Nicki Minaj|Hip-Hop & Rap||onikas;nicki;nicki m;nicki m.
 Cardi B|Hip-Hop & Rap||
 Megan Thee Stallion|Hip-Hop & Rap||
 Doja Cat|Pop||doja
@@ -2419,7 +2449,7 @@ N.W.A|Hip-Hop & Rap||nwa
 OutKast|Hip-Hop & Rap||andre 3000;big boi
 MF DOOM|Hip-Hop & Rap||mf doom;viktor vaughn;madvillain
 Denzel Curry|Hip-Hop & Rap||zeltron
-JID|Hip-Hop & Rap|S|j.i.d;j i d
+JID|Hip-Hop & Rap|S|j.i.d;j i d;jidvevo
 Joey Bada$$|Hip-Hop & Rap||joey badass
 Freddie Gibbs|Hip-Hop & Rap||
 Pusha T|Hip-Hop & Rap||king push
@@ -2755,14 +2785,14 @@ Quevedo|Latin & Reggaeton|S|
 Myke Towers|Latin & Reggaeton||
 Mora|Latin & Reggaeton|S|
 Eladio Carrion|Latin & Reggaeton||eladio carrión
-BTS|K-Pop & J-Pop||bangtan boys;bts official
-BLACKPINK|K-Pop & J-Pop||blackpink
-NewJeans|K-Pop & J-Pop||new jeans;njz
-Stray Kids|K-Pop & J-Pop||skz
-TWICE|K-Pop & J-Pop|S|twice
-SEVENTEEN|K-Pop & J-Pop|S|svt
+BTS|K-Pop & J-Pop||bangtan boys;bts official;방탄소년단
+BLACKPINK|K-Pop & J-Pop||blackpink;블랙핑크
+NewJeans|K-Pop & J-Pop||new jeans;njz;뉴진스
+Stray Kids|K-Pop & J-Pop||skz;스트레이 키즈;스트레이키즈
+TWICE|K-Pop & J-Pop|S|twice;트와이스
+SEVENTEEN|K-Pop & J-Pop|S|svt;세븐틴
 aespa|K-Pop & J-Pop|S|에스파
-IVE|K-Pop & J-Pop|S|ive
+IVE|K-Pop & J-Pop|S|ive;아이브
 LE SSERAFIM|K-Pop & J-Pop||le sserafim;르세라핌
 ILLIT|K-Pop & J-Pop||
 EXO|K-Pop & J-Pop||
@@ -2772,10 +2802,18 @@ TOMORROW X TOGETHER|K-Pop & J-Pop||txt
 ATEEZ|K-Pop & J-Pop||
 KATSEYE|K-Pop & J-Pop||
 BABYMONSTER|K-Pop & J-Pop||
-BIGBANG|K-Pop & J-Pop||g-dragon
+BIGBANG|K-Pop & J-Pop||g-dragon;빅뱅
 G-DRAGON|K-Pop & J-Pop||g dragon
-IU|K-Pop & J-Pop|S|lee jieun
-PSY|K-Pop & J-Pop|S|
+IU|K-Pop & J-Pop|S|lee jieun;아이유
+PSY|K-Pop & J-Pop|S|싸이
+Red Velvet|K-Pop & J-Pop||레드벨벳
+(G)I-DLE|K-Pop & J-Pop||gidle;gi dle;여자아이들;i-dle;아이들
+ZICO|K-Pop & J-Pop|S|지코
+AKMU|K-Pop & J-Pop||악뮤
+Heize|K-Pop & J-Pop|S|헤이즈
+Crush|K-Pop & J-Pop|S|크러쉬
+Epik High|K-Pop & J-Pop||에픽하이
+Dynamic Duo|K-Pop & J-Pop||dynamicduo;다이나믹 듀오
 Jungkook|K-Pop & J-Pop||jung kook
 Jimin|K-Pop & J-Pop||
 V|K-Pop & J-Pop|S|kim taehyung
@@ -2880,7 +2918,7 @@ TLC|R&B & Soul|S|
 Destiny's Child|R&B & Soul||destinys child
 Boyz II Men|R&B & Soul||
 Aaliyah|R&B & Soul||
-Missy Elliott|Hip-Hop & Rap||
+Missy Elliott|Hip-Hop & Rap||missy misdemeanor elliott
 Timbaland|Hip-Hop & Rap||
 Pharrell Williams|Hip-Hop & Rap||n.e.r.d;pharrell
 N.E.R.D|Hip-Hop & Rap||nerd
@@ -3356,7 +3394,7 @@ Spitz|K-Pop & J-Pop||スピッツ
 Joker Xue|Mandopop & CJK||薛之謙;薛之谦
 JJ Lin|Mandopop & CJK||林俊傑;林俊杰
 Mao Buyi|Mandopop & CJK||毛不易
-G.E.M.|Mandopop & CJK||鄧紫棋;邓紫棋;gem
+G.E.M.|Mandopop & CJK||鄧紫棋;邓紫棋;gem;gem鄧紫棋;gem邓紫棋
 Jolin Tsai|Mandopop & CJK||蔡依林;jolin
 Wang Leehom|Mandopop & CJK||王力宏;leehom wang
 Mayday|Mandopop & CJK||五月天
@@ -3417,10 +3455,6 @@ Maná|Latin & Reggaeton||mana
 Camilo|Latin & Reggaeton||camilovevo
 Joyner Lucas|Hip-Hop & Rap||
 Herbert Grönemeyer|European Pop & Hip-Hop||herbert gronemeyer
-Missy Elliott|Hip-Hop & Rap||missy misdemeanor elliott
-Nicki Minaj|Hip-Hop & Rap||nicki m;nicki m.
-JID|Hip-Hop & Rap||j.i.d;j i d;jidvevo
-Nujabes|Hip-Hop & Rap||
-Busta Rhymes|Hip-Hop & Rap||
+Salvador Sobral|Pop||
 """
 }
