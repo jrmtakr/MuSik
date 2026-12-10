@@ -1306,6 +1306,18 @@ enum YouTubeStreamResolver {
         includeReferer: Bool = true
     ) -> YouTubeResolvedResult {
         let videoDetails = dict["videoDetails"] as? [String: Any]
+        if let payloadVideoID = (videoDetails?["videoId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !payloadVideoID.isEmpty,
+           payloadVideoID != videoID {
+            return YouTubeResolvedResult(
+                videoID: videoID,
+                title: "YouTube Video",
+                author: nil,
+                durationSeconds: nil,
+                streams: [],
+                errorReason: "Mismatched video payload (\(payloadVideoID))."
+            )
+        }
         let rawTitle = (videoDetails?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = (rawTitle?.isEmpty == false ? rawTitle! : "YouTube Video")
         let author = (videoDetails?["author"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1534,7 +1546,8 @@ enum YouTubeStreamResolver {
         bypassCache: Bool = false,
         interactiveFast: Bool = false,
         preferAudio: Bool = false,
-        preferAlternateClients: Bool = false
+        preferAlternateClients: Bool = false,
+        allowAlternateUploadFallback: Bool = true
     ) async -> YouTubeResolvedResult? {
         var resolved = await resolveStreams(
             for: watchURL,
@@ -1578,12 +1591,13 @@ enum YouTubeStreamResolver {
             }
         }
 
-        if let unrestricted = await resolveAgeRestrictedFallback(
-            videoID: videoID,
-            title: resolved?.title ?? titleHint,
-            author: resolved?.author ?? authorHint,
-            durationSeconds: resolved?.durationSeconds ?? durationHint
-        ), !unrestricted.streams.isEmpty {
+        if allowAlternateUploadFallback,
+           let unrestricted = await resolveAgeRestrictedFallback(
+               videoID: videoID,
+               title: resolved?.title ?? titleHint,
+               author: resolved?.author ?? authorHint,
+               durationSeconds: resolved?.durationSeconds ?? durationHint
+           ), !unrestricted.streams.isEmpty {
             return unrestricted
         }
         return resolved
@@ -1787,18 +1801,22 @@ enum YouTubeStreamResolver {
         return a.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func expectedArtistTokens(rawTitle: String, author: String?) -> Set<String> {
+    static func expectedArtistTokens(rawTitle: String, author: String?) -> Set<String> {
         if let sepRange = rawTitle.range(of: #"\s(?:[-–—]|\|)\s"#, options: .regularExpression) {
             let left = String(rawTitle[..<sepRange.lowerBound])
             let toks = Set(normalizedWordTokens(left))
             if !toks.isEmpty { return toks }
         }
-        // Without "Artist - Track" in title, only trust Topic / VEVO official artist channels as hard constraints;
-        // random fan uploaders (e.g. "Young Thug is the GOAT" reuploading "WAP") must not block the real artist.
+        // Without "Artist - Track" in title, trust Topic / VEVO / catalog-verified official artist channels,
+        // while keeping random fan uploaders unconstrained.
         let lowerAuthor = author?.lowercased() ?? ""
         if lowerAuthor.contains("- topic") || lowerAuthor.contains("vevo") {
             let cleanedA = cleanAuthorName(author)
             let toks = Set(normalizedWordTokens(cleanedA))
+            if !toks.isEmpty { return toks }
+        }
+        if let verifiedArtist = ArtistDatabase.classifyYouTubeChannel(author, parsedTitleArtist: nil).artist {
+            let toks = Set(normalizedWordTokens(verifiedArtist))
             if !toks.isEmpty { return toks }
         }
         return []
@@ -1899,7 +1917,7 @@ enum YouTubeStreamResolver {
         return !candSet.intersection(alternateExcludeNoiseTokens).subtracting(targetSet).isEmpty
     }
 
-    private static func matchesDurationOrStudioAudio(
+    static func matchesDurationOrStudioAudio(
         candidateDuration: Double?,
         targetDuration: Double?,
         overlap: Double,
@@ -1914,8 +1932,13 @@ enum YouTubeStreamResolver {
             }
             return true
         } else {
-            // Tier 2: cinematic Music Video (e.g. 7-10 min film cut) matched to its exact unrestricted studio audio/lyrics upload.
+            // Tier 2: cinematic Music Video (e.g. 7+ min film cut) matched to its exact unrestricted studio audio/lyrics upload.
+            // For normal-length songs (<= 7 min), never accept a completely unrelated duration.
             guard overlap >= 0.72, let candDur = candidateDuration else { return false }
+            if let targetDuration, targetDuration > 15, targetDuration < 420 {
+                let tol = max(18.0, targetDuration * 0.10)
+                return overlap >= 0.85 && abs(candDur - targetDuration) <= tol
+            }
             return candDur >= 90 && candDur <= 600
         }
     }

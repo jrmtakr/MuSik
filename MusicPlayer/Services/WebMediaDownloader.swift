@@ -162,6 +162,7 @@ final class WebMediaDownloader {
         let title: String?
         let author: String?
         let durationSeconds: Double?
+        let allowAlternateFallback: Bool
         var didTryAlternate: Bool = false
     }
 
@@ -302,7 +303,8 @@ final class WebMediaDownloader {
         fallbackStreams: [DetectedBrowserMedia] = [],
         maxDurationMinutes: Int = 0,
         destinationFolder: String = "",
-        youTubeVideoID: String? = nil
+        youTubeVideoID: String? = nil,
+        allowAlternateFallback: Bool = false
     ) {
         let cleanMainURL = cleanedStreamURLIfRangeFragment(media.url)
         let extractedID = youTubeVideoID
@@ -315,6 +317,7 @@ final class WebMediaDownloader {
                 title: media.title,
                 author: media.author,
                 durationSeconds: media.durationSeconds,
+                allowAlternateFallback: allowAlternateFallback,
                 didTryAlternate: false
             )
             youtubeFallbackContextByURL[media.url] = ctx
@@ -1296,7 +1299,8 @@ final class WebMediaDownloader {
                 videoID: videoID,
                 titleHint: title,
                 cookiesHeader: cookieHeader,
-                referer: headers?["Referer"] ?? url.absoluteString
+                referer: headers?["Referer"] ?? url.absoluteString,
+                allowAlternateUploadFallback: false
             )
 
             if let ytResult, !ytResult.streams.isEmpty {
@@ -1340,7 +1344,8 @@ final class WebMediaDownloader {
                         fallbackStreams: Array(ordered.dropFirst()),
                         maxDurationMinutes: maxDurationMinutes,
                         destinationFolder: destinationFolder,
-                        youTubeVideoID: videoID
+                        youTubeVideoID: videoID,
+                        allowAlternateFallback: false
                     )
                     return
                 }
@@ -2407,11 +2412,13 @@ final class WebMediaDownloader {
                 next,
                 fallbackStreams: rest,
                 maxDurationMinutes: maxDurationMinutes,
-                destinationFolder: destinationFolder
+                destinationFolder: destinationFolder,
+                youTubeVideoID: ctx?.videoID,
+                allowAlternateFallback: ctx?.allowAlternateFallback ?? false
             )
             return
         }
-        if let ctx, !ctx.didTryAlternate {
+        if let ctx, ctx.allowAlternateFallback, !ctx.didTryAlternate {
             isResolvingFallback = true
             Task { @MainActor in
                 defer { self.isResolvingFallback = false }
@@ -2428,6 +2435,7 @@ final class WebMediaDownloader {
                         title: alt.title,
                         author: alt.author ?? ctx.author,
                         durationSeconds: alt.durationSeconds ?? ctx.durationSeconds,
+                        allowAlternateFallback: false,
                         didTryAlternate: true
                     )
                     self.youtubeFallbackContextByURL[firstAlt.url] = marked
@@ -2437,7 +2445,8 @@ final class WebMediaDownloader {
                         fallbackStreams: Array(alt.streams.dropFirst()),
                         maxDurationMinutes: maxDurationMinutes,
                         destinationFolder: destinationFolder,
-                        youTubeVideoID: ctx.videoID
+                        youTubeVideoID: ctx.videoID,
+                        allowAlternateFallback: false
                     )
                     return
                 }
@@ -2674,7 +2683,8 @@ final class WebMediaDownloader {
         maxDurationMinutes: Int,
         sourceVideoID: String?,
         preferAudioOnly: Bool,
-        flushState: Bool
+        flushState: Bool,
+        allowAlternateFallback: Bool = false
     ) async -> MediaItem? {
         var seenCandidateKeys = Set<String>()
         var rawCandidates: [DetectedBrowserMedia] = []
@@ -2786,10 +2796,10 @@ final class WebMediaDownloader {
                     if let saved = MediaManager.shared.fastImportDownloadedFile(
                         from: aURL,
                         preferredFileName: "\(cleanTitle).m4a",
-                        title: candidate.title ?? cleanTitle,
-                        artist: candidate.author,
-                        uploaderName: candidate.uploader,
-                        releaseTags: candidate.releaseTags,
+                        title: resolvedTitleForImport ?? candidate.title ?? cleanTitle,
+                        artist: resolvedArtistForImport ?? candidate.author,
+                        uploaderName: resolvedUploaderForImport ?? candidate.uploader,
+                        releaseTags: resolvedTagsForImport ?? candidate.releaseTags,
                         durationSeconds: candidate.durationSeconds,
                         sourceVideoID: sourceVideoID,
                         playlistID: targetPlaylistID,
@@ -2912,7 +2922,8 @@ final class WebMediaDownloader {
             if let item = outcome.item { return item }
         }
 
-        if let resolvedVideoID = sourceVideoID, !resolvedVideoID.isEmpty, !Task.isCancelled,
+        if allowAlternateFallback,
+           let resolvedVideoID = sourceVideoID, !resolvedVideoID.isEmpty, !Task.isCancelled,
            let alt = await YouTubeStreamResolver.resolveAgeRestrictedFallback(
                videoID: resolvedVideoID,
                title: media.title,

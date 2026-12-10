@@ -334,10 +334,21 @@ struct WebViewWrapper: UIViewRepresentable {
             } catch (e) {}
         }
 
+        function isYTAdPlayingNow() {
+            try {
+                var mp = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                return !!(mp && mp.classList && (mp.classList.contains('ad-showing') || mp.classList.contains('ad-interrupting')));
+            } catch (e) { return false; }
+        }
+
         function emitYTPayload(obj) {
             try {
                 if (!obj || !obj.videoDetails || !obj.streamingData) return;
-                var vid = obj.videoDetails.videoId || currentYTVideoId();
+                if (isYTAdPlayingNow()) return;
+                var curVid = currentYTVideoId();
+                if (isYTHost() && !curVid) return;
+                if (curVid && obj.videoDetails.videoId && obj.videoDetails.videoId !== curVid) return;
+                var vid = obj.videoDetails.videoId || curVid;
                 if (!vid || sentYTPayloads.has(vid + '_' + !!obj.streamingData.hlsManifestUrl)) return;
                 sentYTPayloads.add(vid + '_' + !!obj.streamingData.hlsManifestUrl);
                 window.webkit.messageHandlers.ytDetected.postMessage({
@@ -524,8 +535,9 @@ struct WebViewWrapper: UIViewRepresentable {
         function inspectMediaElement(el, isActivePlay) {
             if (!el) return;
             try {
+                var skipYTReport = isYTHost() && (!currentYTVideoId() || isYTAdPlayingNow());
                 var src = el.currentSrc || el.src || (el.getAttribute && (el.getAttribute('src') || el.getAttribute('data-src')));
-                if (src) {
+                if (src && !skipYTReport) {
                     if (!(el.muted && el.loop && el.duration > 0 && el.duration < 3 && !isActivePlay)) {
                         var abs = /^blob:/i.test(src) ? src : new URL(src, window.location.href).toString();
                         var isAudioTag = (el.tagName && el.tagName.toLowerCase() === 'audio') ||
@@ -2654,6 +2666,10 @@ struct BrowserTabView: View {
         activeYouTubeResolveTask = nil
         startedYouTubeCacheIDs.remove(videoID)
         autoStreamedYouTubeIDs.remove(videoID)
+        if currentYouTubeVideoID != videoID {
+            browser.clearDetectedStreams()
+            promptedURLsThisPage.removeAll()
+        }
         currentYouTubeVideoID = videoID
         activeCacheVideoID = videoID
         inFlightYouTubeResolveID = videoID
@@ -2784,34 +2800,26 @@ struct BrowserTabView: View {
                     }
                 }
                 if (resolved == nil || resolved?.streams.isEmpty == true),
-                   currentYouTubeVideoID == videoID,
-                   !browser.detectedStreams.isEmpty {
-                    let passiveReachable = await YouTubeStreamResolver.filterReachableStreams(browser.detectedStreams)
-                    if !passiveReachable.isEmpty {
-                        let fallbackTitle = hintTitle ?? (browser.pageTitle.isEmpty ? "YouTube Video" : browser.pageTitle)
-                        resolved = YouTubeResolvedResult(
-                            videoID: videoID,
-                            title: fallbackTitle,
-                            author: resolved?.author,
-                            durationSeconds: resolved?.durationSeconds,
-                            streams: passiveReachable,
-                            errorReason: nil
-                        )
+                   currentYouTubeVideoID == videoID {
+                    let qualifiedDetected = browser.detectedStreams.filter {
+                        $0.qualityLabel != nil
+                            && YouTubeStreamResolver.isStreamURLUnexpired($0.url)
+                            && ($0.pairedAudioURL.map { YouTubeStreamResolver.isStreamURLUnexpired($0) } ?? true)
                     }
-                }
-            }
-
-            if !Task.isCancelled,
-               activeYouTubeResolveToken == resolveToken,
-               (resolved == nil || resolved?.streams.isEmpty == true) {
-                resolvingStepLabel = "Finding verified unrestricted stream..."
-                if let unrestricted = await YouTubeStreamResolver.resolveAgeRestrictedFallback(
-                    videoID: videoID,
-                    title: resolved?.title ?? hintTitle,
-                    author: resolved?.author,
-                    durationSeconds: resolved?.durationSeconds
-                ), !unrestricted.streams.isEmpty {
-                    resolved = unrestricted
+                    if !qualifiedDetected.isEmpty {
+                        let passiveReachable = await YouTubeStreamResolver.filterReachableStreams(qualifiedDetected)
+                        if !passiveReachable.isEmpty {
+                            let fallbackTitle = hintTitle ?? (browser.pageTitle.isEmpty ? "YouTube Video" : browser.pageTitle)
+                            resolved = YouTubeResolvedResult(
+                                videoID: videoID,
+                                title: fallbackTitle,
+                                author: resolved?.author,
+                                durationSeconds: resolved?.durationSeconds,
+                                streams: passiveReachable,
+                                errorReason: nil
+                            )
+                        }
+                    }
                 }
             }
 
@@ -2843,7 +2851,7 @@ struct BrowserTabView: View {
                 }
                 let reason: String
                 if YouTubeStreamResolver.isAgeOrLoginRestrictedReason(resolved?.errorReason) {
-                    reason = "This video is restricted by YouTube and no unrestricted copy was found."
+                    reason = "This video requires YouTube sign-in or age verification."
                 } else {
                     reason = resolved?.errorReason ?? "Could not resolve downloadable stream for this video."
                 }
@@ -2987,7 +2995,8 @@ struct BrowserTabView: View {
                 primary,
                 fallbackStreams: Array(ordered.dropFirst()),
                 maxDurationMinutes: settings.maxCacheDurationMinutes,
-                youTubeVideoID: videoID
+                youTubeVideoID: videoID,
+                allowAlternateFallback: false
             )
             if !isDownloadPipelineActive {
                 cachingOverlayTitle = nil
@@ -3059,7 +3068,8 @@ struct BrowserTabView: View {
                                   bypassCache: true,
                                   interactiveFast: true,
                                   preferAudio: !preferVideo,
-                                  preferAlternateClients: true
+                                  preferAlternateClients: true,
+                                  allowAlternateUploadFallback: false
                               ) else { return nil }
                         return DiscoverQueueService.prioritizedPlayableStreams(from: fresh.streams, preferVideo: preferVideo).map {
                             RemoteStreamCandidate(

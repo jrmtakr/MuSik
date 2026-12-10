@@ -3468,4 +3468,79 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(mgr.currentItem?.relativePath, scopePaths[2])
         XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
     }
+
+    func testYouTubeParsePlayerResponseRejectsMismatchedVideoID() throws {
+        let wrongPayload: [String: Any] = [
+            "videoDetails": [
+                "videoId": "adOrOtherVideo99",
+                "title": "Different Video",
+                "author": "Someone Else",
+                "lengthSeconds": "195"
+            ],
+            "playabilityStatus": ["status": "OK"],
+            "streamingData": [
+                "formats": [
+                    ["url": "https://example.com/wrong.mp4", "height": 360, "bitrate": 450_000]
+                ]
+            ]
+        ]
+        let wrongData = try JSONSerialization.data(withJSONObject: wrongPayload)
+        let rejected = YouTubeStreamResolver.parsePlayerResponseJSON(
+            wrongData,
+            videoID: "warmthTarget418",
+            sourcePageURL: URL(string: "https://m.youtube.com/watch?v=warmthTarget418"),
+            headers: nil
+        )
+        XCTAssertNotNil(rejected)
+        XCTAssertTrue(rejected?.streams.isEmpty == true)
+        XCTAssertEqual(rejected?.errorReason, "Mismatched video payload (adOrOtherVideo99).")
+
+        let matchingPayload: [String: Any] = [
+            "videoDetails": [
+                "videoId": "warmthTarget418",
+                "title": "Warmth",
+                "author": "C418",
+                "lengthSeconds": "238"
+            ],
+            "playabilityStatus": ["status": "OK"],
+            "streamingData": [
+                "formats": [
+                    ["url": "https://example.com/warmth.mp4", "height": 360, "bitrate": 450_000]
+                ]
+            ]
+        ]
+        let matchingData = try JSONSerialization.data(withJSONObject: matchingPayload)
+        let accepted = YouTubeStreamResolver.parsePlayerResponseJSON(
+            matchingData,
+            videoID: "warmthTarget418",
+            sourcePageURL: URL(string: "https://m.youtube.com/watch?v=warmthTarget418"),
+            headers: nil
+        )
+        XCTAssertEqual(accepted?.videoID, "warmthTarget418")
+        XCTAssertEqual(accepted?.title, "Warmth")
+        XCTAssertEqual(accepted?.author, "C418")
+        XCTAssertEqual(accepted?.durationSeconds, 238)
+        XCTAssertEqual(accepted?.streams.count, 1)
+    }
+
+    func testYouTubeFallbackMatchingRespectsArtistAndDuration() {
+        let topicTokens = YouTubeStreamResolver.expectedArtistTokens(rawTitle: "Warmth", author: "C418 - Topic")
+        XCTAssertEqual(topicTokens, Set(["c418"]))
+        XCTAssertTrue(YouTubeStreamResolver.artistMatchesTarget(expectedTokens: topicTokens, candidateTitle: "Warmth", candidateArtist: "C418"))
+        XCTAssertFalse(YouTubeStreamResolver.artistMatchesTarget(expectedTokens: topicTokens, candidateTitle: "Warmth", candidateArtist: "Other Artist"))
+
+        let officialChannelTokens = YouTubeStreamResolver.expectedArtistTokens(rawTitle: "Godzilla", author: "EminemMusic")
+        XCTAssertEqual(officialChannelTokens, Set(["eminem"]))
+
+        let uploaderTokens = YouTubeStreamResolver.expectedArtistTokens(rawTitle: "Warmth", author: "reallycool83")
+        XCTAssertTrue(uploaderTokens.isEmpty)
+
+        // Normal 3:58 (238 s) song must never accept a completely different duration in either tier.
+        XCTAssertFalse(YouTubeStreamResolver.matchesDurationOrStudioAudio(candidateDuration: 120, targetDuration: 238, overlap: 1.0, strictTier: true))
+        XCTAssertFalse(YouTubeStreamResolver.matchesDurationOrStudioAudio(candidateDuration: 120, targetDuration: 238, overlap: 1.0, strictTier: false))
+        XCTAssertTrue(YouTubeStreamResolver.matchesDurationOrStudioAudio(candidateDuration: 239, targetDuration: 238, overlap: 1.0, strictTier: true))
+
+        // Long cinematic MVs (>= 7 min) may still match studio audio uploads around 4 min in Tier 2.
+        XCTAssertTrue(YouTubeStreamResolver.matchesDurationOrStudioAudio(candidateDuration: 240, targetDuration: 480, overlap: 0.9, strictTier: false))
+    }
 }

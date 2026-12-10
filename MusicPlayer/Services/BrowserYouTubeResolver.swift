@@ -630,7 +630,9 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 }
 
                 // 2. Wake YouTube player & <video> silently so player.js deciphers signatureCipher and assigns stream URL.
-                var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
+                var p = document.getElementById('movie_player') || document.querySelector('#movie_player') || document.querySelector('.html5-video-player');
+                var isAdShowing = !!(p && p.classList && (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting')));
+                var expectedVid = '\(activeVideoID?.replacingOccurrences(of: "'", with: "\\'") ?? "")';
                 var v = document.querySelector('video');
                 if (v) {
                     v.defaultMuted = true;
@@ -641,7 +643,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                         var pPromise = v.play();
                         if (pPromise && typeof pPromise.catch === 'function') pPromise.catch(function(){});
                     }
-                    if (v.currentSrc || v.src) {
+                    if (!isAdShowing && (v.currentSrc || v.src)) {
                         var src = v.currentSrc || v.src;
                         if ((src.indexOf('googlevideo.com/videoplayback') !== -1 || src.indexOf('.m3u8') !== -1 || src.indexOf('/manifest/hls') !== -1) && src.indexOf('ump=1') === -1) {
                             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ytResolverMediaURL) {
@@ -666,6 +668,12 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 }
                 if (!pr && window.ytInitialPlayerResponse) {
                     pr = window.ytInitialPlayerResponse;
+                }
+                if (pr) {
+                    var prVid = (pr.videoDetails && pr.videoDetails.videoId) ? String(pr.videoDetails.videoId) : '';
+                    if (expectedVid && prVid && prVid !== expectedVid) {
+                        pr = null;
+                    }
                 }
                 if (pr) {
                     if (pr.streamingData) return JSON.stringify(pr);
@@ -1222,9 +1230,17 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             } catch (e) {}
         }
 
+        function isAdShowingNow() {
+            try {
+                var p = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+                return !!(p && p.classList && (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting')));
+            } catch (e) { return false; }
+        }
+
         function postMediaURL(url) {
             try {
                 if (!url || typeof url !== 'string') return;
+                if (isAdShowingNow()) return;
                 if (url.indexOf('ump=1') !== -1) return;
                 if (url.indexOf('googlevideo.com/videoplayback') === -1 && url.indexOf('.m3u8') === -1 && url.indexOf('/manifest/hls') === -1) return;
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ytResolverMediaURL) {
