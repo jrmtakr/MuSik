@@ -47,12 +47,44 @@ final class MediaManager {
         var repeatMode: RepeatMode = .off
     }
 
+    enum OfflinePlaybackScope: Equatable, Sendable {
+        case allOfflineMedia
+        case offlineSongs
+        case offlineVideos
+        case likedSongs
+        case lastPlayed
+        case customPaths(title: String, paths: [String])
+
+        var displayTitle: String {
+            switch self {
+            case .allOfflineMedia: return "All Offline Media"
+            case .offlineSongs: return "Offline Songs"
+            case .offlineVideos: return "Offline Videos"
+            case .likedSongs: return "Liked Songs"
+            case .lastPlayed: return "Last Played"
+            case .customPaths(let title, _): return title
+            }
+        }
+
+        var contextKey: String {
+            switch self {
+            case .allOfflineMedia: return "scope:allOfflineMedia"
+            case .offlineSongs: return "scope:offlineSongs"
+            case .offlineVideos: return "scope:offlineVideos"
+            case .likedSongs: return "scope:likedSongs"
+            case .lastPlayed: return "scope:lastPlayed"
+            case .customPaths(let title, _): return "scope:custom:\(title)"
+            }
+        }
+    }
+
     var items: [MediaItem] = []
     var otherFiles: [LocalFile] = []
     var folders: [LocalFolder] = []
     var playlists: [Playlist] = []
     var activePlaylistID: UUID?
     var lastPlaylistID: UUID?
+    var activeOfflineScope: OfflinePlaybackScope?
 
     var likedPaths: Set<String> = []
     var recentPaths: [String] = []
@@ -90,16 +122,58 @@ final class MediaManager {
     @ObservationIgnored private var shuffleBag = ShuffleBag()
 
     private var shuffleContextKey: String {
-        activePlaylistID?.uuidString ?? "library"
+        if let activePlaylistID {
+            return activePlaylistID.uuidString
+        }
+        if let activeOfflineScope {
+            return activeOfflineScope.contextKey
+        }
+        return "library"
+    }
+
+    /// True only when auto-play should continue via Discover Queue (Discover Queue playback itself or
+    /// streaming an online track without an active offline playlist/collection or queued Up Next songs).
+    nonisolated static func shouldAutoContinueDiscoverWhenPersonalQueueEmpty(
+        playingFromDiscoverQueue: Bool,
+        discoverAutoPlayEnabled: Bool,
+        currentItemRelativePath: String?,
+        hasActivePlaylist: Bool,
+        hasActiveOfflineScope: Bool,
+        hasQueuedUpNext: Bool,
+        hasRemoteStreamSource: Bool
+    ) -> Bool {
+        if playingFromDiscoverQueue {
+            return true
+        }
+        guard discoverAutoPlayEnabled,
+              !hasQueuedUpNext,
+              !hasActivePlaylist,
+              !hasActiveOfflineScope else {
+            return false
+        }
+        return currentItemRelativePath?.hasPrefix("__remote__/") == true || hasRemoteStreamSource
+    }
+
+    var shouldAutoContinueWithDiscover: Bool {
+        Self.shouldAutoContinueDiscoverWhenPersonalQueueEmpty(
+            playingFromDiscoverQueue: DiscoverQueueService.isPlayingFromDiscoverQueueSync,
+            discoverAutoPlayEnabled: DiscoverQueueService.isAutoPlayEnabledSync,
+            currentItemRelativePath: currentItem?.relativePath,
+            hasActivePlaylist: activePlaylistID != nil,
+            hasActiveOfflineScope: activeOfflineScope != nil,
+            hasQueuedUpNext: !upNextPaths.isEmpty,
+            hasRemoteStreamSource: remoteStreamSourceURL != nil
+        )
     }
 
     /// Next song from the no-repeat shuffle bag. `consume: false` only peeks.
-    private func nextShuffledItem(from queue: [MediaItem], consume: Bool) -> MediaItem? {
+    private func nextShuffledItem(from queue: [MediaItem], consume: Bool, allowNewCycle: Bool) -> MediaItem? {
         let path = shuffleBag.next(
             queue: queue.map(\.relativePath),
             current: currentItem?.relativePath,
             contextKey: shuffleContextKey,
-            consume: consume
+            consume: consume,
+            allowNewCycle: allowNewCycle
         )
         guard let path else { return nil }
         return queue.first(where: { $0.relativePath == path })
@@ -1162,9 +1236,12 @@ final class MediaManager {
     }
 
     @discardableResult
+    @discardableResult
     func play(
         _ item: MediaItem,
         inPlaylist playlistID: UUID? = nil,
+        offlineScope: OfflinePlaybackScope? = nil,
+        resetExhaustedShuffle: Bool = true,
         keepExternalQueue: Bool = false,
         fromDiscoverQueue: Bool = false
     ) -> Bool {
@@ -1196,6 +1273,7 @@ final class MediaManager {
         crossfadeTriggeredForCurrentTrack = false
         remoteStreamSourceURL = nil
         activePlaylistID = playlistID
+        activeOfflineScope = (playlistID == nil && !fromDiscoverQueue) ? offlineScope : nil
         if let playlistID {
             lastPlaylistID = playlistID
             if let pl = playlists.first(where: { $0.id == playlistID }),
@@ -1210,6 +1288,14 @@ final class MediaManager {
             }
         } else {
             resumePlaylistTrackPath = nil
+        }
+        if isShuffleEnabled && !fromDiscoverQueue && resetExhaustedShuffle {
+            let queuePaths = activeQueue.map(\.relativePath)
+            let key = shuffleContextKey
+            if shuffleBag.contextKey != key || shuffleBag.isCycleExhausted(forContextKey: key) {
+                shuffleBag.reset()
+            }
+            shuffleBag.sync(queue: queuePaths, current: item.relativePath, contextKey: key)
         }
         recordRecent(item.relativePath)
         ensureThumbnailLoaded(for: item, maxDimension: 600)
@@ -1411,6 +1497,7 @@ final class MediaManager {
         clearRemoteFallbackChain()
         didAttemptAudioRescueForCurrentItem = false
         activePlaylistID = nil
+        activeOfflineScope = nil
         activatePlaybackAudioSession()
         if Thread.isMainThread {
             MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
@@ -2000,6 +2087,7 @@ final class MediaManager {
         crossfadeTriggeredForCurrentTrack = false
         remoteStreamSourceURL = nil
         activePlaylistID = nil
+        activeOfflineScope = nil
         currentItem = nil
         isPlaying = false
         currentTime = 0
@@ -2136,12 +2224,36 @@ final class MediaManager {
         statusMessage = repeatMode.label
     }
 
+    private func items(forOfflineScope scope: OfflinePlaybackScope) -> [MediaItem] {
+        switch scope {
+        case .allOfflineMedia:
+            return items
+        case .offlineSongs:
+            return audioItems.isEmpty ? items : audioItems
+        case .offlineVideos:
+            return videoItems
+        case .likedSongs:
+            return favoriteItems
+        case .lastPlayed:
+            return recentItems
+        case .customPaths(_, let paths):
+            let byPath = Dictionary(items.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+            return paths.compactMap { byPath[$0] }
+        }
+    }
+
     var activeQueue: [MediaItem] {
         if let activePlaylistID,
            let playlist = playlists.first(where: { $0.id == activePlaylistID }) {
             let playlistItems = items(in: playlist)
             if !playlistItems.isEmpty {
                 return playlistItems
+            }
+        }
+        if let activeOfflineScope {
+            let scoped = items(forOfflineScope: activeOfflineScope)
+            if !scoped.isEmpty {
+                return scoped
             }
         }
         return items
@@ -2203,6 +2315,9 @@ final class MediaManager {
         if let activePlaylistID,
            let playlist = playlists.first(where: { $0.id == activePlaylistID }) {
             return playlist.name
+        }
+        if let activeOfflineScope {
+            return activeOfflineScope.displayTitle
         }
         return "Library"
     }
@@ -2341,7 +2456,12 @@ final class MediaManager {
         let remainingSet = Set(remainingPaths)
         manualQueuePaths.removeAll { $0 == selected.relativePath || !remainingSet.contains($0) }
         saveLibraryState()
-        play(selected, inPlaylist: activePlaylistID)
+        play(
+            selected,
+            inPlaylist: activePlaylistID,
+            offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
+            resetExhaustedShuffle: false
+        )
     }
 
     func moveQueuedItemToTop(at queueIndex: Int) {
@@ -2407,7 +2527,12 @@ final class MediaManager {
         }
 
         if let queued = popNextQueuedItem() {
-            play(queued, inPlaylist: activePlaylistID)
+            play(
+                queued,
+                inPlaylist: activePlaylistID,
+                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
+                resetExhaustedShuffle: false
+            )
             return
         }
 
@@ -2415,8 +2540,8 @@ final class MediaManager {
             return
         }
 
-        // Automatically play from Discover Queue when the user's personal Up Next queue is empty.
-        if activePlaylistID == nil && upNextPaths.isEmpty && DiscoverQueueService.isAutoPlayEnabledSync {
+        // Only continue into Discover Queue automatically when streaming online without an active offline queue.
+        if shouldAutoContinueWithDiscover {
             let seed = currentItem
             pendingAutoDiscoverTask?.cancel()
             pendingAutoDiscoverTask = Task { @MainActor [weak self] in
@@ -2433,47 +2558,58 @@ final class MediaManager {
         playFallbackActiveQueue(fromQueueOnly: fromQueueOnly)
     }
 
+    private func finishPlaybackAtEndOfQueue() {
+        pause()
+        seek(to: 0)
+        if let currentItem {
+            updateNowPlayingInfo(for: currentItem)
+        }
+        Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+    }
+
     private func playFallbackActiveQueue(fromQueueOnly: Bool) {
-        DebugLogBuffer.shared.append("MJRM next: falling back to the library order")
+        DebugLogBuffer.shared.append("MJRM next: advancing in offline/active queue (shuffle=\(isShuffleEnabled ? "on" : "off"))")
         let queue = activeQueue
-        guard !queue.isEmpty else { return }
+        guard !queue.isEmpty else {
+            finishPlaybackAtEndOfQueue()
+            return
+        }
+
+        let preservedScope = activePlaylistID == nil ? activeOfflineScope : nil
 
         if isShuffleEnabled, queue.count > 1 {
-            // No-repeat shuffle: every song plays once before any song repeats.
-            if let shuffledNext = nextShuffledItem(from: queue, consume: true) {
-                play(shuffledNext, inPlaylist: activePlaylistID)
+            // No-repeat shuffle: play each offline track once until the cycle runs out (or reshuffle when Repeat All is on).
+            if let shuffledNext = nextShuffledItem(
+                from: queue,
+                consume: true,
+                allowNewCycle: !fromQueueOnly && repeatMode == .all
+            ) {
+                play(
+                    shuffledNext,
+                    inPlaylist: activePlaylistID,
+                    offlineScope: preservedScope,
+                    resetExhaustedShuffle: false
+                )
+            } else {
+                finishPlaybackAtEndOfQueue()
             }
             return
         }
 
         guard let index = currentQueueAnchorIndex(in: queue) else {
-            if let first = queue.first { play(first, inPlaylist: activePlaylistID) }
+            if let first = queue.first {
+                play(first, inPlaylist: activePlaylistID, offlineScope: preservedScope, resetExhaustedShuffle: false)
+            }
             return
         }
 
         let nextIndex = index + 1
         if nextIndex < queue.count {
-            play(queue[nextIndex], inPlaylist: activePlaylistID)
-        } else if !fromQueueOnly && activePlaylistID != nil && repeatMode == .off && DiscoverQueueService.isAutoPlayEnabledSync {
-            let seed = currentItem
-            isPlaying = false
-            pendingAutoDiscoverTask?.cancel()
-            pendingAutoDiscoverTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed)
-                guard !Task.isCancelled else { return }
-                if !started {
-                    self.pause()
-                    self.seek(to: 0)
-                    BackgroundWorkCoordinator.shared.refreshBackgroundState()
-                }
-            }
+            play(queue[nextIndex], inPlaylist: activePlaylistID, offlineScope: preservedScope, resetExhaustedShuffle: false)
         } else if !fromQueueOnly && repeatMode == .all, let first = queue.first {
-            play(first, inPlaylist: activePlaylistID)
+            play(first, inPlaylist: activePlaylistID, offlineScope: preservedScope, resetExhaustedShuffle: false)
         } else {
-            pause()
-            seek(to: 0)
-            Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+            finishPlaybackAtEndOfQueue()
         }
     }
 
@@ -2498,6 +2634,7 @@ final class MediaManager {
 
         let queue = activeQueue
         guard !queue.isEmpty else { return }
+        let preservedScope = activePlaylistID == nil ? activeOfflineScope : nil
 
         if isShuffleEnabled, queue.count > 1 {
             // Go back to what actually played before, not the neighbour in playlist order.
@@ -2506,7 +2643,12 @@ final class MediaManager {
                 current: currentItem?.relativePath,
                 contextKey: shuffleContextKey
             ), let previousItem = queue.first(where: { $0.relativePath == previousPath }) {
-                play(previousItem, inPlaylist: activePlaylistID)
+                play(
+                    previousItem,
+                    inPlaylist: activePlaylistID,
+                    offlineScope: preservedScope,
+                    resetExhaustedShuffle: false
+                )
             } else {
                 seek(to: 0)
             }
@@ -2515,12 +2657,14 @@ final class MediaManager {
 
         guard let currentItem,
               let index = queue.firstIndex(where: { $0.id == currentItem.id }) else {
-            if let first = queue.first { play(first, inPlaylist: activePlaylistID) }
+            if let first = queue.first {
+                play(first, inPlaylist: activePlaylistID, offlineScope: preservedScope, resetExhaustedShuffle: false)
+            }
             return
         }
 
         let previousIndex = (index - 1 + queue.count) % queue.count
-        play(queue[previousIndex], inPlaylist: activePlaylistID)
+        play(queue[previousIndex], inPlaylist: activePlaylistID, offlineScope: preservedScope, resetExhaustedShuffle: false)
     }
 
     // MARK: - Track Info & Custom Cover Art
@@ -3886,7 +4030,8 @@ final class MediaManager {
                 queue: playlistItems.map(\.relativePath),
                 current: excludedPath,
                 contextKey: playlist.id.uuidString,
-                consume: true
+                consume: true,
+                allowNewCycle: true
             )
             let nonRepeatingPool = playlistItems.count > 1
                 ? playlistItems.filter { $0.relativePath != excludedPath }
@@ -3897,7 +4042,7 @@ final class MediaManager {
         } else {
             first = playlistItems[0]
         }
-        play(first, inPlaylist: playlist.id)
+        play(first, inPlaylist: playlist.id, resetExhaustedShuffle: false)
     }
 
     @MainActor
@@ -3940,30 +4085,61 @@ final class MediaManager {
         return true
     }
 
-    func shuffleAllOfflineMusic() {
-        let pool = audioItems.isEmpty ? items : audioItems
-        let excludedPath = currentItem?.relativePath
-        let nonRepeatingPool = pool.count > 1
-            ? pool.filter { $0.relativePath != excludedPath }
-            : pool
+    @discardableResult
+    func playOfflineCollection(
+        _ scope: OfflinePlaybackScope,
+        startingAt startItem: MediaItem? = nil,
+        shuffled: Bool? = nil
+    ) -> Bool {
+        let pool = items(forOfflineScope: scope)
         guard !pool.isEmpty else {
+            errorMessage = "No offline tracks available."
+            return false
+        }
+
+        if let shuffled {
+            isShuffleEnabled = shuffled
+        }
+
+        let pick: MediaItem
+        if let startItem {
+            pick = startItem
+            if isShuffleEnabled {
+                shuffleBag.reset()
+                shuffleBag.sync(queue: pool.map(\.relativePath), current: pick.relativePath, contextKey: scope.contextKey)
+            }
+        } else if isShuffleEnabled {
+            let excludedPath = currentItem?.relativePath
+            shuffleBag.reset()
+            let pickedPath = shuffleBag.next(
+                queue: pool.map(\.relativePath),
+                current: excludedPath,
+                contextKey: scope.contextKey,
+                consume: true,
+                allowNewCycle: true
+            )
+            let nonRepeatingPool = pool.count > 1
+                ? pool.filter { $0.relativePath != excludedPath }
+                : pool
+            pick = pool.first(where: { $0.relativePath == pickedPath })
+                ?? nonRepeatingPool.randomElement()
+                ?? pool[0]
+        } else {
+            pick = pool[0]
+        }
+
+        return play(pick, inPlaylist: nil, offlineScope: scope, resetExhaustedShuffle: false)
+    }
+
+    func shuffleAllOfflineMusic() {
+        let scope: OfflinePlaybackScope = audioItems.isEmpty ? .allOfflineMedia : .offlineSongs
+        guard !items(forOfflineScope: scope).isEmpty else {
             errorMessage = "No offline tracks available to shuffle."
             return
         }
-        isShuffleEnabled = true
-        shuffleBag.reset()
-        let pickedPath = shuffleBag.next(
-            queue: pool.map(\.relativePath),
-            current: excludedPath,
-            contextKey: "library",
-            consume: true
-        )
-        guard let pick = pool.first(where: { $0.relativePath == pickedPath }) ?? nonRepeatingPool.randomElement() else {
-            errorMessage = "No offline tracks available to shuffle."
-            return
+        if playOfflineCollection(scope, shuffled: true), let pick = currentItem {
+            statusMessage = "Shuffling: \(pick.displayTitle)"
         }
-        play(pick)
-        statusMessage = "Shuffling: \(pick.displayTitle)"
     }
 
     func resumeOrPlayMostRecent() {
@@ -4799,7 +4975,12 @@ final class MediaManager {
         }
 
         if let queued = popNextQueuedItem() {
-            play(queued, inPlaylist: activePlaylistID)
+            play(
+                queued,
+                inPlaylist: activePlaylistID,
+                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
+                resetExhaustedShuffle: false
+            )
             return
         }
 
@@ -4807,8 +4988,8 @@ final class MediaManager {
             return
         }
 
-        // Automatically play from Discover Queue when the user's personal Up Next queue is empty.
-        if activePlaylistID == nil && upNextPaths.isEmpty && DiscoverQueueService.isAutoPlayEnabledSync {
+        // Only auto-continue into Discover Queue when streaming online without an offline queue or playlist.
+        if shouldAutoContinueWithDiscover {
             let seed = currentItem
             isPlaying = false
             pendingAutoDiscoverTask?.cancel()
@@ -4823,11 +5004,7 @@ final class MediaManager {
                         self.seek(to: 0)
                         self.resume()
                     } else {
-                        self.seek(to: 0)
-                        if let currentItem = self.currentItem {
-                            self.updateNowPlayingInfo(for: currentItem)
-                        }
-                        BackgroundWorkCoordinator.shared.refreshBackgroundState()
+                        self.finishPlaybackAtEndOfQueue()
                     }
                 }
             }
@@ -4835,7 +5012,7 @@ final class MediaManager {
         }
 
         if activeQueue.count > 1 {
-            playNext(fromQueueOnly: false)
+            playFallbackActiveQueue(fromQueueOnly: false)
             return
         }
 
@@ -4843,12 +5020,7 @@ final class MediaManager {
             seek(to: 0)
             resume()
         } else {
-            isPlaying = false
-            seek(to: 0)
-            if let currentItem {
-                updateNowPlayingInfo(for: currentItem)
-            }
-            Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+            finishPlaybackAtEndOfQueue()
         }
     }
 
@@ -4946,14 +5118,14 @@ final class MediaManager {
         if let queued = upNextItems.first {
             return (queued, true)
         }
-        if activePlaylistID == nil && upNextPaths.isEmpty && DiscoverQueueService.isAutoPlayEnabledSync {
+        if shouldAutoContinueWithDiscover {
             return nil
         }
         let queue = activeQueue
         guard !queue.isEmpty else { return nil }
         if isShuffleEnabled, queue.count > 1 {
             // Peek only: the bag syncs once the crossfaded song becomes current, so the choice stays consistent.
-            if let shuffledNext = nextShuffledItem(from: queue, consume: false) {
+            if let shuffledNext = nextShuffledItem(from: queue, consume: false, allowNewCycle: repeatMode == .all) {
                 return (shuffledNext, false)
             }
             return nil

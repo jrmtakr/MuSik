@@ -259,12 +259,16 @@ struct ArtistProfileView: View {
 
     private func playArtistHero(profile: ArtistProfileBundle, shuffled: Bool) async {
         if !offlineArtistTracks.isEmpty {
-            let pick = shuffled ? offlineArtistTracks.randomElement() : offlineArtistTracks.first
-            if let pick {
-                mediaManager.isShuffleEnabled = shuffled
-                mediaManager.play(pick)
-                return
-            }
+            let scope = MediaManager.OfflinePlaybackScope.customPaths(
+                title: profile.canonicalName,
+                paths: offlineArtistTracks.map(\.relativePath)
+            )
+            mediaManager.playOfflineCollection(
+                scope,
+                startingAt: shuffled ? nil : offlineArtistTracks.first,
+                shuffled: shuffled
+            )
+            return
         }
         let targetSong = shuffled ? profile.topSongs.randomElement() : profile.topSongs.first
         if let targetSong {

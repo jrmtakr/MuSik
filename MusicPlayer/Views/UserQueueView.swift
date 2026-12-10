@@ -71,7 +71,7 @@ struct UserQueueContentView: View {
     }
 
     private var continueItems: [MediaItem] {
-        if mediaManager.activePlaylistID == nil && queuedRows.isEmpty && discoverQueue.isAutoPlayEnabled {
+        if mediaManager.shouldAutoContinueWithDiscover && queuedRows.isEmpty {
             return []
         }
         return mediaManager.continuePlayingItems
@@ -215,6 +215,9 @@ struct UserQueueContentView: View {
             if let activeID = mediaManager.activePlaylistID,
                let pl = mediaManager.playlists.first(where: { $0.id == activeID }) {
                 return pl.name
+            }
+            if let scope = mediaManager.activeOfflineScope {
+                return scope.displayTitle
             }
             return "Personal Queue (\(queuedRows.count))"
         }()
@@ -437,7 +440,11 @@ struct UserQueueContentView: View {
             ForEach(upcoming.prefix(80)) { item in
                 HStack(spacing: 12) {
                     Button {
-                        mediaManager.play(item, inPlaylist: mediaManager.activePlaylistID)
+                        mediaManager.play(
+                            item,
+                            inPlaylist: mediaManager.activePlaylistID,
+                            offlineScope: mediaManager.activePlaylistID == nil ? mediaManager.activeOfflineScope : nil
+                        )
                     } label: {
                         HStack(spacing: 12) {
                             MediaArtworkView(

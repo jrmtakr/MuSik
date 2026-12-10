@@ -71,12 +71,11 @@ struct DiscoveryView: View {
                         shelfSection(
                             title: "Offline Songs",
                             items: offlineSongs,
-                            actionTitle: "More"
+                            actionTitle: "More",
+                            offlineScope: .offlineSongs
                         ) {
                             dismissKeyboard()
-                            if let first = offlineSongs.first {
-                                mediaManager.play(first)
-                            }
+                            mediaManager.playOfflineCollection(.offlineSongs, shuffled: false)
                         }
                     }
 
@@ -84,7 +83,8 @@ struct DiscoveryView: View {
                         shelfSection(
                             title: "Last Played",
                             items: recentItems,
-                            actionTitle: "More"
+                            actionTitle: "More",
+                            offlineScope: .lastPlayed
                         ) {
                             dismissKeyboard()
                             selectedTab = .playlists
@@ -869,6 +869,7 @@ struct DiscoveryView: View {
         title: String,
         items: [MediaItem],
         actionTitle: String,
+        offlineScope: MediaManager.OfflinePlaybackScope? = nil,
         onAction: @escaping () -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -884,7 +885,7 @@ struct DiscoveryView: View {
                 ForEach(items) { item in
                     Button {
                         dismissKeyboard()
-                        mediaManager.play(item)
+                        mediaManager.play(item, offlineScope: offlineScope)
                         if item.isVideo {
                             showPlayerSheet = true
                         }

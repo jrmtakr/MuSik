@@ -3312,4 +3312,160 @@ final class MuseJRMTests: XCTestCase {
         )
         XCTAssertEqual(directOptions.userAgent, "SentinelUpstreamUA/1.0")
     }
+
+    func testOfflineShuffleAndPlayStayWithinOfflineMediaUntilExhausted() throws {
+        // 1) ShuffleBag deals every track once and stops when allowNewCycle == false (Repeat Off),
+        //    only reshuffling a fresh cycle when allowNewCycle == true (Repeat All).
+        var bag = ShuffleBag()
+        let poolPaths = ["a.m4a", "b.m4a", "c.m4a"]
+        guard let first = bag.next(queue: poolPaths, current: nil, contextKey: "scope:offlineSongs", consume: true, allowNewCycle: true) else {
+            return XCTFail("Expected initial shuffle pick")
+        }
+        guard let second = bag.next(queue: poolPaths, current: first, contextKey: "scope:offlineSongs", consume: true, allowNewCycle: false),
+              let third = bag.next(queue: poolPaths, current: second, contextKey: "scope:offlineSongs", consume: true, allowNewCycle: false) else {
+            return XCTFail("Expected remaining tracks in finite shuffle cycle")
+        }
+        XCTAssertEqual(Set([first, second, third]), Set(poolPaths))
+        XCTAssertNil(bag.next(queue: poolPaths, current: third, contextKey: "scope:offlineSongs", consume: true, allowNewCycle: false))
+        XCTAssertTrue(bag.isCycleExhausted(forContextKey: "scope:offlineSongs"))
+        XCTAssertNotNil(bag.next(queue: poolPaths, current: third, contextKey: "scope:offlineSongs", consume: true, allowNewCycle: true))
+
+        // 2) Auto-Discover only triggers for Discover Queue or remote online streams with no offline queue/scope.
+        XCTAssertFalse(MediaManager.shouldAutoContinueDiscoverWhenPersonalQueueEmpty(
+            playingFromDiscoverQueue: false,
+            discoverAutoPlayEnabled: true,
+            currentItemRelativePath: "Track.m4a",
+            hasActivePlaylist: false,
+            hasActiveOfflineScope: true,
+            hasQueuedUpNext: false,
+            hasRemoteStreamSource: false
+        ))
+        XCTAssertFalse(MediaManager.shouldAutoContinueDiscoverWhenPersonalQueueEmpty(
+            playingFromDiscoverQueue: false,
+            discoverAutoPlayEnabled: true,
+            currentItemRelativePath: "Track.m4a",
+            hasActivePlaylist: false,
+            hasActiveOfflineScope: false,
+            hasQueuedUpNext: false,
+            hasRemoteStreamSource: false
+        ))
+        XCTAssertTrue(MediaManager.shouldAutoContinueDiscoverWhenPersonalQueueEmpty(
+            playingFromDiscoverQueue: false,
+            discoverAutoPlayEnabled: true,
+            currentItemRelativePath: "__remote__/abc",
+            hasActivePlaylist: false,
+            hasActiveOfflineScope: false,
+            hasQueuedUpNext: false,
+            hasRemoteStreamSource: true
+        ))
+        XCTAssertTrue(MediaManager.shouldAutoContinueDiscoverWhenPersonalQueueEmpty(
+            playingFromDiscoverQueue: true,
+            discoverAutoPlayEnabled: false,
+            currentItemRelativePath: "Track.m4a",
+            hasActivePlaylist: false,
+            hasActiveOfflineScope: false,
+            hasQueuedUpNext: false,
+            hasRemoteStreamSource: false
+        ))
+
+        // 3) End-to-end offline collection Shuffle Play & Play All stay strictly in offline tracks and stop when exhausted.
+        let mgr = MediaManager.shared
+        let discover = DiscoverQueueService.shared
+        let savedAutoPlay = discover.isAutoPlayEnabled
+        let savedPlayingDiscover = discover.isPlayingFromDiscoverQueue
+        let savedShuffle = mgr.isShuffleEnabled
+        let savedRepeat = mgr.repeatMode
+        let savedScope = mgr.activeOfflineScope
+        let savedPlaylistID = mgr.activePlaylistID
+        let savedUpNext = mgr.upNextPaths
+        let savedManual = mgr.manualQueuePaths
+
+        let dir = FileManager.default.temporaryDirectory
+        var tempURLs: [URL] = []
+        var imported: [MediaItem] = []
+        for idx in 1...3 {
+            let url = dir.appendingPathComponent("offline_shuffle_\(idx)_\(UUID().uuidString).m4a")
+            try Data("audio-\(idx)".utf8).write(to: url)
+            tempURLs.append(url)
+            if let item = mgr.fastImportDownloadedFile(
+                from: url,
+                preferredFileName: "OfflineShuffle\(idx)_\(UUID().uuidString).m4a",
+                title: "Offline Track \(idx)",
+                artist: "Local Artist",
+                durationSeconds: 180,
+                sourceVideoID: nil,
+                playlistID: nil,
+                enqueueSongID: false,
+                flushState: false
+            ) {
+                imported.append(item)
+            }
+        }
+        defer {
+            mgr.stop()
+            discover.isAutoPlayEnabled = savedAutoPlay
+            discover.isPlayingFromDiscoverQueue = savedPlayingDiscover
+            DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: savedPlayingDiscover)
+            mgr.isShuffleEnabled = savedShuffle
+            mgr.repeatMode = savedRepeat
+            mgr.activeOfflineScope = savedScope
+            mgr.activePlaylistID = savedPlaylistID
+            mgr.upNextPaths = savedUpNext
+            mgr.manualQueuePaths = savedManual
+            for item in imported { mgr.delete(item) }
+            for u in tempURLs { try? FileManager.default.removeItem(at: u) }
+        }
+
+        XCTAssertEqual(imported.count, 3)
+        let scopePaths = imported.map(\.relativePath)
+        let scope = MediaManager.OfflinePlaybackScope.customPaths(title: "Offline Songs Test", paths: scopePaths)
+
+        discover.isAutoPlayEnabled = true
+        discover.isPlayingFromDiscoverQueue = false
+        DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: false)
+        mgr.upNextPaths = []
+        mgr.manualQueuePaths = []
+        mgr.repeatMode = .off
+
+        XCTAssertTrue(mgr.playOfflineCollection(scope, shuffled: true))
+        guard let p1 = mgr.currentItem?.relativePath else {
+            return XCTFail("Expected currentItem after starting offline shuffle")
+        }
+        XCTAssertTrue(scopePaths.contains(p1))
+        XCTAssertFalse(mgr.shouldAutoContinueWithDiscover)
+        XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
+        XCTAssertEqual(mgr.continuePlayingItems.count, 2)
+
+        mgr.playNext()
+        let p2 = mgr.currentItem?.relativePath
+        XCTAssertNotNil(p2)
+        XCTAssertTrue(p2.map { scopePaths.contains($0) } ?? false)
+        XCTAssertNotEqual(p2, p1)
+        XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
+
+        mgr.playNext()
+        let p3 = mgr.currentItem?.relativePath
+        XCTAssertNotNil(p3)
+        XCTAssertTrue(p3.map { scopePaths.contains($0) } ?? false)
+        XCTAssertEqual(Set([p1, p2 ?? "", p3 ?? ""]), Set(scopePaths))
+        XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
+
+        // All 3 offline tracks have now played and Repeat is Off -> advancing must stop cleanly, never jump to Discover Queue.
+        mgr.playNext()
+        XCTAssertFalse(mgr.isPlaying)
+        XCTAssertEqual(mgr.currentItem?.relativePath, p3)
+        XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
+
+        // Sequential Play All plays strictly 1 -> 2 -> 3 and stops cleanly at the end with Repeat Off.
+        XCTAssertTrue(mgr.playOfflineCollection(scope, shuffled: false))
+        XCTAssertEqual(mgr.currentItem?.relativePath, scopePaths[0])
+        mgr.playNext()
+        XCTAssertEqual(mgr.currentItem?.relativePath, scopePaths[1])
+        mgr.playNext()
+        XCTAssertEqual(mgr.currentItem?.relativePath, scopePaths[2])
+        mgr.playNext()
+        XCTAssertFalse(mgr.isPlaying)
+        XCTAssertEqual(mgr.currentItem?.relativePath, scopePaths[2])
+        XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
+    }
 }

@@ -37,6 +37,16 @@ private enum SmartPlaylistKind: String, Identifiable {
         case .allOffline: return .green
         }
     }
+
+    var offlineScope: MediaManager.OfflinePlaybackScope {
+        switch self {
+        case .liked: return .likedSongs
+        case .offline: return .offlineSongs
+        case .lastPlayed: return .lastPlayed
+        case .offlineVideos: return .offlineVideos
+        case .allOffline: return .allOfflineMedia
+        }
+    }
 }
 
 struct PlaylistsView: View {
@@ -409,7 +419,7 @@ struct PlaylistsView: View {
                                 item: item,
                                 onPlay: {
                                     UIApplication.shared.dismissKeyboard()
-                                    if mediaManager.play(item) && item.isVideo { showPlayerSheet = true }
+                                    if mediaManager.play(item, offlineScope: .allOfflineMedia) && item.isVideo { showPlayerSheet = true }
                                 },
                                 onQuickLook: {
                                     quickLookTarget = QuickLookTarget(title: item.displayTitle, fileURL: item.fileURL)
@@ -742,9 +752,9 @@ private struct SmartPlaylistDetailView: View {
                     Section {
                         HStack(spacing: 12) {
                             Button {
-                                mediaManager.isShuffleEnabled = false
-                                if let first = tracks.first {
-                                    if mediaManager.play(first) && first.isVideo { showPlayerSheet = true }
+                                if mediaManager.playOfflineCollection(kind.offlineScope, shuffled: false),
+                                   mediaManager.currentItem?.isVideo == true {
+                                    showPlayerSheet = true
                                 }
                             } label: {
                                 Label("Play All", systemImage: "play.fill")
@@ -755,9 +765,9 @@ private struct SmartPlaylistDetailView: View {
                             .buttonStyle(.borderedProminent)
 
                             Button {
-                                mediaManager.isShuffleEnabled = true
-                                if let picked = tracks.randomElement() {
-                                    if mediaManager.play(picked) && picked.isVideo { showPlayerSheet = true }
+                                if mediaManager.playOfflineCollection(kind.offlineScope, shuffled: true),
+                                   mediaManager.currentItem?.isVideo == true {
+                                    showPlayerSheet = true
                                 }
                             } label: {
                                 Label("Shuffle Play", systemImage: "shuffle")
@@ -783,7 +793,9 @@ private struct SmartPlaylistDetailView: View {
                                             mediaManager.togglePlayPause()
                                         }
                                     } else {
-                                        if mediaManager.play(item) && item.isVideo { showPlayerSheet = true }
+                                        if mediaManager.playOfflineCollection(kind.offlineScope, startingAt: item, shuffled: nil) && item.isVideo {
+                                            showPlayerSheet = true
+                                        }
                                     }
                                 },
                                 onQuickLook: {

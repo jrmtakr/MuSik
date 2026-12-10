@@ -140,6 +140,20 @@ struct LibraryView: View {
         return sortMedia(matched)
     }
 
+    private var activePlaybackScope: MediaManager.OfflinePlaybackScope {
+        if !trimmedSearch.isEmpty || !currentFolderPath.isEmpty {
+            let folderTitle = currentFolderPath.isEmpty
+                ? "Library"
+                : (currentFolderPath as NSString).lastPathComponent
+            return .customPaths(title: folderTitle, paths: filteredMediaItems.map(\.relativePath))
+        }
+        switch filter {
+        case .songs: return .offlineSongs
+        case .videos: return .offlineVideos
+        case .all, .pictures, .documents: return .allOfflineMedia
+        }
+    }
+
     private var filteredOtherFiles: [LocalFile] {
         guard filter == .all || filter == .pictures || filter == .documents else { return [] }
 
@@ -799,7 +813,7 @@ struct LibraryView: View {
                         }
                     } else {
                         UIApplication.shared.dismissKeyboard()
-                        if mediaManager.play(item) && item.isVideo {
+                        if mediaManager.play(item, offlineScope: activePlaybackScope) && item.isVideo {
                             showPlayerSheet = true
                         }
                     }

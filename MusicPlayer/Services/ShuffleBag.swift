@@ -59,11 +59,24 @@ struct ShuffleBag {
         }
     }
 
+    /// True when a finite cycle for `key` has started and dealt every song.
+    func isCycleExhausted(forContextKey key: String) -> Bool {
+        contextKey == key && remaining.isEmpty && !history.isEmpty
+    }
+
     /// The next song to play. `consume: false` only peeks (used to prepare a crossfade).
-    mutating func next(queue: [String], current: String?, contextKey key: String, consume: Bool) -> String? {
+    /// Pass `allowNewCycle: false` when repeat is off so shuffle stops after every song has played once.
+    mutating func next(
+        queue: [String],
+        current: String?,
+        contextKey key: String,
+        consume: Bool,
+        allowNewCycle: Bool = true
+    ) -> String? {
         sync(queue: queue, current: current, contextKey: key)
 
         if remaining.isEmpty {
+            guard allowNewCycle else { return nil }
             // Every song has played once: start a new cycle.
             startNewCycle(queue: queue, current: current)
         }
