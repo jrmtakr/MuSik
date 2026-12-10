@@ -3313,6 +3313,7 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(directOptions.userAgent, "SentinelUpstreamUA/1.0")
     }
 
+    @MainActor
     func testOfflineShuffleAndPlayStayWithinOfflineMediaUntilExhausted() throws {
         // 1) ShuffleBag deals every track once and stops when allowNewCycle == false (Repeat Off),
         //    only reshuffling a fresh cycle when allowNewCycle == true (Repeat All).
