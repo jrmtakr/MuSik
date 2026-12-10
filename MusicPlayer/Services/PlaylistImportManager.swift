@@ -1240,7 +1240,9 @@ final class PlaylistImportManager {
             }
         }
 
-        if resolvedResult == nil || (resolvedResult?.streams.isEmpty ?? true) {
+        let platform = sourcePlatform(forJobID: jobID)
+        let isCatalogPlaylist = Self.shouldAllowAlternateUploadFallback(for: platform)
+        if isCatalogPlaylist, (resolvedResult == nil || (resolvedResult?.streams.isEmpty ?? true)) {
             if let unrestricted = await YouTubeStreamResolver.resolveAgeRestrictedFallback(
                 videoID: resolvedVideoID,
                 title: resolvedResult?.title ?? track.title,
@@ -1288,8 +1290,6 @@ final class PlaylistImportManager {
         // single blocked CDN URL never fails the whole track.
         // While the app is open, the first try uses it too: it downloads in pieces, several at once, which YouTube
         // serves far faster than one long download (the background download stays as the fallback).
-        let platform = sourcePlatform(forJobID: jobID)
-        let isCatalogPlaylist = (platform == .spotify || platform == .appleMusic)
         let rawTitleForImport: String = {
             if !resolvedResult.title.isEmpty && resolvedResult.title != "YouTube Video" {
                 return resolvedResult.title
@@ -1774,6 +1774,12 @@ final class PlaylistImportManager {
 
         finalizeCompletedJobsIfNeeded()
         ensurePumping()
+    }
+
+    /// Only catalog playlists without exact source YouTube video IDs (Spotify/Apple Music) may fall back
+    /// to an alternate upload; YouTube / YouTube Music imports already carry exact videos and must never change.
+    nonisolated static func shouldAllowAlternateUploadFallback(for sourcePlatform: ExternalPlaylistPlatform?) -> Bool {
+        sourcePlatform == .spotify || sourcePlatform == .appleMusic
     }
 
     /// Where the playlist came from. Spotify/Apple Music playlists carry exact song titles & artists,

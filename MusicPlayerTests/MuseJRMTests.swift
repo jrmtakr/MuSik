@@ -3544,4 +3544,11 @@ final class MuseJRMTests: XCTestCase {
         // Long cinematic MVs (>= 7 min) may still match studio audio uploads around 4 min in Tier 2.
         XCTAssertTrue(YouTubeStreamResolver.matchesDurationOrStudioAudio(candidateDuration: 240, targetDuration: 480, overlap: 0.9, strictTier: false))
     }
+
+    func testYouTubePlaylistImportNeverAllowsAlternateUploadFallback() {
+        XCTAssertFalse(PlaylistImportManager.shouldAllowAlternateUploadFallback(for: .youtubeMusic))
+        XCTAssertFalse(PlaylistImportManager.shouldAllowAlternateUploadFallback(for: nil))
+        XCTAssertTrue(PlaylistImportManager.shouldAllowAlternateUploadFallback(for: .spotify))
+        XCTAssertTrue(PlaylistImportManager.shouldAllowAlternateUploadFallback(for: .appleMusic))
+    }
 }
