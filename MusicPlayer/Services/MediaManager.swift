@@ -1236,7 +1236,6 @@ final class MediaManager {
     }
 
     @discardableResult
-    @discardableResult
     func play(
         _ item: MediaItem,
         inPlaylist playlistID: UUID? = nil,
