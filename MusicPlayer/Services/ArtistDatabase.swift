@@ -583,7 +583,7 @@ enum ArtistDatabase {
         return composerFallback
     }
 
-    private static func classifyYouTubeChannel(
+    static func classifyYouTubeChannel(
         _ rawChannel: String?,
         parsedTitleArtist: String?,
         isTopicChannel: Bool = false,
