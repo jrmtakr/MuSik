@@ -3614,7 +3614,7 @@ final class MuseJRMTests: XCTestCase {
             fileName: "24 - Kanye West.mp3"
         )
         XCTAssertEqual(numberedSongTitle.title, "24")
-        XCTAssertEqual(numberedSongTitle.artist, "Ye")
+        XCTAssertEqual(numberedSongTitle.artist, "Kanye West")
     }
 
     func testLocalFileIdentificationGuardsPreventWrongSongOrArtistReplacement() {
