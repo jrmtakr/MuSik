@@ -226,6 +226,7 @@ final class MediaManager {
     private var timeObserverToken: Any?
     private var playerItemStatusObservation: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
+    private var failedToPlayToEndObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var mediaServicesResetObserver: NSObjectProtocol?
@@ -511,7 +512,7 @@ final class MediaManager {
             }
         }
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
             guard let self, self.lockScreenTransitionGeneration == gen else { return }
             self.endLockScreenTransitionTask()
         }
@@ -1722,13 +1723,7 @@ final class MediaManager {
             attachTimeObserver(to: newPlayer, playerItem: playerItem)
             attachEndObserver(to: playerItem)
             playerItemStatusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] itemObj, _ in
-                if itemObj.status == .readyToPlay {
-                    DispatchQueue.main.async {
-                        guard let self, self.remoteAttemptToken == token else { return }
-                        self.remoteLoadWatchdogTask?.cancel()
-                        self.remoteLoadWatchdogTask = nil
-                    }
-                } else if itemObj.status == .failed {
+                if itemObj.status == .failed {
                     let underlyingErr = itemObj.error?.localizedDescription ?? "unknown"
                     let upstreamErr = LocalMediaCacheProxy.upstreamFailureStatus(for: candidate.url)
                     DispatchQueue.main.async {
@@ -1750,15 +1745,14 @@ final class MediaManager {
 
             remoteLoadWatchdogTask?.cancel()
             remoteLoadWatchdogTask = Task { @MainActor [weak self, weak playerItem] in
-                try? await Task.sleep(nanoseconds: 7_000_000_000)
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
                 guard !Task.isCancelled,
                       let self,
                       let playerItem,
+                      self.isPlaying,
                       self.remoteAttemptToken == token,
                       self.player?.currentItem === playerItem,
-                      playerItem.status != .readyToPlay,
-                      self.currentTime <= 0.05,
-                      self.bufferedAheadSeconds <= 0.1 else {
+                      self.currentTime <= 0.15 else {
                     return
                 }
                 DebugLogBuffer.shared.append("MJRM remote AVPlayer stalled loading stream; trying fallback")
@@ -1891,11 +1885,11 @@ final class MediaManager {
                 guard !Task.isCancelled,
                       let self,
                       let ksPlayer,
+                      self.isPlaying,
                       self.isUsingFFmpegBackend,
                       self.ffmpegPlayer === ksPlayer,
                       self.remoteAttemptToken == activeToken,
-                      self.currentTime <= 0.05,
-                      !ksPlayer.isPlaying else {
+                      self.currentTime <= 0.15 || !ksPlayer.isPlaying else {
                     return
                 }
                 DebugLogBuffer.shared.append("MJRM remote FFmpeg timed out opening stream; trying fallback")
@@ -2072,6 +2066,10 @@ final class MediaManager {
                         if settling {
                             self.seekSettlingUntil = .distantPast
                         }
+                        if elapsed > 0.25, self.remoteLoadWatchdogTask != nil {
+                            self.remoteLoadWatchdogTask?.cancel()
+                            self.remoteLoadWatchdogTask = nil
+                        }
                         if Self.timeWorthPublishing(elapsed, previous: self.currentTime, inBackground: self.isInBackground) {
                             self.currentTime = elapsed
                         }
@@ -2094,8 +2092,6 @@ final class MediaManager {
 
     fileprivate func handleFFmpegReady(player: any MediaPlayerProtocol) {
         guard isUsingFFmpegBackend, let ks = player as? KSMEPlayer, ks === ffmpegPlayer else { return }
-        remoteLoadWatchdogTask?.cancel()
-        remoteLoadWatchdogTask = nil
         if player.duration.isFinite, player.duration > 0 {
             duration = player.duration
             if let path = currentItem?.relativePath, !path.hasPrefix("__remote__/") {
@@ -2768,7 +2764,7 @@ final class MediaManager {
             pendingAutoDiscoverTask?.cancel()
             pendingAutoDiscoverTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed)
+                let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: true)
                 guard !Task.isCancelled else { return }
                 if !started {
                     self.playFallbackActiveQueue(fromQueueOnly: fromQueueOnly)
@@ -5194,6 +5190,10 @@ final class MediaManager {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil
         }
+        if let failedToPlayToEndObserver {
+            NotificationCenter.default.removeObserver(failedToPlayToEndObserver)
+            self.failedToPlayToEndObserver = nil
+        }
     }
 
     private func attachTimeObserver(to player: AVPlayer, playerItem: AVPlayerItem) {
@@ -5206,6 +5206,10 @@ final class MediaManager {
                 if !settling || abs(elapsed - self.seekSettlingTarget) <= 0.20 {
                     if settling {
                         self.seekSettlingUntil = .distantPast
+                    }
+                    if elapsed > 0.25, self.remoteLoadWatchdogTask != nil {
+                        self.remoteLoadWatchdogTask?.cancel()
+                        self.remoteLoadWatchdogTask = nil
                     }
                     if Self.timeWorthPublishing(elapsed, previous: self.currentTime, inBackground: self.isInBackground) {
                         self.currentTime = elapsed
@@ -5235,9 +5239,29 @@ final class MediaManager {
         ) { [weak self] _ in
             self?.handlePlaybackEnded()
         }
+        failedToPlayToEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: playerItem,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, self.player?.currentItem === playerItem else { return }
+            let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+                ?? playerItem.error?.localizedDescription
+                ?? "Stream interrupted"
+            if self.currentItem?.relativePath.hasPrefix("__remote__/") == true {
+                if self.currentTime < 3.0 || !self.remotePlaybackFallbackQueue.isEmpty || self.remoteFallbackRetryHandler != nil {
+                    self.handleRemotePlaybackFailure(forToken: self.remoteAttemptToken, errorDescription: err)
+                } else {
+                    self.handlePlaybackEnded()
+                }
+            } else if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
+                self.handlePlaybackEnded()
+            }
+        }
     }
 
     private func handlePlaybackEnded() {
+        holdLockScreenTransitionAssertion()
         // The same song can report "ended" twice (player and stream engine); act on it once.
         let endedID = currentItem?.id
         if let endedID, endedID == lastEndedItemID, Date().timeIntervalSince(lastEndedAt) < 3 { return }
@@ -5260,12 +5284,11 @@ final class MediaManager {
             pendingAutoDiscoverTask?.cancel()
             pendingAutoDiscoverTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed)
+                let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: false)
                 guard !Task.isCancelled else { return }
                 if !started {
-                    if self.repeatMode == .all {
-                        self.seek(to: 0)
-                        self.resume()
+                    if self.activeQueue.count > 1 || self.repeatMode == .all {
+                        self.playFallbackActiveQueue(fromQueueOnly: false)
                     } else {
                         self.seek(to: 0)
                         if let currentItem = self.currentItem {

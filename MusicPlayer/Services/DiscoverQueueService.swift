@@ -133,6 +133,7 @@ final class DiscoverQueueService {
     var isLoading: Bool = false
     var isResolvingPlayback: Bool = false
     @ObservationIgnored private var playRequestGeneration = 0
+    @ObservationIgnored private var lastPlayAttemptStartedPlayback = false
     @ObservationIgnored private var nextPlayNextSeq = 0
     @ObservationIgnored private var recentPlayNextCompletions: [(seq: Int, path: String)] = []
     var activePlayingID: String?
@@ -462,6 +463,7 @@ final class DiscoverQueueService {
         playRequestGeneration += 1
         let generation = playRequestGeneration
         isResolvingPlayback = true
+        lastPlayAttemptStartedPlayback = false
         activePlayingID = discoverItem.id
         statusMessage = "Loading \(discoverItem.title)..."
         defer {
@@ -482,9 +484,10 @@ final class DiscoverQueueService {
             if playedDiscoverStack.count > 40 {
                 playedDiscoverStack.removeFirst(playedDiscoverStack.count - 40)
             }
-            _ = mm.play(localMatch, inPlaylist: nil, fromDiscoverQueue: true)
+            let startedLocal = mm.play(localMatch, inPlaylist: nil, fromDiscoverQueue: true)
+            lastPlayAttemptStartedPlayback = startedLocal
             scheduleDeferredPrefetch()
-            return true
+            return startedLocal
         }
 
         guard let videoID = discoverItem.videoID,
@@ -493,7 +496,7 @@ final class DiscoverQueueService {
         }
 
         let preferVideo = discoverItem.kind == .video || (mm.currentItem?.isVideo == true)
-        let resolved: YouTubeResolvedResult?
+        var resolved: YouTubeResolvedResult?
         if let ready = takePrefetched(videoID) {
             DebugLogBuffer.shared.append("MJRM discover next: stream was ready for \(discoverItem.title)")
             resolved = ready
@@ -504,20 +507,38 @@ final class DiscoverQueueService {
                 titleHint: discoverItem.title,
                 authorHint: discoverItem.artist,
                 durationHint: discoverItem.durationSeconds,
-                interactiveFast: userTapped,
+                interactiveFast: true,
                 preferAudio: !preferVideo
             )
+            if (resolved?.streams.isEmpty ?? true), generation == playRequestGeneration {
+                resolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(videoID: videoID)?.result
+            }
         }
         // A newer tap took over while this stream was being found.
         guard generation == playRequestGeneration else { return false }
 
-        let orderedCandidates = Self.prioritizedPlayableStreams(
+        var orderedCandidates = Self.prioritizedPlayableStreams(
             from: resolved?.streams ?? [],
             preferVideo: preferVideo
         )
+        if orderedCandidates.isEmpty {
+            if let browserResolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(videoID: videoID)?.result,
+               generation == playRequestGeneration {
+                resolved = browserResolved
+                orderedCandidates = Self.prioritizedPlayableStreams(
+                    from: browserResolved.streams,
+                    preferVideo: preferVideo
+                )
+            }
+        }
+        guard generation == playRequestGeneration else { return false }
+
         guard let stream = orderedCandidates.first else {
+            recordPlayedDiscoverItem(discoverItem)
+            items.removeAll { $0.id == discoverItem.id }
+            lastPlayAttemptStartedPlayback = false
             if userTapped {
-                mm.errorMessage = resolved?.errorReason ?? "Could not load stream for \"\(discoverItem.title)\"."
+                mm.statusMessage = "\"\(discoverItem.title)\" unavailable — finding next..."
             }
             return false
         }
@@ -541,6 +562,7 @@ final class DiscoverQueueService {
         let capturedPreferVideo = preferVideo
         let capturedItem = discoverItem
         let capturedIndex = removedIndex
+        lastPlayAttemptStartedPlayback = true
         mm.playRemoteStream(
             url: stream.url,
             title: discoverItem.title,
@@ -553,7 +575,7 @@ final class DiscoverQueueService {
             fromDiscoverQueue: true,
             fallbackCandidates: fallbackCandidates,
             onRetryResolve: {
-                guard let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                var fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
                     for: watchURL,
                     videoID: videoID,
                     titleHint: capturedItem.title,
@@ -563,7 +585,11 @@ final class DiscoverQueueService {
                     interactiveFast: true,
                     preferAudio: !capturedPreferVideo,
                     preferAlternateClients: true
-                ) else { return nil }
+                )
+                if fresh == nil || (fresh?.streams.isEmpty ?? true) {
+                    fresh = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(videoID: videoID)?.result
+                }
+                guard let fresh else { return nil }
                 var freshOrdered = Self.prioritizedPlayableStreams(
                     from: fresh.streams,
                     preferVideo: capturedPreferVideo
@@ -584,15 +610,20 @@ final class DiscoverQueueService {
             },
             onTerminalFailure: { [weak self] in
                 guard let self else { return false }
+                self.lastPlayAttemptStartedPlayback = false
                 if self.activePlayingID == capturedItem.id {
                     self.activePlayingID = nil
+                }
+                if self.isPlayingFromDiscoverQueue {
+                    MediaManager.shared.statusMessage = "\"\(capturedItem.title)\" couldn't play — playing next"
+                    Task { @MainActor [weak self] in
+                        _ = await self?.playNextAutoDiscover(after: nil, forceAdvance: true)
+                    }
+                    return true
                 }
                 if userTapped {
                     self.restoreItemIfNeeded(capturedItem, at: capturedIndex)
                     return false
-                }
-                Task { @MainActor [weak self] in
-                    _ = await self?.playNextAutoDiscover(after: nil)
                 }
                 return true
             }
@@ -898,18 +929,39 @@ final class DiscoverQueueService {
         return await playItem(prev)
     }
 
+    nonisolated static func selectBackupLibraryTrack(
+        excludingPath: String?,
+        excludedKeys: Set<String>,
+        library: [MediaItem]
+    ) -> MediaItem? {
+        let pool = library.filter { !$0.relativePath.hasPrefix("__remote__/") && $0.relativePath != excludingPath }
+        guard !pool.isEmpty else {
+            return library.first { !$0.relativePath.hasPrefix("__remote__/") && $0.relativePath == excludingPath }
+        }
+        if let unplayed = pool.first(where: { item in
+            let key = normalizedTrackKey(title: item.displayTitle, artist: item.artist ?? "")
+            return key.isEmpty || !excludedKeys.contains(key)
+        }) {
+            return unplayed
+        }
+        return pool.randomElement() ?? pool.first
+    }
+
     @discardableResult
-    func playNextAutoDiscover(after item: MediaItem?) async -> Bool {
-        // Another start is already finding a stream (two "song ended" signals can arrive together). Wait for it
-        // instead of reporting failure: that failure made the player fall back to a library song for a few seconds
-        // before the Discover song took over.
-        if isResolvingPlayback {
+    func playNextAutoDiscover(after item: MediaItem?, forceAdvance: Bool = false) async -> Bool {
+        if !forceAdvance && isResolvingPlayback {
             DebugLogBuffer.shared.append("MJRM discover next: already starting a song, waiting")
             let deadline = Date().addingTimeInterval(20)
             while isResolvingPlayback && Date() < deadline {
                 try? await Task.sleep(nanoseconds: 150_000_000)
             }
-            return true
+            if lastPlayAttemptStartedPlayback && MediaManager.shared.currentItem != nil {
+                return true
+            }
+        }
+        if forceAdvance {
+            playRequestGeneration &+= 1
+            isResolvingPlayback = false
         }
         enterDiscoverPlaybackMode(preservingPlaylistID: MediaManager.shared.activePlaylistID)
         if visibleItems.isEmpty {
@@ -924,13 +976,44 @@ final class DiscoverQueueService {
             }
         }
 
-        for candidate in Array(visibleItems.prefix(4)) {
-            if await playItem(candidate) {
-                DebugLogBuffer.shared.append("MJRM discover next: playing \(candidate.title)")
+        let tryWave: ([DiscoverQueueItem]) async -> Bool = { wave in
+            for candidate in wave.prefix(10) {
+                if !self.isPlayingFromDiscoverQueue { return true }
+                if await self.playItem(candidate, userTapped: forceAdvance) {
+                    DebugLogBuffer.shared.append("MJRM discover next: playing \(candidate.title)")
+                    return true
+                }
+                DebugLogBuffer.shared.append("MJRM discover next: couldn't play \(candidate.title)")
+            }
+            return false
+        }
+
+        if await tryWave(visibleItems) {
+            return true
+        }
+
+        if isPlayingFromDiscoverQueue {
+            await discoverMore()
+            if await tryWave(visibleItems) {
                 return true
             }
-            DebugLogBuffer.shared.append("MJRM discover next: couldn't play \(candidate.title)")
         }
+
+        // Offline/rate-limit safety net so Discover Queue keeps playing uninterrupted music until paused.
+        let mm = MediaManager.shared
+        if isPlayingFromDiscoverQueue,
+           let backup = Self.selectBackupLibraryTrack(
+               excludingPath: mm.currentItem?.relativePath ?? item?.relativePath,
+               excludedKeys: playedNormKeys,
+               library: mm.items
+           ),
+           mm.play(backup, inPlaylist: nil, fromDiscoverQueue: true) {
+            recordPlayedTrack(backup)
+            DebugLogBuffer.shared.append("MJRM discover backup: playing offline \(backup.displayTitle)")
+            scheduleDeferredPrefetch()
+            return true
+        }
+
         DebugLogBuffer.shared.append("MJRM discover next: nothing playable")
         return false
     }

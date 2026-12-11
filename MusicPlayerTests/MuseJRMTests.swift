@@ -3934,4 +3934,116 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(url: m4aURL, isVideo: true, isHLS: false))
         XCTAssertFalse(LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(url: m4aURL, isVideo: false, isHLS: true))
     }
+
+    func testDiscoverQueueSelectBackupLibraryTrackAndAutoContinueGuardrails() {
+        let remoteItem = MediaItem(
+            id: UUID(),
+            name: "Remote Song",
+            fileName: "remote.m4a",
+            relativePath: "__remote__/abc123",
+            metadataTitle: "Remote Song",
+            artist: "Remote Artist"
+        )
+        let currentLocal = MediaItem(
+            id: UUID(),
+            name: "Current Song",
+            fileName: "current.m4a",
+            relativePath: "current.m4a",
+            metadataTitle: "Current Song",
+            artist: "Current Artist"
+        )
+        let recentlyPlayedLocal = MediaItem(
+            id: UUID(),
+            name: "Played Song",
+            fileName: "played.m4a",
+            relativePath: "played.m4a",
+            metadataTitle: "Played Song",
+            artist: "Played Artist"
+        )
+        let freshLocal = MediaItem(
+            id: UUID(),
+            name: "Fresh Backup",
+            fileName: "fresh.m4a",
+            relativePath: "fresh.m4a",
+            metadataTitle: "Fresh Backup",
+            artist: "Fresh Artist"
+        )
+
+        let playedKey = DiscoverQueueService.normalizedTrackKey(title: "Played Song", artist: "Played Artist")
+        XCTAssertFalse(playedKey.isEmpty)
+
+        // Prefers unplayed local song over remote items, excludingPath, and recently played tracks.
+        let picked = DiscoverQueueService.selectBackupLibraryTrack(
+            excludingPath: currentLocal.relativePath,
+            excludedKeys: [playedKey],
+            library: [remoteItem, currentLocal, recentlyPlayedLocal, freshLocal]
+        )
+        XCTAssertEqual(picked?.relativePath, freshLocal.relativePath)
+
+        // When all other local tracks have been played recently, still returns a local track rather than stopping.
+        let currentKey = DiscoverQueueService.normalizedTrackKey(title: "Current Song", artist: "Current Artist")
+        let freshKey = DiscoverQueueService.normalizedTrackKey(title: "Fresh Backup", artist: "Fresh Artist")
+        let recycled = DiscoverQueueService.selectBackupLibraryTrack(
+            excludingPath: currentLocal.relativePath,
+            excludedKeys: [playedKey, currentKey, freshKey],
+            library: [remoteItem, currentLocal, recentlyPlayedLocal, freshLocal]
+        )
+        XCTAssertNotNil(recycled)
+        XCTAssertNotEqual(recycled?.relativePath, remoteItem.relativePath)
+        XCTAssertNotEqual(recycled?.relativePath, currentLocal.relativePath)
+
+        // Even with only one local song matching excludingPath, falls back to it instead of halting Discover Queue.
+        let singleFallback = DiscoverQueueService.selectBackupLibraryTrack(
+            excludingPath: currentLocal.relativePath,
+            excludedKeys: [currentKey],
+            library: [remoteItem, currentLocal]
+        )
+        XCTAssertEqual(singleFallback?.relativePath, currentLocal.relativePath)
+
+        // Remote-only libraries have no offline backup candidate.
+        XCTAssertNil(
+            DiscoverQueueService.selectBackupLibraryTrack(
+                excludingPath: nil,
+                excludedKeys: [],
+                library: [remoteItem]
+            )
+        )
+
+        // While actively playing Discover Queue, auto-continuation stays active even during transient local backup playback.
+        XCTAssertTrue(
+            MediaManager.shouldAutoContinueDiscoverWhenPersonalQueueEmpty(
+                playingFromDiscoverQueue: true,
+                discoverAutoPlayEnabled: false,
+                currentItemRelativePath: freshLocal.relativePath,
+                hasActivePlaylist: true,
+                hasActiveOfflineScope: true,
+                hasQueuedUpNext: true,
+                hasRemoteStreamSource: false
+            )
+        )
+
+        // Outside Discover Queue, playlist/offline modes must remain isolated and never hijack into Discover Queue.
+        XCTAssertFalse(
+            MediaManager.shouldAutoContinueDiscoverWhenPersonalQueueEmpty(
+                playingFromDiscoverQueue: false,
+                discoverAutoPlayEnabled: true,
+                currentItemRelativePath: remoteItem.relativePath,
+                hasActivePlaylist: true,
+                hasActiveOfflineScope: false,
+                hasQueuedUpNext: false,
+                hasRemoteStreamSource: true
+            )
+        )
+        XCTAssertFalse(
+            MediaManager.shouldAutoContinueDiscoverWhenPersonalQueueEmpty(
+                playingFromDiscoverQueue: false,
+                discoverAutoPlayEnabled: true,
+                currentItemRelativePath: freshLocal.relativePath,
+                hasActivePlaylist: false,
+                hasActiveOfflineScope: false,
+                hasQueuedUpNext: false,
+                hasRemoteStreamSource: false
+            )
+        )
+    }
 }
