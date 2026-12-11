@@ -4046,4 +4046,41 @@ final class MuseJRMTests: XCTestCase {
             )
         )
     }
+
+    func testYouTubeBotCheckAndNoSignInPromptGuardrails() {
+        XCTAssertTrue(YouTubeStreamResolver.isBotCheckReason("Sign in to confirm you\u{2019}re not a bot"))
+        XCTAssertTrue(YouTubeStreamResolver.isBotCheckReason("Sign in to confirm you're not a bot. This helps protect our community."))
+        XCTAssertTrue(YouTubeStreamResolver.isBotCheckReason("Unusual traffic detected"))
+        XCTAssertFalse(YouTubeStreamResolver.isBotCheckReason("This video is unavailable"))
+        XCTAssertFalse(YouTubeStreamResolver.isBotCheckReason(nil))
+
+        let fallback = "Could not load stream for this video."
+        for authMessage in [
+            "Sign in to confirm you\u{2019}re not a bot",
+            "Sign in to confirm you're not a bot",
+            "Sign in to confirm your age",
+            "LOGIN_REQUIRED",
+            "This video may be inappropriate for some users. Sign in to confirm your age"
+        ] {
+            let safe = YouTubeStreamResolver.userFacingStreamErrorMessage(authMessage, fallback: fallback)
+            XCTAssertEqual(safe, fallback)
+            XCTAssertFalse(safe.lowercased().contains("sign in"))
+            XCTAssertFalse(safe.lowercased().contains("bot"))
+            XCTAssertFalse(safe.lowercased().contains("login"))
+        }
+
+        XCTAssertEqual(
+            YouTubeStreamResolver.userFacingStreamErrorMessage("This video is private.", fallback: fallback),
+            "This video is private."
+        )
+
+        let redirectSignin = URL(string: "https://m.youtube.com/signin?next=%2Fwatch%3Fv%3DdQw4w9WgXcQ")!
+        XCTAssertEqual(YouTubeStreamResolver.unwrapLoginContinueYouTubeVideoURL(redirectSignin)?.videoID, "dQw4w9WgXcQ")
+
+        let googleBounce = URL(string: "https://accounts.google.com/v3/signin/identifier?continue=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3D9bZkp7q19f0")!
+        XCTAssertEqual(YouTubeStreamResolver.unwrapLoginContinueYouTubeVideoURL(googleBounce)?.videoID, "9bZkp7q19f0")
+
+        let manualSigninOnly = URL(string: "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fm.youtube.com%2F")!
+        XCTAssertNil(YouTubeStreamResolver.unwrapLoginContinueYouTubeVideoURL(manualSigninOnly))
+    }
 }

@@ -1220,24 +1220,14 @@ final class PlaylistImportManager {
         }
 
         if resolvedResult == nil || (resolvedResult?.streams.isEmpty ?? true) {
-            var hasSignedCookies = YouTubeStreamResolver.hasSignedInCookies(cookiesHeader)
-            if !hasSignedCookies {
-                hasSignedCookies = await BrowserYouTubeResolver.hasSignedInYouTubeCookies(timeoutSeconds: 0.4)
-            }
-            let skipBrowserLoginWall = !job.alwaysUseBrowserResolver && !hasSignedCookies && (
-                YouTubeStreamResolver.isLoginOrAgeGateReason(resolvedResult?.errorReason)
-                    || YouTubeStreamResolver.isAgeOrLoginRestrictedReason(resolvedResult?.errorReason)
-            )
-            if !skipBrowserLoginWall {
-                usedBrowser = true
-                if let browserResolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(videoID: resolvedVideoID) {
-                    if !browserResolved.result.streams.isEmpty || resolvedResult == nil {
-                        resolvedResult = browserResolved.result
-                    }
-                    cookiesHeader = browserResolved.cookiesHeader ?? cookiesHeader
+            usedBrowser = true
+            if let browserResolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(videoID: resolvedVideoID) {
+                if !browserResolved.result.streams.isEmpty || resolvedResult == nil {
+                    resolvedResult = browserResolved.result
                 }
-                guard stillValid() else { return }
+                cookiesHeader = browserResolved.cookiesHeader ?? cookiesHeader
             }
+            guard stillValid() else { return }
         }
 
         let platform = sourcePlatform(forJobID: jobID)
@@ -1257,10 +1247,13 @@ final class PlaylistImportManager {
         guard let resolvedResult, !resolvedResult.streams.isEmpty else {
             let raw = resolvedResult?.errorReason ?? apiErrorReason
             let reason: PlaylistImportFailureReason = raw.map { PlaylistImportFailureReason.classify($0) } ?? .noPlayableStream
+            let safeDetail = raw.map {
+                YouTubeStreamResolver.userFacingStreamErrorMessage($0, fallback: "Stream temporarily unavailable")
+            }
             markTrackFailed(
                 jobID: jobID,
                 trackID: trackID,
-                error: (raw.map { "YouTube said: \($0)" } ?? "No playable stream found via API or built-in browser")
+                error: (safeDetail.map { "YouTube said: \($0)" } ?? "No playable stream found via API or built-in browser")
                     + " [video \(resolvedVideoID)]",
                 retryable: track.retryCount < 2,
                 reason: reason == .other ? .noPlayableStream : reason,

@@ -2764,39 +2764,34 @@ struct BrowserTabView: View {
                     for: url,
                     cookiesHeader: cachedCookies,
                     referer: url.absoluteString,
-                    visitorData: latestYouTubeVisitorData
+                    visitorData: latestYouTubeVisitorData,
+                    interactiveFast: true
                 )
             }
 
             if !Task.isCancelled,
                activeYouTubeResolveToken == resolveToken,
                (resolved == nil || resolved?.streams.isEmpty == true) {
-                let hasSignedCookies = await BrowserYouTubeResolver.hasSignedInYouTubeCookies(timeoutSeconds: 0.4)
-                let skipBrowserLoginWall = !hasSignedCookies && (
-                    YouTubeStreamResolver.isLoginOrAgeGateReason(resolved?.errorReason) ||
-                    YouTubeStreamResolver.isAgeOrLoginRestrictedReason(resolved?.errorReason)
-                )
-                if !skipBrowserLoginWall {
-                    resolvingStepLabel = "Trying in-app resolver..."
-                    if let browserResolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(
-                        videoID: videoID,
-                        priorityLockTimeout: 3.0
-                    ) {
-                        if !browserResolved.result.streams.isEmpty {
-                            resolved = browserResolved.result
-                        } else if resolved == nil || resolved?.title == "YouTube Video" {
-                            let mergedTitle = (browserResolved.result.title != "YouTube Video")
-                                ? browserResolved.result.title
-                                : (resolved?.title ?? "YouTube Video")
-                            resolved = YouTubeResolvedResult(
-                                videoID: videoID,
-                                title: mergedTitle,
-                                author: browserResolved.result.author ?? resolved?.author,
-                                durationSeconds: browserResolved.result.durationSeconds ?? resolved?.durationSeconds,
-                                streams: [],
-                                errorReason: browserResolved.result.errorReason ?? resolved?.errorReason
-                            )
-                        }
+                resolvingStepLabel = "Trying in-app resolver..."
+                if let browserResolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(
+                    videoID: videoID,
+                    priorityLockTimeout: 3.0,
+                    highPriority: true
+                ) {
+                    if !browserResolved.result.streams.isEmpty {
+                        resolved = browserResolved.result
+                    } else if resolved == nil || resolved?.title == "YouTube Video" {
+                        let mergedTitle = (browserResolved.result.title != "YouTube Video")
+                            ? browserResolved.result.title
+                            : (resolved?.title ?? "YouTube Video")
+                        resolved = YouTubeResolvedResult(
+                            videoID: videoID,
+                            title: mergedTitle,
+                            author: browserResolved.result.author ?? resolved?.author,
+                            durationSeconds: browserResolved.result.durationSeconds ?? resolved?.durationSeconds,
+                            streams: [],
+                            errorReason: browserResolved.result.errorReason ?? resolved?.errorReason
+                        )
                     }
                 }
                 if (resolved == nil || resolved?.streams.isEmpty == true),
@@ -2849,12 +2844,10 @@ struct BrowserTabView: View {
                 } else {
                     browser.resumePageMediaControl()
                 }
-                let reason: String
-                if YouTubeStreamResolver.isAgeOrLoginRestrictedReason(resolved?.errorReason) {
-                    reason = "This video requires YouTube sign-in or age verification."
-                } else {
-                    reason = resolved?.errorReason ?? "Could not resolve downloadable stream for this video."
-                }
+                let reason = YouTubeStreamResolver.userFacingStreamErrorMessage(
+                    resolved?.errorReason,
+                    fallback: "Could not load stream for this video."
+                )
                 downloadStatus = reason
                 mediaManager.errorMessage = reason
             }

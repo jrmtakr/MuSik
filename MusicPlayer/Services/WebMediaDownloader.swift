@@ -1351,9 +1351,10 @@ final class WebMediaDownloader {
                 }
             }
 
-            let errMsg = YouTubeStreamResolver.isAgeOrLoginRestrictedReason(ytResult?.errorReason)
-                ? "This video is restricted by YouTube and no unrestricted copy was found."
-                : (ytResult?.errorReason ?? "Could not resolve YouTube stream. Try opening the video in the Browser tab.")
+            let errMsg = YouTubeStreamResolver.userFacingStreamErrorMessage(
+                ytResult?.errorReason,
+                fallback: "Could not resolve YouTube stream. Try opening the video in the Browser tab."
+            )
             recordFailedDownload(sourceURL: url, message: errMsg)
             return
         }

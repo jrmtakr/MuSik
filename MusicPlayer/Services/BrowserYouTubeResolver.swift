@@ -233,26 +233,38 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             let defaultMs = isBackground ? 6_000 : 9_000
             let maxWaitMs = maxWaitSeconds.map { max(1_500, min(defaultMs, Int($0 * 1000))) } ?? defaultMs
             let stepMs = 250
-            let steps = max(1, maxWaitMs / stepMs)
+            let embedURL = URL(string: "https://www.youtube.com/embed/\(cleanID)?autoplay=1&playsinline=1&enablejsapi=1")
 
-            let deadline = Date().addingTimeInterval(Double(maxWaitMs) / 1000)
+            var deadline = Date().addingTimeInterval(Double(maxWaitMs) / 1000)
             self.activeTimeoutTask = Task { [weak self] in
-                for stepIdx in 0..<steps {
+                var triedEmbedFallback = false
+                var stepIdx = 0
+                while Date() < deadline, stepIdx < 48 {
                     try? await Task.sleep(nanoseconds: UInt64(stepMs) * 1_000_000)
                     guard !Task.isCancelled else { return }
                     if self?.activeResolveContinuation == nil { return }
-                    // Hard wall-clock deadline: slow/unanswered DOM polls must not stretch the wait.
-                    if Date() >= deadline { break }
                     await self?.pollPlayerResponseFromDOM()
                     if self?.activeResolveContinuation == nil { return }
-                    // If DOM confirmed a hard login/ID gate with zero playable streams after >= 2.25s, stop waiting early.
+                    // If /watch hits a bot-check or login gate while signed out, pivot once to /embed/ which often deciphers cleanly.
                     if let self,
-                       stepIdx >= 8,
+                       stepIdx >= 7,
                        self.domAuthGateConfirmCount >= 2,
                        self.fallbackStreamURLs.isEmpty,
                        (self.pendingJSONResult?.streams.isEmpty ?? true) {
+                        if !triedEmbedFallback, let embedURL {
+                            triedEmbedFallback = true
+                            self.domAuthGateReason = nil
+                            self.domAuthGateConfirmCount = 0
+                            self.activeWatchURL = embedURL
+                            self.webView?.load(URLRequest(url: embedURL))
+                            let extended = Date().addingTimeInterval(isBackground ? 2.5 : 3.5)
+                            if extended > deadline { deadline = extended }
+                            stepIdx += 1
+                            continue
+                        }
                         break
                     }
+                    stepIdx += 1
                 }
                 guard !Task.isCancelled else { return }
                 await self?.finishActiveResolveWithFallback()
@@ -261,7 +273,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             // Outer failsafe if evaluateJS in pollPlayerResponseFromDOM stalls past the deadline.
             let gen = self.activeResolveGeneration
             Task { @MainActor [weak self] in
-                let failsafeNs = UInt64(maxWaitMs + 1_500) * 1_000_000
+                let failsafeNs = UInt64(maxWaitMs + 5_000) * 1_000_000
                 try? await Task.sleep(nanoseconds: failsafeNs)
                 guard let self, self.activeResolveGeneration == gen, self.activeResolveContinuation != nil else { return }
                 self.resumeActiveResolve(with: nil)
@@ -290,7 +302,10 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                     author: result?.author,
                     durationSeconds: result?.durationSeconds,
                     streams: [],
-                    errorReason: capturedAuthReason
+                    errorReason: YouTubeStreamResolver.userFacingStreamErrorMessage(
+                        capturedAuthReason,
+                        fallback: "Could not load stream for this video."
+                    )
                 )
                 return (errRes, cookiesHeader)
             }
