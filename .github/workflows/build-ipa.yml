@@ -18,6 +18,14 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
+      - name: Ensure Metal Toolchain is installed
+        run: |
+          if (xcrun metal --version 2>&1 || true) | grep -qi "missing Metal Toolchain"; then
+            echo "Metal Toolchain missing — running first-launch and downloading..."
+            sudo xcodebuild -runFirstLaunch || true
+            xcodebuild -downloadComponent MetalToolchain || sudo xcodebuild -downloadComponent MetalToolchain
+          fi
+
       - name: Run Swift XCTest suite on iOS Simulator
         run: |
           SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; devs=[x['udid'] for k,v in sorted(d.items(), reverse=True) for x in v if x.get('isAvailable') and 'iPhone' in x.get('name','')]; print(devs[0] if devs else '')")
