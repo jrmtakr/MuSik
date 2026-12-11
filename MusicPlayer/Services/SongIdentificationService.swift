@@ -661,13 +661,18 @@ final class SongIdentificationService {
         lastStatus = "Analyzing \"\(request.hintTitle)\"..."
 
         async let embeddedTask = Self.readEmbeddedMetadata(from: request.fileURL)
+        async let probedDurationTask: Double? = (request.durationSeconds?.isFinite == true && (request.durationSeconds ?? 0) > 0)
+            ? request.durationSeconds
+            : Self.probeFileDuration(from: request.fileURL)
         async let ytInfoTask: (cards: [Candidate], languageCode: String?, thumbnailURL: URL?) = (request.sourceVideoID?.isEmpty == false)
             ? Self.fetchYouTubeVideoMetadata(videoID: request.sourceVideoID!)
             : ([], nil, nil)
-        let (embedded, ytInfo) = await (embeddedTask, ytInfoTask)
+        let (embedded, effectiveDuration, ytInfo) = await (embeddedTask, probedDurationTask, ytInfoTask)
         let ytCards = ytInfo.cards
         let ytLangCode = ytInfo.languageCode
         let ytThumbnailURL = ytInfo.thumbnailURL
+        let isLocalFileImport = (request.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            && request.sourcePlatform == nil
         let seedTitle = (embedded.title?.isEmpty == false ? embedded.title! : request.hintTitle)
         let seedArtist = (embedded.artist?.isEmpty == false ? embedded.artist! : request.hintArtist)
 
@@ -676,7 +681,7 @@ final class SongIdentificationService {
             rawArtistTag: seedArtist.isEmpty ? nil : seedArtist,
             fileName: request.fileURL.lastPathComponent,
             embeddedAlbum: embedded.album,
-            durationSeconds: request.durationSeconds,
+            durationSeconds: effectiveDuration,
             youtubeSongs: ytCards.map { ($0.title, $0.artist, $0.genre) },
             allowLongDurationFallback: false
         ) {
@@ -693,39 +698,68 @@ final class SongIdentificationService {
             rawTitle: bareFileTitle,
             rawArtistTag: nil,
             fileName: request.fileURL.lastPathComponent,
-            ignoredChannels: ListeningWrappedService.shared.ignoredChannels
+            ignoredChannels: ListeningWrappedService.shared.ignoredChannels,
+            trustArtistTag: isLocalFileImport
         )
         let fileParsed = ArtistDatabase.parseTrackHints(
             rawTitle: seedTitle,
             rawArtistTag: seedArtist.isEmpty ? nil : seedArtist,
             fileName: request.fileURL.lastPathComponent,
-            ignoredChannels: ListeningWrappedService.shared.ignoredChannels
+            ignoredChannels: ListeningWrappedService.shared.ignoredChannels,
+            trustArtistTag: isLocalFileImport
         )
-        let preferFileHint = !fileHintParsed.songTitle.isEmpty && (
+        let hasRealEmbeddedTags: Bool = {
+            guard isLocalFileImport,
+                  let eTitle = embedded.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !eTitle.isEmpty,
+                  !Self.isGenericTitleHint(eTitle),
+                  let eArtist = embedded.artist?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !eArtist.isEmpty,
+                  !ArtistDatabase.isUnknownArtistPlaceholder(eArtist),
+                  !ArtistDatabase.isJunkArtistString(eArtist),
+                  !ArtistDatabase.looksLikeUploaderChannel(eArtist, customIgnoredChannels: ListeningWrappedService.shared.ignoredChannels) else {
+                return false
+            }
+            return true
+        }()
+        let preferFileHint = !hasRealEmbeddedTags && !fileHintParsed.songTitle.isEmpty && (
             fileParsed.songTitle.isEmpty ||
             Self.isGenericTitleHint(fileParsed.songTitle) ||
             (fileParsed.artistHint == nil && fileHintParsed.artistHint != nil)
         )
         let effectiveParsed = preferFileHint ? fileHintParsed : fileParsed
-        let rawTitleForSeed = effectiveParsed.songTitle.isEmpty ? seedTitle : effectiveParsed.songTitle
-        let bestSeedTitle = ArtistDatabase.stripSmallLabelsAndNoiseForSearch(rawTitleForSeed)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty
-            ? rawTitleForSeed
-            : ArtistDatabase.stripSmallLabelsAndNoiseForSearch(rawTitleForSeed)
-        let rawSeedArtist: String? = effectiveParsed.artistHint ?? {
-            guard !seedArtist.isEmpty,
-                  !ArtistDatabase.isUnknownArtistPlaceholder(seedArtist),
-                  !ArtistDatabase.looksLikeUploaderChannel(seedArtist, customIgnoredChannels: ListeningWrappedService.shared.ignoredChannels) else {
-                return nil
-            }
-            return ArtistDatabase.canonicalizeYouTubeArtist(seedArtist)
-        }()
-        let bestSeedArtist = rawSeedArtist ?? ""
+        let bestSeedTitle: String
+        let bestSeedArtist: String
+        if isLocalFileImport {
+            let localDetails = ArtistDatabase.sanitizeLocalFileTrackDetails(
+                rawTitle: hasRealEmbeddedTags ? (embedded.title ?? seedTitle) : (effectiveParsed.songTitle.isEmpty ? seedTitle : effectiveParsed.songTitle),
+                rawArtistTag: hasRealEmbeddedTags ? embedded.artist : (effectiveParsed.artistHint ?? (seedArtist.isEmpty ? nil : seedArtist)),
+                fileName: request.fileURL.lastPathComponent,
+                ignoredChannels: ListeningWrappedService.shared.ignoredChannels
+            )
+            let strippedTitle = ArtistDatabase.stripSmallLabelsAndNoiseForSearch(localDetails.title)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            bestSeedTitle = strippedTitle.isEmpty ? localDetails.title : strippedTitle
+            bestSeedArtist = localDetails.artist ?? ""
+        } else {
+            let rawTitleForSeed = effectiveParsed.songTitle.isEmpty ? seedTitle : effectiveParsed.songTitle
+            let strippedTitle = ArtistDatabase.stripSmallLabelsAndNoiseForSearch(rawTitleForSeed)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            bestSeedTitle = strippedTitle.isEmpty ? rawTitleForSeed : strippedTitle
+            let rawSeedArtist: String? = effectiveParsed.artistHint ?? {
+                guard !seedArtist.isEmpty,
+                      !ArtistDatabase.isUnknownArtistPlaceholder(seedArtist),
+                      !ArtistDatabase.looksLikeUploaderChannel(seedArtist, customIgnoredChannels: ListeningWrappedService.shared.ignoredChannels) else {
+                    return nil
+                }
+                return ArtistDatabase.canonicalizeYouTubeArtist(seedArtist)
+            }()
+            bestSeedArtist = rawSeedArtist ?? ""
+        }
         let fileAlbumOrProject = (embedded.album?.isEmpty == false ? embedded.album : nil) ?? effectiveParsed.albumHint ?? fileHintParsed.albumHint
 
         SyncDiagnosticsService.shared.updateTrack(relativePath: request.relativePath, fileName: request.fileURL.lastPathComponent) { diag in
-            diag.durationSeconds = request.durationSeconds
+            diag.durationSeconds = effectiveDuration
             diag.hintTitle = request.hintTitle
             diag.hintArtist = request.hintArtist
             diag.sourceVideoID = request.sourceVideoID
@@ -741,7 +775,7 @@ final class SongIdentificationService {
             fileURL: request.fileURL,
             hintTitle: bestSeedTitle,
             hintArtist: bestSeedArtist,
-            durationSeconds: request.durationSeconds,
+            durationSeconds: effectiveDuration,
             sourceVideoID: request.sourceVideoID,
             sourcePlatform: request.sourcePlatform,
             fileParsed: effectiveParsed,
@@ -754,7 +788,8 @@ final class SongIdentificationService {
                seedTitle: bestSeedTitle,
                seedArtist: bestSeedArtist,
                relativePath: request.relativePath,
-               bareFileTitle: bareFileTitle
+               bareFileTitle: bareFileTitle,
+               isLocalFileImport: isLocalFileImport
            ) {
             song = nil
         }
@@ -767,12 +802,13 @@ final class SongIdentificationService {
         async let prefetchedLyricsTask: [ResolvedTrackLyrics]? = prefetchLyricsIfReady(
             item: prefetchItem,
             candidate: prefetchSeedSong,
-            fallbackDuration: request.durationSeconds
+            fallbackDuration: effectiveDuration
         )
 
+        let earlyTitleOnlyGuess = Self.isTitleOnlyGuess(seedArtist: bestSeedArtist, source: song?.source)
         var earlyApplied = false
         var earlyCoverApplied = false
-        if var immediateSong = song {
+        if var immediateSong = song, !earlyTitleOnlyGuess {
             if immediateSong.album?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
                 immediateSong.album = fileAlbumOrProject ?? (effectiveParsed.isExplicitSingle ? "Single" : "Single")
             } else {
@@ -843,7 +879,7 @@ final class SongIdentificationService {
                 from: titleMatched.isEmpty ? prefetchedCandidates : titleMatched,
                 targetTitle: immediateSong.title,
                 targetArtist: immediateSong.artist,
-                targetDuration: immediateSong.durationSeconds ?? request.durationSeconds,
+                targetDuration: immediateSong.durationSeconds ?? effectiveDuration,
                 heard: nil,
                 isNonEnglish: isNonEnglishEarly,
                 englishASROnForeignTrack: false,
@@ -961,17 +997,16 @@ final class SongIdentificationService {
 
         if var candidate = song, let heard, !listenSummary.isMostlyInstrumental, !titleHasInstrumentalHint {
             let sufficientForCoverageCheck = heard.count >= SyncedLyricsService.minimumHeardWordsForCoverageCheck
-            if let prefetchedCandidates, !prefetchedCandidates.isEmpty {
-                let titleMatched = prefetchedCandidates.filter { cand in
-                    Self.similarity(Self.stripVersionNoise(cand.trackTitle, keepVersionTags: false),
-                                    Self.stripVersionNoise(candidate.title, keepVersionTags: false)) >= 0.8
-                }
-                let pool = titleMatched.isEmpty ? prefetchedCandidates : titleMatched
+            let titleMatchedPrefetch = (prefetchedCandidates ?? []).filter { cand in
+                Self.similarity(Self.stripVersionNoise(cand.trackTitle, keepVersionTags: false),
+                                Self.stripVersionNoise(candidate.title, keepVersionTags: false)) >= 0.8
+            }
+            if !titleMatchedPrefetch.isEmpty {
                 let verified = await SyncedLyricsService.shared.selectVerifiedCandidateOffMain(
-                    from: pool,
+                    from: titleMatchedPrefetch,
                     targetTitle: candidate.title,
                     targetArtist: candidate.artist,
-                    targetDuration: candidate.durationSeconds ?? request.durationSeconds,
+                    targetDuration: candidate.durationSeconds ?? effectiveDuration,
                     heard: heard,
                     isNonEnglish: isNonEnglishTrack,
                     englishASROnForeignTrack: englishASROnForeignTrack
@@ -979,7 +1014,10 @@ final class SongIdentificationService {
                 if let verified {
                     let candTitle = verified.lyrics.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                     let candArtist = verified.lyrics.artistName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !candTitle.isEmpty && !candArtist.isEmpty && !ArtistDatabase.isUnknownArtistPlaceholder(candArtist)
+                    let renameAllowed = (!isLocalFileImport || bestSeedArtist.isEmpty || Self.artistsAgree(bestSeedArtist, candArtist))
+                        && (!isLocalFileImport || Self.similarity(Self.stripVersionNoise(candTitle, keepVersionTags: false), Self.stripVersionNoise(candidate.title, keepVersionTags: false)) >= 0.70)
+                    if renameAllowed,
+                       !candTitle.isEmpty && !candArtist.isEmpty && !ArtistDatabase.isUnknownArtistPlaceholder(candArtist)
                         && (candTitle.caseInsensitiveCompare(candidate.title) != .orderedSame
                             || candArtist.caseInsensitiveCompare(candidate.artist) != .orderedSame) {
                         candidate.title = candTitle
@@ -993,8 +1031,16 @@ final class SongIdentificationService {
                 } else if sufficientForCoverageCheck && !englishASROnForeignTrack {
                     // Initial match failed Whisper >= 0.50 coverage check (or 3s duration rule):
                     // try replacing it from LRCLIB heard-words search, else drop non-authoritative guesses.
-                    if let replacement = await identifyFromHeardLyrics(heard, localDuration: request.durationSeconds),
-                       bestSeedArtist.isEmpty || Self.artistsAgree(bestSeedArtist, replacement.song.artist) {
+                    if let replacement = await identifyFromHeardLyrics(heard, localDuration: effectiveDuration),
+                       (bestSeedArtist.isEmpty || Self.artistsAgree(bestSeedArtist, replacement.song.artist)),
+                       acceptCandidateSong(
+                           replacement.song,
+                           seedTitle: bestSeedTitle,
+                           seedArtist: bestSeedArtist,
+                           relativePath: request.relativePath,
+                           bareFileTitle: bareFileTitle,
+                           isLocalFileImport: isLocalFileImport
+                       ) {
                         song = replacement.song
                         lyricsToAlign = replacement.lyrics
                     } else if Self.shouldDropMatchOnWhisperRejection(
@@ -1007,8 +1053,8 @@ final class SongIdentificationService {
                         lyricsToAlign = nil
                     }
                 } else if isTitleOnlyGuess, !englishASROnForeignTrack {
-                    var allContradicted = !pool.isEmpty
-                    for cand in pool {
+                    var allContradicted = !titleMatchedPrefetch.isEmpty
+                    for cand in titleMatchedPrefetch {
                         if case .contradicted = await SongAudioListener.verdictOffMain(heard: heard, lyrics: cand) { continue }
                         allContradicted = false
                         break
@@ -1021,7 +1067,7 @@ final class SongIdentificationService {
             } else if let lyrics = await SyncedLyricsService.shared.fetchLyricsForVerification(
                 title: candidate.title,
                 artist: candidate.artist,
-                duration: candidate.durationSeconds ?? request.durationSeconds
+                duration: candidate.durationSeconds ?? effectiveDuration
             ), Self.similarity(Self.stripVersionNoise(lyrics.trackTitle, keepVersionTags: false),
                                 Self.stripVersionNoise(candidate.title, keepVersionTags: false)) >= 0.8 {
                 let coverageRejected: Bool = {
@@ -1033,7 +1079,7 @@ final class SongIdentificationService {
                             artist: lyrics.artistName,
                             durationDifference: SyncedLyricsService.durationDifference(
                                 candidateDuration: lyrics.expectedDurationSeconds,
-                                audioDuration: request.durationSeconds
+                                audioDuration: effectiveDuration
                             ),
                             coverage: cov,
                             reason: "SongID verification Whisper coverage < 0.50"
@@ -1044,8 +1090,16 @@ final class SongIdentificationService {
                 }()
                 if coverageRejected {
                     if !englishASROnForeignTrack,
-                       let replacement = await identifyFromHeardLyrics(heard, localDuration: request.durationSeconds),
-                       bestSeedArtist.isEmpty || Self.artistsAgree(bestSeedArtist, replacement.song.artist) {
+                       let replacement = await identifyFromHeardLyrics(heard, localDuration: effectiveDuration),
+                       (bestSeedArtist.isEmpty || Self.artistsAgree(bestSeedArtist, replacement.song.artist)),
+                       acceptCandidateSong(
+                           replacement.song,
+                           seedTitle: bestSeedTitle,
+                           seedArtist: bestSeedArtist,
+                           relativePath: request.relativePath,
+                           bareFileTitle: bareFileTitle,
+                           isLocalFileImport: isLocalFileImport
+                       ) {
                         song = replacement.song
                         lyricsToAlign = replacement.lyrics
                     } else {
@@ -1082,15 +1136,27 @@ final class SongIdentificationService {
             }
         }
 
+        // Unconfirmed title-only guesses on local instrumental/unreadable tracks must not rewrite the file without
+        // Whisper confirmation (Shazam acoustic match below can still confirm an instrumental track).
+        if let candidate = song,
+           isLocalFileImport,
+           isTitleOnlyGuess,
+           !Self.isAuthoritativeSource(candidate.source),
+           (listenSummary.isMostlyInstrumental || titleHasInstrumentalHint || heard == nil || blockEnglishAudioGuess) {
+            song = nil
+            lyricsToAlign = nil
+        }
+
         if song == nil, let heard, !blockEnglishAudioGuess {
             updateTrackStep(path: request.relativePath, progress: 0.72, label: "Matching heard lyrics...")
-            if let byLyrics = await identifyFromHeardLyrics(heard, localDuration: request.durationSeconds),
+            if let byLyrics = await identifyFromHeardLyrics(heard, localDuration: effectiveDuration),
                acceptCandidateSong(
                    byLyrics.song,
                    seedTitle: bestSeedTitle,
                    seedArtist: bestSeedArtist,
                    relativePath: request.relativePath,
-                   bareFileTitle: bareFileTitle
+                   bareFileTitle: bareFileTitle,
+                   isLocalFileImport: isLocalFileImport
                ) {
                 song = byLyrics.song
                 lyricsToAlign = byLyrics.lyrics
@@ -1106,7 +1172,7 @@ final class SongIdentificationService {
             let shazamSeedArtist = splitSeed?.artist ?? bestSeedArtist
             if case .match(let shazamSong) = await ShazamFingerprintEngine.shared.recognize(
                 fileURL: request.fileURL,
-                durationHint: request.durationSeconds,
+                durationHint: effectiveDuration,
                 seedHintTitle: shazamSeedTitle,
                 seedHintArtist: shazamSeedArtist,
                 heardWords: heard,
@@ -1116,7 +1182,8 @@ final class SongIdentificationService {
                 seedTitle: bestSeedTitle,
                 seedArtist: bestSeedArtist,
                 relativePath: request.relativePath,
-                bareFileTitle: bareFileTitle
+                bareFileTitle: bareFileTitle,
+                isLocalFileImport: isLocalFileImport
             ) {
                 song = shazamSong
             }
@@ -1147,7 +1214,7 @@ final class SongIdentificationService {
                         genre: ArtistDatabase.genre(forArtist: geniusHit.artist),
                         isrc: nil,
                         artworkURL: nil,
-                        durationSeconds: request.durationSeconds,
+                        durationSeconds: effectiveDuration,
                         source: "Genius Unreleased Match"
                     )
                     if acceptCandidateSong(
@@ -1155,7 +1222,8 @@ final class SongIdentificationService {
                         seedTitle: bestSeedTitle,
                         seedArtist: bestSeedArtist,
                         relativePath: request.relativePath,
-                        bareFileTitle: bareFileTitle
+                        bareFileTitle: bareFileTitle,
+                        isLocalFileImport: isLocalFileImport
                     ) {
                         song = geniusSong
                         lyricsToAlign = geniusHit.lyrics
@@ -1173,7 +1241,7 @@ final class SongIdentificationService {
                 rawArtistTag: seedArtist.isEmpty ? nil : seedArtist,
                 fileName: request.fileURL.lastPathComponent,
                 embeddedAlbum: embedded.album,
-                durationSeconds: request.durationSeconds,
+                durationSeconds: effectiveDuration,
                 youtubeSongs: ytCards.map { ($0.title, $0.artist, $0.genre) },
                 allowLongDurationFallback: true
             ) {
@@ -1234,7 +1302,7 @@ final class SongIdentificationService {
                     item: item,
                     title: fallbackTitle,
                     artist: ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist) ? "" : fallbackArtist,
-                    duration: request.durationSeconds,
+                    duration: effectiveDuration,
                     heard: heard
                 )
             }
@@ -1356,7 +1424,7 @@ final class SongIdentificationService {
                     item: item,
                     title: finalSong.title,
                     artist: finalSong.artist,
-                    duration: finalSong.durationSeconds ?? request.durationSeconds,
+                    duration: finalSong.durationSeconds ?? effectiveDuration,
                     heard: heard,
                     prefetchedCandidates: reusablePrefetch,
                     isNonEnglish: isNonEnglishTrack,
@@ -1470,6 +1538,17 @@ final class SongIdentificationService {
             durationSeconds: request.durationSeconds,
             source: "Compilation Audio Match"
         )
+    }
+
+    private static func probeFileDuration(from url: URL) async -> Double? {
+        let asset = AVURLAsset(url: url)
+        if let cmDur = try? await asset.load(.duration) {
+            let secs = CMTimeGetSeconds(cmDur)
+            if secs.isFinite, secs > 0 { return secs }
+        }
+        return await Task.detached(priority: .utility) {
+            FFmpegMediaService.probeMetadata(for: url)?.durationSeconds
+        }.value
     }
 
     private static func readEmbeddedMetadata(from url: URL) async -> (title: String?, artist: String?, album: String?) {
@@ -1651,7 +1730,8 @@ final class SongIdentificationService {
         candidateArtist: String,
         bareFileName: String,
         source: String,
-        ignoredChannels: Set<String> = []
+        ignoredChannels: Set<String> = [],
+        isLocalFile: Bool = false
     ) -> Bool {
         let fileNamedArtist = effectiveFileNamedArtist(bareFileName: bareFileName, ignoredChannels: ignoredChannels)
         if contradictsFileNamedArtist(fileNamedArtist: fileNamedArtist, candidateArtist: candidateArtist, source: source) {
@@ -1664,12 +1744,13 @@ final class SongIdentificationService {
         let isStrongCorrectionSource = Self.isAuthoritativeSource(source)
             || lowerSrc.contains("youtube music")
             || lowerSrc.contains("topic description")
-            || lowerSrc.contains("lrclib")
-        let hasKnownArtist = !cleanExistingArtist.isEmpty
-            && lowerExistingArtist != "unknown artist"
+            || (!isLocalFile && lowerSrc.contains("lrclib"))
+        let isRealExistingArtist = !cleanExistingArtist.isEmpty
+            && !ArtistDatabase.isUnknownArtistPlaceholder(cleanExistingArtist)
             && lowerExistingArtist != "various artists"
+            && !ArtistDatabase.isJunkArtistString(cleanExistingArtist)
             && !ArtistDatabase.looksLikeUploaderChannel(cleanExistingArtist, customIgnoredChannels: ignoredChannels)
-            && ArtistDatabase.lookup(cleanExistingArtist) != nil
+        let hasKnownArtist = isRealExistingArtist && (isLocalFile || ArtistDatabase.lookup(cleanExistingArtist) != nil)
         if hasKnownArtist && !artistsAgree(cleanExistingArtist, candidateArtist) && !isStrongCorrectionSource {
             return false
         }
@@ -1684,13 +1765,11 @@ final class SongIdentificationService {
             || lowerSrc.contains("topic description")
         if seedLooksReal && !isTitleHidingFanUpload(bareFileName) && !allowCrossTitleReplacement {
             let titleMatch = similarity(cleanSeed, cleanCand)
-            if titleMatch < 0.45 {
+            let minTitleSimilarity = isLocalFile ? 0.55 : 0.45
+            if titleMatch < minTitleSimilarity {
                 return false
             }
-            if !cleanExistingArtist.isEmpty
-                && lowerExistingArtist != "unknown artist"
-                && lowerExistingArtist != "various artists"
-                && !ArtistDatabase.looksLikeUploaderChannel(cleanExistingArtist, customIgnoredChannels: ignoredChannels)
+            if isRealExistingArtist
                 && !isStrongCorrectionSource
                 && !artistsAgree(cleanExistingArtist, candidateArtist) {
                 return false
@@ -1789,31 +1868,32 @@ final class SongIdentificationService {
         return false
     }
 
-    private func acceptCandidateSong(
-        _ candidate: IdentifiedSong,
+    nonisolated static func shouldAcceptIdentifiedCandidate(
+        candidateTitle: String,
+        candidateArtist: String,
+        candidateSource: String,
         seedTitle: String,
         seedArtist: String,
-        relativePath: String,
-        bareFileTitle: String
+        bareFileTitle: String,
+        isLocalFileImport: Bool = false,
+        ignoredChannels: Set<String> = []
     ) -> Bool {
-        // The file's own name credits an artist ("frank ocean - american wedding"). A result credited to someone
-        // else ("american wedding (Hotel California)" by dopuu) is another upload or a remix, so it's only taken
-        // when the audio itself confirmed it; otherwise the file keeps its own title and artist.
-        let lowerAcceptSrc = candidate.source.lowercased()
-        let isAuthoritativeYTOrLRCLIB = Self.isAuthoritativeSource(candidate.source)
+        // The file's own name or tags credit an artist ("frank ocean - american wedding", "C418 - Warmth").
+        // Unauthoritative catalog/LRCLIB/acoustic hits credited to another artist must never hijack it.
+        let lowerAcceptSrc = candidateSource.lowercased()
+        let isAuthoritativeYTOrPlaylist = Self.isAuthoritativeSource(candidateSource)
             || lowerAcceptSrc.contains("youtube music")
             || lowerAcceptSrc.contains("topic description")
-            || lowerAcceptSrc.contains("lrclib")
         let fileNamedArtist = Self.effectiveFileNamedArtist(
             bareFileName: bareFileTitle,
-            ignoredChannels: ListeningWrappedService.shared.ignoredChannels
+            ignoredChannels: ignoredChannels
         )
-        if !isAuthoritativeYTOrLRCLIB && Self.contradictsFileNamedArtist(fileNamedArtist: fileNamedArtist, candidateArtist: candidate.artist, source: candidate.source) {
+        if !isAuthoritativeYTOrPlaylist && Self.contradictsFileNamedArtist(fileNamedArtist: fileNamedArtist, candidateArtist: candidateArtist, source: candidateSource) {
             return false
         }
-        let cleanCand = Self.stripVersionNoise(candidate.title, keepVersionTags: false)
+        let cleanCand = Self.stripVersionNoise(candidateTitle, keepVersionTags: false)
         let candTitleNorm = Self.normalize(cleanCand)
-        let candArtistNorm = Self.normalize(candidate.artist)
+        let candArtistNorm = Self.normalize(candidateArtist)
         guard !candTitleNorm.isEmpty else { return false }
 
         let cleanSeed = Self.stripVersionNoise(seedTitle, keepVersionTags: false)
@@ -1846,24 +1926,63 @@ final class SongIdentificationService {
             }
 
             let cleanSeedA = seedArtist.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !isAuthoritativeYTOrLRCLIB,
-               !cleanSeedA.isEmpty,
-               ArtistDatabase.lookup(cleanSeedA) != nil,
-               !Self.artistsAgree(cleanSeedA, candidate.artist) {
+            let seedHasExplicitArtist = !cleanSeedA.isEmpty
+                && !ArtistDatabase.isUnknownArtistPlaceholder(cleanSeedA)
+                && cleanSeedA.lowercased() != "various artists"
+                && !ArtistDatabase.isJunkArtistString(cleanSeedA)
+                && !ArtistDatabase.looksLikeUploaderChannel(cleanSeedA, customIgnoredChannels: ignoredChannels)
+            if !isAuthoritativeYTOrPlaylist,
+               seedHasExplicitArtist,
+               (isLocalFileImport || ArtistDatabase.lookup(cleanSeedA) != nil),
+               !Self.artistsAgree(cleanSeedA, candidateArtist) {
                 return false
             }
 
-            let lowerSrc = candidate.source.lowercased()
-            let isWeakOrHeuristicGuess = lowerSrc.contains("heard lyrics")
-                || lowerSrc.contains("genius")
-                || lowerSrc.contains("lyrics search")
-                || lowerSrc.contains("shazam")
+            let isWeakOrHeuristicGuess = lowerAcceptSrc.contains("heard lyrics")
+                || lowerAcceptSrc.contains("genius")
+                || lowerAcceptSrc.contains("lyrics search")
+                || lowerAcceptSrc.contains("shazam")
+                || lowerAcceptSrc.contains("lrclib")
             // A fan upload whose title hides the song name ("Take your heart AMV") may identify a different name,
-            // whereas normal songs and "(Lyrics)" uploads must stay aligned with the track title.
-            if isWeakOrHeuristicGuess && titleMatch < 0.45 && !Self.isTitleHidingFanUpload(bareFileTitle) {
-                return false
+            // whereas normal songs and real local files must stay aligned with their track title.
+            if !isAuthoritativeYTOrPlaylist && !Self.isTitleHidingFanUpload(bareFileTitle) {
+                if isLocalFileImport && titleMatch < 0.55 {
+                    return false
+                }
+                if isWeakOrHeuristicGuess && titleMatch < 0.45 {
+                    return false
+                }
             }
+        }
+        return true
+    }
 
+    private func acceptCandidateSong(
+        _ candidate: IdentifiedSong,
+        seedTitle: String,
+        seedArtist: String,
+        relativePath: String,
+        bareFileTitle: String,
+        isLocalFileImport: Bool = false
+    ) -> Bool {
+        guard Self.shouldAcceptIdentifiedCandidate(
+            candidateTitle: candidate.title,
+            candidateArtist: candidate.artist,
+            candidateSource: candidate.source,
+            seedTitle: seedTitle,
+            seedArtist: seedArtist,
+            bareFileTitle: bareFileTitle,
+            isLocalFileImport: isLocalFileImport,
+            ignoredChannels: ListeningWrappedService.shared.ignoredChannels
+        ) else {
+            return false
+        }
+
+        let cleanCand = Self.stripVersionNoise(candidate.title, keepVersionTags: false)
+        let cleanSeed = Self.stripVersionNoise(seedTitle, keepVersionTags: false)
+        let seedLooksReal = !cleanSeed.isEmpty && !Self.isGenericTitleHint(cleanSeed) && !Self.isGenericTitleHint(bareFileTitle)
+        if seedLooksReal {
+            let titleMatch = Self.similarity(cleanSeed, cleanCand)
             // Anti-duplicate guard: refuse to copy an existing library track's song title onto a differently-named file.
             for other in MediaManager.shared.items where other.relativePath != relativePath {
                 let custom = MediaManager.shared.customMetadata(forRelativePath: other.relativePath)
@@ -1935,19 +2054,27 @@ final class SongIdentificationService {
             appendUniqueClaim(card)
         }
 
-        // 3) Structured YouTube & file candidates (clean before splitting, both "A - B" pairs,
-        //    "Title by Artist", "Artist 'Title'", omitting small labels like (unreleased)/(leak)/[V1]).
-        let ytDetails = ArtistDatabase.sanitizeYouTubeTrackDetails(
-            rawTitle: hintTitle,
-            rawAuthor: hintArtist.isEmpty ? nil : hintArtist
-        )
+        // 3) Structured track & file candidates (trust embedded ID3 artist tags on local files; use YouTube
+        //    upload rules only when identifying a YouTube video/playlist item).
+        let isLocalFileImport = (sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            && sourcePlatform == nil
+        let ytDetails = isLocalFileImport
+            ? ArtistDatabase.sanitizeLocalFileTrackDetails(
+                rawTitle: hintTitle,
+                rawArtistTag: hintArtist.isEmpty ? nil : hintArtist,
+                fileName: fileURL.lastPathComponent
+            )
+            : ArtistDatabase.sanitizeYouTubeTrackDetails(
+                rawTitle: hintTitle,
+                rawAuthor: hintArtist.isEmpty ? nil : hintArtist
+            )
         let cleanedArtist = ytDetails.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         for (idx, cand) in ytDetails.candidates.enumerated() {
             let cleanT = Self.stripVersionNoise(cand.title, keepVersionTags: false)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanT.isEmpty else { continue }
             if let a = cand.artist, !a.isEmpty {
-                let src = idx == 0 ? "Video title" : "Alternate orientation"
+                let src = idx == 0 ? (isLocalFileImport ? "File tags" : "Video title") : "Alternate orientation"
                 appendUniqueClaim(Candidate(title: cleanT, artist: a, sourceName: src))
             }
         }
@@ -1984,12 +2111,15 @@ final class SongIdentificationService {
             appendUniqueClaim(Candidate(title: cleanAltSong, artist: pair.artist, sourceName: "Alternate orientation"))
         }
 
-        // 3e) Title-only candidates LAST (after all track + artist claims), per Rule 4.
-        for cand in ytDetails.candidates where cand.artist == nil {
-            let cleanT = Self.stripVersionNoise(cand.title, keepVersionTags: false)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanT.isEmpty {
-                appendUniqueClaim(Candidate(title: cleanT, artist: "", sourceName: "Video title (title only)"))
+        // 3e) Title-only candidates LAST (never run blind title-only lookups when a local file already credits an artist).
+        let skipTitleOnlyForLocalArtist = isLocalFileImport && !cleanedArtist.isEmpty
+        if !skipTitleOnlyForLocalArtist {
+            for cand in ytDetails.candidates where cand.artist == nil {
+                let cleanT = Self.stripVersionNoise(cand.title, keepVersionTags: false)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanT.isEmpty {
+                    appendUniqueClaim(Candidate(title: cleanT, artist: "", sourceName: "Video title (title only)"))
+                }
             }
         }
 
@@ -2006,6 +2136,7 @@ final class SongIdentificationService {
             !$0.artist.isEmpty
                 && !$0.sourceName.hasPrefix("Video title")
                 && $0.sourceName != "File name"
+                && $0.sourceName != "File tags"
                 && $0.sourceName != "Alternate orientation"
                 && $0.sourceName != "Catalog artist split"
                 && $0.sourceName != "YouTube Description"
@@ -2022,8 +2153,8 @@ final class SongIdentificationService {
             )
         }
 
-        // --- Optional audio engines (none by default) -------------------------------------------
-        for engine in engines where !disabledEngineNames.contains(engine.name) {
+        // --- Optional audio engines (Shazam runs in runFullIdentification with seed hints, duration, & Whisper guards) ---
+        for engine in engines where !disabledEngineNames.contains(engine.name) && !(engine is ShazamFingerprintEngine) {
             switch await engine.recognize(fileURL: fileURL, durationHint: durationSeconds) {
             case .match(let song):
                 return song
@@ -2043,8 +2174,21 @@ final class SongIdentificationService {
             sourceVideoID: sourceVideoID
         )
         guard let best = verification.candidates.first, best.score >= 85 else { return nil }
-        if cleanedArtist.isEmpty && best.durationSeconds == nil {
+        if (cleanedArtist.isEmpty || isLocalFileImport) && best.durationSeconds == nil {
             return nil
+        }
+        if isLocalFileImport && cleanedArtist.isEmpty && durationSeconds == nil {
+            return nil
+        }
+        if isLocalFileImport && !cleanedArtist.isEmpty && !Self.artistsAgree(cleanedArtist, best.artistName) {
+            return nil
+        }
+        if isLocalFileImport, !Self.isGenericTitleHint(hintTitle) {
+            let tSim = Self.similarity(
+                Self.stripVersionNoise(hintTitle, keepVersionTags: false),
+                Self.stripVersionNoise(best.trackTitle, keepVersionTags: false)
+            )
+            if tSim < 0.70 { return nil }
         }
         if let local = durationSeconds, let remote = best.durationSeconds, abs(local - remote) > Self.durationTolerance + 2 {
             return nil

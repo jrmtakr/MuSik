@@ -5301,12 +5301,24 @@ final class MediaManager {
                     shouldRefreshNowPlaying = true
                 }
 
-                let sanitizedLocal = (!item.isVideo && !isArtistVerified(for: item))
-                    ? ArtistDatabase.sanitizeYouTubeTrackDetails(
+                let customEntry = customMetadataByPath[path]
+                let isYouTubeLinked = (customEntry?.sourceVideoID != nil || customEntry?.uploaderName != nil)
+                let sanitizedLocal: ArtistDatabase.YouTubeTrackMetadata? = {
+                    guard !item.isVideo && !isArtistVerified(for: item) else { return nil }
+                    let rawMetaArtistTag = ArtistDatabase.isUnknownArtistPlaceholder(metadata.artist) ? nil : metadata.artist
+                    if isYouTubeLinked {
+                        return ArtistDatabase.sanitizeYouTubeTrackDetails(
+                            rawTitle: metadata.title,
+                            rawAuthor: rawMetaArtistTag
+                        )
+                    }
+                    return ArtistDatabase.sanitizeLocalFileTrackDetails(
                         rawTitle: metadata.title,
-                        rawAuthor: ArtistDatabase.isUnknownArtistPlaceholder(metadata.artist) ? nil : metadata.artist
+                        rawArtistTag: rawMetaArtistTag,
+                        fileName: item.name,
+                        ignoredChannels: ListeningWrappedService.shared.ignoredChannels
                     )
-                    : nil
+                }()
 
                 let effectiveMetaTitle = (sanitizedLocal?.title.isEmpty == false ? sanitizedLocal!.title : metadata.title)
                 if customMetadataByPath[path]?.title == nil,

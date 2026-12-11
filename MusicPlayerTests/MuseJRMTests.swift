@@ -3551,4 +3551,150 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(PlaylistImportManager.shouldAllowAlternateUploadFallback(for: .spotify))
         XCTAssertTrue(PlaylistImportManager.shouldAllowAlternateUploadFallback(for: .appleMusic))
     }
+
+    // MARK: - Local File Import Labeling & Non-Substitution
+
+    func testLocalFileLabelingPreservesEmbeddedTagsAndArtistTitleOrder() {
+        let tagged = ArtistDatabase.sanitizeLocalFileTrackDetails(
+            rawTitle: "04. Mysterious Indie Duo - Warmth",
+            rawArtistTag: "Mysterious Indie Duo",
+            fileName: "04. Mysterious Indie Duo - Warmth.mp3"
+        )
+        XCTAssertEqual(tagged.title, "Warmth")
+        XCTAssertEqual(tagged.artist, "Mysterious Indie Duo")
+
+        let warmthTagged = ArtistDatabase.sanitizeLocalFileTrackDetails(
+            rawTitle: "04. C418 - Warmth",
+            rawArtistTag: "C418",
+            fileName: "04. C418 - Warmth.mp3"
+        )
+        XCTAssertEqual(warmthTagged.title, "Warmth")
+        XCTAssertEqual(warmthTagged.artist, "C418")
+        XCTAssertNil(warmthTagged.uploader)
+        XCTAssertEqual(warmthTagged.candidates.count, 1)
+        XCTAssertEqual(warmthTagged.candidates.first?.artist, "C418")
+
+        let slashedTagged = ArtistDatabase.sanitizeLocalFileTrackDetails(
+            rawTitle: "House of Balloons / Glass Table Girls",
+            rawArtistTag: "The Weeknd",
+            fileName: "02 House of Balloons _ Glass Table Girls.m4a"
+        )
+        XCTAssertEqual(slashedTagged.title, "House of Balloons / Glass Table Girls")
+        XCTAssertEqual(slashedTagged.artist, "The Weeknd")
+
+        let parsedWithTag = ArtistDatabase.parseTrackHints(
+            rawTitle: "House of Balloons / Glass Table Girls",
+            rawArtistTag: "The Weeknd",
+            trustArtistTag: true
+        )
+        XCTAssertEqual(parsedWithTag.songTitle, "House of Balloons / Glass Table Girls")
+        XCTAssertEqual(parsedWithTag.artistHint, "The Weeknd")
+        XCTAssertNil(parsedWithTag.alternatePair)
+
+        let untaggedArtistFirst = ArtistDatabase.sanitizeLocalFileTrackDetails(
+            rawTitle: "04 - Indie Band Example - Night Drive (Unreleased).mp3",
+            rawArtistTag: nil,
+            fileName: "04 - Indie Band Example - Night Drive (Unreleased).mp3"
+        )
+        XCTAssertEqual(untaggedArtistFirst.title, "Night Drive")
+        XCTAssertEqual(untaggedArtistFirst.artist, "Indie Band Example")
+        XCTAssertEqual(untaggedArtistFirst.smallLabels, ["(Unreleased)"])
+
+        let parsedUntagged = ArtistDatabase.parseTrackHints(
+            rawTitle: "Indie Band Example - Night Drive",
+            rawArtistTag: nil,
+            trustArtistTag: true
+        )
+        XCTAssertEqual(parsedUntagged.songTitle, "Night Drive")
+        XCTAssertEqual(parsedUntagged.artistHint, "Indie Band Example")
+
+        let numberedSongTitle = ArtistDatabase.sanitizeLocalFileTrackDetails(
+            rawTitle: "24 - Kanye West.mp3",
+            rawArtistTag: nil,
+            fileName: "24 - Kanye West.mp3"
+        )
+        XCTAssertEqual(numberedSongTitle.title, "24")
+        XCTAssertEqual(numberedSongTitle.artist, "Ye")
+    }
+
+    func testLocalFileIdentificationGuardsPreventWrongSongOrArtistReplacement() {
+        XCTAssertFalse(
+            SongIdentificationService.shouldAcceptIdentifiedCandidate(
+                candidateTitle: "Warmth",
+                candidateArtist: "Other Artist",
+                candidateSource: "LRCLIB + iTunes",
+                seedTitle: "Warmth",
+                seedArtist: "Unlisted Indie Composer",
+                bareFileTitle: "Warmth",
+                isLocalFileImport: true
+            )
+        )
+        XCTAssertFalse(
+            SongIdentificationService.shouldAcceptIdentifiedCandidate(
+                candidateTitle: "Warmth",
+                candidateArtist: "Other Artist",
+                candidateSource: "Shazam (acoustic match)",
+                seedTitle: "Warmth",
+                seedArtist: "C418",
+                bareFileTitle: "C418 - Warmth",
+                isLocalFileImport: true
+            )
+        )
+        XCTAssertFalse(
+            SongIdentificationService.shouldAcceptIdentifiedCandidate(
+                candidateTitle: "Completely Different Song",
+                candidateArtist: "Unlisted Indie Composer",
+                candidateSource: "iTunes",
+                seedTitle: "Warmth",
+                seedArtist: "Unlisted Indie Composer",
+                bareFileTitle: "Unlisted Indie Composer - Warmth",
+                isLocalFileImport: true
+            )
+        )
+        XCTAssertTrue(
+            SongIdentificationService.shouldAcceptIdentifiedCandidate(
+                candidateTitle: "Warmth",
+                candidateArtist: "Unlisted Indie Composer",
+                candidateSource: "iTunes",
+                seedTitle: "Warmth",
+                seedArtist: "Unlisted Indie Composer",
+                bareFileTitle: "Warmth",
+                isLocalFileImport: true
+            )
+        )
+        XCTAssertTrue(
+            SongIdentificationService.shouldAcceptIdentifiedCandidate(
+                candidateTitle: "Life Will Change",
+                candidateArtist: "Lyn",
+                candidateSource: "Shazam (acoustic match)",
+                seedTitle: "audio_001",
+                seedArtist: "",
+                bareFileTitle: "audio_001",
+                isLocalFileImport: true
+            )
+        )
+
+        XCTAssertFalse(
+            SongIdentificationService.isAcceptableMetadataOverwrite(
+                existingTitle: "Warmth",
+                existingArtist: "Unlisted Indie Composer",
+                candidateTitle: "Warmth",
+                candidateArtist: "Other Artist",
+                bareFileName: "Warmth",
+                source: "LRCLIB + iTunes",
+                isLocalFile: true
+            )
+        )
+        XCTAssertFalse(
+            SongIdentificationService.isAcceptableMetadataOverwrite(
+                existingTitle: "Warmth",
+                existingArtist: "Unlisted Indie Composer",
+                candidateTitle: "Unrelated Song",
+                candidateArtist: "Unlisted Indie Composer",
+                bareFileName: "Warmth",
+                source: "iTunes",
+                isLocalFile: true
+            )
+        )
+    }
 }

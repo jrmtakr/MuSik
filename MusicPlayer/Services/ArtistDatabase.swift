@@ -1302,13 +1302,118 @@ enum ArtistDatabase {
         return (details.title, details.artist)
     }
 
+    /// Sanitizes tags and filenames for a locally imported audio/video file (Files, Wi-Fi Transfer, Photos, Inbox),
+    /// trusting genuine embedded Artist tags instead of treating them as YouTube uploader channels and preserving
+    /// `"Artist - Title"` ordering when neither side is in the offline catalog.
+    static func sanitizeLocalFileTrackDetails(
+        rawTitle: String,
+        rawArtistTag: String?,
+        fileName: String? = nil,
+        ignoredChannels: Set<String> = []
+    ) -> YouTubeTrackMetadata {
+        let trimmedInputTitle = stripFileExtension(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines))
+        let fallbackBase = stripFileExtension((fileName ?? rawTitle).trimmingCharacters(in: .whitespacesAndNewlines))
+        let workingRaw = trimmedInputTitle.isEmpty ? fallbackBase : trimmedInputTitle
+
+        let cleanedTag: String? = {
+            guard let rawA = rawArtistTag?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawA.isEmpty,
+                  !isUnknownArtistPlaceholder(rawA),
+                  !isJunkArtistString(rawA),
+                  !looksLikeUploaderChannel(rawA, customIgnoredChannels: ignoredChannels) else {
+                return nil
+            }
+            let stripped = rawA
+                .replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return stripped.isEmpty ? nil : canonicalizeDualScriptArtist(stripped)
+        }()
+
+        // Strip leading disc/track prefix (`01. `, `04 - Artist - Song`) without mangling numbered song titles like `24 - Kanye West`.
+        let stripFileTrackPrefix: (String) -> String = { text in
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanedTag != nil {
+                return stripLeadingTrackNumber(trimmed)
+            }
+            if let regex = try? NSRegularExpression(pattern: #"^(?:\d{1,2}\s*[\.\)]\s+|\d{1,2}\s*[-–—]\s*(?=.*\s[-–—]\s))"#) {
+                let ns = NSRange(trimmed.startIndex..., in: trimmed)
+                let cleaned = regex.stringByReplacingMatches(in: trimmed, range: ns, withTemplate: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { return cleaned }
+            }
+            return trimmed
+        }
+
+        let precleaned = cleanAndExtractYouTubeTitle(stripFileTrackPrefix(workingRaw))
+        let smallLabels = precleaned.smallLabels
+        var cleanTitle = stripBrowserPageTitleSuffix(precleaned.cleanedTitle)
+        if cleanTitle.isEmpty {
+            cleanTitle = precleaned.cleanedTitle.isEmpty ? workingRaw : precleaned.cleanedTitle
+        }
+
+        if let explicitArtist = cleanedTag {
+            // Only strip redundant `"<Artist> - "` prefix / `" - <Artist>"` suffix when one side matches the tag;
+            // never split valid titles like `"House of Balloons / Glass Table Girls"` into a fake artist.
+            if let dashRange = lastSeparatorRangeOutsideParens(cleanTitle, separators: [" - ", " — ", " – ", " _ "]) {
+                let left = String(cleanTitle[..<dashRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = String(cleanTitle[dashRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tagNorm = normalizeLookupKey(explicitArtist)
+                if !left.isEmpty, !right.isEmpty {
+                    if normalizeLookupKey(left) == tagNorm {
+                        cleanTitle = right
+                    } else if normalizeLookupKey(right) == tagNorm {
+                        cleanTitle = left
+                    }
+                }
+            }
+            if cleanTitle.isEmpty { cleanTitle = workingRaw }
+            return YouTubeTrackMetadata(
+                title: cleanTitle,
+                artist: explicitArtist,
+                uploader: nil,
+                smallLabels: smallLabels,
+                candidates: [YouTubeTitleArtistCandidate(title: cleanTitle, artist: explicitArtist)]
+            )
+        }
+
+        // Untagged file: use "<Artist> - <Title>" default ordering for local files while keeping swapped candidate for matching.
+        let untagged = sanitizeYouTubeTrackDetails(rawTitle: cleanTitle, rawAuthor: nil)
+        var mergedLabels = smallLabels
+        var seenLabels = Set(smallLabels.map { $0.lowercased() })
+        for label in untagged.smallLabels where seenLabels.insert(label.lowercased()).inserted {
+            mergedLabels.append(label)
+        }
+        if untagged.artist == nil,
+           let firstCand = untagged.candidates.first,
+           let candArtist = firstCand.artist, !candArtist.isEmpty {
+            return YouTubeTrackMetadata(
+                title: firstCand.title,
+                artist: candArtist,
+                uploader: nil,
+                smallLabels: mergedLabels,
+                candidates: untagged.candidates
+            )
+        }
+        if mergedLabels != untagged.smallLabels {
+            return YouTubeTrackMetadata(
+                title: untagged.title,
+                artist: untagged.artist,
+                uploader: untagged.uploader,
+                smallLabels: mergedLabels,
+                candidates: untagged.candidates
+            )
+        }
+        return untagged
+    }
+
     /// Parses filenames/tags like `"Always - Ye (Bully).mp4"`, `"Babe - HyunA.mp4"`, `"Crank That (Soulja Boy).webm"`,
     /// or `"LOVE SCENARIO- iKON.mp4"`, cleanly separating song title, canonical artist, featured artists, and project tags.
     static func parseTrackHints(
         rawTitle: String,
         rawArtistTag: String? = nil,
         fileName: String? = nil,
-        ignoredChannels: Set<String> = []
+        ignoredChannels: Set<String> = [],
+        trustArtistTag: Bool = false
     ) -> ParsedTrackHints {
         let baseRaw = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? (fileName ?? rawTitle)
@@ -1568,6 +1673,26 @@ enum ArtistDatabase {
                     resolvedSong = left
                     resolvedArtist = rightArtists.first ?? canonicalizeYouTubeArtist(cleanedArtistTag)
                     alt = nil
+                } else if trustArtistTag, let cleanedArtistTag, !tagIsChannel {
+                    // Valid embedded ID3 artist tag present: keep full title & explicit artist tag rather than
+                    // splitting `"Title - Subtitle"` into a bogus artist.
+                    let tagArtists = splitAndCanonicalize(cleanedArtistTag)
+                    let tagAll = mergeUniqueArtists(tagArtists, featuredFromBrackets)
+                    return ParsedTrackHints(
+                        songTitle: wholeStripped.isEmpty ? trimmed : wholeStripped,
+                        artistHint: tagAll.first ?? canonicalizeDualScriptArtist(cleanedArtistTag),
+                        allArtists: tagAll,
+                        albumHint: wholeAlbum,
+                        isExplicitSingle: wholeExplicitSingle,
+                        alternatePair: nil
+                    )
+                } else if trustArtistTag {
+                    // Untagged local files default to "<Artist> - <Title>", with swapped candidate as backup.
+                    resolvedSong = right
+                    resolvedArtist = left.contains("&") || left.contains(",")
+                        ? left
+                        : (leftArtists.first ?? canonicalizeYouTubeArtist(left))
+                    alt = (leftArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: left, artist: right) : nil
                 } else {
                     resolvedSong = left
                     resolvedArtist = right.contains("&") || right.contains(",")
@@ -1575,7 +1700,7 @@ enum ArtistDatabase {
                         : (rightArtists.first ?? canonicalizeYouTubeArtist(right))
                     alt = (rightArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: right, artist: left) : nil
                 }
-                let all = mergeUniqueArtists(rightArtists, featuredFromBrackets)
+                let all = mergeUniqueArtists(trustArtistTag ? leftArtists : rightArtists, featuredFromBrackets)
                 return ParsedTrackHints(
                     songTitle: resolvedSong,
                     artistHint: resolvedArtist,

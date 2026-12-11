@@ -143,7 +143,7 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
 
         for candidate in candidates.prefix(10) {
             if let durationHint, let candDur = candidate.durationSeconds,
-               durationHint > 10, abs(durationHint - candDur) > 12 {
+               durationHint > 10, abs(durationHint - candDur) > 8 {
                 continue
             }
             guard let previewLandmarks = await extractPreviewLandmarks(from: candidate.previewURL),
@@ -151,18 +151,19 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
                 continue
             }
             let (peakVotes, secondVotes) = bestTimeOffsetMatchPeaks(songMap: songMap, previewLandmarks: previewLandmarks)
-            // Guard against repetitive 4-bar chord/drum loops causing low-prominence hash collisions.
-            let prominent = peakVotes >= 32 && (secondVotes == 0 || Double(peakVotes) >= Double(secondVotes) * 1.80)
+            // Guard against repetitive 4-bar chord/drum loops causing false hash collisions.
+            let prominent = (peakVotes >= 45 && (secondVotes == 0 || Double(peakVotes) >= Double(secondVotes) * 2.0))
+                || (peakVotes >= 58 && (secondVotes == 0 || Double(peakVotes) >= Double(secondVotes) * 1.75))
             if prominent && peakVotes > bestAlignedCount {
                 bestAlignedCount = peakVotes
                 bestSecondPeak = secondVotes
                 bestCandidate = candidate
             }
             // Early exit on an unmistakable acoustic lock.
-            if prominent && peakVotes >= 54 { break }
+            if prominent && peakVotes >= 64 { break }
         }
 
-        guard let matched = bestCandidate, bestAlignedCount >= 32 else {
+        guard let matched = bestCandidate, bestAlignedCount >= 45 else {
             return .noMatch
         }
         _ = bestSecondPeak
@@ -191,7 +192,7 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
     func indexConfirmedTrack(fileURL: URL, trackKey: String, song: IdentifiedSong) async {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
         let landmarks = await Task.detached(priority: .background) {
-            Self.extractConstellation(from: fileURL, maxLandmarks: 650)
+            Self.extractConstellation(from: fileURL, maxLandmarks: 8_000)
         }.value
         guard !landmarks.isEmpty else { return }
         storeRecord(trackKey: trackKey, song: song, landmarks: landmarks)
@@ -207,6 +208,7 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
         let current = snapshot
         lock.unlock()
         guard !current.tracks.isEmpty, !current.postings.isEmpty else { return nil }
+        guard let durationHint, durationHint > 10 else { return nil }
 
         // Key: (trackIndex, quantized time delta) -> vote count
         var votesByTrackAndDelta: [UInt32: [Int: Int]] = [:]
@@ -225,17 +227,23 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
         for (trackIdxU32, deltaMap) in votesByTrackAndDelta {
             let idx = Int(trackIdxU32)
             guard idx >= 0, idx < current.tracks.count else { continue }
-            if let durationHint, let recDur = current.tracks[idx].durationSeconds,
-               durationHint > 10, abs(durationHint - recDur) > 15 {
+            guard let recDur = current.tracks[idx].durationSeconds,
+                  recDur > 10,
+                  abs(durationHint - recDur) <= 8 else {
                 continue
             }
-            if let peak = deltaMap.values.max(), peak >= 34 {
-                ranked.append((idx, peak))
+            guard let topDelta = deltaMap.max(by: { $0.value < $1.value }) else { continue }
+            let secondDeltaVotes = deltaMap
+                .filter { abs($0.key - topDelta.key) >= 4 }
+                .values
+                .max() ?? 0
+            if topDelta.value >= 48 && (secondDeltaVotes == 0 || Double(topDelta.value) >= Double(secondDeltaVotes) * 1.85) {
+                ranked.append((idx, topDelta.value))
             }
         }
         ranked.sort { $0.peakVotes > $1.peakVotes }
         guard let top = ranked.first else { return nil }
-        if ranked.count >= 2 && Double(top.peakVotes) < Double(ranked[1].peakVotes) * 1.80 && top.peakVotes < 54 {
+        if ranked.count >= 2 && Double(top.peakVotes) < Double(ranked[1].peakVotes) * 1.80 && top.peakVotes < 64 {
             return nil
         }
 

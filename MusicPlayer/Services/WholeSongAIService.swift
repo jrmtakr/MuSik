@@ -368,7 +368,8 @@ final class WholeSongAIService {
                 candidateArtist: top.artistName,
                 bareFileName: item.name,
                 source: top.sources.joined(separator: " + "),
-                ignoredChannels: ListeningWrappedService.shared.ignoredChannels
+                ignoredChannels: ListeningWrappedService.shared.ignoredChannels,
+                isLocalFile: MediaManager.shared.sourceVideoID(for: item) == nil
             )
         }()
 
