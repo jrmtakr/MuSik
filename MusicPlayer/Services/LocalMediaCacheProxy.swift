@@ -8,6 +8,7 @@ private final class ProxyRuntimeState: @unchecked Sendable {
     var port: UInt16?
     var storedHeadersByKey: [String: [String: String]] = [:]
     var upstreamFailuresByKey: [String: (statusCode: Int, at: Date)] = [:]
+    var prefetchInFlightKeys: Set<String> = []
 
     func setPort(_ port: UInt16?) {
         lock.lock()
@@ -64,6 +65,19 @@ private final class ProxyRuntimeState: @unchecked Sendable {
         lock.lock()
         storedHeadersByKey.removeAll()
         upstreamFailuresByKey.removeAll()
+        prefetchInFlightKeys.removeAll()
+        lock.unlock()
+    }
+
+    func beginPrefetch(forKey key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return prefetchInFlightKeys.insert(key).inserted
+    }
+
+    func endPrefetch(forKey key: String) {
+        lock.lock()
+        prefetchInFlightKeys.remove(key)
         lock.unlock()
     }
 }
@@ -89,6 +103,146 @@ final class LocalMediaCacheProxy {
         config.timeoutIntervalForResource = 900
         return URLSession(configuration: config, delegate: upstreamRelay, delegateQueue: nil)
     }()
+
+    private nonisolated static let prefetchSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
+        config.networkServiceType = .background
+        config.httpMaximumConnectionsPerHost = 2
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 120
+        return URLSession(configuration: config)
+    }()
+
+    nonisolated static func shouldAllowBackgroundPrefetch(
+        thermalState: ProcessInfo.ThermalState,
+        lowPowerModeEnabled: Bool,
+        isImportingOnCellular: Bool
+    ) -> Bool {
+        guard !lowPowerModeEnabled, !isImportingOnCellular else { return false }
+        return thermalState == .nominal || thermalState == .fair
+    }
+
+    nonisolated static func isCacheableAudioPrefetchCandidate(
+        url: URL,
+        isVideo: Bool,
+        isHLS: Bool
+    ) -> Bool {
+        guard !isVideo, !isHLS else { return false }
+        let scheme = url.scheme?.lowercased() ?? ""
+        return scheme == "http" || scheme == "https"
+    }
+
+    nonisolated static func enforceDiskCacheCap(maxTotalBytes: Int64 = 180 * 1024 * 1024) {
+        let fm = FileManager.default
+        let dir = proxyCacheDirectory
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        struct CachedEntry {
+            let binURL: URL
+            let key: String
+            let size: Int64
+            let modifiedAt: Date
+        }
+
+        var entries: [CachedEntry] = []
+        var totalSize: Int64 = 0
+        for file in urls {
+            let vals = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let sz = Int64(vals?.fileSize ?? 0)
+            totalSize += sz
+            if file.pathExtension == "bin" {
+                let key = file.deletingPathExtension().lastPathComponent
+                entries.append(CachedEntry(
+                    binURL: file,
+                    key: key,
+                    size: sz,
+                    modifiedAt: vals?.contentModificationDate ?? .distantPast
+                ))
+            }
+        }
+        guard totalSize > maxTotalBytes else { return }
+        for oldest in entries.sorted(by: { $0.modifiedAt < $1.modifiedAt }) where totalSize > maxTotalBytes {
+            try? fm.removeItem(at: oldest.binURL)
+            try? fm.removeItem(at: dir.appendingPathComponent("\(oldest.key).meta"))
+            totalSize -= oldest.size
+        }
+    }
+
+    @discardableResult
+    nonisolated static func prefetchStreamToDisk(
+        for remoteURL: URL,
+        headers: [String: String]? = nil,
+        maxBytes: Int64 = 20 * 1024 * 1024
+    ) async -> Bool {
+        if cachedDataURL(for: remoteURL) != nil { return true }
+        let scheme = remoteURL.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" else { return false }
+
+        let key = cacheKey(for: remoteURL.absoluteString)
+        let extra = sanitizedRequestHeaders(headers)
+        if !extra.isEmpty {
+            runtimeState.setHeaders(extra, forKey: key)
+        }
+        guard runtimeState.beginPrefetch(forKey: key) else { return false }
+        defer { runtimeState.endPrefetch(forKey: key) }
+
+        if cachedDataURL(for: remoteURL) != nil { return true }
+
+        var request = URLRequest(url: remoteURL)
+        request.httpMethod = "GET"
+        for (hKey, hVal) in extra {
+            request.setValue(hVal, forHTTPHeaderField: hKey)
+        }
+
+        do {
+            let (tmpDownloadURL, response) = try await prefetchSession.download(for: request)
+            defer { try? FileManager.default.removeItem(at: tmpDownloadURL) }
+            guard let httpResp = response as? HTTPURLResponse,
+                  (200...299).contains(httpResp.statusCode) else {
+                return false
+            }
+            let mime = (httpResp.mimeType ?? inferredMIME(for: remoteURL)).lowercased()
+            if mime.hasPrefix("text/") || mime.contains("html") || mime.contains("mpegurl") {
+                return false
+            }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: tmpDownloadURL.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            guard size >= 2048, size <= maxBytes else {
+                return false
+            }
+            if let readFH = try? FileHandle(forReadingFrom: tmpDownloadURL),
+               let head = try? readFH.read(upToCount: 256) {
+                try? readFH.close()
+                let headLower = String(decoding: head, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if headLower.hasPrefix("<!doctype html") || headLower.hasPrefix("<html") || headLower.hasPrefix("{\"error\"") {
+                    return false
+                }
+            }
+
+            try? FileManager.default.createDirectory(at: proxyCacheDirectory, withIntermediateDirectories: true)
+            let binURL = proxyCacheDirectory.appendingPathComponent("\(key).bin")
+            let metaURL = proxyCacheDirectory.appendingPathComponent("\(key).meta")
+            if !FileManager.default.fileExists(atPath: binURL.path) {
+                try FileManager.default.moveItem(at: tmpDownloadURL, to: binURL)
+                MediaManager.ensureLockScreenReadableProtection(at: binURL)
+                try? mime.write(to: metaURL, atomically: true, encoding: .utf8)
+                enforceDiskCacheCap()
+                Task { @MainActor in
+                    LocalMediaCacheProxy.shared.refreshCacheSize()
+                }
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
 
     nonisolated static var proxyCacheDirectory: URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]

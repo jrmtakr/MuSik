@@ -815,15 +815,19 @@ final class SongIdentificationService {
                 immediateSong.album = Self.normalizeReleaseLabel(immediateSong.album, fallbackWhenNoAlbum: fileAlbumOrProject ?? "Single")
             }
             updateTrackStep(path: request.relativePath, progress: 0.25, label: "Applying verified artist, album & cover...")
+            let missingDiskCover = MediaManager.shared.customMetadata(forRelativePath: request.relativePath)?.coverFileName == nil
             var earlyCover: UIImage?
             if let artURL = immediateSong.artworkURL {
                 earlyCover = await Self.downloadImage(artURL)
             }
-            if earlyCover == nil && MediaManager.shared.thumbnails[request.relativePath] == nil {
+            if earlyCover == nil && (MediaManager.shared.thumbnails[request.relativePath] == nil || missingDiskCover) {
                 earlyCover = await Self.loadLocalOrYouTubeCover(
                     fileURL: request.fileURL,
                     ytThumbnailURL: ytThumbnailURL
                 )
+            }
+            if earlyCover == nil && missingDiskCover {
+                earlyCover = MediaManager.shared.thumbnails[request.relativePath]
             }
             earlyApplied = MediaManager.shared.applyAutoIdentifiedMetadata(
                 relativePath: request.relativePath,
@@ -1270,12 +1274,16 @@ final class SongIdentificationService {
             }()
             let fallbackGenre = (!ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist)) ? ArtistDatabase.genre(forArtist: fallbackArtist) : nil
             let existingThumb = MediaManager.shared.thumbnails[request.relativePath]
-            let frameCover: UIImage? = (existingThumb == nil || earlyCoverApplied)
+            let missingDiskCover = MediaManager.shared.customMetadata(forRelativePath: request.relativePath)?.coverFileName == nil
+            var frameCover: UIImage? = (existingThumb == nil || missingDiskCover || earlyCoverApplied)
                 ? await Self.loadLocalOrYouTubeCover(
                     fileURL: request.fileURL,
                     ytThumbnailURL: ytThumbnailURL
                 )
                 : nil
+            if frameCover == nil && missingDiskCover {
+                frameCover = existingThumb
+            }
 
             if !ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist)
                 || fallbackTitle != request.hintTitle
@@ -1332,14 +1340,18 @@ final class SongIdentificationService {
         updateTrackStep(path: request.relativePath, progress: 0.85, label: "Saving verified title, artist & cover...")
         var cover: UIImage?
         let sameArtURL = earlyApplied && earlyCoverApplied && finalSong.artworkURL == prefetchSeedSong?.artworkURL
+        let missingDiskCover = MediaManager.shared.customMetadata(forRelativePath: request.relativePath)?.coverFileName == nil
         if !sameArtURL, let artURL = finalSong.artworkURL {
             cover = await Self.downloadImage(artURL)
         }
-        if cover == nil && (MediaManager.shared.thumbnails[request.relativePath] == nil || (earlyCoverApplied && !sameArtURL)) {
+        if cover == nil && (MediaManager.shared.thumbnails[request.relativePath] == nil || missingDiskCover || (earlyCoverApplied && !sameArtURL)) {
             cover = await Self.loadLocalOrYouTubeCover(
                 fileURL: request.fileURL,
                 ytThumbnailURL: ytThumbnailURL
             )
+        }
+        if cover == nil && missingDiskCover {
+            cover = MediaManager.shared.thumbnails[request.relativePath]
         }
 
         let needsMetadataUpdate = !earlyApplied

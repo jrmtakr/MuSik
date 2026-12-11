@@ -58,7 +58,7 @@ final class ImportKeepAlive {
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
             guard options.contains(.shouldResume) else { return }
             Task { @MainActor in
-                guard !MediaManager.shared.isPlaying else { return }
+                guard !MediaManager.shared.hasActiveOrInterruptedPlayback else { return }
                 self?.player?.play()
             }
         }
@@ -74,7 +74,7 @@ final class ImportKeepAlive {
         interruptionObserver = nil
         // Restore the normal (non-mixing) music category so lock-screen controls keep working
         // for real playback. Never override a session that playback is actively configuring/using.
-        if !preservingPlaybackSession && !MediaManager.shared.isPlaying {
+        if !preservingPlaybackSession && !MediaManager.shared.hasActiveOrInterruptedPlayback {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         }
     }

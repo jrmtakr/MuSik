@@ -96,12 +96,14 @@ struct UserQueueContentView: View {
             QueueSongPickerSheet()
         }
         .onAppear {
-            if let current = mediaManager.currentItem {
+            if (selectedTab == .discover || discoverQueue.isPlayingFromDiscoverQueue),
+               let current = mediaManager.currentItem {
                 discoverQueue.refreshIfNeeded(for: current)
             }
         }
         .onChange(of: mediaManager.currentItem?.relativePath) { _, _ in
-            if let current = mediaManager.currentItem {
+            if (selectedTab == .discover || discoverQueue.isPlayingFromDiscoverQueue),
+               let current = mediaManager.currentItem {
                 discoverQueue.refreshIfNeeded(for: current)
             }
         }
@@ -622,7 +624,7 @@ struct UserQueueContentView: View {
 
                     Button {
                         AppHaptics.selection()
-                        discoverQueue.isAutoPlayEnabled.toggle()
+                        discoverQueue.setDiscoverAutoPlayEnabled(!discoverQueue.isAutoPlayEnabled)
                     } label: {
                         Label(
                             discoverQueue.isAutoPlayEnabled ? "Auto-Play On" : "Auto-Play Off",

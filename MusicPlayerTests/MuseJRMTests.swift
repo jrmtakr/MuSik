@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreML
 import KSPlayer
+import UIKit
 import XCTest
 @testable import MusicPlayer
 
@@ -3696,5 +3697,241 @@ final class MuseJRMTests: XCTestCase {
                 isLocalFile: true
             )
         )
+    }
+
+    // MARK: - Call Interruption, Artwork Persistence, Playlist Shuffle & Discover Prefetch Guardrails
+
+    @MainActor
+    func testCallInterruptionResumeAndEqualizerEngineState() {
+        XCTAssertTrue(
+            MediaManager.shouldAttemptResumeAfterInterruption(
+                wasPlayingBeforeInterruption: true,
+                optionsRaw: 0
+            )
+        )
+        XCTAssertTrue(
+            MediaManager.shouldAttemptResumeAfterInterruption(
+                wasPlayingBeforeInterruption: false,
+                optionsRaw: AVAudioSession.InterruptionOptions.shouldResume.rawValue
+            )
+        )
+        XCTAssertFalse(
+            MediaManager.shouldAttemptResumeAfterInterruption(
+                wasPlayingBeforeInterruption: false,
+                optionsRaw: 0
+            )
+        )
+        let eqPlayer = EqualizerAudioPlayer()
+        XCTAssertFalse(eqPlayer.isEngineActive)
+    }
+
+    @MainActor
+    func testPlaylistShuffleIsolationExplicitDiscoverOptInAndCoverPersistence() throws {
+        XCTAssertFalse(DiscoverQueueService.resolveInitialAutoPlayEnabled(hasManualOptIn: false, storedValue: true))
+        XCTAssertFalse(DiscoverQueueService.resolveInitialAutoPlayEnabled(hasManualOptIn: true, storedValue: false))
+        XCTAssertTrue(DiscoverQueueService.resolveInitialAutoPlayEnabled(hasManualOptIn: true, storedValue: true))
+
+        let mgr = MediaManager.shared
+        let discover = DiscoverQueueService.shared
+        let defaults = UserDefaults.standard
+        let autoKey = "musicplayer.discoverQueueAutoPlay"
+        let optInKey = "musicplayer.discoverQueueAutoPlay.manualOptInV1"
+        let savedAutoObj = defaults.object(forKey: autoKey)
+        let savedOptInObj = defaults.object(forKey: optInKey)
+        let savedPlayingDiscover = discover.isPlayingFromDiscoverQueue
+        let savedAutoPlay = discover.isAutoPlayEnabled
+        let savedShuffle = mgr.isShuffleEnabled
+        let savedRepeat = mgr.repeatMode
+        let savedScope = mgr.activeOfflineScope
+        let savedPlaylistID = mgr.activePlaylistID
+        let savedUpNext = mgr.upNextPaths
+        let savedManual = mgr.manualQueuePaths
+
+        let dir = FileManager.default.temporaryDirectory
+        var tempURLs: [URL] = []
+        var imported: [MediaItem] = []
+        for idx in 1...4 {
+            let url = dir.appendingPathComponent("pl_shuffle_\(idx)_\(UUID().uuidString).m4a")
+            try Data("audio-\(idx)".utf8).write(to: url)
+            tempURLs.append(url)
+            if let item = mgr.fastImportDownloadedFile(
+                from: url,
+                preferredFileName: "PLShuffle\(idx)_\(UUID().uuidString).m4a",
+                title: "Playlist Song \(idx)",
+                artist: "Playlist Artist",
+                durationSeconds: 150,
+                sourceVideoID: nil,
+                playlistID: nil,
+                enqueueSongID: false,
+                flushState: false
+            ) {
+                imported.append(item)
+            }
+        }
+        XCTAssertEqual(imported.count, 4)
+
+        let playlistTracks = Array(imported.prefix(3))
+        let outsideTrack = imported[3]
+        guard let testPlaylist = mgr.createPlaylist(
+            name: "Shuffle Isolation \(UUID().uuidString.prefix(6))",
+            initialPaths: playlistTracks.map(\.relativePath)
+        ) else {
+            return XCTFail("Failed to create test playlist")
+        }
+
+        defer {
+            mgr.stop()
+            mgr.deletePlaylist(testPlaylist)
+            mgr.isShuffleEnabled = savedShuffle
+            mgr.repeatMode = savedRepeat
+            mgr.activeOfflineScope = savedScope
+            mgr.activePlaylistID = savedPlaylistID
+            mgr.upNextPaths = savedUpNext
+            mgr.manualQueuePaths = savedManual
+            discover.isPlayingFromDiscoverQueue = savedPlayingDiscover
+            DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: savedPlayingDiscover)
+            discover.isAutoPlayEnabled = savedAutoPlay
+            if let savedAutoObj {
+                defaults.set(savedAutoObj, forKey: autoKey)
+            } else {
+                defaults.removeObject(forKey: autoKey)
+            }
+            if let savedOptInObj {
+                defaults.set(savedOptInObj, forKey: optInKey)
+            } else {
+                defaults.removeObject(forKey: optInKey)
+            }
+            for item in imported { mgr.delete(item) }
+            for u in tempURLs { try? FileManager.default.removeItem(at: u) }
+        }
+
+        // Cover art persisted even on a verified track lacking a cover file on disk.
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24))
+        let sampleCover = renderer.image { ctx in
+            UIColor.systemIndigo.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 24, height: 24))
+        }
+        _ = mgr.applyAutoIdentifiedMetadata(
+            relativePath: playlistTracks[0].relativePath,
+            title: "Playlist Song 1",
+            artist: "Playlist Artist",
+            album: "Test Album",
+            genre: nil,
+            isrc: nil,
+            coverImage: nil,
+            source: "User Edit",
+            forceOverwriteVerified: true
+        )
+        _ = mgr.applyAutoIdentifiedMetadata(
+            relativePath: playlistTracks[0].relativePath,
+            title: "Playlist Song 1",
+            artist: "Playlist Artist",
+            album: "Test Album",
+            genre: nil,
+            isrc: nil,
+            coverImage: sampleCover,
+            source: "YouTube Music info",
+            forceOverwriteVerified: false
+        )
+        XCTAssertNotNil(mgr.customMetadata(forRelativePath: playlistTracks[0].relativePath)?.coverFileName)
+        XCTAssertNotNil(mgr.thumbnails[playlistTracks[0].relativePath])
+
+        // Non-manual leftover items in upNextPaths must not hijack playlist shuffle.
+        mgr.upNextPaths = [outsideTrack.relativePath]
+        mgr.manualQueuePaths = []
+        mgr.repeatMode = .off
+        mgr.isShuffleEnabled = true
+        discover.switchToDiscoverQueue(playNextNow: false)
+        XCTAssertTrue(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
+
+        mgr.playPlaylist(testPlaylist)
+        XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
+        XCTAssertEqual(mgr.activePlaylistID, testPlaylist.id)
+        XCTAssertTrue(mgr.upNextPaths.isEmpty)
+
+        let playlistSet = Set(playlistTracks.map(\.relativePath))
+        let first = mgr.currentItem?.relativePath
+        XCTAssertNotNil(first)
+        XCTAssertTrue(first.map { playlistSet.contains($0) } ?? false)
+
+        mgr.playNext()
+        let second = mgr.currentItem?.relativePath
+        XCTAssertNotNil(second)
+        XCTAssertTrue(second.map { playlistSet.contains($0) } ?? false)
+        XCTAssertNotEqual(second, first)
+        XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
+
+        mgr.playNext()
+        let third = mgr.currentItem?.relativePath
+        XCTAssertNotNil(third)
+        XCTAssertTrue(third.map { playlistSet.contains($0) } ?? false)
+        XCTAssertEqual(Set([first ?? "", second ?? "", third ?? ""]), playlistSet)
+        XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
+
+        // Exhausting playlist shuffle with Repeat Off stops cleanly instead of jumping into Discover Queue.
+        mgr.playNext()
+        XCTAssertFalse(mgr.isPlaying)
+        XCTAssertEqual(mgr.currentItem?.relativePath, third)
+        XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
+
+        // Manually opting into Discover Queue switches next-up source to Discover Queue while saving playlist.
+        discover.setDiscoverAutoPlayEnabled(true)
+        XCTAssertTrue(discover.isPlayingFromDiscoverQueue)
+        XCTAssertTrue(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
+        XCTAssertEqual(discover.savedPlaylistIDBeforeDiscover, testPlaylist.id)
+
+        discover.switchToPersonalQueue(playNextNow: false)
+        XCTAssertFalse(discover.isPlayingFromDiscoverQueue)
+        XCTAssertEqual(mgr.activePlaylistID, testPlaylist.id)
+    }
+
+    func testDiscoverPrefetchThermalAndMediaGuardrails() {
+        XCTAssertTrue(
+            LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
+                thermalState: .nominal,
+                lowPowerModeEnabled: false,
+                isImportingOnCellular: false
+            )
+        )
+        XCTAssertTrue(
+            LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
+                thermalState: .fair,
+                lowPowerModeEnabled: false,
+                isImportingOnCellular: false
+            )
+        )
+        XCTAssertFalse(
+            LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
+                thermalState: .serious,
+                lowPowerModeEnabled: false,
+                isImportingOnCellular: false
+            )
+        )
+        XCTAssertFalse(
+            LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
+                thermalState: .critical,
+                lowPowerModeEnabled: false,
+                isImportingOnCellular: false
+            )
+        )
+        XCTAssertFalse(
+            LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
+                thermalState: .nominal,
+                lowPowerModeEnabled: true,
+                isImportingOnCellular: false
+            )
+        )
+        XCTAssertFalse(
+            LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
+                thermalState: .nominal,
+                lowPowerModeEnabled: false,
+                isImportingOnCellular: true
+            )
+        )
+
+        let m4aURL = URL(string: "https://example.com/audio.m4a")!
+        XCTAssertTrue(LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(url: m4aURL, isVideo: false, isHLS: false))
+        XCTAssertFalse(LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(url: m4aURL, isVideo: true, isHLS: false))
+        XCTAssertFalse(LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(url: m4aURL, isVideo: false, isHLS: true))
     }
 }

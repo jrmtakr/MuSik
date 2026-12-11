@@ -228,7 +228,14 @@ final class MediaManager {
     private var endObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
+    private var mediaServicesResetObserver: NSObjectProtocol?
     private var memoryWarningObserver: NSObjectProtocol?
+    @ObservationIgnored private var isAudioInterrupted = false
+    @ObservationIgnored private var shouldResumeAfterInterruption = false
+    @ObservationIgnored private var interruptionResumeTask: Task<Void, Never>?
+    var hasActiveOrInterruptedPlayback: Bool {
+        isPlaying || isAudioInterrupted || shouldResumeAfterInterruption
+    }
     private var ffmpegTimeTimer: Timer?
     private var ksBridge: KSMEPlayerBridge?
     private var isScrubbing = false
@@ -240,6 +247,7 @@ final class MediaManager {
     @ObservationIgnored private var lastWrappedHeartbeatUptime: TimeInterval = 0
     @ObservationIgnored private var thumbnailAccessOrder: [String] = []
     @ObservationIgnored private var thumbnailLoadInFlight: Set<String> = []
+    @ObservationIgnored private var failedYouTubeThumbnailIDs: Set<String> = []
     private(set) var remoteStreamSourceURL: URL?
     @ObservationIgnored private var remoteAttemptToken = UUID()
     @ObservationIgnored private var remotePlaybackFallbackQueue: [RemoteStreamCandidate] = []
@@ -316,9 +324,13 @@ final class MediaManager {
         if let routeChangeObserver {
             NotificationCenter.default.removeObserver(routeChangeObserver)
         }
+        if let mediaServicesResetObserver {
+            NotificationCenter.default.removeObserver(mediaServicesResetObserver)
+        }
         if let memoryWarningObserver {
             NotificationCenter.default.removeObserver(memoryWarningObserver)
         }
+        interruptionResumeTask?.cancel()
         if let lockScreenObserver {
             NotificationCenter.default.removeObserver(lockScreenObserver)
         }
@@ -526,7 +538,7 @@ final class MediaManager {
     /// Whether the active player is actually running (nil when there's no player).
     private var playerIsRunning: Bool? {
         if isUsingFFmpegBackend { return ffmpegPlayer?.isPlaying }
-        if isUsingEqualizerBackend { return equalizerPlayer.isPlaying }
+        if isUsingEqualizerBackend { return equalizerPlayer.isEngineActive }
         guard let player else { return nil }
         return player.timeControlStatus != .paused
     }
@@ -534,6 +546,14 @@ final class MediaManager {
     /// The app means to be playing but the player stopped without being told to.
     static func playerStoppedOnItsOwn(appIsPlaying: Bool, playerIsRunning: Bool?) -> Bool {
         appIsPlaying && playerIsRunning == false
+    }
+
+    nonisolated static func shouldAttemptResumeAfterInterruption(
+        wasPlayingBeforeInterruption: Bool,
+        optionsRaw: UInt
+    ) -> Bool {
+        let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+        return options.contains(.shouldResume) || wasPlayingBeforeInterruption
     }
 
     private func setupAudioNotifications() {
@@ -549,12 +569,27 @@ final class MediaManager {
 
             switch type {
             case .began:
-                self.pause()
+                let wasActive = self.isPlaying
+                    || self.shouldResumeAfterInterruption
+                    || (self.playerIsRunning == true)
+                self.isAudioInterrupted = true
+                self.shouldResumeAfterInterruption = wasActive
+                self.interruptionResumeTask?.cancel()
+                self.interruptionResumeTask = nil
+                if self.isPlaying || (self.playerIsRunning == true) {
+                    self.pausePlayback(clearInterruptionIntent: false)
+                }
             case .ended:
+                self.isAudioInterrupted = false
                 let optionsValue = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-                if options.contains(.shouldResume) {
-                    self.resume()
+                let shouldResume = Self.shouldAttemptResumeAfterInterruption(
+                    wasPlayingBeforeInterruption: self.shouldResumeAfterInterruption,
+                    optionsRaw: optionsValue
+                )
+                if shouldResume && self.currentItem != nil {
+                    self.resumeAfterInterruptionWithRetries()
+                } else {
+                    self.shouldResumeAfterInterruption = false
                 }
             @unknown default:
                 break
@@ -572,7 +607,26 @@ final class MediaManager {
                   let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
 
             if reason == .oldDeviceUnavailable {
-                self.pause()
+                if !self.isAudioInterrupted {
+                    self.pause()
+                }
+            } else if reason == .newDeviceAvailable || reason == .categoryChange || reason == .routeConfigurationChange {
+                if !self.isAudioInterrupted && self.shouldResumeAfterInterruption && self.currentItem != nil {
+                    self.resumeAfterInterruptionWithRetries()
+                }
+            }
+        }
+
+        mediaServicesResetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let wantResume = self.isPlaying || self.shouldResumeAfterInterruption
+            self.setupAudioSession()
+            if wantResume && !self.isAudioInterrupted && self.currentItem != nil {
+                self.resumeAfterInterruptionWithRetries()
             }
         }
 
@@ -586,8 +640,9 @@ final class MediaManager {
     }
 
     private func handleMemoryWarning() {
-        trimThumbnailsIfNeeded(maxEntries: 20)
+        trimThumbnailsIfNeeded(maxEntries: 60)
         thumbnailLoadInFlight.removeAll()
+        failedYouTubeThumbnailIDs.removeAll()
         let prevMem = URLCache.shared.memoryCapacity
         URLCache.shared.memoryCapacity = 0
         URLCache.shared.memoryCapacity = prevMem
@@ -600,7 +655,7 @@ final class MediaManager {
         return pinned
     }
 
-    private func trimThumbnailsIfNeeded(maxEntries: Int = 90) {
+    private func trimThumbnailsIfNeeded(maxEntries: Int = 300) {
         thumbnailAccessOrder.removeAll { thumbnails[$0] == nil }
         guard thumbnails.count > maxEntries else { return }
         let pinned = pinnedThumbnailPaths()
@@ -624,15 +679,64 @@ final class MediaManager {
         }
     }
 
-    private func cacheThumbnail(_ image: UIImage, forPath path: String, maxDimension: CGFloat = 420) {
+    private func cacheThumbnail(_ image: UIImage, forPath path: String, maxDimension: CGFloat = 320) {
         let scaled = Self.scaledCoverImage(image, maxDimension: maxDimension)
         thumbnails[path] = scaled
         thumbnailAccessOrder.removeAll { $0 == path }
         thumbnailAccessOrder.append(path)
-        trimThumbnailsIfNeeded(maxEntries: 90)
+        trimThumbnailsIfNeeded(maxEntries: 300)
     }
 
-    func ensureThumbnailLoaded(for item: MediaItem, maxDimension: CGFloat = 420) {
+    private func persistCoverImage(
+        _ image: UIImage,
+        forPath relativePath: String,
+        maxDimension: CGFloat = 600,
+        saveState: Bool = true
+    ) {
+        guard !relativePath.hasPrefix("__remote__/") else { return }
+        let scaledForDisk = Self.scaledCoverImage(image, maxDimension: maxDimension)
+        if let jpeg = scaledForDisk.jpegData(compressionQuality: 0.85) {
+            var entry = customMetadataByPath[relativePath] ?? CustomTrackMetadata()
+            if let oldCover = entry.coverFileName {
+                try? FileManager.default.removeItem(at: coversDirectoryURL.appendingPathComponent(oldCover))
+            }
+            let coverName = "\(UUID().uuidString).jpg"
+            let destURL = coversDirectoryURL.appendingPathComponent(coverName)
+            try? FileManager.default.createDirectory(at: coversDirectoryURL, withIntermediateDirectories: true)
+            do {
+                try jpeg.write(to: destURL, options: [.atomic])
+                Self.ensureLockScreenReadableProtection(at: destURL)
+                entry.coverFileName = coverName
+                customMetadataByPath[relativePath] = entry
+                if saveState {
+                    saveLibraryState()
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: destURL)
+            }
+        }
+        cacheThumbnail(scaledForDisk, forPath: relativePath, maxDimension: min(maxDimension, 420))
+    }
+
+    private static func fetchYouTubeFallbackArtwork(videoID: String) async -> UIImage? {
+        let cleanID = videoID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanID.isEmpty else { return nil }
+        for variant in ["hqdefault.jpg", "mqdefault.jpg"] {
+            guard let url = URL(string: "https://i.ytimg.com/vi/\(cleanID)/\(variant)") else { continue }
+            var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
+            req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200...299).contains(http.statusCode),
+               data.count > 1024,
+               let image = UIImage(data: data) {
+                return image
+            }
+        }
+        return nil
+    }
+
+    func ensureThumbnailLoaded(for item: MediaItem, maxDimension: CGFloat = 320) {
         let path = item.relativePath
         guard !path.hasPrefix("__remote__/"),
               thumbnails[path] == nil,
@@ -641,14 +745,17 @@ final class MediaManager {
         }
         thumbnailLoadInFlight.insert(path)
         let coverFile = customMetadataByPath[path]?.coverFileName
+        let sourceVideoID = customMetadataByPath[path]?.sourceVideoID
         let coversDir = coversDirectoryURL
         let fileURL = item.fileURL
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.thumbnailLoadInFlight.remove(path) }
             if let coverFile {
+                let coverURL = coversDir.appendingPathComponent(coverFile)
                 let diskImg = await Task.detached(priority: .utility) { () -> UIImage? in
-                    guard let data = try? Data(contentsOf: coversDir.appendingPathComponent(coverFile)) else { return nil }
+                    _ = Self.ensureLockScreenReadableProtection(at: coverURL)
+                    guard let data = try? Data(contentsOf: coverURL) else { return nil }
                     return UIImage(data: data)
                 }.value
                 if let diskImg {
@@ -661,9 +768,28 @@ final class MediaManager {
             }
             let meta = await extractMetadata(from: fileURL)
             if let art = meta.artwork {
-                self.cacheThumbnail(art, forPath: path, maxDimension: maxDimension)
+                if self.customMetadataByPath[path]?.coverFileName == nil {
+                    self.persistCoverImage(art, forPath: path, maxDimension: max(maxDimension, 480))
+                } else {
+                    self.cacheThumbnail(art, forPath: path, maxDimension: maxDimension)
+                }
                 if self.currentItem?.relativePath == path {
                     self.updateNowPlayingInfo(for: item)
+                }
+                return
+            }
+            if let sourceVideoID, !sourceVideoID.isEmpty, !self.failedYouTubeThumbnailIDs.contains(sourceVideoID) {
+                if let ytImg = await Self.fetchYouTubeFallbackArtwork(videoID: sourceVideoID) {
+                    if self.customMetadataByPath[path]?.coverFileName == nil {
+                        self.persistCoverImage(ytImg, forPath: path, maxDimension: 480)
+                    } else {
+                        self.cacheThumbnail(ytImg, forPath: path, maxDimension: maxDimension)
+                    }
+                    if self.currentItem?.relativePath == path {
+                        self.updateNowPlayingInfo(for: item)
+                    }
+                } else {
+                    self.failedYouTubeThumbnailIDs.insert(sourceVideoID)
                 }
             }
         }
@@ -1221,6 +1347,11 @@ final class MediaManager {
     // MARK: - Playback, Repeat, Favorites, Recents, & Up Next
 
     private func activatePlaybackAudioSession() {
+        _ = tryActivatePlaybackAudioSession()
+    }
+
+    @discardableResult
+    private func tryActivatePlaybackAudioSession() -> Bool {
         if Thread.isMainThread {
             MainActor.assumeIsolated {
                 ImportKeepAlive.shared.stop(preservingPlaybackSession: true)
@@ -1231,8 +1362,14 @@ final class MediaManager {
             }
         }
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .default)
-        try? session.setActive(true)
+        do {
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+            return true
+        } catch {
+            DebugLogBuffer.shared.append("MJRM audio session activate failed: \(error.localizedDescription)")
+            return false
+        }
     }
 
     @discardableResult
@@ -1267,6 +1404,10 @@ final class MediaManager {
         }
 
         stopCurrentEngines()
+        isAudioInterrupted = false
+        shouldResumeAfterInterruption = false
+        interruptionResumeTask?.cancel()
+        interruptionResumeTask = nil
         clearRemoteFallbackChain()
         didAttemptAudioRescueForCurrentItem = false
         crossfadeTriggeredForCurrentTrack = false
@@ -1493,6 +1634,10 @@ final class MediaManager {
         }
 
         stopCurrentEngines()
+        isAudioInterrupted = false
+        shouldResumeAfterInterruption = false
+        interruptionResumeTask?.cancel()
+        interruptionResumeTask = nil
         clearRemoteFallbackChain()
         didAttemptAudioRescueForCurrentItem = false
         activePlaylistID = nil
@@ -1664,8 +1809,23 @@ final class MediaManager {
             return
         }
         DebugLogBuffer.shared.append(String(format: "MJRM saved copy adopted %.1fs file=%@", savedSeconds, saved.fileName))
-        if thumbnails[saved.relativePath] == nil, let art = thumbnails[activePath] ?? thumbnails[remotePath] {
-            cacheThumbnail(art, forPath: saved.relativePath, maxDimension: 600)
+        if let art = thumbnails[activePath] ?? thumbnails[remotePath] {
+            if customMetadataByPath[saved.relativePath]?.coverFileName == nil {
+                persistCoverImage(art, forPath: saved.relativePath, maxDimension: 600)
+            } else if thumbnails[saved.relativePath] == nil {
+                cacheThumbnail(art, forPath: saved.relativePath, maxDimension: 600)
+            }
+        } else if customMetadataByPath[saved.relativePath]?.coverFileName == nil {
+            let vid = sourceVideoID ?? customMetadataByPath[saved.relativePath]?.sourceVideoID
+            if let vid, !vid.isEmpty {
+                let targetPath = saved.relativePath
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.customMetadataByPath[targetPath]?.coverFileName == nil,
+                          let ytImg = await Self.fetchYouTubeFallbackArtwork(videoID: vid) else { return }
+                    self.persistCoverImage(ytImg, forPath: targetPath, maxDimension: 480)
+                }
+            }
         }
         currentItem = saved
         updateNowPlayingInfo(for: saved)
@@ -2016,37 +2176,121 @@ final class MediaManager {
     }
 
     func resume() {
-        guard let currentItem else { return }
-        activatePlaybackAudioSession()
+        isAudioInterrupted = false
+        shouldResumeAfterInterruption = false
+        interruptionResumeTask?.cancel()
+        interruptionResumeTask = nil
+        performSingleResumeAttempt(triggerRecoveryIfInactive: true)
+    }
+
+    @discardableResult
+    private func performSingleResumeAttempt(triggerRecoveryIfInactive: Bool) -> Bool {
+        guard let currentItem else { return false }
+        let sessionActive = tryActivatePlaybackAudioSession()
 
         if isUsingFFmpegBackend, let ks = ffmpegPlayer {
             ks.playbackRate = playbackRate
             ks.play()
-            isPlaying = true
+            let started = sessionActive || ks.isPlaying
+            isPlaying = started
             updateNowPlayingInfo(for: currentItem)
-            syncWrappedSessionStart(for: currentItem)
-            return
+            if started {
+                syncWrappedSessionStart(for: currentItem)
+            }
+            if (!sessionActive || !ks.isPlaying) && triggerRecoveryIfInactive {
+                resumeAfterInterruptionWithRetries()
+            }
+            return sessionActive && ks.isPlaying
         }
 
         if isUsingEqualizerBackend {
             equalizerPlayer.resume()
-            isPlaying = equalizerPlayer.isPlaying
+            let engineActive = equalizerPlayer.isEngineActive
+            isPlaying = engineActive
             updateNowPlayingInfo(for: currentItem)
-            if isPlaying {
+            if engineActive {
                 syncWrappedSessionStart(for: currentItem)
+            } else if triggerRecoveryIfInactive {
+                resumeAfterInterruptionWithRetries()
             }
-            return
+            return sessionActive && engineActive
         }
 
-        guard let player else { return }
+        guard let player else { return false }
         player.play()
         player.rate = playbackRate
-        isPlaying = true
+        let running = sessionActive && (player.timeControlStatus != .paused)
+        isPlaying = sessionActive || (player.timeControlStatus != .paused)
         updateNowPlayingInfo(for: currentItem)
-        syncWrappedSessionStart(for: currentItem)
+        if isPlaying {
+            syncWrappedSessionStart(for: currentItem)
+        }
+        if !running && triggerRecoveryIfInactive {
+            resumeAfterInterruptionWithRetries()
+        }
+        return running
+    }
+
+    private func resumeAfterInterruptionWithRetries() {
+        guard let item = currentItem, !isAudioInterrupted else { return }
+        shouldResumeAfterInterruption = true
+        beginLockScreenTransitionTask()
+        interruptionResumeTask?.cancel()
+        if performSingleResumeAttempt(triggerRecoveryIfInactive: false) {
+            shouldResumeAfterInterruption = false
+            return
+        }
+        let targetPath = item.relativePath
+        interruptionResumeTask = Task { @MainActor [weak self] in
+            let backoffNs: [UInt64] = [
+                150_000_000,
+                250_000_000,
+                400_000_000,
+                600_000_000,
+                800_000_000,
+                1_000_000_000,
+                1_000_000_000,
+                1_000_000_000
+            ]
+            for waitNs in backoffNs {
+                try? await Task.sleep(nanoseconds: waitNs)
+                guard !Task.isCancelled,
+                      let self,
+                      !self.isAudioInterrupted,
+                      self.shouldResumeAfterInterruption,
+                      self.currentItem?.relativePath == targetPath else {
+                    return
+                }
+                if self.performSingleResumeAttempt(triggerRecoveryIfInactive: false) {
+                    self.shouldResumeAfterInterruption = false
+                    self.interruptionResumeTask = nil
+                    DebugLogBuffer.shared.append("MJRM resumed cleanly after audio interruption")
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self, self.currentItem?.relativePath == targetPath else { return }
+            self.interruptionResumeTask = nil
+            // Keep UI honest if iOS refused audio session activation after retries.
+            if self.playerIsRunning != true {
+                self.isPlaying = false
+                if let current = self.currentItem {
+                    self.updateNowPlayingInfo(for: current)
+                }
+            }
+            self.shouldResumeAfterInterruption = false
+        }
     }
 
     func pause() {
+        pausePlayback(clearInterruptionIntent: true)
+    }
+
+    private func pausePlayback(clearInterruptionIntent: Bool) {
+        if clearInterruptionIntent {
+            shouldResumeAfterInterruption = false
+            interruptionResumeTask?.cancel()
+            interruptionResumeTask = nil
+        }
         ListeningWrappedService.shared.pauseSession()
         if isUsingFFmpegBackend, let ks = ffmpegPlayer {
             ks.pause()
@@ -2080,6 +2324,10 @@ final class MediaManager {
     }
 
     func stop() {
+        isAudioInterrupted = false
+        shouldResumeAfterInterruption = false
+        interruptionResumeTask?.cancel()
+        interruptionResumeTask = nil
         ListeningWrappedService.shared.endSession(didFinishTrack: false)
         stopCurrentEngines()
         clearRemoteFallbackChain()
@@ -2802,6 +3050,9 @@ final class MediaManager {
             let existingTitle = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let hasRealArtist = !ArtistDatabase.isUnknownArtistPlaceholder(existingArtist)
             if entry.autoIdentifiedSource == nil || (hasRealArtist && !existingTitle.isEmpty) {
+                if let coverImage, entry.coverFileName == nil {
+                    persistCoverImage(coverImage, forPath: relativePath, maxDimension: 420)
+                }
                 return false
             }
         }
@@ -3615,7 +3866,13 @@ final class MediaManager {
             }
         }
 
-        if recordRecentOnSuccess && !didUserClearQueueThisSession && !upNextPaths.contains(relPath) && currentItem?.relativePath != relPath {
+        if recordRecentOnSuccess,
+           !didUserClearQueueThisSession,
+           activePlaylistID == nil,
+           activeOfflineScope == nil,
+           !DiscoverQueueService.isPlayingFromDiscoverQueueSync,
+           !upNextPaths.contains(relPath),
+           currentItem?.relativePath != relPath {
             upNextPaths.append(relPath)
         }
 
@@ -3670,6 +3927,21 @@ final class MediaManager {
                     sourcePlatform: nil,
                     jobID: nil
                 )
+            }
+        }
+        if let cleanVID, !cleanVID.isEmpty, customMetadataByPath[relPath]?.coverFileName == nil {
+            let capturedPath = relPath
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.customMetadataByPath[capturedPath]?.coverFileName == nil,
+                      !self.failedYouTubeThumbnailIDs.contains(cleanVID) else { return }
+                if let ytImg = await Self.fetchYouTubeFallbackArtwork(videoID: cleanVID) {
+                    if self.customMetadataByPath[capturedPath]?.coverFileName == nil {
+                        self.persistCoverImage(ytImg, forPath: capturedPath, maxDimension: 480)
+                    }
+                } else {
+                    self.failedYouTubeThumbnailIDs.insert(cleanVID)
+                }
             }
         }
 
@@ -4018,26 +4290,42 @@ final class MediaManager {
             errorMessage = "Playlist \"\(playlist.name)\" has no playable files."
             return
         }
+        DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: false)
+        if DiscoverQueueService.shared.isPlayingFromDiscoverQueue {
+            DiscoverQueueService.shared.switchToPersonalQueue(playNextNow: false, restorePlaylistID: false)
+        }
+        let manualSet = Set(manualQueuePaths)
+        let manualOnlyUpNext = upNextPaths.filter { manualSet.contains($0) }
+        if manualOnlyUpNext.count != upNextPaths.count {
+            upNextPaths = manualOnlyUpNext
+            saveLibraryState()
+        }
+
         let playlistItems = allItems
         let first: MediaItem
         if let startItem {
             first = startItem
+            if isShuffleEnabled {
+                shuffleBag.reset()
+                shuffleBag.sync(
+                    queue: playlistItems.map(\.relativePath),
+                    current: first.relativePath,
+                    contextKey: playlist.id.uuidString
+                )
+            }
         } else if isShuffleEnabled {
             let excludedPath = currentItem?.relativePath
             shuffleBag.reset()
-            let pickedPath = shuffleBag.next(
-                queue: playlistItems.map(\.relativePath),
-                current: excludedPath,
-                contextKey: playlist.id.uuidString,
-                consume: true,
-                allowNewCycle: true
-            )
+            let poolPaths = playlistItems.map(\.relativePath)
             let nonRepeatingPool = playlistItems.count > 1
                 ? playlistItems.filter { $0.relativePath != excludedPath }
                 : playlistItems
-            first = playlistItems.first(where: { $0.relativePath == pickedPath })
-                ?? nonRepeatingPool.randomElement()
-                ?? playlistItems[0]
+            first = nonRepeatingPool.randomElement() ?? playlistItems[0]
+            shuffleBag.sync(
+                queue: poolPaths,
+                current: first.relativePath,
+                contextKey: playlist.id.uuidString
+            )
         } else {
             first = playlistItems[0]
         }
@@ -5106,6 +5394,9 @@ final class MediaManager {
             if let currentItem = self.currentItem {
                 self.updateNowPlayingInfo(for: currentItem)
             }
+            if self.shouldResumeAfterInterruption && !self.isAudioInterrupted {
+                self.resumeAfterInterruptionWithRetries()
+            }
             Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
         }
     }
@@ -5239,12 +5530,13 @@ final class MediaManager {
     private func loadMetadataAndThumbnails(for snapshot: [MediaItem]) async {
         let pinned = pinnedThumbnailPaths()
         var eagerCoverDecodes = thumbnails.count
+        var persistedCoverCount = 0
         for item in snapshot {
-            if Task.isCancelled { return }
+            if Task.isCancelled { break }
             let path = item.relativePath
 
             let isPriorityCover = pinned.contains(path)
-            let canDecodeCoverNow = isPriorityCover || eagerCoverDecodes < 80
+            let canDecodeCoverNow = isPriorityCover || eagerCoverDecodes < 220
             let coverFile = customMetadataByPath[path]?.coverFileName
             let needsCover = canDecodeCoverNow && coverFile != nil && thumbnails[path] == nil
             let needsDuration = durationsByPath[path] == nil
@@ -5254,11 +5546,17 @@ final class MediaManager {
             }
 
             if let coverFile,
-               needsCover,
-               let data = try? Data(contentsOf: coversDirectoryURL.appendingPathComponent(coverFile)),
-               let customImage = UIImage(data: data) {
-                cacheThumbnail(customImage, forPath: path, maxDimension: isPriorityCover ? 600 : 420)
-                eagerCoverDecodes += 1
+               needsCover {
+                let coverURL = coversDirectoryURL.appendingPathComponent(coverFile)
+                let customImage = await Task.detached(priority: .utility) { () -> UIImage? in
+                    _ = Self.ensureLockScreenReadableProtection(at: coverURL)
+                    guard let data = try? Data(contentsOf: coverURL) else { return nil }
+                    return UIImage(data: data)
+                }.value
+                if let customImage {
+                    cacheThumbnail(customImage, forPath: path, maxDimension: isPriorityCover ? 600 : 280)
+                    eagerCoverDecodes += 1
+                }
             }
 
             if !needsDuration && !needsMetadata {
@@ -5295,10 +5593,43 @@ final class MediaManager {
                 metadataLoadedPaths.insert(path)
                 var shouldRefreshNowPlaying = false
 
-                if let image = metadata.artwork, thumbnails[path] == nil, (isPriorityCover || eagerCoverDecodes < 80) {
-                    cacheThumbnail(image, forPath: path, maxDimension: isPriorityCover ? 600 : 420)
-                    eagerCoverDecodes += 1
-                    shouldRefreshNowPlaying = true
+                if let image = metadata.artwork {
+                    if customMetadataByPath[path]?.coverFileName == nil {
+                        persistCoverImage(
+                            image,
+                            forPath: path,
+                            maxDimension: isPriorityCover ? 600 : 420,
+                            saveState: false
+                        )
+                        persistedCoverCount += 1
+                        if persistedCoverCount % 15 == 0 { saveLibraryState() }
+                        eagerCoverDecodes += 1
+                        shouldRefreshNowPlaying = true
+                    } else if thumbnails[path] == nil, (isPriorityCover || eagerCoverDecodes < 220) {
+                        cacheThumbnail(image, forPath: path, maxDimension: isPriorityCover ? 600 : 280)
+                        eagerCoverDecodes += 1
+                        shouldRefreshNowPlaying = true
+                    }
+                } else if thumbnails[path] == nil,
+                          customMetadataByPath[path]?.coverFileName == nil,
+                          (isPriorityCover || eagerCoverDecodes < 120),
+                          let vid = customMetadataByPath[path]?.sourceVideoID,
+                          !vid.isEmpty,
+                          !failedYouTubeThumbnailIDs.contains(vid) {
+                    if let ytImg = await Self.fetchYouTubeFallbackArtwork(videoID: vid) {
+                        persistCoverImage(
+                            ytImg,
+                            forPath: path,
+                            maxDimension: isPriorityCover ? 600 : 420,
+                            saveState: false
+                        )
+                        persistedCoverCount += 1
+                        if persistedCoverCount % 15 == 0 { saveLibraryState() }
+                        eagerCoverDecodes += 1
+                        shouldRefreshNowPlaying = true
+                    } else {
+                        failedYouTubeThumbnailIDs.insert(vid)
+                    }
                 }
 
                 let customEntry = customMetadataByPath[path]
@@ -5377,6 +5708,9 @@ final class MediaManager {
                     updateNowPlayingInfo(for: currentItem ?? item)
                 }
             }
+        }
+        if persistedCoverCount > 0 {
+            saveLibraryState()
         }
     }
 

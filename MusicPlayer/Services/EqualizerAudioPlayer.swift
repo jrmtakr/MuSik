@@ -54,6 +54,9 @@ final class EqualizerAudioPlayer {
     var selectedPreset: EqualizerPreset = .flat
 
     var isPlaying = false
+    var isEngineActive: Bool {
+        isPlaying && engine.isRunning && activeNode.isPlaying
+    }
     var currentTime: Double = 0
     var duration: Double = 0
     var playbackRate: Float = 1.0
@@ -382,10 +385,16 @@ final class EqualizerAudioPlayer {
                     activeNode.play()
                 }
             }
-            isPlaying = true
-            startProgressTimer()
+            isPlaying = engine.isRunning && activeNode.isPlaying
+            if isPlaying {
+                startProgressTimer()
+            } else {
+                stopProgressTimer()
+            }
         } catch {
             isPlaying = false
+            needsGraphRebuild = true
+            stopProgressTimer()
         }
     }
 

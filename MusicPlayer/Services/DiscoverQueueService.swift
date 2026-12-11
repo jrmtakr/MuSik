@@ -39,6 +39,7 @@ final class DiscoverQueueService {
     static let shared = DiscoverQueueService()
 
     nonisolated private static let autoPlayDefaultsKey = "musicplayer.discoverQueueAutoPlay"
+    nonisolated private static let autoPlayManualOptInKey = "musicplayer.discoverQueueAutoPlay.manualOptInV1"
     private static let remixClientVersion = "1.20250311.01.00"
     private static let webUA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -98,10 +99,15 @@ final class DiscoverQueueService {
         }
     }
 
+    nonisolated static func resolveInitialAutoPlayEnabled(hasManualOptIn: Bool, storedValue: Bool) -> Bool {
+        hasManualOptIn && storedValue
+    }
+
     nonisolated private static let syncModeBox = PlaybackModeSyncBox(
-        autoPlayEnabled: UserDefaults.standard.object(forKey: autoPlayDefaultsKey) == nil
-            ? true
-            : UserDefaults.standard.bool(forKey: autoPlayDefaultsKey)
+        autoPlayEnabled: resolveInitialAutoPlayEnabled(
+            hasManualOptIn: UserDefaults.standard.bool(forKey: autoPlayManualOptInKey),
+            storedValue: UserDefaults.standard.bool(forKey: autoPlayDefaultsKey)
+        )
     )
 
     nonisolated static var isPlayingFromDiscoverQueueSync: Bool {
@@ -160,8 +166,13 @@ final class DiscoverQueueService {
         }
     }
 
+    @ObservationIgnored private var isInitializing = true
+
     var isAutoPlayEnabled: Bool {
         didSet {
+            if !isInitializing {
+                UserDefaults.standard.set(true, forKey: Self.autoPlayManualOptInKey)
+            }
             UserDefaults.standard.set(isAutoPlayEnabled, forKey: Self.autoPlayDefaultsKey)
             Self.syncModeBox.setAutoPlayEnabled(isAutoPlayEnabled)
         }
@@ -186,11 +197,13 @@ final class DiscoverQueueService {
     private static let maxPersistedHistoryCount = 1000
 
     private init() {
-        if UserDefaults.standard.object(forKey: Self.autoPlayDefaultsKey) == nil {
-            self.isAutoPlayEnabled = true
-        } else {
-            self.isAutoPlayEnabled = UserDefaults.standard.bool(forKey: Self.autoPlayDefaultsKey)
-        }
+        let initialEnabled = Self.resolveInitialAutoPlayEnabled(
+            hasManualOptIn: UserDefaults.standard.bool(forKey: Self.autoPlayManualOptInKey),
+            storedValue: UserDefaults.standard.bool(forKey: Self.autoPlayDefaultsKey)
+        )
+        self.isAutoPlayEnabled = initialEnabled
+        Self.syncModeBox.setAutoPlayEnabled(initialEnabled)
+        isInitializing = false
         loadPlayedHistoryFromDisk()
     }
 
@@ -216,6 +229,10 @@ final class DiscoverQueueService {
     }
 
     func switchToDiscoverQueue(playNextNow: Bool = false) {
+        UserDefaults.standard.set(true, forKey: Self.autoPlayManualOptInKey)
+        if !isAutoPlayEnabled {
+            isAutoPlayEnabled = true
+        }
         enterDiscoverPlaybackMode(preservingPlaylistID: MediaManager.shared.activePlaylistID)
         if let current = MediaManager.shared.currentItem, items.isEmpty && !isLoading {
             refreshIfNeeded(for: current, force: true)
@@ -225,6 +242,16 @@ final class DiscoverQueueService {
             Task { @MainActor in
                 _ = await playNextAutoDiscover(after: seed)
             }
+        }
+    }
+
+    func setDiscoverAutoPlayEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(true, forKey: Self.autoPlayManualOptInKey)
+        isAutoPlayEnabled = enabled
+        if enabled {
+            switchToDiscoverQueue(playNextNow: false)
+        } else if isPlayingFromDiscoverQueue {
+            switchToPersonalQueue(playNextNow: false)
         }
     }
 
@@ -292,9 +319,7 @@ final class DiscoverQueueService {
         } else {
             isPlayingFromDiscoverQueue = false
             savedPlaylistIDBeforeDiscover = nil
-            if key != seedKey {
-                refreshIfNeeded(for: item, force: true)
-            } else if items.isEmpty {
+            if isAutoPlayEnabled && (key != seedKey || items.isEmpty) {
                 refreshIfNeeded(for: item, force: true)
             }
         }
@@ -577,13 +602,44 @@ final class DiscoverQueueService {
         let remotePath = "__remote__/\(stream.url.absoluteString)"
         scheduleDeferredPrefetch()
 
+        let capturedID = discoverItem.id
         Task { @MainActor in
-            // On cellular the save waits for the stream to get going and then takes only the audio, so the song
-            // that's playing doesn't stall behind a full video download.
-            let cellular = NetworkStatus.shared.isOnCellular
-            if cellular {
-                await NetworkStatus.waitForPlaybackHeadStart()
+            // Always give active playback a short head start so saving offline never competes for bandwidth
+            // or bursts CPU/radio heat right as a new track opens.
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+
+            if !primaryIsVideo,
+               let cached = LocalMediaCacheProxy.cachedMetadata(for: stream.url) {
+                let mimeLower = cached.mimeType?.lowercased() ?? ""
+                let ext = mimeLower.contains("mpeg") ? "mp3" : "m4a"
+                let tempCopy = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("discover_cached_\(UUID().uuidString).\(ext)")
+                if (try? FileManager.default.copyItem(at: cached.dataURL, to: tempCopy)) != nil {
+                    if let saved = MediaManager.shared.fastImportDownloadedFile(
+                        from: tempCopy,
+                        preferredFileName: "\(discoverItem.title).\(ext)",
+                        title: discoverItem.title,
+                        artist: discoverItem.artist,
+                        durationSeconds: discoverItem.durationSeconds ?? resolved?.durationSeconds,
+                        sourceVideoID: videoID,
+                        playlistID: nil,
+                        appendToPlaylist: false,
+                        recordRecentOnSuccess: true,
+                        enqueueSongID: true,
+                        flushState: true
+                    ) {
+                        await MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath, sourceVideoID: videoID)
+                        return
+                    }
+                    try? FileManager.default.removeItem(at: tempCopy)
+                }
             }
+
+            guard DiscoverQueueService.shared.activePlayingID == capturedID || MediaManager.shared.currentItem?.relativePath == remotePath else {
+                return
+            }
+            let cellular = NetworkStatus.shared.isOnCellular
             let order = NetworkStatus.saveOrder(
                 orderedCandidates,
                 playing: orderedCandidates.firstIndex { $0.url == stream.url },
@@ -743,8 +799,9 @@ final class DiscoverQueueService {
         return entry.result
     }
 
-    private func scheduleDeferredPrefetch(afterSeconds delay: Double = 2.5) {
+    private func scheduleDeferredPrefetch(afterSeconds delay: Double = 1.0) {
         prefetchTask?.cancel()
+        guard isPlayingFromDiscoverQueue else { return }
         prefetchTask = Task { [weak self] in
             let ns = UInt64(max(0.2, delay) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: ns)
@@ -753,14 +810,22 @@ final class DiscoverQueueService {
         }
     }
 
-    /// Looks up the streams of the next two songs in the background (songs already saved need nothing).
+    /// Looks up the streams of the next two songs and disk-caches the immediate next audio track
+    /// when thermal/power conditions permit, keeping memory usage minimal and the device cool.
     func prefetchUpcoming() {
+        guard isPlayingFromDiscoverQueue else { return }
         let currentGen = NetworkStatus.shared.pathGeneration
         prefetchedStreams = prefetchedStreams.filter {
             Self.prefetchIsUsable(cachedAt: $0.value.at, cachedPathGeneration: $0.value.pathGen, currentPathGeneration: currentGen)
         }
         guard !isResolvingPlayback else { return }
-        if PlaylistImportManager.shared.hasActiveBackgroundWork && NetworkStatus.shared.isOnCellular {
+        let info = ProcessInfo.processInfo
+        let importingOnCellular = PlaylistImportManager.shared.hasActiveBackgroundWork && NetworkStatus.shared.isOnCellular
+        guard LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
+            thermalState: info.thermalState,
+            lowPowerModeEnabled: info.isLowPowerModeEnabled,
+            isImportingOnCellular: importingOnCellular
+        ) else {
             return
         }
         let library = MediaManager.shared.items
@@ -771,9 +836,15 @@ final class DiscoverQueueService {
         guard !upcoming.isEmpty else { return }
         prefetchTask?.cancel()
         prefetchTask = Task { [weak self] in
-            for item in upcoming {
+            for (offset, item) in upcoming.enumerated() {
                 guard !Task.isCancelled else { break }
-                if PlaylistImportManager.shared.hasActiveBackgroundWork && NetworkStatus.shared.isOnCellular {
+                let proc = ProcessInfo.processInfo
+                let cellularImport = PlaylistImportManager.shared.hasActiveBackgroundWork && NetworkStatus.shared.isOnCellular
+                guard LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
+                    thermalState: proc.thermalState,
+                    lowPowerModeEnabled: proc.isLowPowerModeEnabled,
+                    isImportingOnCellular: cellularImport
+                ) else {
                     break
                 }
                 guard let vid = item.videoID,
@@ -789,11 +860,32 @@ final class DiscoverQueueService {
                 )
                 guard !Task.isCancelled,
                       let self,
+                      self.isPlayingFromDiscoverQueue,
                       let result,
                       !result.streams.isEmpty,
                       NetworkStatus.shared.pathGeneration == pathGenBefore else { continue }
                 self.prefetchedStreams[vid] = (result, Date(), pathGenBefore)
                 DebugLogBuffer.shared.append("MJRM discover ready: \(item.title)")
+
+                // Disk pre-cache ONLY the single immediate next track's lightweight audio stream (~0 MB RAM).
+                if offset == 0, item.kind != .video {
+                    let audioStreams = Self.prioritizedPlayableStreams(from: result.streams, preferVideo: false)
+                    if let nextAudio = audioStreams.first(where: {
+                        LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(
+                            url: $0.url,
+                            isVideo: Self.candidateIsVideo($0, preferVideo: false),
+                            isHLS: $0.isHLS
+                        )
+                    }) {
+                        let cachedOK = await LocalMediaCacheProxy.prefetchStreamToDisk(
+                            for: nextAudio.url,
+                            headers: nextAudio.customHeaders
+                        )
+                        if cachedOK {
+                            DebugLogBuffer.shared.append("MJRM discover disk pre-cached: \(item.title)")
+                        }
+                    }
+                }
             }
         }
     }

@@ -246,6 +246,16 @@ struct MediaArtworkView: View {
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .onAppear {
+            if image == nil && !item.relativePath.hasPrefix("__remote__/") {
+                MediaManager.shared.ensureThumbnailLoaded(for: item)
+            }
+        }
+        .onChange(of: item.relativePath) { _, newPath in
+            if image == nil && !newPath.hasPrefix("__remote__/") {
+                MediaManager.shared.ensureThumbnailLoaded(for: item)
+            }
+        }
     }
 }
 
