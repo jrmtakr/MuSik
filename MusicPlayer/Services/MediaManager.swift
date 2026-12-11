@@ -2234,7 +2234,11 @@ final class MediaManager {
     private func resumeAfterInterruptionWithRetries() {
         guard let item = currentItem, !isAudioInterrupted else { return }
         shouldResumeAfterInterruption = true
-        beginLockScreenTransitionTask()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { beginLockScreenTransitionTask() }
+        } else {
+            Task { @MainActor [weak self] in self?.beginLockScreenTransitionTask() }
+        }
         interruptionResumeTask?.cancel()
         if performSingleResumeAttempt(triggerRecoveryIfInactive: false) {
             shouldResumeAfterInterruption = false
@@ -4291,8 +4295,21 @@ final class MediaManager {
             return
         }
         DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: false)
-        if DiscoverQueueService.shared.isPlayingFromDiscoverQueue {
-            DiscoverQueueService.shared.switchToPersonalQueue(playNextNow: false, restorePlaylistID: false)
+        if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
+            _ = DiscoverQueueService.exitDiscoverModeSync()
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                if DiscoverQueueService.shared.isPlayingFromDiscoverQueue {
+                    DiscoverQueueService.shared.switchToPersonalQueue(playNextNow: false, restorePlaylistID: false)
+                }
+            }
+        } else {
+            Task { @MainActor in
+                if DiscoverQueueService.shared.isPlayingFromDiscoverQueue {
+                    DiscoverQueueService.shared.switchToPersonalQueue(playNextNow: false, restorePlaylistID: false)
+                }
+            }
         }
         let manualSet = Set(manualQueuePaths)
         let manualOnlyUpNext = upNextPaths.filter { manualSet.contains($0) }
