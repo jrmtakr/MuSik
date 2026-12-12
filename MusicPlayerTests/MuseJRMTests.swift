@@ -4476,7 +4476,7 @@ final class MuseJRMTests: XCTestCase {
         let sabrMalformedPayload = Data([0x2C, 0x1D, 0x0D, 0x0A, 0x15])
             + Data("sabr.malformed_config".utf8)
             + Data([0x10, 0x02, 0x1A, 0x02, 0x20, 0x04, 0x0D, 0x0A])
-        XCTAssertEqual(sabrMalformedPayload.count, 31)
+        XCTAssertEqual(sabrMalformedPayload.count, 34)
         XCTAssertTrue(WebMediaDownloader.isInvalidMediaPayloadHeader(sabrMalformedPayload))
         XCTAssertTrue(WebMediaDownloader.isInvalidMediaPayloadHeader(Data()))
         XCTAssertTrue(WebMediaDownloader.isInvalidMediaPayloadHeader(Data("<!DOCTYPE html><html>blocked</html>".utf8)))
