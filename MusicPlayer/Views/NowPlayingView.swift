@@ -104,6 +104,7 @@ struct NowPlayingView: View {
             }
             .onAppear {
                 UIApplication.shared.dismissKeyboard()
+                mediaManager.ensureAutoPlayWhenPlayerOpens()
                 if let current = mediaManager.currentItem {
                     lyricsService.loadLyricsIfNeeded(for: current)
                 }

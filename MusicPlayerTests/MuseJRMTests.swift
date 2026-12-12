@@ -4404,4 +4404,58 @@ final class MuseJRMTests: XCTestCase {
             )
         )
     }
+
+    func testAutoPlayWhenPlayerOpensAndPlaybackRateClamping() {
+        XCTAssertEqual(MediaManager.effectivePlaybackRate(0.0), 1.0)
+        XCTAssertEqual(MediaManager.effectivePlaybackRate(-1.0), 1.0)
+        XCTAssertEqual(MediaManager.effectivePlaybackRate(.nan), 1.0)
+        XCTAssertEqual(MediaManager.effectivePlaybackRate(1.25), 1.25)
+        XCTAssertEqual(MediaManager.effectivePlaybackRate(8.0), 4.0)
+
+        // Newly started track still paused (e.g. sheet presentation / WebKit pause race): must enforce auto-play.
+        XCTAssertTrue(MediaManager.shouldEnforceStartupAutoPlay(
+            userDidPause: false,
+            hasCurrentItem: true,
+            isActuallyRunning: false,
+            hasObservedAdvance: false,
+            elapsedSincePlayStart: 0.3
+        ))
+        // Even if timeControlStatus briefly reported playing, re-kick if paused inside the initial 2.5s open window.
+        XCTAssertTrue(MediaManager.shouldEnforceStartupAutoPlay(
+            userDidPause: false,
+            hasCurrentItem: true,
+            isActuallyRunning: false,
+            hasObservedAdvance: true,
+            elapsedSincePlayStart: 1.2
+        ))
+        // After playback is established (> 2.5s) or already running or user explicitly paused, never fight user.
+        XCTAssertFalse(MediaManager.shouldEnforceStartupAutoPlay(
+            userDidPause: true,
+            hasCurrentItem: true,
+            isActuallyRunning: false,
+            hasObservedAdvance: false,
+            elapsedSincePlayStart: 0.2
+        ))
+        XCTAssertFalse(MediaManager.shouldEnforceStartupAutoPlay(
+            userDidPause: false,
+            hasCurrentItem: true,
+            isActuallyRunning: true,
+            hasObservedAdvance: false,
+            elapsedSincePlayStart: 0.2
+        ))
+        XCTAssertFalse(MediaManager.shouldEnforceStartupAutoPlay(
+            userDidPause: false,
+            hasCurrentItem: true,
+            isActuallyRunning: false,
+            hasObservedAdvance: true,
+            elapsedSincePlayStart: 10.0
+        ))
+        XCTAssertFalse(MediaManager.shouldEnforceStartupAutoPlay(
+            userDidPause: false,
+            hasCurrentItem: false,
+            isActuallyRunning: false,
+            hasObservedAdvance: false,
+            elapsedSincePlayStart: 0.1
+        ))
+    }
 }

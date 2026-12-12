@@ -225,6 +225,8 @@ final class MediaManager {
     @ObservationIgnored private let docsURL = MediaItem.documentsDirectory
     private var timeObserverToken: Any?
     private var playerItemStatusObservation: NSKeyValueObservation?
+    private var playerReadyStatusObservation: NSKeyValueObservation?
+    private var playerTimeControlObservation: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var failedToPlayToEndObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
@@ -234,6 +236,11 @@ final class MediaManager {
     @ObservationIgnored private var isAudioInterrupted = false
     @ObservationIgnored private var shouldResumeAfterInterruption = false
     @ObservationIgnored private var interruptionResumeTask: Task<Void, Never>?
+    @ObservationIgnored private var userDidPause = false
+    @ObservationIgnored private var hasObservedPlaybackAdvance = false
+    @ObservationIgnored private var lastPlaybackStartAt = Date.distantPast
+    @ObservationIgnored private var playbackIntentGeneration: UInt64 = 0
+    @ObservationIgnored private var startupAutoPlayTask: Task<Void, Never>?
     var hasActiveOrInterruptedPlayback: Bool {
         isPlaying || isAudioInterrupted || shouldResumeAfterInterruption
     }
@@ -1443,7 +1450,12 @@ final class MediaManager {
         activatePlaybackAudioSession()
 
         if item.prefersFFmpegEngine {
+            playbackIntentGeneration &+= 1
+            userDidPause = false
+            hasObservedPlaybackAdvance = false
+            lastPlaybackStartAt = Date()
             playWithFFmpegEngine(url: item.fileURL, item: item, headers: nil)
+            scheduleAutoPlayStartupGuard()
             Task { @MainActor in WholeSongAIService.shared.handlePlaybackStarted(for: item) }
             DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: fromDiscoverQueue)
             Task { @MainActor in DiscoverQueueService.shared.handleNowPlayingChanged(to: item, fromDiscoverQueue: fromDiscoverQueue) }
@@ -1452,13 +1464,19 @@ final class MediaManager {
 
         if !item.isVideo {
             do {
-                equalizerPlayer.setPlaybackRate(playbackRate)
+                let effectiveRate = Self.effectivePlaybackRate(playbackRate)
+                equalizerPlayer.setPlaybackRate(effectiveRate)
                 try equalizerPlayer.play(url: item.fileURL)
+                playbackIntentGeneration &+= 1
+                userDidPause = false
+                hasObservedPlaybackAdvance = equalizerPlayer.isEngineActive
+                lastPlaybackStartAt = Date()
                 isUsingEqualizerBackend = true
                 currentItem = item
                 currentTime = 0
                 duration = equalizerPlayer.duration > 0 ? equalizerPlayer.duration : (item.durationSeconds ?? 0)
                 isPlaying = true
+                scheduleAutoPlayStartupGuard()
                 updateNowPlayingInfo(for: item)
                 syncWrappedSessionStart(for: item)
                 Task { @MainActor in WholeSongAIService.shared.handlePlaybackStarted(for: item) }
@@ -1485,9 +1503,16 @@ final class MediaManager {
         attachEndObserver(to: playerItem)
         attachFailureFallbackObserver(to: playerItem, item: item)
 
-        newPlayer.play()
-        newPlayer.rate = playbackRate
+        playbackIntentGeneration &+= 1
+        userDidPause = false
+        hasObservedPlaybackAdvance = false
+        lastPlaybackStartAt = Date()
+        let rate = Self.effectivePlaybackRate(playbackRate)
+        newPlayer.defaultRate = rate
+        newPlayer.playImmediately(atRate: rate)
         isPlaying = true
+        attachAutoPlayReadyObservers(to: newPlayer, playerItem: playerItem)
+        scheduleAutoPlayStartupGuard()
         updateNowPlayingInfo(for: item)
         syncWrappedSessionStart(for: item)
         Task { @MainActor in WholeSongAIService.shared.handlePlaybackStarted(for: item) }
@@ -1763,13 +1788,25 @@ final class MediaManager {
                 }
             }
 
-            newPlayer.play()
-            newPlayer.rate = playbackRate
+            playbackIntentGeneration &+= 1
+            userDidPause = false
+            hasObservedPlaybackAdvance = false
+            lastPlaybackStartAt = Date()
+            let rate = Self.effectivePlaybackRate(playbackRate)
+            newPlayer.defaultRate = rate
+            newPlayer.playImmediately(atRate: rate)
             isPlaying = true
+            attachAutoPlayReadyObservers(to: newPlayer, playerItem: playerItem)
+            scheduleAutoPlayStartupGuard()
             updateNowPlayingInfo(for: virtualItem)
             syncWrappedSessionStart(for: virtualItem)
         } else {
+            playbackIntentGeneration &+= 1
+            userDidPause = false
+            hasObservedPlaybackAdvance = false
+            lastPlaybackStartAt = Date()
             playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token)
+            scheduleAutoPlayStartupGuard()
         }
     }
 
@@ -2172,11 +2209,121 @@ final class MediaManager {
     }
 
     func resume() {
+        userDidPause = false
         isAudioInterrupted = false
         shouldResumeAfterInterruption = false
         interruptionResumeTask?.cancel()
         interruptionResumeTask = nil
         performSingleResumeAttempt(triggerRecoveryIfInactive: true)
+    }
+
+    var shouldAutoPlayAttachedPlayer: Bool {
+        !userDidPause && currentItem != nil && isPlaying
+    }
+
+    nonisolated static func effectivePlaybackRate(_ rate: Float) -> Float {
+        (rate.isFinite && rate >= 0.25) ? min(rate, 4.0) : 1.0
+    }
+
+    nonisolated static func shouldEnforceStartupAutoPlay(
+        userDidPause: Bool,
+        hasCurrentItem: Bool,
+        isActuallyRunning: Bool,
+        hasObservedAdvance: Bool,
+        elapsedSincePlayStart: TimeInterval
+    ) -> Bool {
+        guard !userDidPause, hasCurrentItem, !isActuallyRunning else { return false }
+        return !hasObservedAdvance || elapsedSincePlayStart < 2.5
+    }
+
+    /// Re-kicks playback when opening the full-screen player or finishing initial buffering if a
+    /// sheet/WKWebView/audio-session transition left the newly started track paused.
+    func ensureAutoPlayWhenPlayerOpens() {
+        guard !userDidPause, currentItem != nil else { return }
+        let elapsed = Date().timeIntervalSince(lastPlaybackStartAt)
+        guard Self.shouldEnforceStartupAutoPlay(
+            userDidPause: userDidPause,
+            hasCurrentItem: true,
+            isActuallyRunning: playerIsRunning == true,
+            hasObservedAdvance: hasObservedPlaybackAdvance,
+            elapsedSincePlayStart: elapsed
+        ) else {
+            return
+        }
+        if isAudioInterrupted {
+            // Only clear an interruption flag if iOS lets us re-activate playback audio (not in an active call).
+            guard tryActivatePlaybackAudioSession() else { return }
+            isAudioInterrupted = false
+            shouldResumeAfterInterruption = false
+        }
+        _ = performSingleResumeAttempt(triggerRecoveryIfInactive: false)
+    }
+
+    private func scheduleAutoPlayStartupGuard() {
+        let gen = playbackIntentGeneration
+        startupAutoPlayTask?.cancel()
+        startupAutoPlayTask = Task { @MainActor [weak self] in
+            for delayNs: UInt64 in [120_000_000, 400_000_000, 950_000_000] {
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled,
+                      let self,
+                      self.playbackIntentGeneration == gen,
+                      !self.userDidPause,
+                      self.currentItem != nil else {
+                    return
+                }
+                if self.playerIsRunning == true {
+                    self.hasObservedPlaybackAdvance = true
+                    return
+                }
+                self.ensureAutoPlayWhenPlayerOpens()
+            }
+        }
+    }
+
+    private func attachAutoPlayReadyObservers(to player: AVPlayer, playerItem: AVPlayerItem) {
+        playerReadyStatusObservation?.invalidate()
+        playerReadyStatusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] itemObj, _ in
+            guard itemObj.status == .readyToPlay else { return }
+            DispatchQueue.main.async {
+                guard let self,
+                      self.player?.currentItem === itemObj,
+                      !self.userDidPause,
+                      self.isPlaying,
+                      let activePlayer = self.player,
+                      activePlayer.timeControlStatus == .paused else { return }
+                self.activatePlaybackAudioSession()
+                let rate = Self.effectivePlaybackRate(self.playbackRate)
+                activePlayer.defaultRate = rate
+                activePlayer.playImmediately(atRate: rate)
+            }
+        }
+        playerTimeControlObservation?.invalidate()
+        playerTimeControlObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
+            DispatchQueue.main.async {
+                guard let self, self.player === observedPlayer else { return }
+                switch observedPlayer.timeControlStatus {
+                case .playing:
+                    self.hasObservedPlaybackAdvance = true
+                case .paused:
+                    let elapsed = Date().timeIntervalSince(self.lastPlaybackStartAt)
+                    if Self.shouldEnforceStartupAutoPlay(
+                        userDidPause: self.userDidPause,
+                        hasCurrentItem: self.currentItem != nil,
+                        isActuallyRunning: false,
+                        hasObservedAdvance: self.hasObservedPlaybackAdvance,
+                        elapsedSincePlayStart: elapsed
+                    ), self.isPlaying, !self.isAudioInterrupted, !self.isScrubbing {
+                        self.activatePlaybackAudioSession()
+                        let rate = Self.effectivePlaybackRate(self.playbackRate)
+                        observedPlayer.defaultRate = rate
+                        observedPlayer.playImmediately(atRate: rate)
+                    }
+                default:
+                    break
+                }
+            }
+        }
     }
 
     @discardableResult
@@ -2213,8 +2360,9 @@ final class MediaManager {
         }
 
         guard let player else { return false }
-        player.play()
-        player.rate = playbackRate
+        let rate = Self.effectivePlaybackRate(playbackRate)
+        player.defaultRate = rate
+        player.playImmediately(atRate: rate)
         let running = sessionActive && (player.timeControlStatus != .paused)
         isPlaying = sessionActive || (player.timeControlStatus != .paused)
         updateNowPlayingInfo(for: currentItem)
@@ -2287,6 +2435,9 @@ final class MediaManager {
 
     private func pausePlayback(clearInterruptionIntent: Bool) {
         if clearInterruptionIntent {
+            userDidPause = true
+            startupAutoPlayTask?.cancel()
+            startupAutoPlayTask = nil
             shouldResumeAfterInterruption = false
             interruptionResumeTask?.cancel()
             interruptionResumeTask = nil
@@ -2324,6 +2475,10 @@ final class MediaManager {
     }
 
     func stop() {
+        playbackIntentGeneration &+= 1
+        userDidPause = true
+        startupAutoPlayTask?.cancel()
+        startupAutoPlayTask = nil
         isAudioInterrupted = false
         shouldResumeAfterInterruption = false
         interruptionResumeTask?.cancel()
@@ -5185,6 +5340,10 @@ final class MediaManager {
     private func cleanupObservers() {
         playerItemStatusObservation?.invalidate()
         playerItemStatusObservation = nil
+        playerReadyStatusObservation?.invalidate()
+        playerReadyStatusObservation = nil
+        playerTimeControlObservation?.invalidate()
+        playerTimeControlObservation = nil
         if let token = timeObserverToken, let player {
             player.removeTimeObserver(token)
             timeObserverToken = nil

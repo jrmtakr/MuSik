@@ -34,6 +34,9 @@ struct PiPVideoPlayer: UIViewControllerRepresentable {
         let controller = AVPlayerViewController()
         if !context.coordinator.isDetached {
             controller.player = player
+            if MediaManager.shared.shouldAutoPlayAttachedPlayer, player.timeControlStatus == .paused {
+                player.playImmediately(atRate: MediaManager.effectivePlaybackRate(MediaManager.shared.playbackRate))
+            }
         }
         controller.allowsPictureInPicturePlayback = true
         controller.canStartPictureInPictureAutomaticallyFromInline = AppSettings.showsVideoWindowWhenLeavingApp
@@ -57,6 +60,9 @@ struct PiPVideoPlayer: UIViewControllerRepresentable {
         )
         if uiViewController.player !== player, !context.coordinator.isDetached {
             uiViewController.player = player
+            if MediaManager.shared.shouldAutoPlayAttachedPlayer, player.timeControlStatus == .paused {
+                player.playImmediately(atRate: MediaManager.effectivePlaybackRate(MediaManager.shared.playbackRate))
+            }
         }
     }
 }
