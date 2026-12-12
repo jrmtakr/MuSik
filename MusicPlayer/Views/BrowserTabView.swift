@@ -165,7 +165,7 @@ struct WebViewWrapper: UIViewRepresentable {
             try {
                 var u = new URL(src, window.location.href);
                 if (u.hostname.indexOf('googlevideo.com') !== -1) {
-                    if (u.searchParams.get('ump') === '1') return null;
+                    if (u.searchParams.get('ump') === '1' || u.searchParams.get('sabr') === '1') return null;
                     u.searchParams.delete('range');
                     u.searchParams.delete('rn');
                     u.searchParams.delete('rbuf');

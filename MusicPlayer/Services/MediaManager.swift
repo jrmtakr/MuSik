@@ -1252,10 +1252,9 @@ final class MediaManager {
             let looksBad: Bool = {
                 guard srcSize > 0 else { return true }
                 guard let fh = try? FileHandle(forReadingFrom: tempURL),
-                      let head = try? fh.read(upToCount: 256) else { return false }
+                      let head = try? fh.read(upToCount: 512) else { return false }
                 try? fh.close()
-                let headLower = String(decoding: head, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                return headLower.hasPrefix("<!doctype html") || headLower.hasPrefix("<html") || headLower.hasPrefix("{\"error\"")
+                return WebMediaDownloader.isInvalidMediaPayloadHeader(head)
             }()
             if looksBad {
                 try? FileManager.default.removeItem(at: tempURL)
@@ -3826,6 +3825,15 @@ final class MediaManager {
         videoIDIndexValid = true
     }
 
+    private func isPlayableCachedMediaItem(_ match: MediaItem) -> Bool {
+        let size = (try? match.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? Int(match.fileSize)
+        guard size > 0, size < 512 else { return true }
+        guard let fh = try? FileHandle(forReadingFrom: match.fileURL),
+              let head = try? fh.read(upToCount: 512) else { return true }
+        try? fh.close()
+        return !WebMediaDownloader.isInvalidMediaPayloadHeader(head)
+    }
+
     func existingMediaItem(forVideoID videoID: String) -> MediaItem? {
         let cleanID = videoID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanID.isEmpty else { return nil }
@@ -3836,16 +3844,19 @@ final class MediaManager {
             return nil
         }
         if customMetadataByPath[relPath]?.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID,
-           let match = itemsByPath[relPath] {
+           let match = itemsByPath[relPath],
+           isPlayableCachedMediaItem(match) {
             return match
         }
         // Self-heal only when a cached positive entry became stale out-of-band.
         rebuildMediaLookupIndexes()
         guard let refreshedPath = videoIDToRelativePath[cleanID],
-              customMetadataByPath[refreshedPath]?.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID else {
+              customMetadataByPath[refreshedPath]?.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines) == cleanID,
+              let refreshedMatch = itemsByPath[refreshedPath],
+              isPlayableCachedMediaItem(refreshedMatch) else {
             return nil
         }
-        return itemsByPath[refreshedPath]
+        return refreshedMatch
     }
 
     private func recordPlaylistAddition(
@@ -3908,13 +3919,9 @@ final class MediaManager {
             let looksLikeErrorPayload: Bool = {
                 guard srcSize > 0 else { return true }
                 guard let fh = try? FileHandle(forReadingFrom: tempURL),
-                      let head = try? fh.read(upToCount: 256) else { return false }
+                      let head = try? fh.read(upToCount: 512) else { return false }
                 try? fh.close()
-                let headLower = String(decoding: head, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                return headLower.hasPrefix("<!doctype html")
-                    || headLower.hasPrefix("<html")
-                    || headLower.hasPrefix("{\"error\"")
-                    || headLower.hasPrefix("<error>")
+                return WebMediaDownloader.isInvalidMediaPayloadHeader(head)
             }()
             if looksLikeErrorPayload {
                 try? FileManager.default.removeItem(at: tempURL)

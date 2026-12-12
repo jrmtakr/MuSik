@@ -4458,4 +4458,85 @@ final class MuseJRMTests: XCTestCase {
             elapsedSincePlayStart: 0.1
         ))
     }
+
+    func testSABROrUMPURLAndInvalidMediaPayloadHeaderDetection() {
+        XCTAssertTrue(WebMediaDownloader.isSABROrUMPURL(
+            URL(string: "https://rr1---sn.googlevideo.com/videoplayback?ump=1&mime=audio%2Fmp4")!
+        ))
+        XCTAssertTrue(WebMediaDownloader.isSABROrUMPURL(
+            URL(string: "https://rr1---sn.googlevideo.com/videoplayback?sabr=1&mime=audio/mp4")!
+        ))
+        XCTAssertTrue(WebMediaDownloader.isSABROrUMPURL(
+            URL(string: "https://rr1---sn.googlevideo.com/videoplayback?sabr%3d1&clen=12345")!
+        ))
+        XCTAssertFalse(WebMediaDownloader.isSABROrUMPURL(
+            URL(string: "https://rr1---sn.googlevideo.com/videoplayback?mime=audio%2Fmp4&clen=4194304")!
+        ))
+
+        let sabrMalformedPayload = Data([0x2C, 0x1D, 0x0D, 0x0A, 0x15])
+            + Data("sabr.malformed_config".utf8)
+            + Data([0x10, 0x02, 0x1A, 0x02, 0x20, 0x04, 0x0D, 0x0A])
+        XCTAssertEqual(sabrMalformedPayload.count, 31)
+        XCTAssertTrue(WebMediaDownloader.isInvalidMediaPayloadHeader(sabrMalformedPayload))
+        XCTAssertTrue(WebMediaDownloader.isInvalidMediaPayloadHeader(Data()))
+        XCTAssertTrue(WebMediaDownloader.isInvalidMediaPayloadHeader(Data("<!DOCTYPE html><html>blocked</html>".utf8)))
+        XCTAssertTrue(WebMediaDownloader.isInvalidMediaPayloadHeader(Data("{\"error\":\"forbidden\"}".utf8)))
+        XCTAssertTrue(WebMediaDownloader.isInvalidMediaPayloadHeader(Data("<Error><Code>AccessDenied</Code></Error>".utf8)))
+
+        let validMP4Header = Data([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x6D, 0x70, 0x34, 0x32])
+        XCTAssertFalse(WebMediaDownloader.isInvalidMediaPayloadHeader(validMP4Header))
+        XCTAssertFalse(WebMediaDownloader.isInvalidMediaPayloadHeader(Data([0x49, 0x44, 0x33, 0x03, 0x00])))
+        XCTAssertFalse(WebMediaDownloader.isInvalidMediaPayloadHeader(Data("audio-1".utf8)))
+    }
+
+    func testFastImportRejectsSABRPayloadAndExistingMediaItemSkipsBrokenStub() throws {
+        let mgr = MediaManager.shared
+        let dir = FileManager.default.temporaryDirectory
+        let sabrPayload = Data([0x2C, 0x1D, 0x0D, 0x0A, 0x15])
+            + Data("sabr.malformed_config".utf8)
+            + Data([0x10, 0x02, 0x1A, 0x02, 0x20, 0x04, 0x0D, 0x0A])
+
+        let badTemp = dir.appendingPathComponent("sabr_bad_\(UUID().uuidString).mp4")
+        try sabrPayload.write(to: badTemp)
+        let badVideoID = "sabrBad\(UUID().uuidString.prefix(6))"
+        let rejected = mgr.fastImportDownloadedFile(
+            from: badTemp,
+            preferredFileName: "SABRBad_\(UUID().uuidString).mp4",
+            title: "Warmth",
+            artist: "C418",
+            durationSeconds: 238,
+            sourceVideoID: badVideoID,
+            playlistID: nil,
+            enqueueSongID: false,
+            flushState: false
+        )
+        XCTAssertNil(rejected)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badTemp.path))
+        XCTAssertNil(mgr.existingMediaItem(forVideoID: badVideoID))
+
+        let goodTemp = dir.appendingPathComponent("sabr_good_\(UUID().uuidString).m4a")
+        try Data("audio-valid-mock".utf8).write(to: goodTemp)
+        let testVideoID = "sabrVid\(UUID().uuidString.prefix(6))"
+        guard let imported = mgr.fastImportDownloadedFile(
+            from: goodTemp,
+            preferredFileName: "SABRGood_\(UUID().uuidString).m4a",
+            title: "Warmth",
+            artist: "C418",
+            durationSeconds: 238,
+            sourceVideoID: testVideoID,
+            playlistID: nil,
+            enqueueSongID: false,
+            flushState: false
+        ) else {
+            return XCTFail("Expected valid mock audio import to succeed")
+        }
+        defer { mgr.delete(imported) }
+
+        XCTAssertEqual(mgr.existingMediaItem(forVideoID: testVideoID)?.relativePath, imported.relativePath)
+
+        // Simulate a 31-byte sabr.malformed_config stub left on disk from an earlier version:
+        // existingMediaItem(forVideoID:) must ignore it so playback re-downloads a clean file.
+        try sabrPayload.write(to: imported.fileURL)
+        XCTAssertNil(mgr.existingMediaItem(forVideoID: testVideoID))
+    }
 }

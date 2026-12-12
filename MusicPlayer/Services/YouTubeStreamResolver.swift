@@ -408,72 +408,9 @@ enum YouTubeStreamResolver {
         //    When retrying after playback failure (`preferAlternateClients`), skip ANDROID Stage 1 and escalate directly
         //    to IOS / ANDROID_VR / MWEB / MobileWeb instead of repeating the same CDN URLs.
         if !preferAlternateClients {
-            if interactiveFast {
-                await withTaskGroup(of: (Int, YouTubeResolvedResult?).self) { stage1 in
-                    stage1.addTask {
-                        (0, await fetchInnerTube(
-                            videoID: videoID,
-                            sourcePageURL: url,
-                            clientName: "ANDROID",
-                            clientHeaderID: "3",
-                            clientVersion: androidClientVersion,
-                            userAgent: androidClientUserAgent,
-                            extraClientFields: [
-                                "osName": "Android",
-                                "osVersion": "14",
-                                "androidSdkVersion": 34
-                            ],
-                            visitorData: visitorDataForRequests,
-                            cookiesHeader: nil
-                        ))
-                    }
-                    stage1.addTask {
-                        (1, await fetchInnerTube(
-                            videoID: videoID,
-                            sourcePageURL: url,
-                            clientName: "IOS",
-                            clientHeaderID: "5",
-                            clientVersion: iosClientVersion,
-                            userAgent: iosClientUserAgent,
-                            extraClientFields: [
-                                "deviceMake": "Apple",
-                                "deviceModel": "iPhone16,2",
-                                "osName": "iPhone",
-                                "osVersion": "18.3.2"
-                            ],
-                            visitorData: visitorDataForRequests,
-                            cookiesHeader: nil
-                        ))
-                    }
-                    var resultsByIndex: [(Int, YouTubeResolvedResult)] = []
-                    for await (idx, res) in stage1 {
-                        if let res { resultsByIndex.append((idx, res)) }
-                    }
-                    for (_, res) in resultsByIndex.sorted(by: { $0.0 < $1.0 }) {
-                        _ = await evaluateCandidate(res)
-                    }
-                }
-            } else {
-                let androidResult = await fetchInnerTube(
-                    videoID: videoID,
-                    sourcePageURL: url,
-                    clientName: "ANDROID",
-                    clientHeaderID: "3",
-                    clientVersion: androidClientVersion,
-                    userAgent: androidClientUserAgent,
-                    extraClientFields: [
-                        "osName": "Android",
-                        "osVersion": "14",
-                        "androidSdkVersion": 34
-                    ],
-                    visitorData: visitorDataForRequests,
-                    cookiesHeader: nil
-                )
-                _ = await evaluateCandidate(androidResult)
-
-                // If Web visitorData caused ANDROID to fail/require login, retry cleanly without visitorData.
-                if workingResults.isEmpty, !Task.isCancelled, visitorDataForRequests != nil {
-                    let cleanAndroid = await fetchInnerTube(
+            await withTaskGroup(of: (Int, YouTubeResolvedResult?).self) { stage1 in
+                stage1.addTask {
+                    (0, await fetchInnerTube(
                         videoID: videoID,
                         sourcePageURL: url,
                         clientName: "ANDROID",
@@ -485,11 +422,55 @@ enum YouTubeStreamResolver {
                             "osVersion": "14",
                             "androidSdkVersion": 34
                         ],
-                        visitorData: nil,
+                        visitorData: visitorDataForRequests,
                         cookiesHeader: nil
-                    )
-                    _ = await evaluateCandidate(cleanAndroid)
+                    ))
                 }
+                stage1.addTask {
+                    (1, await fetchInnerTube(
+                        videoID: videoID,
+                        sourcePageURL: url,
+                        clientName: "IOS",
+                        clientHeaderID: "5",
+                        clientVersion: iosClientVersion,
+                        userAgent: iosClientUserAgent,
+                        extraClientFields: [
+                            "deviceMake": "Apple",
+                            "deviceModel": "iPhone16,2",
+                            "osName": "iPhone",
+                            "osVersion": "18.3.2"
+                        ],
+                        visitorData: visitorDataForRequests,
+                        cookiesHeader: nil
+                    ))
+                }
+                var resultsByIndex: [(Int, YouTubeResolvedResult)] = []
+                for await (idx, res) in stage1 {
+                    if let res { resultsByIndex.append((idx, res)) }
+                }
+                for (_, res) in resultsByIndex.sorted(by: { $0.0 < $1.0 }) {
+                    _ = await evaluateCandidate(res)
+                }
+            }
+
+            // If Web visitorData caused ANDROID/IOS to fail/require login, retry ANDROID cleanly without visitorData.
+            if workingResults.isEmpty, !Task.isCancelled, visitorDataForRequests != nil {
+                let cleanAndroid = await fetchInnerTube(
+                    videoID: videoID,
+                    sourcePageURL: url,
+                    clientName: "ANDROID",
+                    clientHeaderID: "3",
+                    clientVersion: androidClientVersion,
+                    userAgent: androidClientUserAgent,
+                    extraClientFields: [
+                        "osName": "Android",
+                        "osVersion": "14",
+                        "androidSdkVersion": 34
+                    ],
+                    visitorData: nil,
+                    cookiesHeader: nil
+                )
+                _ = await evaluateCandidate(cleanAndroid)
             }
         }
 

@@ -627,6 +627,42 @@ final class WebMediaDownloader {
         }
     }
 
+    nonisolated static func isSABROrUMPURL(_ url: URL) -> Bool {
+        let lower = url.absoluteString.lowercased()
+        if lower.contains("ump=1") || lower.contains("sabr=1")
+            || lower.contains("ump%3d1") || lower.contains("sabr%3d1") {
+            return true
+        }
+        if let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems {
+            for item in items {
+                let name = item.name.lowercased()
+                if (name == "ump" || name == "sabr") && item.value == "1" {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    nonisolated static func isInvalidMediaPayloadHeader(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return true }
+        let slice = data.prefix(512)
+        let raw = String(decoding: slice, as: UTF8.self)
+        let lower = raw.lowercased()
+        if lower.contains("sabr.") || lower.contains("malformed_config") {
+            return true
+        }
+        let trimmed = lower.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("<!doctype html")
+            || trimmed.hasPrefix("<html")
+            || trimmed.hasPrefix("{\"error\"")
+            || trimmed.hasPrefix("<error>")
+            || (trimmed.hasPrefix("<?xml") && trimmed.contains("<error")) {
+            return true
+        }
+        return false
+    }
+
     nonisolated private func fetchTempFile(
         from url: URL,
         ext: String,
@@ -635,6 +671,9 @@ final class WebMediaDownloader {
         pageURL: URL? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async -> URL? {
+        if Self.isSABROrUMPURL(url) {
+            return nil
+        }
         if let first = await performTempDownload(from: url, ext: ext, headers: headers, using: session, onProgress: onProgress) {
             return first
         }
@@ -647,7 +686,11 @@ final class WebMediaDownloader {
                 return second
             }
         }
-        if url.host?.lowercased().contains("googlevideo.com") == true || pageURL != nil {
+        // Native InnerTube URLs bound to a com.google.* client UA always get 403 in Safari WKWebView;
+        // do not stall ~10s per stream opening an embed page only to capture a SABR stream.
+        let isNativeAndroidOrIOSURL = headers["User-Agent"]?.hasPrefix("com.google.") == true
+        if !isNativeAndroidOrIOSURL,
+           url.host?.lowercased().contains("googlevideo.com") == true || pageURL != nil {
             return await BrowserYouTubeResolver.shared.downloadMediaInBrowser(
                 url: url,
                 pageURL: pageURL ?? headers["Referer"].flatMap(URL.init(string:)),
@@ -780,7 +823,7 @@ final class WebMediaDownloader {
             return false
         }
         let fullMime = fullResp.mimeType?.lowercased() ?? ""
-        if fullMime.contains("html") || fullMime.contains("json") || fullMime.contains("yt-ump") {
+        if fullMime.contains("html") || fullMime.contains("json") || fullMime.contains("yt-ump") || fullMime.contains("sabr") {
             try? FileManager.default.removeItem(at: tempURL)
             return false
         }
@@ -790,10 +833,9 @@ final class WebMediaDownloader {
             return false
         }
         if let fh = try? FileHandle(forReadingFrom: tempURL),
-           let head = try? fh.read(upToCount: 256) {
+           let head = try? fh.read(upToCount: 512) {
             try? fh.close()
-            let headLower = String(decoding: head, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if headLower.hasPrefix("<!doctype html") || headLower.hasPrefix("<html") || headLower.hasPrefix("{\"error\"") || headLower.hasPrefix("<error>") {
+            if Self.isInvalidMediaPayloadHeader(head) {
                 try? FileManager.default.removeItem(at: tempURL)
                 return false
             }
@@ -818,6 +860,9 @@ final class WebMediaDownloader {
     ) async -> URL? {
         // 1 MB pieces, six at a time: twice the old size and half again as many at once, so a song downloads
         // about three times as fast. A piece YouTube refuses with 403 is split into smaller ones and retried.
+        if Self.isSABROrUMPURL(url) {
+            return nil
+        }
         let isGooglevideo = url.host?.lowercased().contains("googlevideo.com") == true
         var chunkSize: Int64 = Self.downloadPieceBytes
         var expectedTotal: Int64? = Self.queryContentLength(from: url)
@@ -858,7 +903,10 @@ final class WebMediaDownloader {
         )
 
         switch probeOutcome {
-        case .rejectedMIME, .failed:
+        case .rejectedMIME:
+            DebugLogBuffer.shared.append("MJRM dl probe rejected MIME host=\(url.host ?? "-")")
+            return nil
+        case .failed:
             DebugLogBuffer.shared.append("MJRM dl probe failed host=\(url.host ?? "-")")
             if isGooglevideo {
                 useQueryRange = true
@@ -868,6 +916,15 @@ final class WebMediaDownloader {
             }
         case .streamed200(let written):
             guard written > 0 else { return nil }
+            try? handle.synchronize()
+            if let rf = try? FileHandle(forReadingFrom: dest),
+               let head = try? rf.read(upToCount: 512) {
+                try? rf.close()
+                if Self.isInvalidMediaPayloadHeader(head) {
+                    DebugLogBuffer.shared.append("MJRM dl rejected streamed200 payload host=\(url.host ?? "-") bytes=\(written)")
+                    return nil
+                }
+            }
             onProgress?(1.0)
             succeeded = true
             return dest
@@ -890,7 +947,10 @@ final class WebMediaDownloader {
             if let parsedTotal = Self.parseTotalLength(fromContentRange: contentRange) {
                 expectedTotal = parsedTotal
             }
-            guard !firstChunkData.isEmpty else { return nil }
+            guard !firstChunkData.isEmpty, !Self.isInvalidMediaPayloadHeader(firstChunkData) else {
+                DebugLogBuffer.shared.append("MJRM dl rejected probe206 payload host=\(url.host ?? "-")")
+                return nil
+            }
             do {
                 try handle.write(contentsOf: firstChunkData)
             } catch {
@@ -902,8 +962,11 @@ final class WebMediaDownloader {
             }
         }
 
-        // Concurrent Range worker pool when total length is known (~4x faster on multi-MB videos/tracks).
-        if !skipConcurrentPool, let expectedTotal, expectedTotal > offset {
+        // Concurrent Range worker pool for non-googlevideo or very large assets (> 45 MB).
+        // Googlevideo CDN throttles 6x concurrent Range bursts on normal audio tracks with 403s,
+        // so single-stream sequential requests avoid throttling and finish faster without throwaway bytes.
+        let allowConcurrentPool = !skipConcurrentPool && (!isGooglevideo || (expectedTotal ?? 0) > 45_000_000)
+        if allowConcurrentPool, let expectedTotal, expectedTotal > offset {
             let writer = LockedRangeFileWriter(handle: handle, initialBytes: offset)
             var slices: [(start: Int64, end: Int64)] = []
             var cursor = offset
@@ -987,8 +1050,10 @@ final class WebMediaDownloader {
             }
         }
 
-        // Fetch remaining chunks sequentially when total length is unknown, with per-chunk retry & real progress.
-        var seqChunkSize: Int64 = isGooglevideo ? 262_144 : chunkSize
+        // Fetch remaining chunks sequentially with 1 MB pieces for googlevideo so normal songs take 4-8 requests,
+        // and switch to ?range= or plain full GET at ANY offset (including mid-stream 403 throttling).
+        var seqChunkSize: Int64 = isGooglevideo ? 1_048_576 : chunkSize
+        var triedFullGetFallback = false
         while true {
             if Task.isCancelled { return nil }
             if let expectedTotal, offset >= expectedTotal {
@@ -997,7 +1062,7 @@ final class WebMediaDownloader {
 
             var chunkWritten = false
             var hitEOF = false
-            for attempt in 0..<3 {
+            for attempt in 0..<4 {
                 if Task.isCancelled { return nil }
                 let endByte: Int64
                 if let expectedTotal {
@@ -1032,17 +1097,19 @@ final class WebMediaDownloader {
                     guard http.statusCode == 206 || http.statusCode == 200 else {
                         if http.statusCode == 403 && isGooglevideo {
                             DebugLogBuffer.shared.append("MJRM dl seq403 offset=\(offset) qr=\(useQueryRange)")
-                            if !useQueryRange && offset == 0 {
+                            if !useQueryRange {
+                                // Switch to ?range= mid-stream without discarding already-downloaded bytes.
                                 useQueryRange = true
                                 continue
                             }
-                            if seqChunkSize > 131_072 {
-                                seqChunkSize = max(131_072, seqChunkSize / 2)
+                            if seqChunkSize > 262_144 {
+                                seqChunkSize = max(262_144, seqChunkSize / 2)
                                 continue
                             }
                         }
                         if http.statusCode == 403 || http.statusCode == 404 {
-                            if http.statusCode == 403 && isGooglevideo && offset == 0 && (expectedTotal ?? 0) <= 50_000_000 {
+                            if http.statusCode == 403 && isGooglevideo && !triedFullGetFallback && (expectedTotal ?? 0) <= 50_000_000 {
+                                triedFullGetFallback = true
                                 if await downloadFullGetToTemp(from: url, dest: dest, handle: handle, headers: headers, using: session) {
                                     onProgress?(1.0)
                                     succeeded = true
@@ -1052,15 +1119,24 @@ final class WebMediaDownloader {
                             // CDN token expired or blocked — fail fast so fallback stream takes over cleanly.
                             return nil
                         }
-                        if attempt < 2 {
-                            try? await Task.sleep(for: .milliseconds(350 * (attempt + 1)))
+                        if attempt < 3 {
+                            try? await Task.sleep(for: .milliseconds(300 * (attempt + 1)))
                         }
                         continue
+                    }
+                    let chunkMime = http.mimeType?.lowercased() ?? ""
+                    if chunkMime.contains("html") || chunkMime.contains("json") || chunkMime.contains("yt-ump") || chunkMime.contains("sabr") {
+                        DebugLogBuffer.shared.append("MJRM dl rejected seq mime=\(chunkMime)")
+                        return nil
                     }
                     if data.isEmpty {
                         hitEOF = true
                         chunkWritten = true
                         break
+                    }
+                    if offset == 0 && Self.isInvalidMediaPayloadHeader(data) {
+                        DebugLogBuffer.shared.append("MJRM dl rejected seq offset0 payload host=\(url.host ?? "-")")
+                        return nil
                     }
                     if expectedTotal == nil {
                         if let parsedTotal = Self.parseTotalLength(fromContentRange: http.value(forHTTPHeaderField: "Content-Range")) {
@@ -1081,8 +1157,8 @@ final class WebMediaDownloader {
                     }
                     break
                 } catch {
-                    if attempt < 2 {
-                        try? await Task.sleep(for: .milliseconds(350 * (attempt + 1)))
+                    if attempt < 3 {
+                        try? await Task.sleep(for: .milliseconds(300 * (attempt + 1)))
                     }
                 }
             }
@@ -1096,6 +1172,15 @@ final class WebMediaDownloader {
         }
 
         guard offset > 0 else { return nil }
+        try? handle.synchronize()
+        if let rf = try? FileHandle(forReadingFrom: dest),
+           let head = try? rf.read(upToCount: 512) {
+            try? rf.close()
+            if Self.isInvalidMediaPayloadHeader(head) {
+                DebugLogBuffer.shared.append("MJRM dl rejected final payload host=\(url.host ?? "-") bytes=\(offset)")
+                return nil
+            }
+        }
         onProgress?(1.0)
         succeeded = true
         return dest

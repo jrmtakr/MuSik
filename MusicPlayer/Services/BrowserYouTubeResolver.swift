@@ -942,7 +942,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 return { ok: false, status: r.status, contentType: (r.headers.get('content-type') || '') };
             }
             const ct = (r.headers.get('content-type') || '').toLowerCase();
-            if (ct.indexOf('html') !== -1 || ct.indexOf('json') !== -1 || ct.indexOf('yt-ump') !== -1) {
+            if (ct.indexOf('html') !== -1 || ct.indexOf('json') !== -1 || ct.indexOf('yt-ump') !== -1 || ct.indexOf('sabr') !== -1) {
                 return { ok: false, status: 415, contentType: ct };
             }
             const cr = r.headers.get('content-range') || '';
@@ -968,6 +968,9 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
 
         // Also allow discovering a fresh in-page <video> / PerformanceObserver URL if initial URL was 403/expired.
         var activeURL = url
+        if WebMediaDownloader.isSABROrUMPURL(activeURL) {
+            return nil
+        }
         let isGooglevideo = url.host?.lowercased().contains("googlevideo.com") == true
         var useCred = true
         var useQueryRange = false
@@ -1063,9 +1066,9 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                             await loadAndWait(url: embedURL, in: wv, timeoutSeconds: 6)
                             continue
                         }
-                        if let liveStream = self.fallbackStreamURLs.first(where: { !$0.isHLS && !$0.isAudio })
-                            ?? self.fallbackStreamURLs.first(where: { !$0.isHLS })
-                            ?? self.fallbackStreamURLs.first(where: { $0.isAudio && !$0.isHLS }) {
+                        if let liveStream = self.fallbackStreamURLs.first(where: { !$0.isHLS && !$0.isAudio && !WebMediaDownloader.isSABROrUMPURL($0.url) })
+                            ?? self.fallbackStreamURLs.first(where: { !$0.isHLS && !WebMediaDownloader.isSABROrUMPURL($0.url) })
+                            ?? self.fallbackStreamURLs.first(where: { $0.isAudio && !$0.isHLS && !WebMediaDownloader.isSABROrUMPURL($0.url) }) {
                             activeURL = liveStream.url
                             expectedTotal = URLComponents(url: activeURL, resolvingAgainstBaseURL: false)?
                                 .queryItems?.first(where: { $0.name.lowercased() == "clen" })?.value
@@ -1089,6 +1092,9 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             guard let b64 = dict["b64"] as? String,
                   let chunkData = Data(base64Encoded: b64),
                   !chunkData.isEmpty else {
+                return nil
+            }
+            if offset == 0 && WebMediaDownloader.isInvalidMediaPayloadHeader(chunkData) {
                 return nil
             }
 
@@ -1231,8 +1237,8 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             }
         } else if message.name == "ytResolverMediaURL" {
             guard let urlStr = body["url"] as? String,
-                  !urlStr.lowercased().contains("ump=1"),
                   let rawStreamURL = URL(string: urlStr),
+                  !WebMediaDownloader.isSABROrUMPURL(rawStreamURL),
                   !YouTubeStreamResolver.isUnsupportedWebMURL(rawStreamURL),
                   let watchURL = self.activeWatchURL else { return }
             let lower = urlStr.lowercased()
@@ -1290,7 +1296,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 if (!url || typeof url !== 'string') return;
                 if (isAdShowingNow()) return;
                 var lower = url.toLowerCase();
-                if (lower.indexOf('ump=1') !== -1 || /mime(?:=|%3d)(?:video|audio)(?:\/|%2f)webm/.test(lower)) return;
+                if (lower.indexOf('ump=1') !== -1 || lower.indexOf('ump%3d1') !== -1 || lower.indexOf('sabr=1') !== -1 || lower.indexOf('sabr%3d1') !== -1 || /mime(?:=|%3d)(?:video|audio)(?:\/|%2f)webm/.test(lower)) return;
                 if (url.indexOf('googlevideo.com/videoplayback') === -1 && url.indexOf('.m3u8') === -1 && url.indexOf('/manifest/hls') === -1) return;
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ytResolverMediaURL) {
                     window.webkit.messageHandlers.ytResolverMediaURL.postMessage({ url: url });
