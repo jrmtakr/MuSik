@@ -1089,6 +1089,8 @@ final class DiscoverQueueService {
                 } else {
                     MediaManager.shared.statusMessage = "Saved offline: \(saved.displayTitle)"
                 }
+            } else {
+                MediaManager.shared.errorMessage = "Could not cache \"\(discoverItem.title)\"."
             }
         }
     }

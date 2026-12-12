@@ -708,6 +708,7 @@ final class WebMediaDownloader {
                 if Task.isCancelled { return (nil, 0) }
                 var req = URLRequest(url: url)
                 headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
+                req.httpShouldHandleCookies = false
                 req.timeoutInterval = 22
                 req.setValue("bytes=\(s)-\(e)", forHTTPHeaderField: "Range")
                 do {
@@ -782,6 +783,20 @@ final class WebMediaDownloader {
         if fullMime.contains("html") || fullMime.contains("json") || fullMime.contains("yt-ump") {
             try? FileManager.default.removeItem(at: tempURL)
             return false
+        }
+        let downloadedSize = (try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard downloadedSize > 0 else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return false
+        }
+        if let fh = try? FileHandle(forReadingFrom: tempURL),
+           let head = try? fh.read(upToCount: 256) {
+            try? fh.close()
+            let headLower = String(decoding: head, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if headLower.hasPrefix("<!doctype html") || headLower.hasPrefix("<html") || headLower.hasPrefix("{\"error\"") || headLower.hasPrefix("<error>") {
+                try? FileManager.default.removeItem(at: tempURL)
+                return false
+            }
         }
         try? handle.close()
         try? FileManager.default.removeItem(at: dest)
@@ -1398,8 +1413,7 @@ final class WebMediaDownloader {
             )
 
             if let ytResult, !ytResult.streams.isEmpty {
-                let videoStreams = ytResult.streams.filter { !$0.isAudio }
-                let ordered = videoStreams.isEmpty ? ytResult.streams : videoStreams
+                let ordered = YouTubeStreamResolver.orderedCacheStreams(from: ytResult.streams)
                 if let primary = ordered.first {
                     let rawYTTitle: String = {
                         if !ytResult.title.isEmpty && ytResult.title != "YouTube Video" {
@@ -2849,18 +2863,21 @@ final class WebMediaDownloader {
 
     /// Reorders stream candidates for audio-only imports without discarding fallbacks:
     /// direct audio -> paired DASH audio -> non-HLS video/muxed -> HLS.
+    /// Filters out unsupported `video/webm` streams whenever usable formats exist.
     nonisolated static func prioritizeCandidatesForImport(
         _ candidates: [DetectedBrowserMedia],
         preferAudioOnly: Bool
     ) -> [DetectedBrowserMedia] {
-        guard preferAudioOnly, candidates.count > 1 else { return candidates }
+        let supported = candidates.filter { !YouTubeStreamResolver.isUnsupportedWebMURL($0.url) }
+        let pool = supported.isEmpty ? candidates : supported
+        guard preferAudioOnly, pool.count > 1 else { return pool }
         let tier: (DetectedBrowserMedia) -> Int = { cand in
             if cand.isHLS { return 3 }
             if cand.isAudio && cand.pairedAudioURL == nil { return 0 }
             if cand.pairedAudioURL != nil { return 1 }
             return 2
         }
-        return candidates
+        return pool
             .enumerated()
             .sorted { lhs, rhs in
                 let lt = tier(lhs.element)

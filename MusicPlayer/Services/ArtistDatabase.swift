@@ -1108,15 +1108,22 @@ enum ArtistDatabase {
                     let rightKnown = isDualScriptKnownArtist(right) || isDualScriptKnownArtist(canonicalizeSplitArtistName(right))
                     let leftIsContext = isLikelyContextOrShowPrefix(left)
                     let rightIsContext = isLikelyContextOrShowPrefix(right)
-                    let channelPrecheck = classifyYouTubeChannel(
+                    let leftChannelArtist = classifyYouTubeChannel(
                         rawAuthor,
-                        parsedTitleArtist: nil,
+                        parsedTitleArtist: left,
+                        isTopicChannel: isTopicChannel,
+                        isOfficialArtistChannel: isOfficialArtistChannel
+                    ).artist
+                    let rightChannelArtist = classifyYouTubeChannel(
+                        rawAuthor,
+                        parsedTitleArtist: right,
                         isTopicChannel: isTopicChannel,
                         isOfficialArtistChannel: isOfficialArtistChannel
                     ).artist
 
-                    let leftMatchesChannel = channelPrecheck.map { normalizeLookupKey($0) == normalizeLookupKey(canonicalizeSplitArtistName(left, channelArtist: $0)) } ?? false
-                    let rightMatchesChannel = channelPrecheck.map { normalizeLookupKey($0) == normalizeLookupKey(canonicalizeSplitArtistName(right, channelArtist: $0)) } ?? false
+                    let leftMatchesChannel = leftChannelArtist.map { normalizeLookupKey($0) == normalizeLookupKey(canonicalizeSplitArtistName(left, channelArtist: $0)) } ?? false
+                    let rightMatchesChannel = rightChannelArtist.map { normalizeLookupKey($0) == normalizeLookupKey(canonicalizeSplitArtistName(right, channelArtist: $0)) } ?? false
+                    let channelPrecheck = rightMatchesChannel ? rightChannelArtist : leftChannelArtist
 
                     let canonLeft = canonicalizeSplitArtistName(left, channelArtist: channelPrecheck)
                     let canonRight = canonicalizeSplitArtistName(right, channelArtist: channelPrecheck)

@@ -845,6 +845,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
             if httpResp.statusCode >= 400 {
                 LocalMediaCacheProxy.recordUpstreamFailure(statusCode: httpResp.statusCode, forKey: self.cacheKey)
             } else if (200...299).contains(httpResp.statusCode) {
+                LocalMediaCacheProxy.clearUpstreamFailure(for: self.targetURL)
                 if (httpResp.statusCode == 200 || isCompleteZero),
                    !lowerMime.hasPrefix("text/"),
                    !lowerMime.contains("html"),
@@ -921,6 +922,9 @@ private final class ProxyStreamContext: @unchecked Sendable {
                         try FileManager.default.moveItem(at: tmp, to: self.cacheBin)
                         MediaManager.ensureLockScreenReadableProtection(at: self.cacheBin)
                         try? self.mime.write(to: self.cacheMeta, atomically: true, encoding: .utf8)
+                        DispatchQueue.global(qos: .utility).async {
+                            LocalMediaCacheProxy.enforceDiskCacheCap()
+                        }
                         Task { @MainActor in LocalMediaCacheProxy.shared.refreshCacheSize() }
                     } catch {
                         try? FileManager.default.removeItem(at: tmp)

@@ -3058,7 +3058,10 @@ final class MediaManager {
         }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let blockedUploader = (source == "On-File Audio Match") && ArtistDatabase.looksLikeUploaderChannel(rawArtist)
         let hasKnownArtist = !ArtistDatabase.isUnknownArtistPlaceholder(rawArtist)
+            && !ArtistDatabase.isJunkArtistString(rawArtist)
+            && !blockedUploader
         let cleanArtist: String? = hasKnownArtist ? ArtistDatabase.canonicalizeYouTubeArtist(rawArtist) : nil
         guard !cleanTitle.isEmpty else { return false }
 

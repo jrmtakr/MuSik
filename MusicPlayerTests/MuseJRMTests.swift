@@ -4127,4 +4127,281 @@ final class MuseJRMTests: XCTestCase {
             .compactMap(\.value) ?? []
         XCTAssertEqual(matchingRangeParams, ["65536-327679"])
     }
+
+    func testWebMediaDownloaderPrioritizeAndFilterWebMAndHeaders() {
+        let webmURL = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?mime=video%2Fwebm&clen=2000")!
+        let m4aURL = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?mime=audio%2Fmp4&clen=500")!
+        let mp4URL = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?mime=video%2Fmp4&clen=3000")!
+        let dashVideoURL = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?mime=video%2Fmp4&itag=137&clen=4000")!
+        let hlsURL = URL(string: "https://manifest.googlevideo.com/api/manifest/hls_variant/index.m3u8")!
+
+        let webm = DetectedBrowserMedia(url: webmURL, isHLS: false, isAudio: false)
+        let hls = DetectedBrowserMedia(url: hlsURL, isHLS: true, isAudio: false)
+        let mp4 = DetectedBrowserMedia(url: mp4URL, isHLS: false, isAudio: false)
+        let dash = DetectedBrowserMedia(url: dashVideoURL, pairedAudioURL: m4aURL, isHLS: false, isAudio: false)
+        let directAudio = DetectedBrowserMedia(url: m4aURL, isHLS: false, isAudio: true)
+
+        let videoPref = WebMediaDownloader.prioritizeCandidatesForImport(
+            [webm, hls, mp4, dash, directAudio],
+            preferAudioOnly: false
+        )
+        XCTAssertEqual(videoPref.map(\.url), [hlsURL, mp4URL, dashVideoURL, m4aURL])
+
+        let audioPref = WebMediaDownloader.prioritizeCandidatesForImport(
+            [webm, hls, mp4, dash, directAudio],
+            preferAudioOnly: true
+        )
+        XCTAssertEqual(audioPref.map(\.url), [m4aURL, dashVideoURL, mp4URL, hlsURL])
+
+        let webmOnly = WebMediaDownloader.prioritizeCandidatesForImport([webm], preferAudioOnly: true)
+        XCTAssertEqual(webmOnly.map(\.url), [webmURL])
+
+        let iosHeaders = LocalMediaCacheProxy.sanitizedRequestHeaders(
+            ["User-Agent": "com.google.ios.youtube/20.11.6", "Cookie": "SID=secret", "Referer": "https://www.youtube.com/watch?v=1", "Origin": "https://www.youtube.com"]
+        )
+        XCTAssertEqual(iosHeaders["User-Agent"], "com.google.ios.youtube/20.11.6")
+        XCTAssertNil(iosHeaders["Cookie"])
+        XCTAssertNil(iosHeaders["Referer"])
+        XCTAssertNil(iosHeaders["Origin"])
+
+        let webHeaders = LocalMediaCacheProxy.sanitizedRequestHeaders(
+            ["Cookie": "SID=secret", "Referer": "https://www.youtube.com/watch?v=1"]
+        )
+        XCTAssertEqual(webHeaders["Cookie"], "SID=secret")
+        XCTAssertEqual(webHeaders["Referer"], "https://www.youtube.com/watch?v=1")
+    }
+
+    func testLocalMediaCacheProxyDiskCacheEvictionPoisonAndFailureState() throws {
+        let testURL = URL(string: "https://cache-test.example.com/track_\(UUID().uuidString).m4a")!
+        let key = LocalMediaCacheProxy.cacheKey(for: testURL.absoluteString)
+        let dir = LocalMediaCacheProxy.proxyCacheDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let binURL = dir.appendingPathComponent("\(key).bin")
+        let metaURL = dir.appendingPathComponent("\(key).meta")
+        let oldURL = URL(string: "https://cache-test.example.com/old_\(UUID().uuidString).m4a")!
+        let oldKey = LocalMediaCacheProxy.cacheKey(for: oldURL.absoluteString)
+        let oldBin = dir.appendingPathComponent("\(oldKey).bin")
+        let oldMeta = dir.appendingPathComponent("\(oldKey).meta")
+
+        defer {
+            try? FileManager.default.removeItem(at: binURL)
+            try? FileManager.default.removeItem(at: metaURL)
+            try? FileManager.default.removeItem(at: oldBin)
+            try? FileManager.default.removeItem(at: oldMeta)
+            LocalMediaCacheProxy.clearUpstreamFailure(for: testURL)
+        }
+
+        // Upstream failure recording and clearing
+        XCTAssertNil(LocalMediaCacheProxy.upstreamFailureStatus(for: testURL))
+        LocalMediaCacheProxy.recordUpstreamFailure(statusCode: 403, forKey: key)
+        XCTAssertEqual(LocalMediaCacheProxy.upstreamFailureStatus(for: testURL), 403)
+        LocalMediaCacheProxy.clearUpstreamFailure(for: testURL)
+        XCTAssertNil(LocalMediaCacheProxy.upstreamFailureStatus(for: testURL))
+
+        // Undersized file (< 2048 bytes) is purged by cachedMetadata
+        try Data(repeating: 0xAA, count: 512).write(to: binURL)
+        try "audio/mp4".write(to: metaURL, atomically: true, encoding: .utf8)
+        XCTAssertNil(LocalMediaCacheProxy.cachedMetadata(for: testURL))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: binURL.path))
+
+        // HTML-poisoned entry is purged by cachedMetadata
+        try Data("<!DOCTYPE html><html>blocked</html>".utf8 + Data(repeating: 0x20, count: 2200)).write(to: binURL)
+        try "text/html".write(to: metaURL, atomically: true, encoding: .utf8)
+        XCTAssertNil(LocalMediaCacheProxy.cachedMetadata(for: testURL))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: binURL.path))
+
+        // Valid entry >= 2048 bytes succeeds and oldest entry is evicted when cap is tight
+        try Data(repeating: 0x11, count: 4096).write(to: oldBin)
+        try "audio/mp4".write(to: oldMeta, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: oldBin.path)
+
+        try Data(repeating: 0x22, count: 4096).write(to: binURL)
+        try "audio/mp4".write(to: metaURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: binURL.path)
+
+        let meta = LocalMediaCacheProxy.cachedMetadata(for: testURL)
+        XCTAssertEqual(meta?.dataURL.standardizedFileURL, binURL.standardizedFileURL)
+        XCTAssertEqual(meta?.mimeType, "audio/mp4")
+
+        // Calculate current directory total minus oldBin size (minus tiny slack) so cap forces evicting oldBin while keeping binURL.
+        let totalAfterSave: Int64 = {
+            let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            return files.reduce(0) { sum, f in
+                sum + Int64((try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+            }
+        }()
+        LocalMediaCacheProxy.enforceDiskCacheCap(maxTotalBytes: max(4096, totalAfterSave - 2048))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldBin.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldMeta.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: binURL.path))
+    }
+
+    @MainActor
+    func testMediaManagerFastImportAndAutoIdentifiedMetadataLabelingGuards() throws {
+        let mgr = MediaManager.shared
+        let dir = FileManager.default.temporaryDirectory
+        var tempFiles: [URL] = []
+        var importedItems: [MediaItem] = []
+
+        defer {
+            for item in importedItems { mgr.delete(item) }
+            for u in tempFiles { try? FileManager.default.removeItem(at: u) }
+        }
+
+        // Empty 0-byte payload rejected
+        let emptyURL = dir.appendingPathComponent("empty_\(UUID().uuidString).m4a")
+        try Data().write(to: emptyURL)
+        tempFiles.append(emptyURL)
+        XCTAssertNil(mgr.fastImportDownloadedFile(
+            from: emptyURL,
+            preferredFileName: "EmptyTrack.m4a",
+            title: "Empty",
+            artist: "Artist",
+            durationSeconds: 120,
+            sourceVideoID: nil,
+            playlistID: nil,
+            enqueueSongID: false,
+            flushState: false
+        ))
+
+        // HTML error payload rejected
+        let htmlURL = dir.appendingPathComponent("html_\(UUID().uuidString).mp4")
+        try Data("<!DOCTYPE html><html><body>403 Forbidden</body></html>".utf8).write(to: htmlURL)
+        tempFiles.append(htmlURL)
+        XCTAssertNil(mgr.fastImportDownloadedFile(
+            from: htmlURL,
+            preferredFileName: "BlockedTrack.mp4",
+            title: "Blocked",
+            artist: "Artist",
+            durationSeconds: 120,
+            sourceVideoID: nil,
+            playlistID: nil,
+            enqueueSongID: false,
+            flushState: false
+        ))
+
+        // Valid audio file: uploader channel stripped from artist & preserved as uploaderName, tags preserved
+        let validURL = dir.appendingPathComponent("valid_\(UUID().uuidString).m4a")
+        try Data(repeating: 0x55, count: 4096).write(to: validURL)
+        tempFiles.append(validURL)
+        let saved = mgr.fastImportDownloadedFile(
+            from: validURL,
+            preferredFileName: "Showtime_\(UUID().uuidString).m4a",
+            title: "Showtime",
+            artist: "Pixion",
+            uploaderName: "Pixion",
+            releaseTags: ["(unreleased)", "[V1]"],
+            durationSeconds: 146,
+            sourceVideoID: "vid_showtime_test",
+            playlistID: nil,
+            enqueueSongID: false,
+            flushState: false
+        )
+        XCTAssertNotNil(saved)
+        if let saved {
+            importedItems.append(saved)
+            XCTAssertEqual(saved.displayTitle, "Showtime")
+            XCTAssertNil(saved.artist)
+            XCTAssertEqual(saved.uploaderName, "Pixion")
+            XCTAssertEqual(saved.releaseTags, ["(unreleased)", "[V1]"])
+            XCTAssertEqual(mgr.sourceVideoID(for: saved), "vid_showtime_test")
+
+            // On-File Audio Match must NEVER promote an uploader channel or junk string into artist
+            let applied = mgr.applyAutoIdentifiedMetadata(
+                relativePath: saved.relativePath,
+                title: "Showtime",
+                artist: "T-Series",
+                album: "Single",
+                genre: nil,
+                isrc: nil,
+                coverImage: nil,
+                source: "On-File Audio Match",
+                forceOverwriteVerified: false
+            )
+            XCTAssertTrue(applied)
+            XCTAssertNil(mgr.items.first(where: { $0.relativePath == saved.relativePath })?.artist)
+            XCTAssertEqual(mgr.items.first(where: { $0.relativePath == saved.relativePath })?.uploaderName, "Pixion")
+
+            // Real catalog verification promotes real artist & clears temporary uploader credit
+            let promoted = mgr.applyAutoIdentifiedMetadata(
+                relativePath: saved.relativePath,
+                title: "Showtime",
+                artist: "Ye",
+                album: "BULLY",
+                genre: "Hip-Hop/Rap",
+                isrc: nil,
+                coverImage: nil,
+                source: "YouTube Music",
+                forceOverwriteVerified: true
+            )
+            XCTAssertTrue(promoted)
+            let updated = mgr.items.first(where: { $0.relativePath == saved.relativePath })
+            XCTAssertEqual(updated?.artist, "Ye")
+            XCTAssertNil(updated?.uploaderName)
+        }
+    }
+
+    func testExtensiveSongLabelingYouTubeIndieChannelLocalFilesAndGuards() {
+        // Unlisted indie channel matching artist in title ("Title - IndieArtist" on "IndieArtist")
+        let indie = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "Midnight Echoes - NeonHarbor (Official Audio)",
+            rawAuthor: "NeonHarbor"
+        )
+        XCTAssertEqual(indie.title, "Midnight Echoes")
+        XCTAssertEqual(indie.artist, "NeonHarbor")
+        XCTAssertNil(indie.uploader)
+
+        // Fan / leak channels never become artist
+        let unknownFan = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "WORlD WAR 3",
+            rawAuthor: "userunkn0wn"
+        )
+        XCTAssertEqual(unknownFan.title, "WORlD WAR 3")
+        XCTAssertNil(unknownFan.artist)
+        XCTAssertEqual(unknownFan.uploader, "userunkn0wn")
+
+        // Local file labeling with embedded tags + redundant "Artist - Title"
+        let embeddedLocal = ArtistDatabase.sanitizeLocalFileTrackDetails(
+            rawTitle: "C418 - Warmth",
+            rawArtistTag: "C418",
+            fileName: "C418 - Warmth.mp3"
+        )
+        XCTAssertEqual(embeddedLocal.title, "Warmth")
+        XCTAssertEqual(embeddedLocal.artist, "C418")
+
+        // Track-numbered untagged local file preserves artist/title order & extracts release tags
+        let numberedLocal = ArtistDatabase.sanitizeLocalFileTrackDetails(
+            rawTitle: "01. Frank Ocean - Self Control (unreleased)",
+            rawArtistTag: nil,
+            fileName: "01. Frank Ocean - Self Control (unreleased).m4a"
+        )
+        XCTAssertEqual(numberedLocal.title, "Self Control")
+        XCTAssertEqual(numberedLocal.artist, "Frank Ocean")
+        XCTAssertEqual(numberedLocal.smallLabels, ["(unreleased)"])
+
+        // Overwrite guards prevent unrelated artist or song hijack on local files
+        XCTAssertFalse(
+            SongIdentificationService.shouldAcceptIdentifiedCandidate(
+                candidateTitle: "Completely Different Song",
+                candidateArtist: "Other Artist",
+                candidateSource: "LRCLIB",
+                seedTitle: "Warmth",
+                seedArtist: "C418",
+                bareFileTitle: "C418 - Warmth",
+                isLocalFileImport: true
+            )
+        )
+        XCTAssertFalse(
+            SongIdentificationService.shouldAcceptIdentifiedCandidate(
+                candidateTitle: "Warmth (Piano Trio Tribute)",
+                candidateArtist: "Vitamin String Quartet",
+                candidateSource: "Shazam",
+                seedTitle: "Warmth",
+                seedArtist: "C418",
+                bareFileTitle: "C418 - Warmth",
+                isLocalFileImport: true
+            )
+        )
+    }
 }

@@ -1532,7 +1532,11 @@ struct BrowserTabView: View {
                         },
                         onWKDownloadImported: { tempURL, fileName in
                             let baseName = (fileName as NSString).deletingPathExtension
-                            let sanitizedName = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: baseName, rawAuthor: nil)
+                            let sanitizedName = ArtistDatabase.sanitizeLocalFileTrackDetails(
+                                rawTitle: baseName,
+                                rawAuthor: nil,
+                                fileName: fileName
+                            )
                             if let imported = mediaManager.importTemporaryFile(from: tempURL, preferredFileName: fileName) {
                                 let updated = mediaManager.applyDownloadedMetadataAndPlaylist(
                                     for: imported,
@@ -2934,10 +2938,12 @@ struct BrowserTabView: View {
             activeCacheVideoID = nil
             return
         }
+        let rawChannelForSanitize = result.author ?? rawPrimary.author
         let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(
             rawTitle: result.title,
-            rawAuthor: result.author ?? rawPrimary.author,
-            shortDescription: result.shortDescription
+            rawAuthor: rawChannelForSanitize,
+            shortDescription: result.shortDescription,
+            isTopicChannel: rawChannelForSanitize?.lowercased().hasSuffix("- topic") == true
         )
         let primary = DetectedBrowserMedia(
             url: rawPrimary.url,
@@ -3247,7 +3253,11 @@ struct BrowserTabView: View {
             )
 
             let baseName = (resolvedFileName as NSString).deletingPathExtension
-            let sanitizedName = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: baseName, rawAuthor: nil)
+            let sanitizedName = ArtistDatabase.sanitizeLocalFileTrackDetails(
+                rawTitle: baseName,
+                rawAuthor: nil,
+                fileName: resolvedFileName
+            )
             if let saved = mediaManager.importTemporaryFile(from: tempURL, preferredFileName: resolvedFileName) {
                 let updated = mediaManager.applyDownloadedMetadataAndPlaylist(
                     for: saved,
