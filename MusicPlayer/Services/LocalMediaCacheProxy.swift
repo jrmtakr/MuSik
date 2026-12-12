@@ -94,25 +94,22 @@ final class LocalMediaCacheProxy {
     private nonisolated static let runtimeState = ProxyRuntimeState()
     private nonisolated static let upstreamRelay = ProxyUpstreamRelay()
     private nonisolated static let upstreamSession: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.waitsForConnectivity = true
-        config.httpMaximumConnectionsPerHost = 8
-        config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 900
+        let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
+            timeoutRequest: 25,
+            timeoutResource: 900,
+            maxConnections: 8
+        )
         return URLSession(configuration: config, delegate: upstreamRelay, delegateQueue: nil)
     }()
 
     private nonisolated static let prefetchSession: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.waitsForConnectivity = false
-        config.networkServiceType = .background
-        config.httpMaximumConnectionsPerHost = 2
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 120
+        let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
+            timeoutRequest: 15,
+            timeoutResource: 120,
+            maxConnections: 2,
+            waitsForConnectivity: false,
+            backgroundNetwork: true
+        )
         return URLSession(configuration: config)
     }()
 

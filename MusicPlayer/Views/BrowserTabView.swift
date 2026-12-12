@@ -1621,6 +1621,7 @@ struct BrowserTabView: View {
                     autoCachedURLs.remove(failedURL)
                 }
                 if downloader.activeDownloads.isEmpty && !downloader.isResolvingFallback {
+                    let wasAwaitingPlay = awaitingAutoOpenPlayer
                     let failedVideoID = activeCacheVideoID ?? currentYouTubeVideoID
                     if let failedVideoID {
                         startedYouTubeCacheIDs.remove(failedVideoID)
@@ -1629,7 +1630,18 @@ struct BrowserTabView: View {
                     cachingOverlayTitle = nil
                     awaitingAutoOpenPlayer = false
                     activeCacheVideoID = nil
-                    if shouldInterceptYouTubePlayback {
+                    if wasAwaitingPlay,
+                       let failedVideoID,
+                       !autoStreamedYouTubeIDs.contains(failedVideoID),
+                       let liveHLS = browser.detectedStreams.first(where: {
+                           $0.isHLS && YouTubeStreamResolver.isStreamURLUnexpired($0.url)
+                       }) {
+                        autoStreamedYouTubeIDs.insert(failedVideoID)
+                        mediaManager.errorMessage = nil
+                        downloadStatus = "Streaming live (offline cache unavailable)"
+                        browser.pausePageMedia()
+                        streamDetectedMedia(liveHLS)
+                    } else if shouldInterceptYouTubePlayback {
                         browser.pausePageMedia()
                     } else {
                         browser.resumePageMediaControl()

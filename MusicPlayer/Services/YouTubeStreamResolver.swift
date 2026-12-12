@@ -777,6 +777,7 @@ enum YouTubeStreamResolver {
         if !chosen.isEmpty {
             let mergedStreams = orderedMergedStreams(from: chosen)
             let primaryMeta = chosen[0]
+            DebugLogBuffer.shared.append("MJRM yt resolve vid=\(videoID) ok streams=\(mergedStreams.count)")
             return YouTubeResolvedResult(
                 videoID: videoID,
                 title: primaryMeta.title,
@@ -789,6 +790,7 @@ enum YouTubeStreamResolver {
             )
         }
 
+        DebugLogBuffer.shared.append("MJRM yt resolve vid=\(videoID) empty reason=\(lastErrorReason ?? "none")")
         return YouTubeResolvedResult(
             videoID: videoID,
             title: fallbackMeta?.title ?? "YouTube Video",
@@ -929,11 +931,23 @@ enum YouTubeStreamResolver {
         return decoded.contains("mime=video/webm") || decoded.contains("mime=audio/webm")
     }
 
+    private static let ephemeralAPISession: URLSession = {
+        let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
+            timeoutRequest: 8,
+            timeoutResource: 15,
+            maxConnections: 8,
+            waitsForConnectivity: false
+        )
+        return URLSession(configuration: config)
+    }()
+
     private static let ephemeralProbeSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 4.5
-        config.timeoutIntervalForResource = 5.5
-        config.waitsForConnectivity = false
+        let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
+            timeoutRequest: 4.5,
+            timeoutResource: 5.5,
+            maxConnections: 8,
+            waitsForConnectivity: false
+        )
         return URLSession(configuration: config)
     }()
 
@@ -1142,7 +1156,7 @@ enum YouTubeStreamResolver {
         var req = URLRequest(url: embedURL)
         req.timeoutInterval = 4.0
         req.setValue(desktopBrowserUserAgent, forHTTPHeaderField: "User-Agent")
-        guard let (htmlData, _) = try? await URLSession.shared.data(for: req),
+        guard let (htmlData, _) = try? await ephemeralAPISession.data(for: req),
               let html = String(data: htmlData, encoding: .utf8),
               let jsMatch = html.range(of: #""jsUrl"\s*:\s*"([^"]+)""#, options: .regularExpression) else {
             return nil
@@ -1156,7 +1170,7 @@ enum YouTubeStreamResolver {
         var jsReq = URLRequest(url: jsURL)
         jsReq.timeoutInterval = 5.0
         jsReq.setValue(desktopBrowserUserAgent, forHTTPHeaderField: "User-Agent")
-        guard let (jsData, _) = try? await URLSession.shared.data(for: jsReq),
+        guard let (jsData, _) = try? await ephemeralAPISession.data(for: jsReq),
               let jsText = String(data: jsData, encoding: .utf8),
               let stsRange = jsText.range(of: #"signatureTimestamp\s*:\s*(\d+)"#, options: .regularExpression) else {
             return nil
@@ -1312,7 +1326,7 @@ enum YouTubeStreamResolver {
             authHeaders.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
         }
 
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await ephemeralAPISession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -1412,7 +1426,7 @@ enum YouTubeStreamResolver {
             req.setValue(referer, forHTTPHeaderField: "Referer")
         }
 
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await ephemeralAPISession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
@@ -1455,7 +1469,7 @@ enum YouTubeStreamResolver {
         } else {
             req.setValue("CONSENT=YES+cb.20210328-17-p0.en+FX+299; SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg", forHTTPHeaderField: "Cookie")
         }
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await ephemeralAPISession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),

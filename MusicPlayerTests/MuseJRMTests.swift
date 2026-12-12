@@ -4102,4 +4102,29 @@ final class MuseJRMTests: XCTestCase {
         let ordered = YouTubeStreamResolver.orderedCacheStreams(from: [audioFirst, webmVideo, mp4Video])
         XCTAssertEqual(ordered.map(\.url), [mp4URL, m4aURL])
     }
+
+    func testCookieIsolatedDownloadConfigAndGooglevideoQueryRangeURL() {
+        let cfg = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
+            timeoutRequest: 25,
+            timeoutResource: 900,
+            maxConnections: 6
+        )
+        XCTAssertFalse(cfg.httpShouldSetCookies)
+        XCTAssertEqual(cfg.httpCookieAcceptPolicy, .never)
+        XCTAssertNil(cfg.httpCookieStorage)
+        XCTAssertNil(cfg.urlCache)
+
+        let base = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?itag=18&clen=500000")!
+        let sliced = WebMediaDownloader.googlevideoQueryRangeURL(base, start: 0, end: 65_535)
+        XCTAssertEqual(
+            URLComponents(url: sliced, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "range" })?.value,
+            "0-65535"
+        )
+        let resliced = WebMediaDownloader.googlevideoQueryRangeURL(sliced, start: 65_536, end: 327_679)
+        let matchingRangeParams = URLComponents(url: resliced, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .filter { $0.name.lowercased() == "range" }
+            .compactMap(\.value) ?? []
+        XCTAssertEqual(matchingRangeParams, ["65536-327679"])
+    }
 }

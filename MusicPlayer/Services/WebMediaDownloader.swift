@@ -184,25 +184,45 @@ final class WebMediaDownloader {
         return URLSession(configuration: config, delegate: delegateProxy, delegateQueue: nil)
     }()
 
+    nonisolated static func makeCookieIsolatedSessionConfiguration(
+        timeoutRequest: TimeInterval,
+        timeoutResource: TimeInterval,
+        maxConnections: Int,
+        waitsForConnectivity: Bool = true,
+        backgroundNetwork: Bool = false
+    ) -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        config.waitsForConnectivity = waitsForConnectivity
+        config.timeoutIntervalForRequest = timeoutRequest
+        config.timeoutIntervalForResource = timeoutResource
+        config.httpMaximumConnectionsPerHost = maxConnections
+        if backgroundNetwork {
+            config.networkServiceType = .background
+        }
+        return config
+    }
+
     @ObservationIgnored private lazy var ephemeralDataSession: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.waitsForConnectivity = true
-        config.httpShouldSetCookies = true
-        config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 900
-        // A video and its audio download side by side, six pieces each.
-        config.httpMaximumConnectionsPerHost = WebMediaDownloader.piecesAtOnce * 2
+        let config = Self.makeCookieIsolatedSessionConfiguration(
+            timeoutRequest: 25,
+            timeoutResource: 900,
+            maxConnections: WebMediaDownloader.piecesAtOnce * 2
+        )
         return URLSession(configuration: config)
     }()
 
     nonisolated private static let streamingProbeRelay = StreamingTempMultiplexer()
     nonisolated private static let streamingProbeSession: URLSession = {
-        let config = URLSessionConfiguration.default
-        config.waitsForConnectivity = true
-        config.httpShouldSetCookies = true
-        config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 900
-        config.httpMaximumConnectionsPerHost = WebMediaDownloader.piecesAtOnce * 2
+        let config = makeCookieIsolatedSessionConfiguration(
+            timeoutRequest: 25,
+            timeoutResource: 900,
+            maxConnections: WebMediaDownloader.piecesAtOnce * 2
+        )
         return URLSession(configuration: config, delegate: streamingProbeRelay, delegateQueue: nil)
     }()
 
@@ -731,6 +751,49 @@ final class WebMediaDownloader {
         return nil
     }
 
+    nonisolated static func googlevideoQueryRangeURL(_ url: URL, start: Int64, end: Int64) -> URL {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            let sep = url.absoluteString.contains("?") ? "&" : "?"
+            return URL(string: "\(url.absoluteString)\(sep)range=\(start)-\(end)") ?? url
+        }
+        var items = (comps.queryItems ?? []).filter { $0.name.lowercased() != "range" }
+        items.append(URLQueryItem(name: "range", value: "\(start)-\(end)"))
+        comps.queryItems = items
+        return comps.url ?? url
+    }
+
+    nonisolated private func downloadFullGetToTemp(
+        from url: URL,
+        dest: URL,
+        handle: FileHandle,
+        headers: [String: String],
+        using session: URLSession
+    ) async -> Bool {
+        var fullReq = URLRequest(url: url)
+        headers.forEach { fullReq.setValue($0.value, forHTTPHeaderField: $0.key) }
+        fullReq.httpShouldHandleCookies = false
+        fullReq.timeoutInterval = 35
+        guard let (tempURL, fullResp) = try? await session.download(for: fullReq),
+              let fullHTTP = fullResp as? HTTPURLResponse,
+              (200...299).contains(fullHTTP.statusCode) else {
+            return false
+        }
+        let fullMime = fullResp.mimeType?.lowercased() ?? ""
+        if fullMime.contains("html") || fullMime.contains("json") || fullMime.contains("yt-ump") {
+            try? FileManager.default.removeItem(at: tempURL)
+            return false
+        }
+        try? handle.close()
+        try? FileManager.default.removeItem(at: dest)
+        do {
+            try FileManager.default.moveItem(at: tempURL, to: dest)
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            return false
+        }
+    }
+
     nonisolated private func performTempDownload(
         from url: URL,
         ext: String,
@@ -762,9 +825,12 @@ final class WebMediaDownloader {
         // stream chunk-by-chunk at native speed, while 200-only servers stream continuously to disk in multi-KB blocks.
         let initialProbeSize: Int64 = 65_536
         var offset: Int64 = 0
+        var useQueryRange = false
+        var skipConcurrentPool = false
         let firstEnd = expectedTotal.map { min(initialProbeSize - 1, $0 - 1) } ?? (initialProbeSize - 1)
         var firstReq = URLRequest(url: url)
         headers.forEach { firstReq.setValue($0.value, forHTTPHeaderField: $0.key) }
+        firstReq.httpShouldHandleCookies = false
         firstReq.timeoutInterval = 25
         firstReq.setValue("bytes=0-\(firstEnd)", forHTTPHeaderField: "Range")
 
@@ -778,39 +844,33 @@ final class WebMediaDownloader {
 
         switch probeOutcome {
         case .rejectedMIME, .failed:
-            return nil
+            DebugLogBuffer.shared.append("MJRM dl probe failed host=\(url.host ?? "-")")
+            if isGooglevideo {
+                useQueryRange = true
+                skipConcurrentPool = true
+            } else {
+                return nil
+            }
         case .streamed200(let written):
             guard written > 0 else { return nil }
             onProgress?(1.0)
             succeeded = true
             return dest
         case .otherStatus(let statusCode):
-            // Retry once without Range header if server rejected Range probes (for non-googlevideo or non-403/404 status).
-            guard !isGooglevideo || (statusCode != 403 && statusCode != 404) else { return nil }
-            var fullReq = URLRequest(url: url)
-            headers.forEach { fullReq.setValue($0.value, forHTTPHeaderField: $0.key) }
-            fullReq.timeoutInterval = 30
-            guard let (tempURL, fullResp) = try? await session.download(for: fullReq),
-                  let fullHTTP = fullResp as? HTTPURLResponse,
-                  (200...299).contains(fullHTTP.statusCode) else {
+            DebugLogBuffer.shared.append("MJRM dl probe status=\(statusCode) host=\(url.host ?? "-")")
+            if isGooglevideo && statusCode == 403 {
+                useQueryRange = true
+                skipConcurrentPool = true
+            } else if !isGooglevideo || (statusCode != 403 && statusCode != 404) {
+                if await downloadFullGetToTemp(from: url, dest: dest, handle: handle, headers: headers, using: session) {
+                    onProgress?(1.0)
+                    succeeded = true
+                    return dest
+                }
+                return nil
+            } else {
                 return nil
             }
-            let fullMime = fullResp.mimeType?.lowercased() ?? ""
-            if fullMime.contains("html") {
-                try? FileManager.default.removeItem(at: tempURL)
-                return nil
-            }
-            try? handle.close()
-            try? FileManager.default.removeItem(at: dest)
-            do {
-                try FileManager.default.moveItem(at: tempURL, to: dest)
-            } catch {
-                try? FileManager.default.removeItem(at: tempURL)
-                return nil
-            }
-            onProgress?(1.0)
-            succeeded = true
-            return dest
         case .probe206(let firstChunkData, let contentRange):
             if let parsedTotal = Self.parseTotalLength(fromContentRange: contentRange) {
                 expectedTotal = parsedTotal
@@ -828,7 +888,7 @@ final class WebMediaDownloader {
         }
 
         // Concurrent Range worker pool when total length is known (~4x faster on multi-MB videos/tracks).
-        if let expectedTotal, expectedTotal > offset {
+        if !skipConcurrentPool, let expectedTotal, expectedTotal > offset {
             let writer = LockedRangeFileWriter(handle: handle, initialBytes: offset)
             var slices: [(start: Int64, end: Int64)] = []
             var cursor = offset
@@ -935,10 +995,16 @@ final class WebMediaDownloader {
                     chunkWritten = true
                     break
                 }
-                var chunkReq = URLRequest(url: url)
+                let targetChunkURL = (useQueryRange && isGooglevideo)
+                    ? Self.googlevideoQueryRangeURL(url, start: offset, end: endByte)
+                    : url
+                var chunkReq = URLRequest(url: targetChunkURL)
                 headers.forEach { chunkReq.setValue($0.value, forHTTPHeaderField: $0.key) }
+                chunkReq.httpShouldHandleCookies = false
                 chunkReq.timeoutInterval = 25
-                chunkReq.setValue("bytes=\(offset)-\(endByte)", forHTTPHeaderField: "Range")
+                if !useQueryRange {
+                    chunkReq.setValue("bytes=\(offset)-\(endByte)", forHTTPHeaderField: "Range")
+                }
 
                 do {
                     let (data, resp) = try await session.data(for: chunkReq)
@@ -949,11 +1015,25 @@ final class WebMediaDownloader {
                         break
                     }
                     guard http.statusCode == 206 || http.statusCode == 200 else {
-                        if http.statusCode == 403 && isGooglevideo && seqChunkSize > 131_072 {
-                            seqChunkSize = max(131_072, seqChunkSize / 2)
-                            continue
+                        if http.statusCode == 403 && isGooglevideo {
+                            DebugLogBuffer.shared.append("MJRM dl seq403 offset=\(offset) qr=\(useQueryRange)")
+                            if !useQueryRange && offset == 0 {
+                                useQueryRange = true
+                                continue
+                            }
+                            if seqChunkSize > 131_072 {
+                                seqChunkSize = max(131_072, seqChunkSize / 2)
+                                continue
+                            }
                         }
                         if http.statusCode == 403 || http.statusCode == 404 {
+                            if http.statusCode == 403 && isGooglevideo && offset == 0 && (expectedTotal ?? 0) <= 50_000_000 {
+                                if await downloadFullGetToTemp(from: url, dest: dest, handle: handle, headers: headers, using: session) {
+                                    onProgress?(1.0)
+                                    succeeded = true
+                                    return dest
+                                }
+                            }
                             // CDN token expired or blocked — fail fast so fallback stream takes over cleanly.
                             return nil
                         }
@@ -2391,6 +2471,7 @@ final class WebMediaDownloader {
     }
 
     private func recordFailedDownload(sourceURL: URL?, message: String) {
+        DebugLogBuffer.shared.append("MJRM dl failed: \(message)")
         if let sourceURL {
             youtubeFallbackContextByURL.removeValue(forKey: sourceURL)
             youtubeFallbackContextByURL.removeValue(forKey: cleanedStreamURLIfRangeFragment(sourceURL))

@@ -253,6 +253,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                        (self.pendingJSONResult?.streams.isEmpty ?? true) {
                         if !triedEmbedFallback, let embedURL {
                             triedEmbedFallback = true
+                            DebugLogBuffer.shared.append("MJRM yt browser vid=\(cleanID) pivot=/embed/")
                             self.domAuthGateReason = nil
                             self.domAuthGateConfirmCount = 0
                             self.activeWatchURL = embedURL
