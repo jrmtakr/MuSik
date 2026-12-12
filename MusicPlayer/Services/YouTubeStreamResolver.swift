@@ -925,10 +925,8 @@ enum YouTubeStreamResolver {
 
     static func isUnsupportedWebMURL(_ url: URL) -> Bool {
         let lower = url.absoluteString.lowercased()
-        return lower.contains("mime=video/webm")
-            || lower.contains("mime%3dvideo%2fwebm")
-            || lower.contains("mime=audio/webm")
-            || lower.contains("mime%3daudio%2fwebm")
+        let decoded = (lower.removingPercentEncoding ?? lower).lowercased()
+        return decoded.contains("mime=video/webm") || decoded.contains("mime=audio/webm")
     }
 
     private static let ephemeralProbeSession: URLSession = {

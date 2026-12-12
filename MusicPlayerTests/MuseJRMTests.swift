@@ -4086,10 +4086,12 @@ final class MuseJRMTests: XCTestCase {
 
     func testYouTubeOrderedCacheStreamsPreservesAudioFallbackAndFiltersWebM() {
         let webmURL = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?mime=video%2Fwebm&clen=1000")!
+        let webmAudioURL = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?mime%3Daudio%2Fwebm&clen=900")!
         let mp4URL = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?mime=video%2Fmp4&clen=2000")!
         let m4aURL = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?mime=audio%2Fmp4&clen=500")!
 
         XCTAssertTrue(YouTubeStreamResolver.isUnsupportedWebMURL(webmURL))
+        XCTAssertTrue(YouTubeStreamResolver.isUnsupportedWebMURL(webmAudioURL))
         XCTAssertFalse(YouTubeStreamResolver.isUnsupportedWebMURL(mp4URL))
         XCTAssertFalse(YouTubeStreamResolver.isUnsupportedWebMURL(m4aURL))
 

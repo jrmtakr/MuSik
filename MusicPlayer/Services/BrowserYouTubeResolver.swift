@@ -1289,7 +1289,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 if (!url || typeof url !== 'string') return;
                 if (isAdShowingNow()) return;
                 var lower = url.toLowerCase();
-                if (lower.indexOf('ump=1') !== -1 || lower.indexOf('mime=video/webm') !== -1 || lower.indexOf('mime%3dvideo%2fwebm') !== -1 || lower.indexOf('mime=audio/webm') !== -1 || lower.indexOf('mime%3daudio%2fwebm') !== -1) return;
+                if (lower.indexOf('ump=1') !== -1 || /mime(?:=|%3d)(?:video|audio)(?:\/|%2f)webm/.test(lower)) return;
                 if (url.indexOf('googlevideo.com/videoplayback') === -1 && url.indexOf('.m3u8') === -1 && url.indexOf('/manifest/hls') === -1) return;
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ytResolverMediaURL) {
                     window.webkit.messageHandlers.ytResolverMediaURL.postMessage({ url: url });
