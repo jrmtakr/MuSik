@@ -493,7 +493,7 @@ enum YouTubeStreamResolver {
             }
         }
 
-        // 2. IOS + ANDROID_VR + embedded/TV clients concurrently when Stage 1 yields no reachable streams (or on alternate retry).
+        // 2A. Clean native mobile/VR clients first so ANDROID / ANDROID_VR are never starved by embed/web clients.
         if workingResults.isEmpty, !Task.isCancelled {
             let resolvedCookies: String?
             if let cookiesHeader, !cookiesHeader.isEmpty {
@@ -502,12 +502,53 @@ enum YouTubeStreamResolver {
                 resolvedCookies = await BrowserYouTubeResolver.youtubeCookieHeader(timeoutSeconds: 0.7)
             }
             let signedIn = hasSignedInCookies(resolvedCookies)
-            let sts = await currentSignatureTimestamp()
+            let phase2AGraceNs: UInt64 = interactiveFast ? 500_000_000 : 1_100_000_000
 
-            await withTaskGroup(of: YouTubeResolvedResult?.self) { group in
+            func collectPhaseCandidates(
+                in group: inout TaskGroup<(Int, YouTubeResolvedResult?)>,
+                expectedTasks: Int,
+                graceNs: UInt64
+            ) async {
+                var collected: [(Int, YouTubeResolvedResult)] = []
+                var scheduledGrace = false
+                var completed = 0
+                for await (priority, candidate) in group {
+                    guard !Task.isCancelled else { break }
+                    if priority == -1 {
+                        group.cancelAll()
+                        break
+                    }
+                    completed += 1
+                    if let candidate {
+                        if candidate.streams.isEmpty {
+                            _ = await evaluateCandidate(candidate)
+                        } else {
+                            collected.append((priority, candidate))
+                            if !scheduledGrace && completed < expectedTasks {
+                                scheduledGrace = true
+                                group.addTask {
+                                    try? await Task.sleep(nanoseconds: graceNs)
+                                    return (-1, nil)
+                                }
+                            }
+                        }
+                    }
+                    if completed >= expectedTasks {
+                        group.cancelAll()
+                        break
+                    }
+                }
+                for (_, cand) in collected.sorted(by: { $0.0 < $1.0 }) {
+                    _ = await evaluateCandidate(cand)
+                }
+            }
+
+            await withTaskGroup(of: (Int, YouTubeResolvedResult?).self) { group in
+                var expectedTasks = 3
                 if !preferAlternateClients, interactiveFast, visitorDataForRequests != nil {
+                    expectedTasks += 1
                     group.addTask {
-                        await fetchInnerTube(
+                        (0, await fetchInnerTube(
                             videoID: videoID,
                             sourcePageURL: url,
                             clientName: "ANDROID",
@@ -521,65 +562,11 @@ enum YouTubeStreamResolver {
                             ],
                             visitorData: nil,
                             cookiesHeader: nil
-                        )
-                    }
-                    group.addTask {
-                        await fetchInnerTube(
-                            videoID: videoID,
-                            sourcePageURL: url,
-                            clientName: "IOS",
-                            clientHeaderID: "5",
-                            clientVersion: iosClientVersion,
-                            userAgent: iosClientUserAgent,
-                            extraClientFields: [
-                                "deviceMake": "Apple",
-                                "deviceModel": "iPhone16,2",
-                                "osName": "iPhone",
-                                "osVersion": "18.3.2"
-                            ],
-                            visitorData: nil,
-                            cookiesHeader: nil
-                        )
+                        ))
                     }
                 }
                 group.addTask {
-                    await fetchInnerTube(
-                        videoID: videoID,
-                        sourcePageURL: url,
-                        clientName: "IOS",
-                        clientHeaderID: "5",
-                        clientVersion: iosClientVersion,
-                        userAgent: iosClientUserAgent,
-                        extraClientFields: [
-                            "deviceMake": "Apple",
-                            "deviceModel": "iPhone16,2",
-                            "osName": "iPhone",
-                            "osVersion": "18.3.2"
-                        ],
-                        visitorData: visitorDataForRequests,
-                        cookiesHeader: nil
-                    )
-                }
-                group.addTask {
-                    await fetchInnerTube(
-                        videoID: videoID,
-                        sourcePageURL: url,
-                        clientName: "IOS_MUSIC",
-                        clientHeaderID: "26",
-                        clientVersion: "8.12.2",
-                        userAgent: "com.google.ios.youtubemusic/8.12.2 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X; en_US)",
-                        extraClientFields: [
-                            "deviceMake": "Apple",
-                            "deviceModel": "iPhone16,2",
-                            "osName": "iPhone",
-                            "osVersion": "18.3.2"
-                        ],
-                        visitorData: nil,
-                        cookiesHeader: nil
-                    )
-                }
-                group.addTask {
-                    await fetchInnerTube(
+                    (1, await fetchInnerTube(
                         videoID: videoID,
                         sourcePageURL: url,
                         clientName: "ANDROID_VR",
@@ -595,107 +582,171 @@ enum YouTubeStreamResolver {
                         ],
                         visitorData: nil,
                         cookiesHeader: nil
-                    )
+                    ))
                 }
-                group.addTask {
-                    await fetchInnerTube(
-                        videoID: videoID,
-                        sourcePageURL: url,
-                        clientName: "WEB_EMBEDDED_PLAYER",
-                        clientHeaderID: "56",
-                        clientVersion: "1.20260301.01.00",
-                        userAgent: desktopBrowserUserAgent,
-                        extraClientFields: [:],
-                        extraContextFields: ["thirdParty": ["embedUrl": "https://www.youtube.com/"]],
-                        visitorData: nil,
-                        cookiesHeader: signedIn ? resolvedCookies : nil,
-                        signatureTimestamp: sts
-                    )
-                }
-                group.addTask {
-                    await fetchInnerTube(
-                        videoID: videoID,
-                        sourcePageURL: url,
-                        clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                        clientHeaderID: "85",
-                        clientVersion: "2.0",
-                        userAgent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
-                        extraClientFields: [:],
-                        extraContextFields: ["thirdParty": ["embedUrl": "https://www.youtube.com/"]],
-                        visitorData: nil,
-                        cookiesHeader: signedIn ? resolvedCookies : nil,
-                        signatureTimestamp: sts
-                    )
-                }
-                group.addTask {
-                    await fetchInnerTube(
-                        videoID: videoID,
-                        sourcePageURL: url,
-                        clientName: "TVHTML5",
-                        clientHeaderID: "7",
-                        clientVersion: "7.20250311.13.00",
-                        userAgent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
-                        extraClientFields: [:],
-                        visitorData: visitorDataForRequests,
-                        cookiesHeader: signedIn ? resolvedCookies : nil,
-                        signatureTimestamp: sts
-                    )
-                }
-                if signedIn {
+                if !preferAlternateClients, visitorDataForRequests != nil {
+                    expectedTasks += 1
                     group.addTask {
-                        await fetchInnerTube(
+                        (2, await fetchInnerTube(
                             videoID: videoID,
                             sourcePageURL: url,
-                            clientName: "MWEB",
-                            clientHeaderID: "2",
-                            clientVersion: "2.20260301.01.00",
-                            userAgent: WebMediaDownloader.browserUserAgent,
-                            extraClientFields: ["platform": "MOBILE"],
-                            visitorData: visitorDataForRequests,
-                            cookiesHeader: resolvedCookies,
-                            signatureTimestamp: sts
-                        )
+                            clientName: "IOS",
+                            clientHeaderID: "5",
+                            clientVersion: iosClientVersion,
+                            userAgent: iosClientUserAgent,
+                            extraClientFields: [
+                                "deviceMake": "Apple",
+                                "deviceModel": "iPhone16,2",
+                                "osName": "iPhone",
+                                "osVersion": "18.3.2"
+                            ],
+                            visitorData: nil,
+                            cookiesHeader: nil
+                        ))
                     }
+                }
+                group.addTask {
+                    (3, await fetchInnerTube(
+                        videoID: videoID,
+                        sourcePageURL: url,
+                        clientName: "IOS",
+                        clientHeaderID: "5",
+                        clientVersion: iosClientVersion,
+                        userAgent: iosClientUserAgent,
+                        extraClientFields: [
+                            "deviceMake": "Apple",
+                            "deviceModel": "iPhone16,2",
+                            "osName": "iPhone",
+                            "osVersion": "18.3.2"
+                        ],
+                        visitorData: preferAlternateClients ? nil : visitorDataForRequests,
+                        cookiesHeader: nil
+                    ))
+                }
+                group.addTask {
+                    (4, await fetchInnerTube(
+                        videoID: videoID,
+                        sourcePageURL: url,
+                        clientName: "IOS_MUSIC",
+                        clientHeaderID: "26",
+                        clientVersion: "8.12.2",
+                        userAgent: "com.google.ios.youtubemusic/8.12.2 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X; en_US)",
+                        extraClientFields: [
+                            "deviceMake": "Apple",
+                            "deviceModel": "iPhone16,2",
+                            "osName": "iPhone",
+                            "osVersion": "18.3.2"
+                        ],
+                        visitorData: nil,
+                        cookiesHeader: nil
+                    ))
+                }
+
+                await collectPhaseCandidates(in: &group, expectedTasks: expectedTasks, graceNs: phase2AGraceNs)
+            }
+
+            // 2B. Embed / TV / authenticated web clients only if native mobile/VR clients yielded no reachable streams.
+            if workingResults.isEmpty, !Task.isCancelled {
+                let sts = await currentSignatureTimestamp()
+                let embedPageURL = URL(string: "https://www.youtube.com/embed/\(videoID)") ?? url
+                let tvPageURL = URL(string: "https://www.youtube.com/") ?? url
+
+                await withTaskGroup(of: (Int, YouTubeResolvedResult?).self) { group in
+                    var expectedTasks = 3
                     group.addTask {
-                        await fetchInnerTube(
+                        (0, await fetchInnerTube(
                             videoID: videoID,
-                            sourcePageURL: url,
-                            clientName: "WEB",
-                            clientHeaderID: "1",
-                            clientVersion: "2.20260301.01.00",
-                            userAgent: desktopBrowserUserAgent,
-                            extraClientFields: [:],
-                            visitorData: visitorDataForRequests,
-                            cookiesHeader: resolvedCookies,
-                            signatureTimestamp: sts
-                        )
-                    }
-                    group.addTask {
-                        await fetchInnerTube(
-                            videoID: videoID,
-                            sourcePageURL: url,
-                            clientName: "WEB_CREATOR",
-                            clientHeaderID: "62",
+                            sourcePageURL: embedPageURL,
+                            clientName: "WEB_EMBEDDED_PLAYER",
+                            clientHeaderID: "56",
                             clientVersion: "1.20260301.01.00",
                             userAgent: desktopBrowserUserAgent,
                             extraClientFields: [:],
-                            visitorData: visitorDataForRequests,
-                            cookiesHeader: resolvedCookies,
+                            extraContextFields: ["thirdParty": ["embedUrl": "https://www.youtube.com/"]],
+                            visitorData: nil,
+                            cookiesHeader: signedIn ? resolvedCookies : nil,
                             signatureTimestamp: sts
-                        )
+                        ))
                     }
-                }
-                var collectedAny = false
-                for await candidate in group {
-                    if await evaluateCandidate(candidate), !collectedAny {
-                        collectedAny = true
-                        // Collect one fast companion client if nearly ready (~350ms), giving multiple distinct CDNs/HLS.
-                        try? await Task.sleep(nanoseconds: 350_000_000)
-                        group.cancelAll()
+                    group.addTask {
+                        (1, await fetchInnerTube(
+                            videoID: videoID,
+                            sourcePageURL: tvPageURL,
+                            clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                            clientHeaderID: "85",
+                            clientVersion: "2.0",
+                            userAgent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+                            extraClientFields: [:],
+                            extraContextFields: ["thirdParty": ["embedUrl": "https://www.youtube.com/"]],
+                            visitorData: nil,
+                            cookiesHeader: signedIn ? resolvedCookies : nil,
+                            signatureTimestamp: sts
+                        ))
                     }
-                }
-                if workingResults.isEmpty && signedIn {
-                    await stsCache.clear()
+                    group.addTask {
+                        (2, await fetchInnerTube(
+                            videoID: videoID,
+                            sourcePageURL: tvPageURL,
+                            clientName: "TVHTML5",
+                            clientHeaderID: "7",
+                            clientVersion: "7.20250311.13.00",
+                            userAgent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+                            extraClientFields: [:],
+                            visitorData: nil,
+                            cookiesHeader: signedIn ? resolvedCookies : nil,
+                            signatureTimestamp: sts
+                        ))
+                    }
+                    if signedIn {
+                        expectedTasks += 3
+                        group.addTask {
+                            (3, await fetchInnerTube(
+                                videoID: videoID,
+                                sourcePageURL: url,
+                                clientName: "MWEB",
+                                clientHeaderID: "2",
+                                clientVersion: "2.20260301.01.00",
+                                userAgent: WebMediaDownloader.browserUserAgent,
+                                extraClientFields: ["platform": "MOBILE"],
+                                visitorData: visitorDataForRequests,
+                                cookiesHeader: resolvedCookies,
+                                signatureTimestamp: sts
+                            ))
+                        }
+                        group.addTask {
+                            (4, await fetchInnerTube(
+                                videoID: videoID,
+                                sourcePageURL: url,
+                                clientName: "WEB",
+                                clientHeaderID: "1",
+                                clientVersion: "2.20260301.01.00",
+                                userAgent: desktopBrowserUserAgent,
+                                extraClientFields: [:],
+                                visitorData: visitorDataForRequests,
+                                cookiesHeader: resolvedCookies,
+                                signatureTimestamp: sts
+                            ))
+                        }
+                        group.addTask {
+                            (5, await fetchInnerTube(
+                                videoID: videoID,
+                                sourcePageURL: url,
+                                clientName: "WEB_CREATOR",
+                                clientHeaderID: "62",
+                                clientVersion: "1.20260301.01.00",
+                                userAgent: desktopBrowserUserAgent,
+                                extraClientFields: [:],
+                                visitorData: visitorDataForRequests,
+                                cookiesHeader: resolvedCookies,
+                                signatureTimestamp: sts
+                            ))
+                        }
+                    }
+
+                    await collectPhaseCandidates(in: &group, expectedTasks: expectedTasks, graceNs: 500_000_000)
+                    if workingResults.isEmpty && signedIn {
+                        await stsCache.clear()
+                    }
                 }
             }
 
@@ -862,6 +913,22 @@ enum YouTubeStreamResolver {
         }
 
         return progressiveHD + adaptiveMux + hls + progressiveSD + audioOnly
+    }
+
+    static func orderedCacheStreams(from streams: [DetectedBrowserMedia]) -> [DetectedBrowserMedia] {
+        let filtered = streams.filter { !isUnsupportedWebMURL($0.url) }
+        let pool = filtered.isEmpty ? streams : filtered
+        let videos = pool.filter { !$0.isAudio }
+        let audios = pool.filter { $0.isAudio }
+        return videos.isEmpty ? pool : (videos + audios)
+    }
+
+    static func isUnsupportedWebMURL(_ url: URL) -> Bool {
+        let lower = url.absoluteString.lowercased()
+        return lower.contains("mime=video/webm")
+            || lower.contains("mime%3dvideo%2fwebm")
+            || lower.contains("mime=audio/webm")
+            || lower.contains("mime%3daudio%2fwebm")
     }
 
     private static let ephemeralProbeSession: URLSession = {

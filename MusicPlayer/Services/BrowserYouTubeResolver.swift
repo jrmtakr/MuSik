@@ -284,6 +284,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
 
         activeTimeoutTask?.cancel()
         activeTimeoutTask = nil
+        let resolvedContextURL = activeWatchURL ?? watchURL
         activeVideoID = nil
         activeWatchURL = nil
         fallbackStreamURLs = []
@@ -312,7 +313,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             return nil
         }
 
-        // Keep live watch page warm briefly so immediate `downloadMediaInBrowser` fallback doesn't lose player session.
+        // Keep live watch/embed page warm briefly so immediate `downloadMediaInBrowser` fallback doesn't lose player session.
         scheduleIdleWebViewCleanup(afterSeconds: 20.0)
 
         let updatedCookies = await Self.youtubeCookieHeader(forceRefresh: true, timeoutSeconds: 0.6) ?? cookiesHeader
@@ -325,9 +326,10 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 guard !paired.absoluteString.lowercased().contains("ump=1") else { return nil }
                 return YouTubeStreamResolver.cleanGooglevideoURL(paired)
             }
-            lastStreamContextByURL[cleanedMainURL.absoluteString] = watchURL
+            let streamReferer = stream.referer.flatMap(URL.init(string:)) ?? resolvedContextURL
+            lastStreamContextByURL[cleanedMainURL.absoluteString] = streamReferer
             if let paired = cleanedPairedURL {
-                lastStreamContextByURL[paired.absoluteString] = watchURL
+                lastStreamContextByURL[paired.absoluteString] = streamReferer
             }
             var mergedHeaders = stream.customHeaders ?? [:]
             if let updatedCookies, !updatedCookies.isEmpty, mergedHeaders["Cookie"] == nil {
@@ -337,7 +339,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 mergedHeaders["User-Agent"] = WebMediaDownloader.browserUserAgent
             }
             if mergedHeaders["Referer"] == nil {
-                mergedHeaders["Referer"] = watchURL.absoluteString
+                mergedHeaders["Referer"] = streamReferer.absoluteString
             }
             return DetectedBrowserMedia(
                 url: cleanedMainURL,
@@ -347,7 +349,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 title: stream.title,
                 author: stream.author,
                 qualityLabel: stream.qualityLabel,
-                referer: stream.referer ?? watchURL.absoluteString,
+                referer: streamReferer.absoluteString,
                 customHeaders: mergedHeaders,
                 durationSeconds: stream.durationSeconds,
                 isActivelyPlaying: false
@@ -799,9 +801,10 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                     isActivelyPlaying: stream.isActivelyPlaying
                 )
             }
+            var pairedItem: DetectedBrowserMedia?
             if let audioCandidate = enriched.first(where: { $0.isAudio && !$0.isHLS }),
                let videoCandidate = enriched.first(where: { !$0.isAudio && !$0.isHLS }) {
-                let paired = DetectedBrowserMedia(
+                pairedItem = DetectedBrowserMedia(
                     url: videoCandidate.url,
                     pairedAudioURL: audioCandidate.url,
                     isHLS: false,
@@ -814,13 +817,20 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                     durationSeconds: videoCandidate.durationSeconds,
                     isActivelyPlaying: false
                 )
-                enriched.insert(paired, at: 0)
+            }
+            var prioritized: [DetectedBrowserMedia] = []
+            if let pairedItem {
+                prioritized.append(pairedItem)
             }
             if let extraJSON = jsonMeta?.streams {
-                for s in extraJSON where !enriched.contains(where: { $0.url == s.url }) {
-                    enriched.append(s)
+                for s in extraJSON where !prioritized.contains(where: { $0.url == s.url }) {
+                    prioritized.append(s)
                 }
             }
+            for s in enriched where !prioritized.contains(where: { $0.url == s.url }) {
+                prioritized.append(s)
+            }
+            enriched = prioritized
             let rawTitle = webView?.title?
                 .replacingOccurrences(of: " - YouTube", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1026,14 +1036,35 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                         continue
                     }
                 }
-                if offset == 0 && !swappedToLiveVideoURL && contextURL != nil {
+                if offset == 0 && !swappedToLiveVideoURL, let contextURL {
                     swappedToLiveVideoURL = true
-                    for _ in 0..<8 {
+                    var pivotedEmbed = false
+                    for step in 0..<10 {
                         try? await Task.sleep(nanoseconds: 350_000_000)
                         if Task.isCancelled { return nil }
                         await pollPlayerResponseFromDOM()
+                        if self.domAuthGateConfirmCount >= 1, !pivotedEmbed,
+                           let vid = YouTubeStreamResolver.extractVideoID(from: contextURL),
+                           let embedURL = URL(string: "https://www.youtube.com/embed/\(vid)?autoplay=1&playsinline=1&enablejsapi=1") {
+                            pivotedEmbed = true
+                            self.domAuthGateReason = nil
+                            self.domAuthGateConfirmCount = 0
+                            self.activeWatchURL = embedURL
+                            await loadAndWait(url: embedURL, in: wv, timeoutSeconds: 6)
+                            continue
+                        }
+                        if step >= 3, !pivotedEmbed, self.fallbackStreamURLs.isEmpty,
+                           let vid = YouTubeStreamResolver.extractVideoID(from: contextURL),
+                           !(wv.url?.path.hasPrefix("/embed/") ?? false),
+                           let embedURL = URL(string: "https://www.youtube.com/embed/\(vid)?autoplay=1&playsinline=1&enablejsapi=1") {
+                            pivotedEmbed = true
+                            self.activeWatchURL = embedURL
+                            await loadAndWait(url: embedURL, in: wv, timeoutSeconds: 6)
+                            continue
+                        }
                         if let liveStream = self.fallbackStreamURLs.first(where: { !$0.isHLS && !$0.isAudio })
-                            ?? self.fallbackStreamURLs.first(where: { !$0.isHLS }) {
+                            ?? self.fallbackStreamURLs.first(where: { !$0.isHLS })
+                            ?? self.fallbackStreamURLs.first(where: { $0.isAudio && !$0.isHLS }) {
                             activeURL = liveStream.url
                             expectedTotal = URLComponents(url: activeURL, resolvingAgainstBaseURL: false)?
                                 .queryItems?.first(where: { $0.name.lowercased() == "clen" })?.value
@@ -1201,6 +1232,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             guard let urlStr = body["url"] as? String,
                   !urlStr.lowercased().contains("ump=1"),
                   let rawStreamURL = URL(string: urlStr),
+                  !YouTubeStreamResolver.isUnsupportedWebMURL(rawStreamURL),
                   let watchURL = self.activeWatchURL else { return }
             let lower = urlStr.lowercased()
             let isHLS = lower.contains(".m3u8") || lower.contains("/manifest/hls")
@@ -1256,7 +1288,8 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             try {
                 if (!url || typeof url !== 'string') return;
                 if (isAdShowingNow()) return;
-                if (url.indexOf('ump=1') !== -1) return;
+                var lower = url.toLowerCase();
+                if (lower.indexOf('ump=1') !== -1 || lower.indexOf('mime=video/webm') !== -1 || lower.indexOf('mime%3dvideo%2fwebm') !== -1 || lower.indexOf('mime=audio/webm') !== -1 || lower.indexOf('mime%3daudio%2fwebm') !== -1) return;
                 if (url.indexOf('googlevideo.com/videoplayback') === -1 && url.indexOf('.m3u8') === -1 && url.indexOf('/manifest/hls') === -1) return;
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ytResolverMediaURL) {
                     window.webkit.messageHandlers.ytResolverMediaURL.postMessage({ url: url });

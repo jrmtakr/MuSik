@@ -2765,7 +2765,7 @@ struct BrowserTabView: View {
                     cookiesHeader: cachedCookies,
                     referer: url.absoluteString,
                     visitorData: latestYouTubeVisitorData,
-                    interactiveFast: true
+                    interactiveFast: false
                 )
             }
 
@@ -2914,8 +2914,7 @@ struct BrowserTabView: View {
         result: YouTubeResolvedResult,
         forcePlayerOpen: Bool = false
     ) {
-        let videoStreams = result.streams.filter { !$0.isAudio }
-        let ordered = videoStreams.isEmpty ? result.streams : videoStreams
+        let ordered = YouTubeStreamResolver.orderedCacheStreams(from: result.streams)
         guard let rawPrimary = ordered.first else {
             isResolvingYouTubeCache = false
             cachingOverlayTitle = nil

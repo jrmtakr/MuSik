@@ -164,6 +164,9 @@ final class WebMediaDownloader {
         let durationSeconds: Double?
         let allowAlternateFallback: Bool
         var didTryAlternate: Bool = false
+        var didRetryAlternateClients: Bool = false
+        var didRetryBrowserResolver: Bool = false
+        var attemptedURLs: Set<String> = []
     }
 
     @ObservationIgnored private var taskToDownloadID: [Int: UUID] = [:]
@@ -309,17 +312,18 @@ final class WebMediaDownloader {
         let cleanMainURL = cleanedStreamURLIfRangeFragment(media.url)
         let extractedID = youTubeVideoID
             ?? media.referer.flatMap(URL.init(string:)).flatMap { YouTubeStreamResolver.extractVideoID(from: $0) }
-        if let vid = extractedID, !vid.isEmpty,
-           youtubeFallbackContextByURL[media.url] == nil,
-           youtubeFallbackContextByURL[cleanMainURL] == nil {
-            let ctx = YouTubeFallbackContext(
-                videoID: vid,
-                title: media.title,
-                author: media.author,
-                durationSeconds: media.durationSeconds,
-                allowAlternateFallback: allowAlternateFallback,
-                didTryAlternate: false
-            )
+        if let vid = extractedID, !vid.isEmpty {
+            var ctx = youtubeFallbackContextByURL[media.url]
+                ?? youtubeFallbackContextByURL[cleanMainURL]
+                ?? YouTubeFallbackContext(
+                    videoID: vid,
+                    title: media.title,
+                    author: media.author,
+                    durationSeconds: media.durationSeconds,
+                    allowAlternateFallback: allowAlternateFallback
+                )
+            ctx.attemptedURLs.insert(media.url.absoluteString)
+            ctx.attemptedURLs.insert(cleanMainURL.absoluteString)
             youtubeFallbackContextByURL[media.url] = ctx
             youtubeFallbackContextByURL[cleanMainURL] = ctx
         }
@@ -895,7 +899,17 @@ final class WebMediaDownloader {
                 succeeded = true
                 return dest
             }
-            return nil
+            if !isGooglevideo || Task.isCancelled {
+                return nil
+            }
+            // Fall back from 6x parallel 1 MB bursts to sequential 256 KB Range fetches when YouTube CDN throttles parallel bursts.
+            do {
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+                offset = 0
+            } catch {
+                return nil
+            }
         }
 
         // Fetch remaining chunks sequentially when total length is unknown, with per-chunk retry & real progress.
@@ -2417,6 +2431,142 @@ final class WebMediaDownloader {
                 youTubeVideoID: ctx?.videoID,
                 allowAlternateFallback: ctx?.allowAlternateFallback ?? false
             )
+            return
+        }
+        if let ctx, (!ctx.didRetryAlternateClients || !ctx.didRetryBrowserResolver), !ctx.videoID.isEmpty,
+           let watchURL = URL(string: "https://www.youtube.com/watch?v=\(ctx.videoID)") {
+            isResolvingFallback = true
+            Task { @MainActor in
+                defer { self.isResolvingFallback = false }
+                MediaManager.shared.statusMessage = "Retrying alternate stream for \(ctx.title ?? "video")..."
+                let attempted = ctx.attemptedURLs
+                var nextDidAltClients = ctx.didRetryAlternateClients
+                var nextDidBrowser = ctx.didRetryBrowserResolver
+                var pickedResult: YouTubeResolvedResult?
+
+                if !nextDidAltClients {
+                    nextDidAltClients = true
+                    if let apiResolved = await YouTubeStreamResolver.resolveStreams(
+                        for: watchURL,
+                        referer: watchURL.absoluteString,
+                        bypassCache: true,
+                        interactiveFast: false,
+                        preferAlternateClients: true
+                    ) {
+                        let freshAPI = apiResolved.streams.filter { stream in
+                            let clean = self.cleanedStreamURLIfRangeFragment(stream.url).absoluteString
+                            return !attempted.contains(stream.url.absoluteString) && !attempted.contains(clean)
+                        }
+                        if !freshAPI.isEmpty {
+                            pickedResult = YouTubeResolvedResult(
+                                videoID: apiResolved.videoID,
+                                title: apiResolved.title,
+                                author: apiResolved.author,
+                                durationSeconds: apiResolved.durationSeconds,
+                                streams: freshAPI,
+                                errorReason: nil
+                            )
+                        }
+                    }
+                }
+
+                if pickedResult == nil, !nextDidBrowser {
+                    nextDidBrowser = true
+                    if let browserResolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(
+                        videoID: ctx.videoID,
+                        priorityLockTimeout: 4.0,
+                        highPriority: true
+                    ) {
+                        let freshBrowser = browserResolved.result.streams.filter { stream in
+                            let clean = self.cleanedStreamURLIfRangeFragment(stream.url).absoluteString
+                            return !attempted.contains(stream.url.absoluteString) && !attempted.contains(clean)
+                        }
+                        if !freshBrowser.isEmpty {
+                            pickedResult = YouTubeResolvedResult(
+                                videoID: browserResolved.result.videoID,
+                                title: browserResolved.result.title,
+                                author: browserResolved.result.author,
+                                durationSeconds: browserResolved.result.durationSeconds,
+                                streams: freshBrowser,
+                                errorReason: nil
+                            )
+                        }
+                    }
+                }
+
+                if let resolved = pickedResult, !resolved.streams.isEmpty {
+                    let ordered = YouTubeStreamResolver.orderedCacheStreams(from: resolved.streams)
+                    if let rawFirst = ordered.first {
+                        let first = DetectedBrowserMedia(
+                            url: rawFirst.url,
+                            pairedAudioURL: rawFirst.pairedAudioURL,
+                            isHLS: rawFirst.isHLS,
+                            isAudio: rawFirst.isAudio,
+                            title: ctx.title ?? resolved.title,
+                            author: ctx.author ?? resolved.author,
+                            uploader: rawFirst.uploader,
+                            releaseTags: rawFirst.releaseTags,
+                            qualityLabel: rawFirst.qualityLabel,
+                            referer: rawFirst.referer,
+                            customHeaders: rawFirst.customHeaders,
+                            durationSeconds: ctx.durationSeconds ?? resolved.durationSeconds,
+                            isActivelyPlaying: rawFirst.isActivelyPlaying
+                        )
+                        let cleanFirst = self.cleanedStreamURLIfRangeFragment(first.url)
+                        var updatedAttempted = attempted
+                        updatedAttempted.insert(first.url.absoluteString)
+                        updatedAttempted.insert(cleanFirst.absoluteString)
+                        let marked = YouTubeFallbackContext(
+                            videoID: ctx.videoID,
+                            title: first.title,
+                            author: first.author,
+                            durationSeconds: first.durationSeconds,
+                            allowAlternateFallback: ctx.allowAlternateFallback,
+                            didTryAlternate: ctx.didTryAlternate,
+                            didRetryAlternateClients: nextDidAltClients,
+                            didRetryBrowserResolver: nextDidBrowser,
+                            attemptedURLs: updatedAttempted
+                        )
+                        self.youtubeFallbackContextByURL[first.url] = marked
+                        self.youtubeFallbackContextByURL[cleanFirst] = marked
+                        self.cacheMediaStream(
+                            first,
+                            fallbackStreams: Array(ordered.dropFirst()),
+                            maxDurationMinutes: maxDurationMinutes,
+                            destinationFolder: destinationFolder,
+                            youTubeVideoID: ctx.videoID,
+                            allowAlternateFallback: ctx.allowAlternateFallback
+                        )
+                        return
+                    }
+                }
+                if ctx.allowAlternateFallback, !ctx.didTryAlternate {
+                    let altCtx = YouTubeFallbackContext(
+                        videoID: ctx.videoID,
+                        title: ctx.title,
+                        author: ctx.author,
+                        durationSeconds: ctx.durationSeconds,
+                        allowAlternateFallback: true,
+                        didTryAlternate: false,
+                        didRetryAlternateClients: nextDidAltClients,
+                        didRetryBrowserResolver: nextDidBrowser,
+                        attemptedURLs: attempted
+                    )
+                    let syntheticKey = URL(string: "https://www.youtube.com/watch?v=\(ctx.videoID)") ?? sourceURL
+                    if let key = syntheticKey {
+                        self.youtubeFallbackContextByURL[key] = altCtx
+                    }
+                    self.tryNextFallbackOrFail(
+                        fallbacks: [],
+                        maxDurationMinutes: maxDurationMinutes,
+                        destinationFolder: destinationFolder,
+                        sourceURL: syntheticKey,
+                        failureMessage: failureMessage
+                    )
+                    return
+                }
+                self.recordFailedDownload(sourceURL: sourceURL, message: failureMessage)
+            }
             return
         }
         if let ctx, ctx.allowAlternateFallback, !ctx.didTryAlternate {
