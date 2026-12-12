@@ -1534,7 +1534,7 @@ struct BrowserTabView: View {
                             let baseName = (fileName as NSString).deletingPathExtension
                             let sanitizedName = ArtistDatabase.sanitizeLocalFileTrackDetails(
                                 rawTitle: baseName,
-                                rawAuthor: nil,
+                                rawArtistTag: nil,
                                 fileName: fileName
                             )
                             if let imported = mediaManager.importTemporaryFile(from: tempURL, preferredFileName: fileName) {
@@ -3255,7 +3255,7 @@ struct BrowserTabView: View {
             let baseName = (resolvedFileName as NSString).deletingPathExtension
             let sanitizedName = ArtistDatabase.sanitizeLocalFileTrackDetails(
                 rawTitle: baseName,
-                rawAuthor: nil,
+                rawArtistTag: nil,
                 fileName: resolvedFileName
             )
             if let saved = mediaManager.importTemporaryFile(from: tempURL, preferredFileName: resolvedFileName) {
