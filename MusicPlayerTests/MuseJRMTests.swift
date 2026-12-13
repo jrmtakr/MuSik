@@ -4538,5 +4538,71 @@ final class MuseJRMTests: XCTestCase {
         // existingMediaItem(forVideoID:) must ignore it so playback re-downloads a clean file.
         try sabrPayload.write(to: imported.fileURL)
         XCTAssertNil(mgr.existingMediaItem(forVideoID: testVideoID))
+
+        let savedError = mgr.errorMessage
+        XCTAssertFalse(mgr.play(imported))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: imported.fileURL.path))
+        mgr.errorMessage = savedError
+    }
+
+    func testSelectPreferredHLSVariantAndPast1MiBReachabilityOffset() {
+        let vp9High = HLSQualityVariant(
+            id: "vp9_720",
+            label: "720p",
+            width: 1280,
+            height: 720,
+            peakBitrate: 550_000,
+            variantURL: URL(string: "https://example.com/vp9_720.m3u8")!,
+            audioGroupID: "234",
+            codecs: "vp09.00.40.08,mp4a.40.2"
+        )
+        let avcHE = HLSQualityVariant(
+            id: "avc_720_he",
+            label: "720p",
+            width: 1280,
+            height: 720,
+            peakBitrate: 190_000,
+            variantURL: URL(string: "https://example.com/avc_720_he.m3u8")!,
+            audioGroupID: "233",
+            codecs: "avc1.640020,mp4a.40.5"
+        )
+        let avcLC = HLSQualityVariant(
+            id: "avc_720_lc",
+            label: "720p",
+            width: 1280,
+            height: 720,
+            peakBitrate: 243_822,
+            variantURL: URL(string: "https://example.com/avc_720_lc.m3u8")!,
+            audioGroupID: "234",
+            codecs: "avc1.640020,mp4a.40.2"
+        )
+        let av1High = HLSQualityVariant(
+            id: "av1_1080",
+            label: "1080p",
+            width: 1920,
+            height: 1080,
+            peakBitrate: 900_000,
+            variantURL: URL(string: "https://example.com/av1_1080.m3u8")!,
+            audioGroupID: "234",
+            codecs: "av01.0.08M.08,mp4a.40.2"
+        )
+        let picked = WebMediaDownloader.selectPreferredHLSVariant(from: [vp9High, avcHE, avcLC, av1High])
+        XCTAssertEqual(picked?.id, "avc_720_lc")
+        XCTAssertEqual(picked?.audioGroupID, "234")
+
+        // Past-1MiB reachability check must always exceed 1,048,576 bytes when clen > 1.05 MB
+        // (catches YouTube's 1 MiB PO-token block on 1.2-1.4 MB audio tracks like wGIOVWPEPgc/RUsUQ9tRHHQ).
+        XCTAssertNil(YouTubeStreamResolver.reachabilityProbeMidOffset(forContentLength: 900_000))
+        if let mid123 = YouTubeStreamResolver.reachabilityProbeMidOffset(forContentLength: 1_236_960) {
+            XCTAssertGreaterThanOrEqual(mid123, 1_048_576)
+            XCTAssertLessThan(mid123 + 1023, 1_236_960)
+        } else {
+            XCTFail("Expected reachability mid offset for 1.23 MB track")
+        }
+        if let mid455 = YouTubeStreamResolver.reachabilityProbeMidOffset(forContentLength: 4_557_665) {
+            XCTAssertGreaterThanOrEqual(mid455, 1_048_576)
+        } else {
+            XCTFail("Expected reachability mid offset for 4.55 MB track")
+        }
     }
 }

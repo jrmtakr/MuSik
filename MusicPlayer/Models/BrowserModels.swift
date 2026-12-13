@@ -149,6 +149,7 @@ struct HLSQualityVariant: Identifiable, Hashable {
     let peakBitrate: Double
     let variantURL: URL?
     let audioGroupID: String?
+    let codecs: String?
 
     init(
         id: String,
@@ -157,7 +158,8 @@ struct HLSQualityVariant: Identifiable, Hashable {
         height: Int,
         peakBitrate: Double,
         variantURL: URL? = nil,
-        audioGroupID: String? = nil
+        audioGroupID: String? = nil,
+        codecs: String? = nil
     ) {
         self.id = id
         self.label = label
@@ -166,6 +168,7 @@ struct HLSQualityVariant: Identifiable, Hashable {
         self.peakBitrate = peakBitrate
         self.variantURL = variantURL
         self.audioGroupID = audioGroupID
+        self.codecs = codecs
     }
 }
 

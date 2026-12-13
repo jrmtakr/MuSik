@@ -1394,6 +1394,12 @@ final class MediaManager {
             loadLocalFiles()
             return false
         }
+        if !isPlayableCachedMediaItem(item) {
+            try? FileManager.default.removeItem(at: item.fileURL)
+            errorMessage = "Cached file for \"\(item.displayTitle)\" was incomplete — please tap again to re-cache."
+            loadLocalFiles()
+            return false
+        }
         if !Self.ensureLockScreenReadableProtection(at: item.fileURL) {
             needsProtectionRepairRetry = true
         }

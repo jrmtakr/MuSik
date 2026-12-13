@@ -319,12 +319,12 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
 
         let updatedCookies = await Self.youtubeCookieHeader(forceRefresh: true, timeoutSeconds: 0.6) ?? cookiesHeader
         let patchedStreams = result.streams.compactMap { stream -> DetectedBrowserMedia? in
-            if stream.url.absoluteString.lowercased().contains("ump=1") {
+            if WebMediaDownloader.isSABROrUMPURL(stream.url) {
                 return nil
             }
             let cleanedMainURL = stream.isHLS ? stream.url : YouTubeStreamResolver.cleanGooglevideoURL(stream.url)
             let cleanedPairedURL = stream.pairedAudioURL.flatMap { paired -> URL? in
-                guard !paired.absoluteString.lowercased().contains("ump=1") else { return nil }
+                guard !WebMediaDownloader.isSABROrUMPURL(paired) else { return nil }
                 return YouTubeStreamResolver.cleanGooglevideoURL(paired)
             }
             let streamReferer = stream.referer.flatMap(URL.init(string:)) ?? resolvedContextURL

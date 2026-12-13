@@ -810,6 +810,31 @@ enum FFmpegMediaService {
         }
         outStream.pointee.codecpar.pointee.codec_tag = 0
 
+        let inFormatName = inputFmtCtx.pointee.iformat?.pointee.name.flatMap { String(cString: $0) } ?? ""
+        let needsADTSFilter = inPar.pointee.codec_id == AV_CODEC_ID_AAC
+            && (inFormatName.contains("mpegts") || inFormatName.contains("hls") || inFormatName == "aac")
+        var audioBSF: UnsafeMutablePointer<AVBSFContext>?
+        defer {
+            if let bsf = audioBSF {
+                var freePtr: UnsafeMutablePointer<AVBSFContext>? = bsf
+                av_bsf_free(&freePtr)
+            }
+        }
+        if needsADTSFilter, let filter = av_bsf_get_by_name("aac_adtstoasc") {
+            var bsf: UnsafeMutablePointer<AVBSFContext>?
+            if av_bsf_alloc(filter, &bsf) >= 0, let bsf {
+                avcodec_parameters_copy(bsf.pointee.par_in, inPar)
+                bsf.pointee.time_base_in = inStream.pointee.time_base
+                if av_bsf_init(bsf) >= 0 {
+                    avcodec_parameters_copy(outStream.pointee.codecpar, bsf.pointee.par_out)
+                    audioBSF = bsf
+                } else {
+                    var freePtr: UnsafeMutablePointer<AVBSFContext>? = bsf
+                    av_bsf_free(&freePtr)
+                }
+            }
+        }
+
         if let flags = outputFmtCtx.pointee.oformat?.pointee.flags, (flags & AVFMT_NOFILE) == 0 {
             var pb: UnsafeMutablePointer<AVIOContext>?
             guard avio_open(&pb, outputURL.path, AVIO_FLAG_WRITE) >= 0 else { return false }
@@ -825,16 +850,37 @@ enum FFmpegMediaService {
 
         while av_read_frame(inputFmtCtx, pkt) >= 0 {
             if pkt.pointee.stream_index == audioStreamIndex {
-                writeRescaledPacket(
-                    pkt,
-                    inTimeBase: inStream.pointee.time_base,
-                    outTimeBase: outStream.pointee.time_base,
-                    outIndex: 0,
-                    outCtx: outputFmtCtx,
-                    lastDtsByOutStream: &lastDts
-                )
+                if let audioBSF {
+                    if av_bsf_send_packet(audioBSF, pkt) >= 0 {
+                        av_packet_unref(pkt)
+                        while av_bsf_receive_packet(audioBSF, pkt) >= 0 {
+                            writeRescaledPacket(
+                                pkt,
+                                inTimeBase: audioBSF.pointee.time_base_out,
+                                outTimeBase: outStream.pointee.time_base,
+                                outIndex: 0,
+                                outCtx: outputFmtCtx,
+                                lastDtsByOutStream: &lastDts
+                            )
+                            av_packet_unref(pkt)
+                        }
+                    } else {
+                        av_packet_unref(pkt)
+                    }
+                } else {
+                    writeRescaledPacket(
+                        pkt,
+                        inTimeBase: inStream.pointee.time_base,
+                        outTimeBase: outStream.pointee.time_base,
+                        outIndex: 0,
+                        outCtx: outputFmtCtx,
+                        lastDtsByOutStream: &lastDts
+                    )
+                    av_packet_unref(pkt)
+                }
+            } else {
+                av_packet_unref(pkt)
             }
-            av_packet_unref(pkt)
         }
 
         let trailerRet = av_write_trailer(outputFmtCtx)

@@ -22,6 +22,9 @@ enum YouTubeStreamResolver {
     static let androidVRClientVersion = "1.65.10"
     static let androidVRUserAgent =
         "com.google.android.apps.youtube.vr.oculus/\(androidVRClientVersion) (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    static let visionOSClientVersion = "0.1"
+    static let visionOSUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
     private enum ProbeBucket: Hashable {
         case progressive(String)
@@ -217,8 +220,9 @@ enum YouTubeStreamResolver {
                 return nil
             }
             let validStreams = entry.result.streams.filter { stream in
-                YouTubeStreamResolver.isStreamURLUnexpired(stream.url)
-                    && (stream.pairedAudioURL.map { YouTubeStreamResolver.isStreamURLUnexpired($0) } ?? true)
+                !WebMediaDownloader.isSABROrUMPURL(stream.url)
+                    && YouTubeStreamResolver.isStreamURLUnexpired(stream.url)
+                    && (stream.pairedAudioURL.map { !WebMediaDownloader.isSABROrUMPURL($0) && YouTubeStreamResolver.isStreamURLUnexpired($0) } ?? true)
             }
             guard !validStreams.isEmpty else {
                 entries.removeValue(forKey: key)
@@ -267,6 +271,41 @@ enum YouTubeStreamResolver {
     static func cacheVisitorData(_ value: String?) async {
         guard let value, !value.isEmpty else { return }
         await visitorCache.store(value)
+    }
+
+    private static func fetchFreshVisitorData() async -> String? {
+        guard let apiURL = URL(string: "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false") else {
+            return nil
+        }
+        let body: [String: Any] = [
+            "context": [
+                "client": [
+                    "clientName": "WEB",
+                    "clientVersion": "2.20260301.01.00",
+                    "hl": "en",
+                    "gl": "US"
+                ]
+            ]
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        var req = URLRequest(url: apiURL)
+        req.httpMethod = "POST"
+        req.httpBody = bodyData
+        req.timeoutInterval = 3.5
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(visionOSUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+        guard let (data, resp) = try? await ephemeralAPISession.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rc = json["responseContext"] as? [String: Any],
+              let vd = (rc["visitorData"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !vd.isEmpty else {
+            return nil
+        }
+        await visitorCache.store(vd)
+        return vd
     }
 
     static func resolveStreams(
@@ -354,8 +393,10 @@ enum YouTubeStreamResolver {
         if let visitorData, !visitorData.isEmpty {
             resolvedVisitorData = visitorData
             await visitorCache.store(visitorData)
+        } else if let cached = await visitorCache.current() {
+            resolvedVisitorData = cached
         } else {
-            resolvedVisitorData = await visitorCache.current()
+            resolvedVisitorData = await fetchFreshVisitorData()
         }
 
         let visitorDataForRequests = resolvedVisitorData
@@ -363,6 +404,7 @@ enum YouTubeStreamResolver {
         var fallbackResults: [YouTubeResolvedResult] = []
         var lastErrorReason: String?
         var fallbackMeta: YouTubeResolvedResult?
+        let cachedSTS = await stsCache.current()
 
         @Sendable
         func evaluateCandidate(_ candidate: YouTubeResolvedResult?) async -> Bool {
@@ -404,13 +446,26 @@ enum YouTubeStreamResolver {
             return false
         }
 
-        // 1. ANDROID (+ concurrent IOS when interactiveFast so Discover/Trending always carry IOS HLS fallback).
-        //    When retrying after playback failure (`preferAlternateClients`), skip ANDROID Stage 1 and escalate directly
-        //    to IOS / ANDROID_VR / MWEB / MobileWeb instead of repeating the same CDN URLs.
+        // 1. Race VISIONOS (delivers non-SABR, non-1MB-throttled H.264/AAC HLS) alongside ANDROID & IOS.
+        //    When retrying after playback failure (`preferAlternateClients`), prioritize VISIONOS + alternate clients.
         if !preferAlternateClients {
             await withTaskGroup(of: (Int, YouTubeResolvedResult?).self) { stage1 in
                 stage1.addTask {
                     (0, await fetchInnerTube(
+                        videoID: videoID,
+                        sourcePageURL: url,
+                        clientName: "VISIONOS",
+                        clientHeaderID: "101",
+                        clientVersion: visionOSClientVersion,
+                        userAgent: visionOSUserAgent,
+                        extraClientFields: [:],
+                        visitorData: visitorDataForRequests,
+                        cookiesHeader: nil,
+                        signatureTimestamp: cachedSTS
+                    ))
+                }
+                stage1.addTask {
+                    (1, await fetchInnerTube(
                         videoID: videoID,
                         sourcePageURL: url,
                         clientName: "ANDROID",
@@ -422,12 +477,12 @@ enum YouTubeStreamResolver {
                             "osVersion": "14",
                             "androidSdkVersion": 34
                         ],
-                        visitorData: visitorDataForRequests,
+                        visitorData: nil,
                         cookiesHeader: nil
                     ))
                 }
                 stage1.addTask {
-                    (1, await fetchInnerTube(
+                    (2, await fetchInnerTube(
                         videoID: videoID,
                         sourcePageURL: url,
                         clientName: "IOS",
@@ -440,7 +495,7 @@ enum YouTubeStreamResolver {
                             "osName": "iPhone",
                             "osVersion": "18.3.2"
                         ],
-                        visitorData: visitorDataForRequests,
+                        visitorData: nil,
                         cookiesHeader: nil
                     ))
                 }
@@ -453,25 +508,41 @@ enum YouTubeStreamResolver {
                 }
             }
 
-            // If Web visitorData caused ANDROID/IOS to fail/require login, retry ANDROID cleanly without visitorData.
-            if workingResults.isEmpty, !Task.isCancelled, visitorDataForRequests != nil {
-                let cleanAndroid = await fetchInnerTube(
+            // If cached visitorData went stale for VISIONOS, refresh visitorData + STS once cleanly.
+            if workingResults.isEmpty, !Task.isCancelled,
+               let refreshedVD = await fetchFreshVisitorData(),
+               refreshedVD != visitorDataForRequests {
+                let sts = cachedSTS ?? (await currentSignatureTimestamp())
+                let freshVision = await fetchInnerTube(
                     videoID: videoID,
                     sourcePageURL: url,
-                    clientName: "ANDROID",
-                    clientHeaderID: "3",
-                    clientVersion: androidClientVersion,
-                    userAgent: androidClientUserAgent,
-                    extraClientFields: [
-                        "osName": "Android",
-                        "osVersion": "14",
-                        "androidSdkVersion": 34
-                    ],
-                    visitorData: nil,
-                    cookiesHeader: nil
+                    clientName: "VISIONOS",
+                    clientHeaderID: "101",
+                    clientVersion: visionOSClientVersion,
+                    userAgent: visionOSUserAgent,
+                    extraClientFields: [:],
+                    visitorData: refreshedVD,
+                    cookiesHeader: nil,
+                    signatureTimestamp: sts
                 )
-                _ = await evaluateCandidate(cleanAndroid)
+                _ = await evaluateCandidate(freshVision)
             }
+        } else {
+            let freshVD = await fetchFreshVisitorData() ?? visitorDataForRequests
+            let sts = cachedSTS ?? (await currentSignatureTimestamp())
+            let retryVision = await fetchInnerTube(
+                videoID: videoID,
+                sourcePageURL: url,
+                clientName: "VISIONOS",
+                clientHeaderID: "101",
+                clientVersion: visionOSClientVersion,
+                userAgent: visionOSUserAgent,
+                extraClientFields: [:],
+                visitorData: freshVD,
+                cookiesHeader: nil,
+                signatureTimestamp: sts
+            )
+            _ = await evaluateCandidate(retryVision)
         }
 
         // 2A. Clean native mobile/VR clients first so ANDROID / ANDROID_VR are never starved by embed/web clients.
@@ -653,12 +724,11 @@ enum YouTubeStreamResolver {
                         (1, await fetchInnerTube(
                             videoID: videoID,
                             sourcePageURL: tvPageURL,
-                            clientName: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                            clientHeaderID: "85",
-                            clientVersion: "2.0",
+                            clientName: "TVHTML5_SIMPLY",
+                            clientHeaderID: "75",
+                            clientVersion: "1.0",
                             userAgent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
                             extraClientFields: [:],
-                            extraContextFields: ["thirdParty": ["embedUrl": "https://www.youtube.com/"]],
                             visitorData: nil,
                             cookiesHeader: signedIn ? resolvedCookies : nil,
                             signatureTimestamp: sts
@@ -932,12 +1002,21 @@ enum YouTubeStreamResolver {
         return URLSession(configuration: config)
     }()
 
+    static func reachabilityProbeMidOffset(forContentLength clen: Int64) -> Int64? {
+        guard clen > 1_050_000 else { return nil }
+        let midOffset = min(clen - 1024, max(1_150_000, clen / 2))
+        return (midOffset + 1023 < clen) ? midOffset : nil
+    }
+
     private static func isURLReachable(_ url: URL, headers: [String: String]?) async -> Bool {
-        // Probe both byte 0 and a mid-stream offset (1.8 MB when clen allows) with bounded 1 KB Range requests:
-        // YouTube CDN lets un-tokened adaptive streams read the first ~500-800 KB (206) then blocks later chunks (403),
-        // while progressive MP4s (e.g. itag=18) and valid streams stay 206 through EOF.
+        // Probe byte 0 and a past-1MiB mid-stream offset (`>= 1,150,000` when `clen` allows) with bounded requests:
+        // YouTube CDN lets un-PO-tokened ANDROID/IOS adaptive streams read up to 1,048,575 bytes (206) then
+        // hard-blocks bytes >= 1,048,576 (403), while HLS manifests (.m3u8) and unlocked streams succeed through EOF.
+        if WebMediaDownloader.isSABROrUMPURL(url) {
+            return false
+        }
         let lower = url.absoluteString.lowercased()
-        let isPlaylist = url.pathExtension.lowercased() == "m3u8" || lower.contains(".m3u8")
+        let isPlaylist = url.pathExtension.lowercased() == "m3u8" || lower.contains(".m3u8") || lower.contains("/manifest/hls")
 
         @Sendable
         func probeRange(_ rangeHeader: String?) async -> Bool {
@@ -950,10 +1029,17 @@ enum YouTubeStreamResolver {
             }
             do {
                 let (data, resp) = try await ephemeralProbeSession.data(for: req)
-                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
                     return false
                 }
-                return !data.isEmpty
+                if WebMediaDownloader.isInvalidMediaPayloadHeader(data) {
+                    return false
+                }
+                if isPlaylist {
+                    let prefix = String(data: data.prefix(512), encoding: .utf8) ?? ""
+                    return prefix.contains("#EXTM3U")
+                }
+                return true
             } catch {
                 return false
             }
@@ -965,15 +1051,12 @@ enum YouTubeStreamResolver {
            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
            let clenStr = comps.queryItems?.first(where: { $0.name.lowercased() == "clen" })?.value,
            let clen = Int64(clenStr),
-           clen > 1_500_000 {
-            let midOffset = min(1_800_000, max(900_000, clen / 2))
-            if midOffset + 1023 < clen {
-                async let firstOK = probeRange(initialRange)
-                async let midOK = probeRange("bytes=\(midOffset)-\(midOffset + 1023)")
-                let head = await firstOK
-                let mid = await midOK
-                return head && mid
-            }
+           let midOffset = reachabilityProbeMidOffset(forContentLength: clen) {
+            async let firstOK = probeRange(initialRange)
+            async let midOK = probeRange("bytes=\(midOffset)-\(midOffset + 1023)")
+            let head = await firstOK
+            let mid = await midOK
+            return head && mid
         }
 
         return await probeRange(initialRange)

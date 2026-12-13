@@ -722,7 +722,7 @@ final class DiscoverQueueService {
     ) -> [DetectedBrowserMedia] {
         var expanded: [DetectedBrowserMedia] = []
         for candidate in candidateStreams {
-            if candidate.url.absoluteString.lowercased().contains("ump=1") { continue }
+            if WebMediaDownloader.isSABROrUMPURL(candidate.url) { continue }
             let cleanMainURL = candidate.isHLS ? candidate.url : YouTubeStreamResolver.cleanGooglevideoURL(candidate.url)
 
             if candidate.pairedAudioURL == nil {
@@ -744,7 +744,7 @@ final class DiscoverQueueService {
                     )
                 )
             } else if let paired = candidate.pairedAudioURL,
-                      !paired.absoluteString.lowercased().contains("ump=1") {
+                      !WebMediaDownloader.isSABROrUMPURL(paired) {
                 let cleanAudio = YouTubeStreamResolver.cleanGooglevideoURL(paired)
                 expanded.append(
                     DetectedBrowserMedia(

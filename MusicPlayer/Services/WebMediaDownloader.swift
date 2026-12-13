@@ -1750,18 +1750,14 @@ final class WebMediaDownloader {
         var separateAudioURL: URL?
 
         if initialParsed.isMaster {
-            guard !initialParsed.variants.isEmpty else { return nil }
-            let chosenVariant: HLSQualityVariant?
-            if let minimumBitrate, minimumBitrate > 0 {
-                chosenVariant = initialParsed.variants.min { abs($0.peakBitrate - minimumBitrate) < abs($1.peakBitrate - minimumBitrate) }
-            } else {
-                let capped = initialParsed.variants.filter { $0.height == 0 || $0.height <= 1080 }
-                chosenVariant = capped.max { $0.peakBitrate < $1.peakBitrate } ?? initialParsed.variants.last
-            }
-            guard let chosenURL = chosenVariant?.variantURL else { return nil }
+            guard let chosenVariant = Self.selectPreferredHLSVariant(
+                from: initialParsed.variants,
+                minimumBitrate: minimumBitrate
+            ) else { return nil }
+            guard let chosenURL = chosenVariant.variantURL else { return nil }
             guard let subText = await fetchText(from: chosenURL, headers: headers) else { return nil }
             parsedVideo = parseM3U8(text: subText, baseURL: chosenURL)
-            if let groupID = chosenVariant?.audioGroupID {
+            if let groupID = chosenVariant.audioGroupID {
                 separateAudioURL = initialParsed.audioGroupURLs[groupID]
             } else {
                 separateAudioURL = initialParsed.audioGroupURLs.values.first
@@ -1857,10 +1853,7 @@ final class WebMediaDownloader {
             )
             videoJoined = await videoTask
             audioJoined = await audioTask
-            if videoJoined == nil {
-                return nil
-            }
-            if audioJoined == nil && Task.isCancelled {
+            if videoJoined == nil || audioJoined == nil {
                 return nil
             }
         } else {
@@ -1906,9 +1899,7 @@ final class WebMediaDownloader {
                 finalOK = true
             } else {
                 try? FileManager.default.removeItem(at: finalMP4URL)
-                finalOK = await Task.detached(priority: .userInitiated) {
-                    FFmpegMediaService.remuxToMP4(inputURL: videoJoined.url, outputURL: finalMP4URL)
-                }.value
+                return nil
             }
         } else {
             finalOK = await Task.detached(priority: .userInitiated) {
@@ -2277,7 +2268,8 @@ final class WebMediaDownloader {
                                     height: h,
                                     peakBitrate: bandwidth,
                                     variantURL: resolved,
-                                    audioGroupID: audioGroupID?.isEmpty == false ? audioGroupID : nil
+                                    audioGroupID: audioGroupID?.isEmpty == false ? audioGroupID : nil,
+                                    codecs: attrs["CODECS"]
                                 )
                             )
                         }
@@ -2375,6 +2367,42 @@ final class WebMediaDownloader {
             hasUnsupportedEncryption: hasUnsupportedEncryption,
             isLiveWithoutEndList: !hasEndList && totalDuration < 15
         )
+    }
+
+    nonisolated static func isMP4CompatibleHLSVideoVariant(_ variant: HLSQualityVariant) -> Bool {
+        guard let rawCodecs = variant.codecs?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !rawCodecs.isEmpty else {
+            return true
+        }
+        if rawCodecs.contains("vp09") || rawCodecs.contains("vp9") || rawCodecs.contains("vp08") || rawCodecs.contains("av01") {
+            return false
+        }
+        return rawCodecs.contains("avc1") || rawCodecs.contains("hvc1") || rawCodecs.contains("hev1") || rawCodecs.contains("mp4v") || rawCodecs.contains("mp4a")
+    }
+
+    nonisolated static func selectPreferredHLSVariant(
+        from variants: [HLSQualityVariant],
+        minimumBitrate: Double? = nil
+    ) -> HLSQualityVariant? {
+        guard !variants.isEmpty else { return nil }
+        if let minimumBitrate, minimumBitrate > 0 {
+            return variants.min { abs($0.peakBitrate - minimumBitrate) < abs($1.peakBitrate - minimumBitrate) }
+        }
+        let capped = variants.filter { $0.height == 0 || $0.height <= 1080 }
+        let basePool = capped.isEmpty ? variants : capped
+        let compatible = basePool.filter { isMP4CompatibleHLSVideoVariant($0) }
+        let pool = compatible.isEmpty ? basePool : compatible
+        return pool.max { lhs, rhs in
+            if lhs.height != rhs.height {
+                return lhs.height < rhs.height
+            }
+            let lhsAACLC = !(lhs.codecs?.lowercased().contains("mp4a.40.5") ?? false)
+            let rhsAACLC = !(rhs.codecs?.lowercased().contains("mp4a.40.5") ?? false)
+            if lhsAACLC != rhsAACLC {
+                return !lhsAACLC && rhsAACLC
+            }
+            return lhs.peakBitrate < rhs.peakBitrate
+        }
     }
 
     private func parseM3U8Attributes(_ input: String) -> [String: String] {
@@ -3476,7 +3504,7 @@ private final class StreamingTempMultiplexer: NSObject, URLSessionDataDelegate, 
                 return .cancel
             }
             let mime = response.mimeType?.lowercased() ?? ""
-            if mime.contains("html") || mime.contains("json") || mime.contains("yt-ump") {
+            if mime.contains("html") || mime.contains("json") || mime.contains("yt-ump") || mime.contains("sabr") {
                 mode = .finished(.rejectedMIME)
                 return .cancel
             }
