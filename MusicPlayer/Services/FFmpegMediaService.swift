@@ -820,7 +820,7 @@ enum FFmpegMediaService {
         }
 
         var outCtx: UnsafeMutablePointer<AVFormatContext>?
-        guard avformat_alloc_output_context2(&outCtx, nil, "ipod", outputURL.path) >= 0,
+        guard avformat_alloc_output_context2(&outCtx, nil, "mp4", outputURL.path) >= 0,
               let outputFmtCtx = outCtx else {
             return false
         }
@@ -874,7 +874,11 @@ enum FFmpegMediaService {
             outputFmtCtx.pointee.pb = pb
         }
 
-        guard avformat_write_header(outputFmtCtx, nil) >= 0 else { return false }
+        var muxOpts: OpaquePointer?
+        av_dict_set(&muxOpts, "movflags", "+faststart", 0)
+        let hdrRet = avformat_write_header(outputFmtCtx, &muxOpts)
+        av_dict_free(&muxOpts)
+        guard hdrRet >= 0 else { return false }
 
         var pkt = av_packet_alloc()
         defer { av_packet_free(&pkt) }
