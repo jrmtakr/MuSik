@@ -539,6 +539,9 @@ final class DiscoverQueueService {
             lastPlayAttemptStartedPlayback = false
             if userTapped {
                 mm.statusMessage = "\"\(discoverItem.title)\" unavailable — finding next..."
+                Task { @MainActor in
+                    await self.playNextAutoDiscover(after: nil, forceAdvance: true)
+                }
             }
             return false
         }
@@ -926,7 +929,7 @@ final class DiscoverQueueService {
         guard playedDiscoverStack.count >= 2 else { return false }
         _ = playedDiscoverStack.popLast()
         guard let prev = playedDiscoverStack.popLast() else { return false }
-        return await playItem(prev)
+        return await playItem(prev, userTapped: true)
     }
 
     nonisolated static func selectBackupLibraryTrack(

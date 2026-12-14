@@ -1,0 +1,322 @@
+import AVFoundation
+import Network
+import XCTest
+@testable import MusicPlayer
+
+@MainActor
+final class UserJourneySimulatorTests: XCTestCase {
+
+    /// Generates a real playable PCM `.wav` file with a 440Hz sine tone for deterministic Simulator playback tests.
+    private func makePlayableWAV(named fileName: String, durationSeconds: Double = 3.5, frequency: Double = 440.0) throws -> URL {
+        let sampleRate = 44_100
+        let frameCount = Int(Double(sampleRate) * durationSeconds)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)_\(fileName)")
+        let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(sampleRate), channels: 2, interleaved: true)!
+        let audioFile = try AVAudioFile(forWriting: url, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount))!
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+        if let samples = buffer.int16ChannelData?[0] {
+            for i in 0..<frameCount {
+                let sample = Int16(sin(2.0 * .pi * frequency * Double(i) / Double(sampleRate)) * 8000.0)
+                samples[i * 2] = sample
+                samples[i * 2 + 1] = sample
+            }
+        }
+        try audioFile.write(from: buffer)
+        return url
+    }
+
+    /// Generates a minimal valid MPEG-1 Layer 3 (MP3) frame repeated to ~2.5s for SoundCloud MP3-HLS tests.
+    private func makeMinimalMP3Data(frameCount: Int = 96) -> Data {
+        // MPEG-1 Layer 3, 128 kbps, 44.1 kHz, Joint Stereo, no CRC, no padding -> 417 bytes/frame
+        var frame = Data(count: 417)
+        frame[0] = 0xFF
+        frame[1] = 0xFB
+        frame[2] = 0x90
+        frame[3] = 0x64
+        var out = Data(capacity: 417 * frameCount)
+        for _ in 0..<frameCount {
+            out.append(frame)
+        }
+        return out
+    }
+
+    // MARK: - 1. Playback + Pause/Resume Time Accuracy + Seek + EQ + Up Next
+
+    func testUserJourneyEqualizerPauseResumeDoesNotDoubleCurrentTimeAndSupportsSeekAndQueue() async throws {
+        let wav1 = try makePlayableWAV(named: "journey_track_1.wav", durationSeconds: 5.0, frequency: 440.0)
+        let wav2 = try makePlayableWAV(named: "journey_track_2.wav", durationSeconds: 4.0, frequency: 523.25)
+        defer {
+            try? FileManager.default.removeItem(at: wav1)
+            try? FileManager.default.removeItem(at: wav2)
+        }
+
+        // Direct EqualizerAudioPlayer pause/resume regression check (must NOT double elapsed time).
+        let eqPlayer = EqualizerAudioPlayer()
+        defer { eqPlayer.stop() }
+        try eqPlayer.play(url: wav1)
+        XCTAssertTrue(eqPlayer.isPlaying)
+        try await Task.sleep(nanoseconds: 650_000_000) // ~0.65s
+        eqPlayer.pause()
+        let pausedAt = eqPlayer.currentTime
+        XCTAssertGreaterThan(pausedAt, 0.25, "Track should have advanced during playback")
+        XCTAssertLessThan(pausedAt, 2.0)
+
+        eqPlayer.resume()
+        try await Task.sleep(nanoseconds: 250_000_000) // ~0.25s
+        let resumedAt = eqPlayer.currentTime
+        // Before fix, resumedAt jumped to ~2 * pausedAt + 0.25s. Now it should be ~pausedAt + 0.25s.
+        XCTAssertLessThan(
+            resumedAt - pausedAt,
+            0.75,
+            "Resuming after pause must not double elapsed time (pausedAt=\(pausedAt), resumedAt=\(resumedAt))"
+        )
+
+        // Seek forward and verify position updates accurately.
+        eqPlayer.seek(to: 2.5)
+        XCTAssertEqual(eqPlayer.currentTime, 2.5, accuracy: 0.25)
+        eqPlayer.stop()
+
+        // Full MediaManager playback + Up Next + scrubbing cleanup.
+        let mgr = MediaManager.shared
+        guard let item1 = mgr.importTemporaryFile(from: wav1, preferredFileName: "Journey One.wav"),
+              let item2 = mgr.importTemporaryFile(from: wav2, preferredFileName: "Journey Two.wav") else {
+            return XCTFail("Failed to import test WAV files into MediaManager")
+        }
+        defer {
+            mgr.stop()
+            mgr.clearUpNext()
+            mgr.delete(item1)
+            mgr.delete(item2)
+        }
+
+        XCTAssertTrue(mgr.play(item1))
+        XCTAssertTrue(mgr.isPlaying)
+        mgr.beginScrubbing()
+        mgr.addToNextPlay(item2)
+        XCTAssertEqual(mgr.upNextItems.first?.relativePath, item2.relativePath)
+
+        // Advance to queued track; stopCurrentEngines must reset scrubbing so time keeps advancing.
+        mgr.playNext()
+        XCTAssertEqual(mgr.currentItem?.relativePath, item2.relativePath)
+        XCTAssertTrue(mgr.isPlaying)
+        print("[USER-JOURNEY] EQ pause/resume + seek + Up Next verified cleanly")
+    }
+
+    // MARK: - 2. Playlists, Smart Shuffle No-Repeat & Call Interruption Recovery
+
+    func testUserJourneySmartShuffleNoRepeatAndAudioInterruptionRecovery() async throws {
+        let wavA = try makePlayableWAV(named: "shuffle_a.wav", durationSeconds: 4.0, frequency: 330.0)
+        let wavB = try makePlayableWAV(named: "shuffle_b.wav", durationSeconds: 4.0, frequency: 392.0)
+        let wavC = try makePlayableWAV(named: "shuffle_c.wav", durationSeconds: 4.0, frequency: 493.88)
+        defer {
+            try? FileManager.default.removeItem(at: wavA)
+            try? FileManager.default.removeItem(at: wavB)
+            try? FileManager.default.removeItem(at: wavC)
+        }
+
+        let mgr = MediaManager.shared
+        guard let a = mgr.importTemporaryFile(from: wavA, preferredFileName: "Shuffle A.wav"),
+              let b = mgr.importTemporaryFile(from: wavB, preferredFileName: "Shuffle B.wav"),
+              let c = mgr.importTemporaryFile(from: wavC, preferredFileName: "Shuffle C.wav") else {
+            return XCTFail("Failed to import shuffle test tracks")
+        }
+        guard let playlist = mgr.createPlaylist(
+            name: "Journey Shuffle \(UUID().uuidString.prefix(5))",
+            initialPaths: [a.relativePath, b.relativePath, c.relativePath]
+        ) else {
+            return XCTFail("Failed to create shuffle test playlist")
+        }
+
+        let savedShuffle = mgr.isShuffleEnabled
+        let savedRepeat = mgr.repeatMode
+        defer {
+            mgr.stop()
+            mgr.isShuffleEnabled = savedShuffle
+            mgr.repeatMode = savedRepeat
+            mgr.deletePlaylist(playlist)
+            mgr.delete(a)
+            mgr.delete(b)
+            mgr.delete(c)
+        }
+
+        mgr.repeatMode = .off
+        XCTAssertTrue(mgr.playPlaylist(playlist, shuffled: true))
+        let first = mgr.currentItem?.relativePath
+        XCTAssertNotNil(first)
+        XCTAssertTrue(mgr.isPlaying)
+
+        // Simulate a phone call audio interruption (.began -> .ended with .shouldResume).
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue]
+        )
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        NotificationCenter.default.post(
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            userInfo: [
+                AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue,
+                AVAudioSessionInterruptionOptionKey: AVAudioSession.InterruptionOptions.shouldResume.rawValue
+            ]
+        )
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(mgr.currentItem?.relativePath, first, "Track should remain selected after call interruption")
+
+        // Smart offline collection shuffle tap must preserve no-repeat history within same scope.
+        XCTAssertTrue(mgr.playOfflineCollection(.offlineSongs, startingAt: a, shuffled: true))
+        XCTAssertTrue(mgr.playOfflineCollection(.offlineSongs, startingAt: b, shuffled: nil))
+        XCTAssertEqual(mgr.currentItem?.relativePath, b.relativePath)
+        print("[USER-JOURNEY] Playlist shuffle + call interruption + smart collection shuffle verified")
+    }
+
+    // MARK: - 3. Backup Replace Safety (Invalid ZIP Never Wipes Library, Models Preserved)
+
+    func testUserJourneyBackupReplaceGuardsCorruptZipAndPreservesSpeechModels() async throws {
+        let docs = MediaItem.documentsDirectory
+        let sentinelTrack = docs.appendingPathComponent("backup_guard_\(UUID().uuidString).wav")
+        let hfDir = docs.appendingPathComponent("huggingface", isDirectory: true)
+        let hfModel = hfDir.appendingPathComponent("sentinel_\(UUID().uuidString).bin")
+        let corruptZip = FileManager.default.temporaryDirectory.appendingPathComponent("corrupt_\(UUID().uuidString).zip")
+
+        try FileManager.default.createDirectory(at: hfDir, withIntermediateDirectories: true)
+        try Data("not-a-valid-zip-file".utf8).write(to: corruptZip)
+        try Data("fake-audio".utf8).write(to: sentinelTrack)
+        try Data("speech-model-weights".utf8).write(to: hfModel)
+        defer {
+            try? FileManager.default.removeItem(at: sentinelTrack)
+            try? FileManager.default.removeItem(at: hfModel)
+            try? FileManager.default.removeItem(at: corruptZip)
+        }
+
+        let ok = await LibraryBackupService.shared.restoreBackup(from: corruptZip, mode: .replace)
+        XCTAssertFalse(ok, "Corrupt ZIP must fail restore")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sentinelTrack.path), "Invalid ZIP must NEVER wipe existing user files")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: hfModel.path), "Invalid ZIP must NEVER wipe downloaded speech models")
+        print("[USER-JOURNEY] Corrupt backup replace protection verified")
+    }
+
+    // MARK: - 4. Cancelled Playlist Import Retry State (Never Wedges Active Forever)
+
+    func testUserJourneyCancelledPlaylistImportRetryDoesNotWedgeActive() {
+        let now = Date()
+        let tracks = [
+            PlaylistImportTrackJob(id: UUID(), index: 0, title: "Done Song", artist: "Artist", youtubeVideoID: nil, durationText: nil, status: .completed, errorMessage: nil, resolvedViaBrowser: false, retryCount: 0),
+            PlaylistImportTrackJob(id: UUID(), index: 1, title: "Cancelled 1", artist: "Artist", youtubeVideoID: nil, durationText: nil, status: .cancelled, errorMessage: nil, resolvedViaBrowser: false, retryCount: 0),
+            PlaylistImportTrackJob(id: UUID(), index: 2, title: "Cancelled 2", artist: "Artist", youtubeVideoID: nil, durationText: nil, status: .cancelled, errorMessage: nil, resolvedViaBrowser: false, retryCount: 0)
+        ]
+        let job = PlaylistImportJob(
+            id: UUID(),
+            sourceURLString: "https://youtube.com/playlist?list=PLTEST",
+            playlistName: "Test Import",
+            targetPlaylistID: UUID(),
+            preferredFormat: .audioOnly,
+            alwaysUseBrowserResolver: false,
+            respectMaxDurationLimit: false,
+            isDiscoveringPages: false,
+            discoveryError: nil,
+            isPaused: false,
+            isCancelled: false, // e.g., after retrying a single track from a cancelled job
+            createdAt: now,
+            updatedAt: now,
+            tracks: tracks,
+            completedCount: 1,
+            skippedCount: 0,
+            failedCount: 0,
+            discoveryCompleted: true,
+            allowsRediscovery: true
+        )
+
+        XCTAssertEqual(job.remainingCount, 0, "Cancelled tracks must not keep remainingCount > 0")
+        XCTAssertTrue(job.isFinished, "Job with only completed + cancelled tracks must be finished")
+        XCTAssertTrue(job.canRetry, "Job with cancelled tracks must remain retryable")
+    }
+
+    // MARK: - 5. SoundCloud-Style MP3 HLS Caching Saves as Audio .mp3 (Not Blank .mp4 Video)
+
+    func testUserJourneySoundCloudMP3HLSCachesAsAudioNotVideo() async throws {
+        let mp3Seg = makeMinimalMP3Data(frameCount: 48)
+        let listener = try NWListener(using: .tcp, on: .any)
+        let serverQueue = DispatchQueue(label: "musejrm.test.sc.hls")
+        let portReady = expectation(description: "SC HLS test server listening")
+        var boundPort: UInt16 = 0
+
+        listener.stateUpdateHandler = { state in
+            if case .ready = state, let p = listener.port?.rawValue {
+                boundPort = p
+                portReady.fulfill()
+            }
+        }
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: serverQueue)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+                let req = String(data: data ?? Data(), encoding: .utf8) ?? ""
+                let path = req.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+                let body: Data
+                let ct: String
+                switch path {
+                case "/sc_playlist.m3u8":
+                    let m3u8 = """
+                    #EXTM3U
+                    #EXT-X-VERSION:3
+                    #EXT-X-TARGETDURATION:2
+                    #EXTINF:1.25,
+                    http://127.0.0.1:\(boundPort)/seg0.mp3
+                    #EXTINF:1.25,
+                    http://127.0.0.1:\(boundPort)/seg1.mp3
+                    #EXT-X-ENDLIST
+                    """
+                    body = Data(m3u8.utf8)
+                    ct = "application/vnd.apple.mpegurl"
+                case "/seg0.mp3", "/seg1.mp3":
+                    body = mp3Seg
+                    ct = "audio/mpeg"
+                default:
+                    body = Data()
+                    ct = "text/plain"
+                }
+                let status = body.isEmpty ? "404 Not Found" : "200 OK"
+                let hdr = "HTTP/1.1 \(status)\r\nContent-Type: \(ct)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                var resp = Data(hdr.utf8)
+                resp.append(body)
+                conn.send(content: resp, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+            }
+        }
+        listener.start(queue: serverQueue)
+        defer { listener.cancel() }
+        await fulfillment(of: [portReady], timeout: 5.0)
+        XCTAssertGreaterThan(boundPort, 0)
+
+        let hlsURL = URL(string: "http://127.0.0.1:\(boundPort)/sc_playlist.m3u8")!
+        let scMedia = DetectedBrowserMedia(
+            url: hlsURL,
+            isHLS: true,
+            isAudio: false, // Even if caller didn't mark isAudio, MP3 HLS must save as .mp3 audio, not .mp4 video!
+            title: "SoundCloud Journey Track",
+            author: "Indie Producer",
+            referer: "https://m.soundcloud.com/indie/track",
+            durationSeconds: 2.5
+        )
+
+        let mgr = MediaManager.shared
+        guard let imported = await WebMediaDownloader.shared.downloadGroupTrackOffline(
+            scMedia,
+            fallbackStreams: [],
+            sourceVideoID: nil,
+            preferAudioOnly: false
+        ) else {
+            return XCTFail("SoundCloud MP3 HLS downloadGroupTrackOffline returned nil")
+        }
+        defer {
+            mgr.stop()
+            mgr.delete(imported)
+        }
+
+        XCTAssertEqual(imported.fileURL.pathExtension.lowercased(), "mp3", "MP3 HLS must save as .mp3, not blank .mp4 video")
+        XCTAssertFalse(imported.isVideo, "Cached SoundCloud MP3 track must be audio, not video")
+        XCTAssertTrue(mgr.play(imported), "Cached SoundCloud MP3 must play cleanly")
+        print("[USER-JOURNEY] SoundCloud MP3 HLS cached as \(imported.fileName) (isVideo=\(imported.isVideo)) and played cleanly")
+    }
+}

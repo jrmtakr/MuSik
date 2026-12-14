@@ -2014,11 +2014,16 @@ final class MediaManager {
         ListeningWrappedService.shared.pauseSession()
         let handledSilently = terminalHandler?() ?? false
         if !handledSilently {
+            currentItem = nil
+            currentTime = 0
+            duration = 0
+            NowPlayingManager.clear()
             errorMessage = "Playback error: \(errorDescription)"
         }
     }
 
     private func stopCurrentEngines() {
+        isScrubbing = false
         pendingAutoDiscoverTask?.cancel()
         pendingAutoDiscoverTask = nil
         remoteLoadWatchdogTask?.cancel()
@@ -2535,8 +2540,8 @@ final class MediaManager {
             currentTime = clamped
             ks.seek(time: clamped) { [weak self] _ in
                 DispatchQueue.main.async {
-                    guard let self else { return }
-                    if wasPlaying {
+                    guard let self, self.isUsingFFmpegBackend, self.ffmpegPlayer === ks else { return }
+                    if wasPlaying && self.isPlaying && !self.userDidPause {
                         ks.play()
                     }
                     let actual = ks.currentPlaybackTime
@@ -4576,25 +4581,19 @@ final class MediaManager {
         if let startItem {
             pick = startItem
             if isShuffleEnabled {
-                shuffleBag.reset()
+                if shuffleBag.contextKey != scope.contextKey || shuffleBag.isCycleExhausted(forContextKey: scope.contextKey) {
+                    shuffleBag.reset()
+                }
                 shuffleBag.sync(queue: pool.map(\.relativePath), current: pick.relativePath, contextKey: scope.contextKey)
             }
         } else if isShuffleEnabled {
             let excludedPath = currentItem?.relativePath
-            shuffleBag.reset()
-            let pickedPath = shuffleBag.next(
-                queue: pool.map(\.relativePath),
-                current: excludedPath,
-                contextKey: scope.contextKey,
-                consume: true,
-                allowNewCycle: true
-            )
             let nonRepeatingPool = pool.count > 1
                 ? pool.filter { $0.relativePath != excludedPath }
                 : pool
-            pick = pool.first(where: { $0.relativePath == pickedPath })
-                ?? nonRepeatingPool.randomElement()
-                ?? pool[0]
+            pick = nonRepeatingPool.randomElement() ?? pool[0]
+            shuffleBag.reset()
+            shuffleBag.sync(queue: pool.map(\.relativePath), current: pick.relativePath, contextKey: scope.contextKey)
         } else {
             pick = pool[0]
         }
@@ -5609,8 +5608,16 @@ final class MediaManager {
             if let currentItem = self.currentItem {
                 self.updateNowPlayingInfo(for: currentItem)
             }
-            if self.shouldResumeAfterInterruption && !self.isAudioInterrupted {
-                self.resumeAfterInterruptionWithRetries()
+            if !self.userDidPause && !self.isAudioInterrupted {
+                let delaySeconds: TimeInterval = self.shouldResumeAfterInterruption ? 0.05 : 0.15
+                DispatchQueue.main.asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
+                    guard let self,
+                          self.isUsingEqualizerBackend,
+                          !self.isPlaying,
+                          !self.userDidPause,
+                          !self.isAudioInterrupted else { return }
+                    self.resumeAfterInterruptionWithRetries()
+                }
             }
             Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
         }
@@ -5658,13 +5665,12 @@ final class MediaManager {
             return
         }
 
-        if candidate.fromUserQueue {
-            _ = popNextQueuedItem()
-        }
-
         do {
             equalizerPlayer.setPlaybackRate(playbackRate)
             try equalizerPlayer.crossfadeTo(url: nextItem.fileURL, duration: fadeSec)
+            if candidate.fromUserQueue {
+                _ = popNextQueuedItem()
+            }
             ListeningWrappedService.shared.endSession(didFinishTrack: true)
             isUsingEqualizerBackend = true
             remoteStreamSourceURL = nil
@@ -5681,6 +5687,7 @@ final class MediaManager {
             isPlaying = true
             crossfadeTriggeredForCurrentTrack = false
             recordRecent(nextItem.relativePath)
+            ensureThumbnailLoaded(for: nextItem, maxDimension: 600)
             updateNowPlayingInfo(for: nextItem)
             syncWrappedSessionStart(for: nextItem)
             Task { @MainActor in WholeSongAIService.shared.handlePlaybackStarted(for: nextItem) }

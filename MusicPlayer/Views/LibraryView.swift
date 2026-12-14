@@ -475,13 +475,13 @@ struct LibraryView: View {
                 "\"\(pendingConflicts.first?.url.lastPathComponent ?? "")\" already exists, how to do with it?",
                 isPresented: Binding(
                     get: { !pendingConflicts.isEmpty },
-                    set: { if !$0 { clearPendingConflicts() } }
+                    set: { _ in }
                 ),
                 titleVisibility: .visible
             ) {
                 Button("Overwrite", role: .destructive) {
-                    if let first = pendingConflicts.first {
-                        pendingConflicts.removeFirst()
+                    if !pendingConflicts.isEmpty {
+                        let first = pendingConflicts.removeFirst()
                         mediaManager.importAnyFile(from: first.url, inFolder: first.folderPath, conflictAction: .overwrite)
                         if first.didAccessSecurityScope {
                             first.url.stopAccessingSecurityScopedResource()
@@ -489,17 +489,22 @@ struct LibraryView: View {
                     }
                 }
                 Button("Keep Both") {
-                    if let first = pendingConflicts.first {
-                        pendingConflicts.removeFirst()
+                    if !pendingConflicts.isEmpty {
+                        let first = pendingConflicts.removeFirst()
                         mediaManager.importAnyFile(from: first.url, inFolder: first.folderPath, conflictAction: .keepBoth)
                         if first.didAccessSecurityScope {
                             first.url.stopAccessingSecurityScopedResource()
                         }
                     }
                 }
+                if pendingConflicts.count > 1 {
+                    Button("Cancel All (\(pendingConflicts.count))", role: .destructive) {
+                        clearPendingConflicts()
+                    }
+                }
                 Button("Cancel", role: .cancel) {
-                    if let first = pendingConflicts.first {
-                        pendingConflicts.removeFirst()
+                    if !pendingConflicts.isEmpty {
+                        let first = pendingConflicts.removeFirst()
                         if first.didAccessSecurityScope {
                             first.url.stopAccessingSecurityScopedResource()
                         }

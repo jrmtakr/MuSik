@@ -102,13 +102,16 @@ final class EqualizerAudioPlayer {
             self.deckAFormat = nil
             self.deckBFormat = nil
             self.abortCrossfade()
-            if self.isPlaying {
+            let wasPlaying = self.isPlaying
+            if wasPlaying {
                 self.pause()
-                self.onConfigurationPause?()
             }
             self.engine.stop()
             self.engine.reset()
             self.needsGraphRebuild = true
+            if wasPlaying {
+                self.onConfigurationPause?()
+            }
         }
     }
 
@@ -352,7 +355,6 @@ final class EqualizerAudioPlayer {
         guard currentFile != nil else { return }
         abortCrossfade()
         updateElapsedTime()
-        seekOffsetSeconds = currentTime
         activeNode.pause()
         isPlaying = false
         stopProgressTimer()

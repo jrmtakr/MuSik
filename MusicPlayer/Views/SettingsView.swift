@@ -742,6 +742,17 @@ private struct AppIconsPickerView: View {
                 }
             }
         }
+        .alert(
+            "App Icon Notice",
+            isPresented: Binding(
+                get: { iconErrorMessage != nil },
+                set: { if !$0 { iconErrorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { iconErrorMessage = nil }
+        } message: {
+            Text(iconErrorMessage ?? "")
+        }
     }
 
     private func applyIcon(_ choice: AppIconChoice) {

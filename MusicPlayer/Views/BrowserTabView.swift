@@ -1186,10 +1186,14 @@ struct WebViewWrapper: UIViewRepresentable {
             let referer = controller?.currentURL?.absoluteString
 
             DispatchQueue.main.async {
+                let lowerHost = url.host?.lowercased() ?? ""
+                let lowerRef = referer?.lowercased() ?? ""
+                let isSoundCloudAudioHLS = kind == "hls"
+                    && (lowerHost.contains("sndcdn.com") || lowerHost.contains("soundcloud.com") || lowerRef.contains("soundcloud.com"))
                 let media = DetectedBrowserMedia(
                     url: url,
                     isHLS: kind == "hls",
-                    isAudio: kind == "audio",
+                    isAudio: kind == "audio" || isSoundCloudAudioHLS,
                     title: title,
                     referer: referer,
                     durationSeconds: durationSeconds,
@@ -1992,7 +1996,8 @@ struct BrowserTabView: View {
                                             artist: media.author,
                                             minimumBitrate: variant.peakBitrate > 0 ? variant.peakBitrate : nil,
                                             headers: headers,
-                                            maxDurationMinutes: settings.maxCacheDurationMinutes
+                                            maxDurationMinutes: settings.maxCacheDurationMinutes,
+                                            audioOnly: media.isAudio
                                         )
                                     }
                                 } label: {
@@ -2606,8 +2611,16 @@ struct BrowserTabView: View {
         if playlistImportManager.primaryActiveJob == nil {
             BrowserYouTubeResolver.shared.cancelPendingOperations()
         }
+        let overlayTitle = cachingOverlayTitle?.lowercased()
+        let hasBackgroundImport = playlistImportManager.primaryActiveJob != nil
         for dl in downloader.activeDownloads {
-            downloader.cancelDownload(id: dl.id)
+            if hasBackgroundImport, let overlayTitle, !overlayTitle.isEmpty {
+                if dl.title.lowercased() == overlayTitle {
+                    downloader.cancelDownload(id: dl.id)
+                }
+            } else {
+                downloader.cancelDownload(id: dl.id)
+            }
         }
         isResolvingYouTubeCache = false
         resolvingStepLabel = nil

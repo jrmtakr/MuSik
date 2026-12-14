@@ -321,7 +321,7 @@ struct NowPlayingView: View {
     private var videoPlayerSection: some View {
         if mediaManager.isUsingFFmpegBackend {
             ZStack(alignment: .bottomTrailing) {
-                FFmpegVideoPlayerView(renderView: mediaManager.ffmpegPlayer?.view)
+                FFmpegVideoPlayerView(renderView: showFullscreenFFmpegVideo ? nil : mediaManager.ffmpegPlayer?.view)
                     .frame(height: 240)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .shadow(color: .black.opacity(0.2), radius: 14, y: 6)
@@ -1164,6 +1164,12 @@ private struct TrackProgressSliderView: View {
         }
         .onAppear {
             scrubPosition = mediaManager.currentTime
+        }
+        .onDisappear {
+            if isEditingScrubber {
+                isEditingScrubber = false
+                mediaManager.endScrubbing(at: scrubPosition)
+            }
         }
         .onChange(of: mediaManager.currentTime) { _, newTime in
             if !isEditingScrubber {

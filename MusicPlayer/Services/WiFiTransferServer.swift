@@ -116,7 +116,9 @@ final class WiFiTransferServer {
                 }
             },
             onFinished: { [weak self] in
-                guard let self, let session = sessionRef else { return }
+                guard let session = sessionRef else { return }
+                sessionRef = nil
+                guard let self else { return }
                 self.sessionsLock.lock()
                 self.activeSessions.removeValue(forKey: ObjectIdentifier(session))
                 self.sessionsLock.unlock()
@@ -192,6 +194,7 @@ private final class HTTPConnectionSession {
 
     private var expectedBodyLength: Int64 = 0
     private var receivedBodyBytes: Int64 = 0
+    private let queue = DispatchQueue(label: "com.personal.musicplayer.wifi.session.\(UUID().uuidString)")
     private var tempBodyURL: URL?
     private var tempFileHandle: FileHandle?
     private var hasFinished = false
@@ -214,7 +217,9 @@ private final class HTTPConnectionSession {
     }
 
     func forceClose() {
-        cleanupAndCancel()
+        queue.async { [weak self] in
+            self?.cleanupAndCancel()
+        }
     }
 
     func start() {
@@ -226,8 +231,10 @@ private final class HTTPConnectionSession {
                 break
             }
         }
-        connection.start(queue: .global(qos: .userInitiated))
-        receiveNextChunk()
+        connection.start(queue: queue)
+        queue.async { [weak self] in
+            self?.receiveNextChunk()
+        }
     }
 
     private func receiveNextChunk() {
@@ -802,6 +809,7 @@ private final class HTTPConnectionSession {
     }
 
     private func streamFileDownload(at fileURL: URL, fileName: String) {
+        guard !hasFinished else { return }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
               let fileSize = attrs[.size] as? NSNumber,
               let handle = try? FileHandle(forReadingFrom: fileURL) else {

@@ -196,8 +196,14 @@ private struct EqualizerBandFader: View {
                     .position(x: proxy.size.width / 2, y: thumbY)
             }
             .contentShape(Rectangle())
+            .highPriorityGesture(
+                TapGesture(count: 2)
+                    .onEnded {
+                        gain = 0
+                    }
+            )
             .gesture(
-                DragGesture(minimumDistance: 0)
+                DragGesture(minimumDistance: 4)
                     .onChanged { value in
                         let clampedY = min(max(value.location.y, 0), height)
                         let rawGain = Float(12 - (clampedY / height) * 24)
@@ -205,9 +211,6 @@ private struct EqualizerBandFader: View {
                         gain = max(-12, min(12, snapped))
                     }
             )
-            .onTapGesture(count: 2) {
-                gain = 0
-            }
         }
     }
 }

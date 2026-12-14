@@ -1873,12 +1873,13 @@ final class WebMediaDownloader {
 
         guard let videoJoined else { return nil }
 
+        if videoJoined.ext == "mp3" && audioJoined == nil {
+            let movedMP3 = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp3")
+            try? FileManager.default.moveItem(at: videoJoined.url, to: movedMP3)
+            return (movedMP3, "mp3", false)
+        }
+
         if audioOnly {
-            if videoJoined.ext == "mp3" {
-                let movedMP3 = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp3")
-                try? FileManager.default.moveItem(at: videoJoined.url, to: movedMP3)
-                return (movedMP3, "mp3", false)
-            }
             let m4aOut = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
             let remuxed = await Task.detached(priority: .userInitiated) {
                 FFmpegMediaService.remuxAudioTrackToM4A(inputURL: videoJoined.url, outputURL: m4aOut)
@@ -2081,17 +2082,21 @@ final class WebMediaDownloader {
         let joinedExt = isFMP4 ? "mp4" : (isMP3Segs ? "mp3" : "ts")
         let joinedURL = workDir.appendingPathComponent("\(filePrefix)_joined.\(joinedExt)")
 
-        FileManager.default.createFile(atPath: joinedURL.path, contents: nil)
-        guard let writeHandle = try? FileHandle(forWritingTo: joinedURL) else { return nil }
-        if let initData {
-            try? writeHandle.write(contentsOf: initData)
-        }
-        for partURL in orderedParts {
-            if let partData = try? Data(contentsOf: partURL, options: [.mappedIfSafe]) {
-                try? writeHandle.write(contentsOf: partData)
+        let joinedOK = await Task.detached(priority: .userInitiated) { () -> Bool in
+            FileManager.default.createFile(atPath: joinedURL.path, contents: nil)
+            guard let writeHandle = try? FileHandle(forWritingTo: joinedURL) else { return false }
+            defer { try? writeHandle.close() }
+            if let initData {
+                try? writeHandle.write(contentsOf: initData)
             }
-        }
-        try? writeHandle.close()
+            for partURL in orderedParts {
+                if let partData = try? Data(contentsOf: partURL, options: [.mappedIfSafe]) {
+                    try? writeHandle.write(contentsOf: partData)
+                }
+            }
+            return true
+        }.value
+        guard joinedOK else { return nil }
         return (joinedURL, joinedExt)
     }
 

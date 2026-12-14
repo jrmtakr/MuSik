@@ -177,10 +177,19 @@ struct PlaylistImportJob: Identifiable, Codable, Sendable {
     var totalCount: Int { tracks.count }
     var cancelledCount: Int { tracks.reduce(0) { $0 + ($1.status == .cancelled ? 1 : 0) } }
     var failedTracks: [PlaylistImportTrackJob] { tracks.filter { $0.status == .failed } }
-    /// Stopped jobs (or jobs with failures) can be retried/restarted.
-    var canRetry: Bool { failedCount > 0 || (isCancelled && cancelledCount > 0) || (isCancelled && discoveryCompleted != true) }
+    /// Stopped jobs (or jobs with failures/cancelled tracks) can be retried/restarted.
+    var canRetry: Bool { failedCount > 0 || cancelledCount > 0 || (isCancelled && discoveryCompleted != true) }
     var processedCount: Int { completedCount + skippedCount + failedCount }
-    var remainingCount: Int { max(0, totalCount - processedCount) }
+    var remainingCount: Int {
+        tracks.reduce(0) { count, track in
+            switch track.status {
+            case .pending, .resolving, .downloading:
+                return count + 1
+            default:
+                return count
+            }
+        }
+    }
     var isFinished: Bool { !isDiscoveringPages && (isCancelled || remainingCount == 0) }
     var progressFraction: Double {
         guard totalCount > 0 else { return 0 }
@@ -1351,6 +1360,7 @@ final class PlaylistImportManager {
                     preferAudioOnly: job.preferredFormat == .audioOnly,
                     flushState: false
                 ) {
+                    guard stillValid() else { return }
                     recordImportedTrackSuccess(
                         imported: downloaded,
                         videoID: resolvedVideoID,
@@ -1397,6 +1407,7 @@ final class PlaylistImportManager {
                     preferAudioOnly: job.preferredFormat == .audioOnly,
                     flushState: false
                 ) {
+                    guard stillValid() else { return }
                     recordImportedTrackSuccess(
                         imported: downloaded,
                         videoID: resolvedVideoID,
@@ -1830,6 +1841,10 @@ final class PlaylistImportManager {
         message: String,
         reason: PlaylistImportFailureReason
     ) {
+        activeDownloadTasksByTrackID.removeValue(forKey: metadata.trackID)
+        activeDownloadProgressByTrackID.removeValue(forKey: metadata.trackID)
+        lastDownloadProgressAtByTrackID.removeValue(forKey: metadata.trackID)
+        downloadStageByTrackID.removeValue(forKey: metadata.trackID)
         if let audioName = metadata.pairedAudioStagingFileName,
            metadata.stage == .pairedVideo {
             try? FileManager.default.removeItem(at: Self.stagingDirectoryURL.appendingPathComponent(audioName))

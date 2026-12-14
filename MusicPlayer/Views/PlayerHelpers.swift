@@ -262,6 +262,11 @@ struct MediaArtworkView: View {
                 MediaManager.shared.ensureThumbnailLoaded(for: item)
             }
         }
+        .onChange(of: image == nil) { _, isMissing in
+            if isMissing && !item.relativePath.hasPrefix("__remote__/") {
+                MediaManager.shared.ensureThumbnailLoaded(for: item)
+            }
+        }
     }
 }
 

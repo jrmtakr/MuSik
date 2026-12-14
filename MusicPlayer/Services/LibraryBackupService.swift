@@ -67,7 +67,7 @@ final class LibraryBackupService {
         set { UserDefaults.standard.set(newValue, forKey: Self.lastBackupDetailsKey) }
     }
 
-    @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var cancelActiveBlock: (() -> Void)?
 
     private static let lastBackupDateKey = "musicplayer.backup.lastDate"
     private static let lastBackupDetailsKey = "musicplayer.backup.lastDetails"
@@ -93,8 +93,8 @@ final class LibraryBackupService {
     }
 
     func cancelActiveOperation() {
-        activeTask?.cancel()
-        activeTask = nil
+        cancelActiveBlock?()
+        cancelActiveBlock = nil
         isWorking = false
         isBackingUp = false
         isRestoring = false
@@ -123,7 +123,7 @@ final class LibraryBackupService {
             do {
                 let archiveURL = try await Self.buildArchiveOnBackground(progressHandler: { [weak self] done, total, bytesDone, bytesAll, label in
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
+                        guard let self, self.isWorking else { return }
                         self.completedFiles = done
                         self.totalFiles = total
                         self.processedBytes = bytesDone
@@ -146,10 +146,14 @@ final class LibraryBackupService {
                 return nil
             }
         }
+        cancelActiveBlock = { task.cancel() }
+        defer { cancelActiveBlock = nil }
 
         let created = await task.value
+        let wasCancelled = task.isCancelled
         isWorking = false
         isBackingUp = false
+        guard !wasCancelled else { return nil }
         if let created {
             latestBackupURL = created
             lastBackupDate = .now
@@ -187,7 +191,7 @@ final class LibraryBackupService {
             let docsURL = MediaItem.documentsDirectory
             let appSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
 
-            let restoredCount = try await Task.detached(priority: .userInitiated) {
+            let restoreTask = Task.detached(priority: .userInitiated) {
                 try Self.extractBackupStreaming(
                     archiveURL: archiveURL,
                     documentsURL: docsURL,
@@ -195,7 +199,7 @@ final class LibraryBackupService {
                     replaceExisting: mode == .replace,
                     progressHandler: { [weak self] done, total, label in
                         Task { @MainActor [weak self] in
-                            guard let self else { return }
+                            guard let self, self.isWorking else { return }
                             self.completedFiles = done
                             self.totalFiles = total
                             self.statusText = label
@@ -203,7 +207,11 @@ final class LibraryBackupService {
                         }
                     }
                 )
-            }.value
+            }
+            cancelActiveBlock = { restoreTask.cancel() }
+            defer { cancelActiveBlock = nil }
+            let restoredCount = try await restoreTask.value
+            guard !restoreTask.isCancelled else { return false }
 
             MediaManager.shared.reloadAllFromDisk()
             isWorking = false
@@ -327,13 +335,6 @@ final class LibraryBackupService {
         progressHandler: @escaping @Sendable (Int, Int, String) -> Void
     ) throws -> Int {
         let fm = FileManager.default
-        if replaceExisting {
-            let docsContents = (try? fm.contentsOfDirectory(at: documentsURL, includingPropertiesForKeys: nil)) ?? []
-            for item in docsContents { try? fm.removeItem(at: item) }
-            try? fm.removeItem(at: appSupportURL.appendingPathComponent("Covers", isDirectory: true))
-            try? fm.removeItem(at: appSupportURL.appendingPathComponent("LyricsCache", isDirectory: true))
-        }
-
         let handle = try FileHandle(forReadingFrom: archiveURL)
         defer { try? handle.close() }
 
@@ -394,6 +395,21 @@ final class LibraryBackupService {
                 uncompressedSize: uncompSize,
                 localHeaderOffset: localOff
             ))
+        }
+
+        guard !parsed.isEmpty else {
+            throw ZipExtractorError.invalidArchive
+        }
+
+        if replaceExisting {
+            let docsContents = (try? fm.contentsOfDirectory(at: documentsURL, includingPropertiesForKeys: nil)) ?? []
+            for item in docsContents {
+                let name = item.lastPathComponent
+                if name == "Inbox" || name == "huggingface" { continue }
+                try? fm.removeItem(at: item)
+            }
+            try? fm.removeItem(at: appSupportURL.appendingPathComponent("Covers", isDirectory: true))
+            try? fm.removeItem(at: appSupportURL.appendingPathComponent("LyricsCache", isDirectory: true))
         }
 
         var restored = 0

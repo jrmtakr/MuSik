@@ -53,6 +53,7 @@ targets:
     scheme:
       testTargets:
         - MusicPlayerTests
+        - MusicPlayerUITests
   MusicPlayerTests:
     type: bundle.unit-test
     platform: iOS
@@ -68,3 +69,17 @@ targets:
         CODE_SIGNING_REQUIRED: "NO"
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/MuseJRM.app/MuseJRM"
         BUNDLE_LOADER: "$(TEST_HOST)"
+  MusicPlayerUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: MusicPlayerUITests
+    dependencies:
+      - target: MusicPlayer
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: "YES"
+        SWIFT_VERSION: "5.9"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        TEST_TARGET_NAME: MusicPlayer

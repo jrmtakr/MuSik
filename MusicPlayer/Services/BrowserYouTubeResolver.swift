@@ -464,9 +464,9 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         var domCandidate: [String: Any]?
         for attempt in 0..<18 {
             if attempt == 3 || attempt == 8 {
-                _ = try? await wv.evaluateJavaScript("window.scrollBy(0, 600);")
+                _ = await evaluateJS("window.scrollBy(0, 600);", in: wv, timeoutSeconds: 3.0)
             }
-            if let raw = try? await wv.evaluateJavaScript(pollJS) as? String,
+            if let raw = await evaluateJS(pollJS, in: wv, timeoutSeconds: 4.0) as? String,
                !raw.isEmpty,
                let data = raw.data(using: .utf8),
                let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
