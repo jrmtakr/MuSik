@@ -512,7 +512,12 @@ enum YouTubeStreamResolver {
             if workingResults.isEmpty, !Task.isCancelled,
                let refreshedVD = await fetchFreshVisitorData(),
                refreshedVD != visitorDataForRequests {
-                let sts = cachedSTS ?? (await currentSignatureTimestamp())
+                let sts: Int?
+                if let cachedSTS {
+                    sts = cachedSTS
+                } else {
+                    sts = await currentSignatureTimestamp()
+                }
                 let freshVision = await fetchInnerTube(
                     videoID: videoID,
                     sourcePageURL: url,
@@ -529,7 +534,12 @@ enum YouTubeStreamResolver {
             }
         } else {
             let freshVD = await fetchFreshVisitorData() ?? visitorDataForRequests
-            let sts = cachedSTS ?? (await currentSignatureTimestamp())
+            let sts: Int?
+            if let cachedSTS {
+                sts = cachedSTS
+            } else {
+                sts = await currentSignatureTimestamp()
+            }
             let retryVision = await fetchInnerTube(
                 videoID: videoID,
                 sourcePageURL: url,
