@@ -2,12 +2,17 @@ name: Build MuseJRM IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS runner label'
+        required: false
+        default: 'macos-14'
   push:
     branches: [ main, master ]
 
 jobs:
   build-ipa:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-14' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
