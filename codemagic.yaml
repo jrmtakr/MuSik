@@ -1,8 +1,10 @@
 workflows:
-  ios-unsigned-ipa:
-    name: Build MuseJRM IPA
-    max_build_duration: 60
+  ios-test-and-ipa:
+    name: MuseJRM iOS Test & Unsigned IPA
     instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
     triggering:
       events:
         - push
@@ -10,15 +12,41 @@ workflows:
         - pattern: main
           include: true
           source: true
-    environment:
-      xcode: latest
+        - pattern: master
+          include: true
+          source: true
     scripts:
-      - name: Install XcodeGen
+      - name: Install XcodeGen and generate Xcode project
         script: |
-          brew install xcodegen
-      - name: Generate Xcode project
-        script: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
           xcodegen generate
+
+      - name: Ensure Metal Toolchain is installed
+        script: |
+          if (xcrun metal --version 2>&1 || true) | grep -qi "missing Metal Toolchain"; then
+            echo "Metal Toolchain missing — running first-launch and downloading..."
+            sudo xcodebuild -runFirstLaunch || true
+            xcodebuild -downloadComponent MetalToolchain || sudo xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Run Swift XCTest suite on iOS Simulator
+        script: |
+          set -o pipefail
+          mkdir -p build
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; devs=[x['udid'] for k,v in sorted(d.items(), reverse=True) for x in v if x.get('isAvailable') and 'iPhone' in x.get('name','')]; print(devs[0] if devs else '')")
+          echo "Using Simulator UDID: $SIM_ID"
+          xcodebuild \
+            -project MusicPlayer.xcodeproj \
+            -scheme MusicPlayer \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            test 2>&1 | tee build/test-output.log
+
       - name: Archive unsigned iOS app
         script: |
           xcodebuild \
@@ -32,11 +60,16 @@ workflows:
             CODE_SIGN_IDENTITY="" \
             archive \
             -archivePath build/MusicPlayer.xcarchive
+
       - name: Package MuseJRM.ipa
         script: |
-          mkdir -p artifacts build/Payload
+          mkdir -p build/Payload
           cp -R build/MusicPlayer.xcarchive/Products/Applications/MuseJRM.app build/Payload/
           codesign --force --deep --sign - --timestamp=none build/Payload/MuseJRM.app
-          (cd build && zip -qry ../artifacts/MuseJRM.ipa Payload)
+          cd build
+          zip -qry MuseJRM.ipa Payload
+          ls -lh MuseJRM.ipa
+
     artifacts:
-      - artifacts/MuseJRM.ipa
+      - build/MuseJRM.ipa
+      - build/test-output.log
