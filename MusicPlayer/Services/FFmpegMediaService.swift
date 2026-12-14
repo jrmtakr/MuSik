@@ -416,6 +416,7 @@ enum FFmpegMediaService {
         guard let pkt else { return false }
 
         var lastDtsByOutStream = [Int32: Int64]()
+        var nextDtsByOutStream = [Int32: Int64]()
 
         while av_read_frame(inputFmtCtx, pkt) >= 0 {
             let inIndex = pkt.pointee.stream_index
@@ -425,6 +426,7 @@ enum FFmpegMediaService {
                 av_packet_unref(pkt)
                 continue
             }
+            let fallbackStep = Self.fallbackPacketDuration(for: outStream)
 
             if let bsf = aacBSFs[inIndex] {
                 if av_bsf_send_packet(bsf, pkt) >= 0 {
@@ -436,7 +438,9 @@ enum FFmpegMediaService {
                             outTimeBase: outStream.pointee.time_base,
                             outIndex: outIndex,
                             outCtx: outputFmtCtx,
-                            lastDtsByOutStream: &lastDtsByOutStream
+                            lastDtsByOutStream: &lastDtsByOutStream,
+                            nextDtsByOutStream: &nextDtsByOutStream,
+                            fallbackDuration: fallbackStep
                         )
                         av_packet_unref(pkt)
                     }
@@ -450,7 +454,9 @@ enum FFmpegMediaService {
                     outTimeBase: outStream.pointee.time_base,
                     outIndex: outIndex,
                     outCtx: outputFmtCtx,
-                    lastDtsByOutStream: &lastDtsByOutStream
+                    lastDtsByOutStream: &lastDtsByOutStream,
+                    nextDtsByOutStream: &nextDtsByOutStream,
+                    fallbackDuration: fallbackStep
                 )
                 av_packet_unref(pkt)
             }
@@ -467,20 +473,42 @@ enum FFmpegMediaService {
         return trailerRet >= 0
     }
 
+    private static func fallbackPacketDuration(for outStream: UnsafeMutablePointer<AVStream>) -> Int64 {
+        guard let par = outStream.pointee.codecpar else { return 1 }
+        if par.pointee.codec_type == AVMEDIA_TYPE_AUDIO, par.pointee.sample_rate > 0 {
+            let samplesPerFrame = Int64(par.pointee.frame_size > 0 ? par.pointee.frame_size : 1024)
+            let scaled = av_rescale_q(
+                samplesPerFrame,
+                AVRational(num: 1, den: par.pointee.sample_rate),
+                outStream.pointee.time_base
+            )
+            return max(1, scaled)
+        }
+        return 1
+    }
+
     private static func writeRescaledPacket(
         _ pkt: UnsafeMutablePointer<AVPacket>,
         inTimeBase: AVRational,
         outTimeBase: AVRational,
         outIndex: Int32,
         outCtx: UnsafeMutablePointer<AVFormatContext>,
-        lastDtsByOutStream: inout [Int32: Int64]
+        lastDtsByOutStream: inout [Int32: Int64],
+        nextDtsByOutStream: inout [Int32: Int64],
+        fallbackDuration: Int64 = 1,
+        dtsOffset: Int64 = 0
     ) {
         av_packet_rescale_ts(pkt, inTimeBase, outTimeBase)
         pkt.pointee.stream_index = outIndex
         pkt.pointee.pos = -1
 
         if pkt.pointee.dts == Int64.min {
-            pkt.pointee.dts = (lastDtsByOutStream[outIndex] ?? -1) + 1
+            pkt.pointee.dts = nextDtsByOutStream[outIndex] ?? 0
+        } else if dtsOffset != 0 {
+            pkt.pointee.dts -= dtsOffset
+            if pkt.pointee.pts != Int64.min {
+                pkt.pointee.pts -= dtsOffset
+            }
         }
         if let prevDts = lastDtsByOutStream[outIndex], pkt.pointee.dts <= prevDts {
             pkt.pointee.dts = prevDts + 1
@@ -488,7 +516,12 @@ enum FFmpegMediaService {
         if pkt.pointee.pts == Int64.min || pkt.pointee.pts < pkt.pointee.dts {
             pkt.pointee.pts = pkt.pointee.dts
         }
+        let step = pkt.pointee.duration > 0 ? pkt.pointee.duration : max(1, fallbackDuration)
+        if pkt.pointee.duration <= 0 {
+            pkt.pointee.duration = step
+        }
         lastDtsByOutStream[outIndex] = pkt.pointee.dts
+        nextDtsByOutStream[outIndex] = pkt.pointee.dts + step
 
         _ = av_interleaved_write_frame(outCtx, pkt)
     }
@@ -847,6 +880,8 @@ enum FFmpegMediaService {
         defer { av_packet_free(&pkt) }
         guard let pkt else { return false }
         var lastDts = [Int32: Int64]()
+        var nextDts = [Int32: Int64]()
+        let audioFallbackStep = Self.fallbackPacketDuration(for: outStream)
 
         while av_read_frame(inputFmtCtx, pkt) >= 0 {
             if pkt.pointee.stream_index == audioStreamIndex {
@@ -860,7 +895,9 @@ enum FFmpegMediaService {
                                 outTimeBase: outStream.pointee.time_base,
                                 outIndex: 0,
                                 outCtx: outputFmtCtx,
-                                lastDtsByOutStream: &lastDts
+                                lastDtsByOutStream: &lastDts,
+                                nextDtsByOutStream: &nextDts,
+                                fallbackDuration: audioFallbackStep
                             )
                             av_packet_unref(pkt)
                         }
@@ -874,7 +911,9 @@ enum FFmpegMediaService {
                         outTimeBase: outStream.pointee.time_base,
                         outIndex: 0,
                         outCtx: outputFmtCtx,
-                        lastDtsByOutStream: &lastDts
+                        lastDtsByOutStream: &lastDts,
+                        nextDtsByOutStream: &nextDts,
+                        fallbackDuration: audioFallbackStep
                     )
                     av_packet_unref(pkt)
                 }
@@ -1017,16 +1056,26 @@ enum FFmpegMediaService {
         defer { av_packet_free(&pkt) }
         guard let pkt else { return false }
         var lastDts = [Int32: Int64]()
+        var nextDts = [Int32: Int64]()
+        let audioFallbackStep = Self.fallbackPacketDuration(for: outAStream)
+        let normalizeVideoStartToZero = (aInStream.pointee.start_time == Int64.min || audioFormatName == "aac")
+        var videoDtsOffset: Int64?
 
         while av_read_frame(vFmtCtx, pkt) >= 0 {
             if pkt.pointee.stream_index == inVideoIdx {
+                if normalizeVideoStartToZero && videoDtsOffset == nil && pkt.pointee.dts != Int64.min {
+                    let scaledFirst = av_rescale_q(pkt.pointee.dts, vInStream.pointee.time_base, outVStream.pointee.time_base)
+                    videoDtsOffset = scaledFirst > 0 ? scaledFirst : 0
+                }
                 writeRescaledPacket(
                     pkt,
                     inTimeBase: vInStream.pointee.time_base,
                     outTimeBase: outVStream.pointee.time_base,
                     outIndex: 0,
                     outCtx: outputFmtCtx,
-                    lastDtsByOutStream: &lastDts
+                    lastDtsByOutStream: &lastDts,
+                    nextDtsByOutStream: &nextDts,
+                    dtsOffset: videoDtsOffset ?? 0
                 )
             }
             av_packet_unref(pkt)
@@ -1044,7 +1093,9 @@ enum FFmpegMediaService {
                                 outTimeBase: outAStream.pointee.time_base,
                                 outIndex: 1,
                                 outCtx: outputFmtCtx,
-                                lastDtsByOutStream: &lastDts
+                                lastDtsByOutStream: &lastDts,
+                                nextDtsByOutStream: &nextDts,
+                                fallbackDuration: audioFallbackStep
                             )
                             av_packet_unref(pkt)
                         }
@@ -1058,7 +1109,9 @@ enum FFmpegMediaService {
                         outTimeBase: outAStream.pointee.time_base,
                         outIndex: 1,
                         outCtx: outputFmtCtx,
-                        lastDtsByOutStream: &lastDts
+                        lastDtsByOutStream: &lastDts,
+                        nextDtsByOutStream: &nextDts,
+                        fallbackDuration: audioFallbackStep
                     )
                     av_packet_unref(pkt)
                 }

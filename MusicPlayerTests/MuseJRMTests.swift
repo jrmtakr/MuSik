@@ -4605,4 +4605,138 @@ final class MuseJRMTests: XCTestCase {
             XCTFail("Expected reachability mid offset for 4.55 MB track")
         }
     }
+
+    @MainActor
+    func testEndToEndLiveYouTubeCacheAndPlaybackInSimulator() async throws {
+        let mgr = MediaManager.shared
+        let downloader = WebMediaDownloader.shared
+        let savedErr = mgr.errorMessage
+        var createdItems: [MediaItem] = []
+        defer {
+            mgr.pause()
+            for item in createdItems {
+                mgr.delete(item)
+            }
+            mgr.errorMessage = savedErr
+        }
+
+        // 1. Resolve and cache video+audio (.mp4) AND audio-only (.m4a) for wGIOVWPEPgc (~76s)
+        let watchURL1 = URL(string: "https://www.youtube.com/watch?v=wGIOVWPEPgc")!
+        let resolved1 = await YouTubeStreamResolver.resolveStreams(
+            for: watchURL1,
+            referer: watchURL1.absoluteString,
+            bypassCache: true,
+            interactiveFast: false
+        )
+        let streamSummary1 = resolved1?.streams.map { "\($0.isHLS ? "HLS" : ($0.isAudio ? "AUD" : "VID"))(\($0.qualityLabel ?? "-"))" }.joined(separator: ",") ?? "nil"
+        print("[E2E] wGIOVWPEPgc streams=\(resolved1?.streams.count ?? 0) [\(streamSummary1)] err=\(resolved1?.errorReason ?? "none")")
+        guard let res1 = resolved1, !res1.streams.isEmpty else {
+            return XCTFail("Failed to resolve live YouTube streams for wGIOVWPEPgc: \(resolved1?.errorReason ?? "nil")")
+        }
+        let ordered1 = YouTubeStreamResolver.orderedCacheStreams(from: res1.streams)
+        guard let primary1 = ordered1.first else {
+            return XCTFail("No ordered cache stream for wGIOVWPEPgc")
+        }
+
+        // 1A. Video + Audio (.mp4)
+        let savedVideo = await downloader.downloadGroupTrackOffline(
+            primary1,
+            fallbackStreams: Array(ordered1.dropFirst()),
+            sourceVideoID: "wGIOVWPEPgc",
+            preferAudioOnly: false
+        )
+        guard let videoItem = savedVideo else {
+            return XCTFail("downloadGroupTrackOffline(preferAudioOnly: false) returned nil for wGIOVWPEPgc")
+        }
+        createdItems.append(videoItem)
+        let videoSize = (try? FileManager.default.attributesOfItem(atPath: videoItem.fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        print("[E2E] wGIOVWPEPgc video file=\(videoItem.fileName) size=\(videoSize)")
+        XCTAssertGreaterThan(videoSize, 500_000, "Cached video file must not be a tiny error stub")
+
+        let videoAsset = AVURLAsset(url: videoItem.fileURL)
+        let videoPlayable = try await videoAsset.load(.isPlayable)
+        let videoDuration = try await videoAsset.load(.duration).seconds
+        let videoTracks = try await videoAsset.loadTracks(withMediaType: .video)
+        let videoAudioTracks = try await videoAsset.loadTracks(withMediaType: .audio)
+        print("[E2E] wGIOVWPEPgc video playable=\(videoPlayable) dur=\(videoDuration)s vTracks=\(videoTracks.count) aTracks=\(videoAudioTracks.count)")
+        XCTAssertTrue(videoPlayable)
+        XCTAssertGreaterThan(videoDuration, 60.0)
+        XCTAssertGreaterThanOrEqual(videoTracks.count, 1)
+        XCTAssertGreaterThanOrEqual(videoAudioTracks.count, 1)
+
+        mgr.errorMessage = nil
+        XCTAssertTrue(mgr.play(videoItem))
+        let videoDeadline = Date().addingTimeInterval(4.0)
+        while Date() < videoDeadline {
+            if let st = mgr.player?.currentItem?.status, st == .readyToPlay || st == .failed {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertNotEqual(mgr.player?.currentItem?.status, .failed)
+        XCTAssertNil(mgr.errorMessage)
+        mgr.pause()
+
+        // 1B. Audio-Only (.m4a) — verifies ADTS-to-ASC + full duration (not 0.07s)
+        let savedAudio1 = await downloader.downloadGroupTrackOffline(
+            primary1,
+            fallbackStreams: Array(ordered1.dropFirst()),
+            sourceVideoID: "wGIOVWPEPgc",
+            preferAudioOnly: true
+        )
+        guard let audioItem1 = savedAudio1 else {
+            return XCTFail("downloadGroupTrackOffline(preferAudioOnly: true) returned nil for wGIOVWPEPgc")
+        }
+        createdItems.append(audioItem1)
+        let audioSize1 = (try? FileManager.default.attributesOfItem(atPath: audioItem1.fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let audioAsset1 = AVURLAsset(url: audioItem1.fileURL)
+        let audioPlayable1 = try await audioAsset1.load(.isPlayable)
+        let audioDuration1 = try await audioAsset1.load(.duration).seconds
+        let audioTracks1 = try await audioAsset1.loadTracks(withMediaType: .audio)
+        print("[E2E] wGIOVWPEPgc audio file=\(audioItem1.fileName) size=\(audioSize1) playable=\(audioPlayable1) dur=\(audioDuration1)s aTracks=\(audioTracks1.count)")
+        XCTAssertGreaterThan(audioSize1, 500_000)
+        XCTAssertTrue(audioPlayable1)
+        XCTAssertGreaterThan(audioDuration1, 60.0)
+        XCTAssertGreaterThanOrEqual(audioTracks1.count, 1)
+
+        mgr.errorMessage = nil
+        XCTAssertTrue(mgr.play(audioItem1))
+        XCTAssertTrue(mgr.isPlaying)
+        XCTAssertNil(mgr.errorMessage)
+        mgr.pause()
+
+        // 2. Resolve and cache a >3.5 MB full-length song (C418 - Warmth, tMjk9wgrPAc, ~3:58)
+        let watchURL2 = URL(string: "https://www.youtube.com/watch?v=tMjk9wgrPAc")!
+        let resolved2 = await YouTubeStreamResolver.resolveStreams(
+            for: watchURL2,
+            referer: watchURL2.absoluteString,
+            bypassCache: true,
+            interactiveFast: false
+        )
+        guard let res2 = resolved2, let primary2 = YouTubeStreamResolver.orderedCacheStreams(from: res2.streams).first else {
+            return XCTFail("Failed to resolve live YouTube streams for tMjk9wgrPAc: \(resolved2?.errorReason ?? "nil")")
+        }
+        let ordered2 = YouTubeStreamResolver.orderedCacheStreams(from: res2.streams)
+        guard let warmthItem = await downloader.downloadGroupTrackOffline(
+            primary2,
+            fallbackStreams: Array(ordered2.dropFirst()),
+            sourceVideoID: "tMjk9wgrPAc",
+            preferAudioOnly: true
+        ) else {
+            return XCTFail("Failed to cache >3.5 MB track tMjk9wgrPAc")
+        }
+        createdItems.append(warmthItem)
+        let warmthSize = (try? FileManager.default.attributesOfItem(atPath: warmthItem.fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let warmthAsset = AVURLAsset(url: warmthItem.fileURL)
+        let warmthPlayable = try await warmthAsset.load(.isPlayable)
+        let warmthDuration = try await warmthAsset.load(.duration).seconds
+        print("[E2E] tMjk9wgrPAc audio file=\(warmthItem.fileName) size=\(warmthSize) playable=\(warmthPlayable) dur=\(warmthDuration)s")
+        XCTAssertGreaterThan(warmthSize, 1_500_000, "Must download cleanly past YouTube's 1 MiB block")
+        XCTAssertTrue(warmthPlayable)
+        XCTAssertGreaterThan(warmthDuration, 180.0)
+        mgr.errorMessage = nil
+        XCTAssertTrue(mgr.play(warmthItem))
+        XCTAssertTrue(mgr.isPlaying)
+        XCTAssertNil(mgr.errorMessage)
+    }
 }
