@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreML
 import KSPlayer
+import Network
 import UIKit
 import XCTest
 @testable import MusicPlayer
@@ -4607,7 +4608,161 @@ final class MuseJRMTests: XCTestCase {
     }
 
     @MainActor
-    func testEndToEndLiveYouTubeCacheAndPlaybackInSimulator() async throws {
+    func testEndToEndVisionOSHLSFormatCacheMuxAndPlaybackInSimulator() async throws {
+        // 1. Build a real 3.0s H.264 video-only MP4 using Apple AVAssetWriter (matches fMP4/MP4 HLS video track)
+        let tempDir = FileManager.default.temporaryDirectory
+        let videoFixtureURL = tempDir.appendingPathComponent("e2e_h264_\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: videoFixtureURL) }
+
+        let writer = try AVAssetWriter(outputURL: videoFixtureURL, fileType: .mp4)
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 64,
+            AVVideoHeightKey: 64
+        ]
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        videoInput.expectsMediaDataInRealTime = false
+        let pbAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 64,
+            kCVPixelBufferHeightKey as String: 64
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: pbAttrs)
+        XCTAssertTrue(writer.canAdd(videoInput))
+        writer.add(videoInput)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+
+        let fps: Int32 = 10
+        for frameIdx in 0..<30 {
+            while !videoInput.isReadyForMoreMediaData {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            var pb: CVPixelBuffer?
+            let status = CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, pbAttrs as CFDictionary, &pb)
+            XCTAssertEqual(status, kCVReturnSuccess)
+            if let pb {
+                let pts = CMTime(value: CMTimeValue(frameIdx), timescale: fps)
+                adaptor.append(pb, withPresentationTime: pts)
+            }
+        }
+        videoInput.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed, "AVAssetWriter failed: \(writer.error?.localizedDescription ?? "unknown")")
+        let h264MP4Data = try Data(contentsOf: videoFixtureURL)
+        XCTAssertGreaterThan(h264MP4Data.count, 500)
+
+        // 2. Build 3 real ID3-prefixed ADTS AAC-LC segments (exact format served by YouTube VISIONOS Group 234)
+        //    Each segment has 45x 28-byte 44.1kHz stereo AAC-LC frames => 3 * 45 = 135 frames (~3.13s total, AV_NOPTS_VALUE dts)
+        let id3Header = Data([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        let adtsFrame = Data([
+            0xFF, 0xF1, 0x50, 0x80, 0x03, 0x9F, 0xFC, 0xDC,
+            0x00, 0x4C, 0x61, 0x76, 0x63, 0x36, 0x33, 0x2E,
+            0x31, 0x2E, 0x31, 0x30, 0x32, 0x00, 0x42, 0x20,
+            0x08, 0xC1, 0x18, 0x38
+        ])
+        var adtsSegment = id3Header
+        for _ in 0..<45 {
+            adtsSegment.append(adtsFrame)
+        }
+
+        // 3. Serve VISIONOS-format master.m3u8 (with higher-bitrate VP9 trap + H.264/AAC-LC variant + audio group 234) on loopback
+        let masterPlaylist = """
+        #EXTM3U
+        #EXT-X-INDEPENDENT-SEGMENTS
+        #EXT-X-MEDIA:URI="/audio_233.m3u8",TYPE=AUDIO,GROUP-ID="233",NAME="Default",DEFAULT=YES,AUTOSELECT=YES
+        #EXT-X-MEDIA:URI="/audio_234.m3u8",TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES,AUTOSELECT=YES
+        #EXT-X-STREAM-INF:BANDWIDTH=600000,CODECS="vp09.00.40.08,mp4a.40.2",RESOLUTION=1280x720,AUDIO="234"
+        /vp9_trap.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=243822,CODECS="avc1.640020,mp4a.40.2",RESOLUTION=1114x720,AUDIO="234"
+        /avc_720.m3u8
+        """
+        let audio234Playlist = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-PLAYLIST-TYPE:VOD
+        #EXT-X-TARGETDURATION:2
+        #EXTINF:1.045,
+        /aseg0/file/seg.ts
+        #EXTINF:1.045,
+        /aseg1/file/seg.ts
+        #EXTINF:1.045,
+        /aseg2/file/seg.ts
+        #EXT-X-ENDLIST
+        """
+        let avc720Playlist = """
+        #EXTM3U
+        #EXT-X-VERSION:6
+        #EXT-X-PLAYLIST-TYPE:VOD
+        #EXT-X-TARGETDURATION:4
+        #EXTINF:3.0,
+        /vseg0/file/seg.m4s
+        #EXT-X-ENDLIST
+        """
+
+        let routes: [String: (mime: String, body: Data)] = [
+            "/master.m3u8": ("application/vnd.apple.mpegurl", Data(masterPlaylist.utf8)),
+            "/audio_234.m3u8": ("application/vnd.apple.mpegurl", Data(audio234Playlist.utf8)),
+            "/avc_720.m3u8": ("application/vnd.apple.mpegurl", Data(avc720Playlist.utf8)),
+            "/aseg0/file/seg.ts": ("application/octet-stream", adtsSegment),
+            "/aseg1/file/seg.ts": ("application/octet-stream", adtsSegment),
+            "/aseg2/file/seg.ts": ("application/octet-stream", adtsSegment),
+            "/vseg0/file/seg.m4s": ("video/mp4", h264MP4Data)
+        ]
+
+        let listener = try NWListener(using: .tcp)
+        let queue = DispatchQueue(label: "com.musejrm.e2e.hls.test")
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: queue)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, _, _ in
+                let req = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                let path = req.components(separatedBy: "\r\n").first?.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+                let response: Data
+                if let hit = routes[path] {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: \(hit.mime)\r\nContent-Length: \(hit.body.count)\r\nConnection: close\r\n\r\n"
+                    response = Data(hdr.utf8) + hit.body
+                } else {
+                    response = Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                }
+                conn.send(content: response, completion: .contentProcessed { _ in conn.cancel() })
+            }
+        }
+        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let gate = ResumeOnceGate()
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if gate.claim() {
+                        cont.resume(returning: listener.port?.rawValue ?? 0)
+                    }
+                case .failed(let err):
+                    if gate.claim() {
+                        cont.resume(throwing: err)
+                    }
+                default:
+                    break
+                }
+            }
+            listener.start(queue: queue)
+        }
+        defer { listener.cancel() }
+        XCTAssertGreaterThan(port, 0)
+
+        let masterURL = URL(string: "http://127.0.0.1:\(port)/master.m3u8")!
+        let hlsMedia = DetectedBrowserMedia(
+            url: masterURL,
+            pairedAudioURL: nil,
+            isHLS: true,
+            isAudio: false,
+            title: "E2E VisionOS Track",
+            author: "Test Artist",
+            qualityLabel: "HLS Multi-Quality",
+            referer: nil,
+            customHeaders: ["User-Agent": YouTubeStreamResolver.visionOSUserAgent],
+            durationSeconds: 3.0,
+            isActivelyPlaying: true
+        )
+
         let mgr = MediaManager.shared
         let downloader = WebMediaDownloader.shared
         let savedErr = mgr.errorMessage
@@ -4620,123 +4775,64 @@ final class MuseJRMTests: XCTestCase {
             mgr.errorMessage = savedErr
         }
 
-        // 1. Resolve and cache video+audio (.mp4) AND audio-only (.m4a) for wGIOVWPEPgc (~76s)
-        let watchURL1 = URL(string: "https://www.youtube.com/watch?v=wGIOVWPEPgc")!
-        let resolved1 = await YouTubeStreamResolver.resolveStreams(
-            for: watchURL1,
-            referer: watchURL1.absoluteString,
-            bypassCache: true,
-            interactiveFast: false
-        )
-        let streamSummary1 = resolved1?.streams.map { "\($0.isHLS ? "HLS" : ($0.isAudio ? "AUD" : "VID"))(\($0.qualityLabel ?? "-"))" }.joined(separator: ",") ?? "nil"
-        print("[E2E] wGIOVWPEPgc streams=\(resolved1?.streams.count ?? 0) [\(streamSummary1)] err=\(resolved1?.errorReason ?? "none")")
-        guard let res1 = resolved1, !res1.streams.isEmpty else {
-            return XCTFail("Failed to resolve live YouTube streams for wGIOVWPEPgc: \(resolved1?.errorReason ?? "nil")")
+        // 4A. End-to-end Audio-Only HLS cache -> FFmpeg remuxAudioTrackToM4A (with ADTS->ASC + timestamp fix) -> AVFoundation + MediaManager.play
+        guard let audioItem = await downloader.downloadGroupTrackOffline(
+            hlsMedia,
+            fallbackStreams: [],
+            sourceVideoID: nil,
+            preferAudioOnly: true
+        ) else {
+            return XCTFail("HLS audio-only downloadGroupTrackOffline returned nil")
         }
-        let ordered1 = YouTubeStreamResolver.orderedCacheStreams(from: res1.streams)
-        guard let primary1 = ordered1.first else {
-            return XCTFail("No ordered cache stream for wGIOVWPEPgc")
-        }
+        createdItems.append(audioItem)
+        XCTAssertEqual(audioItem.fileURL.pathExtension.lowercased(), "m4a")
+        let audioAsset = AVURLAsset(url: audioItem.fileURL)
+        let audioPlayable = try await audioAsset.load(.isPlayable)
+        let audioDuration = try await audioAsset.load(.duration).seconds
+        let audioTracks = try await audioAsset.loadTracks(withMediaType: .audio)
+        print("[E2E-SIM] audio-only file=\(audioItem.fileName) playable=\(audioPlayable) dur=\(audioDuration)s aTracks=\(audioTracks.count)")
+        XCTAssertTrue(audioPlayable, "Remuxed M4A must be natively playable by AVFoundation")
+        XCTAssertGreaterThan(audioDuration, 2.5, "ADTS AAC timestamps must preserve full ~3.13s duration, not collapse to ~0.003s")
+        XCTAssertGreaterThanOrEqual(audioTracks.count, 1)
 
-        // 1A. Video + Audio (.mp4)
-        let savedVideo = await downloader.downloadGroupTrackOffline(
-            primary1,
-            fallbackStreams: Array(ordered1.dropFirst()),
-            sourceVideoID: "wGIOVWPEPgc",
+        mgr.errorMessage = nil
+        XCTAssertTrue(mgr.play(audioItem))
+        XCTAssertTrue(mgr.isPlaying)
+        XCTAssertNil(mgr.errorMessage)
+        mgr.pause()
+
+        // 4B. End-to-end Video+Audio HLS cache (must skip higher-bitrate VP9 trap and pick H.264 + Audio 234) -> FFmpeg muxVideoAndAudioToMP4 -> AVPlayer
+        guard let videoItem = await downloader.downloadGroupTrackOffline(
+            hlsMedia,
+            fallbackStreams: [],
+            sourceVideoID: nil,
             preferAudioOnly: false
-        )
-        guard let videoItem = savedVideo else {
-            return XCTFail("downloadGroupTrackOffline(preferAudioOnly: false) returned nil for wGIOVWPEPgc")
+        ) else {
+            return XCTFail("HLS video+audio downloadGroupTrackOffline returned nil")
         }
         createdItems.append(videoItem)
-        let videoSize = (try? FileManager.default.attributesOfItem(atPath: videoItem.fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-        print("[E2E] wGIOVWPEPgc video file=\(videoItem.fileName) size=\(videoSize)")
-        XCTAssertGreaterThan(videoSize, 500_000, "Cached video file must not be a tiny error stub")
-
+        XCTAssertEqual(videoItem.fileURL.pathExtension.lowercased(), "mp4")
         let videoAsset = AVURLAsset(url: videoItem.fileURL)
         let videoPlayable = try await videoAsset.load(.isPlayable)
         let videoDuration = try await videoAsset.load(.duration).seconds
-        let videoTracks = try await videoAsset.loadTracks(withMediaType: .video)
-        let videoAudioTracks = try await videoAsset.loadTracks(withMediaType: .audio)
-        print("[E2E] wGIOVWPEPgc video playable=\(videoPlayable) dur=\(videoDuration)s vTracks=\(videoTracks.count) aTracks=\(videoAudioTracks.count)")
-        XCTAssertTrue(videoPlayable)
-        XCTAssertGreaterThan(videoDuration, 60.0)
-        XCTAssertGreaterThanOrEqual(videoTracks.count, 1)
-        XCTAssertGreaterThanOrEqual(videoAudioTracks.count, 1)
+        let vTracks = try await videoAsset.loadTracks(withMediaType: .video)
+        let aTracks = try await videoAsset.loadTracks(withMediaType: .audio)
+        print("[E2E-SIM] video+audio file=\(videoItem.fileName) playable=\(videoPlayable) dur=\(videoDuration)s vTracks=\(vTracks.count) aTracks=\(aTracks.count)")
+        XCTAssertTrue(videoPlayable, "Muxed MP4 must be natively playable by AVFoundation")
+        XCTAssertGreaterThan(videoDuration, 2.5)
+        XCTAssertGreaterThanOrEqual(vTracks.count, 1)
+        XCTAssertGreaterThanOrEqual(aTracks.count, 1)
 
         mgr.errorMessage = nil
         XCTAssertTrue(mgr.play(videoItem))
-        let videoDeadline = Date().addingTimeInterval(4.0)
-        while Date() < videoDeadline {
+        let deadline = Date().addingTimeInterval(4.0)
+        while Date() < deadline {
             if let st = mgr.player?.currentItem?.status, st == .readyToPlay || st == .failed {
                 break
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        XCTAssertNotEqual(mgr.player?.currentItem?.status, .failed)
-        XCTAssertNil(mgr.errorMessage)
-        mgr.pause()
-
-        // 1B. Audio-Only (.m4a) — verifies ADTS-to-ASC + full duration (not 0.07s)
-        let savedAudio1 = await downloader.downloadGroupTrackOffline(
-            primary1,
-            fallbackStreams: Array(ordered1.dropFirst()),
-            sourceVideoID: "wGIOVWPEPgc",
-            preferAudioOnly: true
-        )
-        guard let audioItem1 = savedAudio1 else {
-            return XCTFail("downloadGroupTrackOffline(preferAudioOnly: true) returned nil for wGIOVWPEPgc")
-        }
-        createdItems.append(audioItem1)
-        let audioSize1 = (try? FileManager.default.attributesOfItem(atPath: audioItem1.fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-        let audioAsset1 = AVURLAsset(url: audioItem1.fileURL)
-        let audioPlayable1 = try await audioAsset1.load(.isPlayable)
-        let audioDuration1 = try await audioAsset1.load(.duration).seconds
-        let audioTracks1 = try await audioAsset1.loadTracks(withMediaType: .audio)
-        print("[E2E] wGIOVWPEPgc audio file=\(audioItem1.fileName) size=\(audioSize1) playable=\(audioPlayable1) dur=\(audioDuration1)s aTracks=\(audioTracks1.count)")
-        XCTAssertGreaterThan(audioSize1, 500_000)
-        XCTAssertTrue(audioPlayable1)
-        XCTAssertGreaterThan(audioDuration1, 60.0)
-        XCTAssertGreaterThanOrEqual(audioTracks1.count, 1)
-
-        mgr.errorMessage = nil
-        XCTAssertTrue(mgr.play(audioItem1))
-        XCTAssertTrue(mgr.isPlaying)
-        XCTAssertNil(mgr.errorMessage)
-        mgr.pause()
-
-        // 2. Resolve and cache a >3.5 MB full-length song (C418 - Warmth, tMjk9wgrPAc, ~3:58)
-        let watchURL2 = URL(string: "https://www.youtube.com/watch?v=tMjk9wgrPAc")!
-        let resolved2 = await YouTubeStreamResolver.resolveStreams(
-            for: watchURL2,
-            referer: watchURL2.absoluteString,
-            bypassCache: true,
-            interactiveFast: false
-        )
-        guard let res2 = resolved2, let primary2 = YouTubeStreamResolver.orderedCacheStreams(from: res2.streams).first else {
-            return XCTFail("Failed to resolve live YouTube streams for tMjk9wgrPAc: \(resolved2?.errorReason ?? "nil")")
-        }
-        let ordered2 = YouTubeStreamResolver.orderedCacheStreams(from: res2.streams)
-        guard let warmthItem = await downloader.downloadGroupTrackOffline(
-            primary2,
-            fallbackStreams: Array(ordered2.dropFirst()),
-            sourceVideoID: "tMjk9wgrPAc",
-            preferAudioOnly: true
-        ) else {
-            return XCTFail("Failed to cache >3.5 MB track tMjk9wgrPAc")
-        }
-        createdItems.append(warmthItem)
-        let warmthSize = (try? FileManager.default.attributesOfItem(atPath: warmthItem.fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-        let warmthAsset = AVURLAsset(url: warmthItem.fileURL)
-        let warmthPlayable = try await warmthAsset.load(.isPlayable)
-        let warmthDuration = try await warmthAsset.load(.duration).seconds
-        print("[E2E] tMjk9wgrPAc audio file=\(warmthItem.fileName) size=\(warmthSize) playable=\(warmthPlayable) dur=\(warmthDuration)s")
-        XCTAssertGreaterThan(warmthSize, 1_500_000, "Must download cleanly past YouTube's 1 MiB block")
-        XCTAssertTrue(warmthPlayable)
-        XCTAssertGreaterThan(warmthDuration, 180.0)
-        mgr.errorMessage = nil
-        XCTAssertTrue(mgr.play(warmthItem))
-        XCTAssertTrue(mgr.isPlaying)
+        XCTAssertEqual(mgr.player?.currentItem?.status, .readyToPlay)
         XCTAssertNil(mgr.errorMessage)
     }
 }
