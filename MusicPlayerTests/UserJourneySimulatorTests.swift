@@ -141,7 +141,8 @@ final class UserJourneySimulatorTests: XCTestCase {
         }
 
         mgr.repeatMode = .off
-        XCTAssertTrue(mgr.playPlaylist(playlist, shuffled: true))
+        mgr.isShuffleEnabled = true
+        mgr.playPlaylist(playlist)
         let first = mgr.currentItem?.relativePath
         XCTAssertNotNil(first)
         XCTAssertTrue(mgr.isPlaying)
