@@ -192,9 +192,11 @@ struct SongEntity: AppEntity {
 }
 
 struct SongEntityQuery: EntityStringQuery {
+    static let onlineSearchPrefix = "__search__/"
+
     func entities(for identifiers: [String]) async throws -> [SongEntity] {
         let idSet = Set(identifiers)
-        return await MainActor.run {
+        var matched = await MainActor.run {
             MediaManager.shared.items
                 .filter { idSet.contains($0.relativePath) }
                 .map {
@@ -205,6 +207,16 @@ struct SongEntityQuery: EntityStringQuery {
                     )
                 }
         }
+        // Preserve virtual online search entities if Siri re-fetches by identifier.
+        for id in identifiers where id.hasPrefix(Self.onlineSearchPrefix) {
+            if !matched.contains(where: { $0.id == id }) {
+                let rawQuery = String(id.dropFirst(Self.onlineSearchPrefix.count))
+                if let fallback = Self.onlineFallbackEntity(for: rawQuery) {
+                    matched.append(fallback)
+                }
+            }
+        }
+        return matched
     }
 
     func entities(matching string: String) async throws -> [SongEntity] {
@@ -217,7 +229,16 @@ struct SongEntityQuery: EntityStringQuery {
                 )
             }
         }
-        return Self.bestMatches(for: string, in: all)
+        let offlineMatches = Self.bestMatches(for: string, in: all)
+        if !offlineMatches.isEmpty {
+            return offlineMatches
+        }
+        // Not in offline library yet: return an online search entity so PlaySongIntent
+        // can immediately stream it from YouTube (with SoundCloud fallback) and cache it.
+        if let online = Self.onlineFallbackEntity(for: string) {
+            return [online]
+        }
+        return []
     }
 
     func suggestedEntities() async throws -> [SongEntity] {
@@ -232,28 +253,75 @@ struct SongEntityQuery: EntityStringQuery {
         }
     }
 
+    /// Splits spoken queries like "Flashing Lights by Kanye West" into (title, artist).
+    static func parseSpokenQuery(_ spoken: String) -> (title: String, artist: String) {
+        let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", "") }
+        if let range = trimmed.range(of: " by ", options: [.caseInsensitive, .backwards]) {
+            let left = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !left.isEmpty && !right.isEmpty {
+                return (left, right)
+            }
+        }
+        return (trimmed, "")
+    }
+
+    static func onlineFallbackEntity(for spoken: String) -> SongEntity? {
+        let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parsed = parseSpokenQuery(trimmed)
+        return SongEntity(
+            id: "\(onlineSearchPrefix)\(trimmed)",
+            title: parsed.title,
+            artist: parsed.artist
+        )
+    }
+
     static func bestMatches(for spoken: String, in songs: [SongEntity]) -> [SongEntity] {
-        let query = PlaylistEntityQuery.normalized(spoken)
-        guard !query.isEmpty else { return [] }
-        let exact = songs.filter { PlaylistEntityQuery.normalized($0.title) == query }
+        let parsed = parseSpokenQuery(spoken)
+        let titleQuery = PlaylistEntityQuery.normalized(parsed.title)
+        let artistQuery = PlaylistEntityQuery.normalized(parsed.artist)
+        guard !titleQuery.isEmpty else { return [] }
+
+        if !artistQuery.isEmpty {
+            // When user says "<song> by <artist>", match BOTH title and artist to avoid wrong covers/homonyms.
+            let bothExact = songs.filter {
+                let t = PlaylistEntityQuery.normalized($0.title)
+                let a = PlaylistEntityQuery.normalized($0.artist)
+                return t == titleQuery && !a.isEmpty && (a == artistQuery || a.contains(artistQuery) || artistQuery.contains(a))
+            }
+            if !bothExact.isEmpty { return bothExact }
+
+            let bothLoose = songs.filter {
+                let t = PlaylistEntityQuery.normalized($0.title)
+                let a = PlaylistEntityQuery.normalized($0.artist)
+                let titleOK = !t.isEmpty && (t.contains(titleQuery) || titleQuery.contains(t))
+                let artistOK = !a.isEmpty && (a.contains(artistQuery) || artistQuery.contains(a))
+                return titleOK && artistOK
+            }
+            return bothLoose
+        }
+
+        let exact = songs.filter { PlaylistEntityQuery.normalized($0.title) == titleQuery }
         if !exact.isEmpty { return exact }
-        let prefix = songs.filter { PlaylistEntityQuery.normalized($0.title).hasPrefix(query) }
+        let prefix = songs.filter { PlaylistEntityQuery.normalized($0.title).hasPrefix(titleQuery) }
         if !prefix.isEmpty { return prefix }
         let titleContains = songs.filter {
             let t = PlaylistEntityQuery.normalized($0.title)
-            return !t.isEmpty && (t.contains(query) || query.contains(t))
+            return !t.isEmpty && (t.contains(titleQuery) || titleQuery.contains(t))
         }
         if !titleContains.isEmpty { return titleContains }
         return songs.filter {
             let combined = PlaylistEntityQuery.normalized("\($0.title) \($0.artist)")
-            return !combined.isEmpty && (combined.contains(query) || query.contains(combined))
+            return !combined.isEmpty && (combined.contains(titleQuery) || titleQuery.contains(combined))
         }
     }
 }
 
 struct PlaySongIntent: AudioPlaybackIntent {
-    static var title: LocalizedStringResource = "Play Offline Song"
-    static var description = IntentDescription("Plays a matching offline song or video in MuseJRM.")
+    static var title: LocalizedStringResource = "Play Song"
+    static var description = IntentDescription("Plays a matching offline song, or streams and caches it from YouTube if not downloaded yet.")
     static var openAppWhenRun: Bool = false
 
     @Parameter(title: "Song")
@@ -264,22 +332,56 @@ struct PlaySongIntent: AudioPlaybackIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let playedTitle: String? = await MainActor.run {
-            MediaManager.shared.loadLocalFiles()
-            if let exact = MediaManager.shared.items.first(where: { $0.relativePath == song.id }),
-               MediaManager.shared.play(exact) {
-                return exact.displayTitle
+        // 1. Offline library first (instant 0ms playback).
+        if !song.id.hasPrefix(SongEntityQuery.onlineSearchPrefix) {
+            let playedTitle: String? = await MainActor.run {
+                MediaManager.shared.loadLocalFiles()
+                if let exact = MediaManager.shared.items.first(where: { $0.relativePath == song.id }),
+                   MediaManager.shared.play(exact) {
+                    return exact.displayTitle
+                }
+                if MediaManager.shared.playSong(named: song.title) {
+                    return MediaManager.shared.currentItem?.displayTitle ?? song.title
+                }
+                return nil
             }
-            if MediaManager.shared.playSong(named: song.title) {
-                return MediaManager.shared.currentItem?.displayTitle ?? song.title
+            if let playedTitle {
+                return .result(dialog: "Playing \(playedTitle).")
             }
-            return nil
         }
 
-        if let playedTitle {
-            return .result(dialog: "Playing \(playedTitle).")
+        // 2. Fast online fallback: search YouTube (official audio first), stream immediately, and cache in background.
+        let baseQuery = song.artist.isEmpty ? song.title : "\(song.title) \(song.artist)"
+        var hits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(baseQuery) official audio", limit: 5)
+        if hits.isEmpty {
+            hits = await PlaylistURLImporter.searchYouTubeTracks(query: baseQuery, limit: 5)
         }
-        return .result(dialog: "Could not find \"\(song.title)\" in your offline library.")
+
+        for hit in hits.prefix(3) {
+            let artworkURL = URL(string: "https://i.ytimg.com/vi/\(hit.videoID)/hqdefault.jpg")
+            let displayTitle = hit.title.isEmpty ? song.title : hit.title
+            let displayArtist = hit.artist.isEmpty ? song.artist : hit.artist
+            let item = DiscoverQueueItem(
+                id: "siri_\(hit.videoID)",
+                videoID: hit.videoID,
+                title: displayTitle,
+                artist: displayArtist,
+                album: nil,
+                artworkURL: artworkURL,
+                durationSeconds: hit.durationSeconds,
+                durationText: nil,
+                kind: .song,
+                localRelativePath: nil,
+                relationReason: "Siri request"
+            )
+            if await DiscoverQueueService.shared.playItem(item, userTapped: true) {
+                let spokenLabel = displayArtist.isEmpty ? displayTitle : "\(displayTitle) by \(displayArtist)"
+                return .result(dialog: "Playing \(spokenLabel).")
+            }
+        }
+
+        let label = song.artist.isEmpty ? song.title : "\(song.title) by \(song.artist)"
+        return .result(dialog: "Couldn't play \"\(label)\" right now. Check your connection and try again.")
     }
 }
 

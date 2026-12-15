@@ -41,12 +41,24 @@ final class SiriPlaylistTests: XCTestCase {
     func testSongEntityBestMatchesTitleAndArtist() {
         let songs = [
             SongEntity(id: "warmth.m4a", title: "Warmth", artist: "C418"),
-            SongEntity(id: "showtime.m4a", title: "Showtime", artist: "Ye"),
-            SongEntity(id: "blueming.m4a", title: "Blueming", artist: "IU")
+            SongEntity(id: "trouble_fo.m4a", title: "Trouble", artist: "Frank Ocean"),
+            SongEntity(id: "trouble_cp.m4a", title: "Trouble", artist: "Coldplay"),
+            SongEntity(id: "showtime.m4a", title: "Showtime", artist: "Ye")
         ]
         XCTAssertEqual(SongEntityQuery.bestMatches(for: "warmth", in: songs).map(\.id), ["warmth.m4a"])
         XCTAssertEqual(SongEntityQuery.bestMatches(for: "c418", in: songs).map(\.id), ["warmth.m4a"])
         XCTAssertEqual(SongEntityQuery.bestMatches(for: "show", in: songs).map(\.id), ["showtime.m4a"])
-        XCTAssertTrue(SongEntityQuery.bestMatches(for: "nonexistent", in: songs).isEmpty)
+        XCTAssertEqual(SongEntityQuery.bestMatches(for: "Trouble by Frank Ocean", in: songs).map(\.id), ["trouble_fo.m4a"])
+        XCTAssertEqual(SongEntityQuery.bestMatches(for: "Trouble by Coldplay", in: songs).map(\.id), ["trouble_cp.m4a"])
+        XCTAssertTrue(SongEntityQuery.bestMatches(for: "Flashing Lights by Kanye West", in: songs).isEmpty)
+
+        let parsed = SongEntityQuery.parseSpokenQuery("Flashing Lights by Kanye West")
+        XCTAssertEqual(parsed.title, "Flashing Lights")
+        XCTAssertEqual(parsed.artist, "Kanye West")
+
+        let fallback = SongEntityQuery.onlineFallbackEntity(for: "Flashing Lights by Kanye West")
+        XCTAssertEqual(fallback?.id, "__search__/Flashing Lights by Kanye West")
+        XCTAssertEqual(fallback?.title, "Flashing Lights")
+        XCTAssertEqual(fallback?.artist, "Kanye West")
     }
 }
