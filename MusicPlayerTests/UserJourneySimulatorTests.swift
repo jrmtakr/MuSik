@@ -320,4 +320,50 @@ final class UserJourneySimulatorTests: XCTestCase {
         XCTAssertTrue(mgr.play(imported), "Cached SoundCloud MP3 must play cleanly")
         print("[USER-JOURNEY] SoundCloud MP3 HLS cached as \(imported.fileName) (isVideo=\(imported.isVideo)) and played cleanly")
     }
+
+    // MARK: - 6. Single-Song Playlist / Empty Personal Queue Falls Through to Discover Queue
+
+    func testUserJourneySingleSongPlaylistFallsThroughToDiscoverQueue() {
+        // Single song in playlist/library with empty Up Next should hand off to Discover Queue (even when repeatMode == .all).
+        XCTAssertTrue(MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
+            activeQueueCount: 1,
+            hasQueuedUpNext: false,
+            repeatMode: .off,
+            isVideo: false
+        ))
+        XCTAssertTrue(MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
+            activeQueueCount: 1,
+            hasQueuedUpNext: false,
+            repeatMode: .all,
+            isVideo: false
+        ))
+        // Explicit Repeat One stays on the track.
+        XCTAssertFalse(MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
+            activeQueueCount: 1,
+            hasQueuedUpNext: false,
+            repeatMode: .one,
+            isVideo: false
+        ))
+        // Personal Up Next takes priority over Discover Queue.
+        XCTAssertFalse(MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
+            activeQueueCount: 1,
+            hasQueuedUpNext: true,
+            repeatMode: .off,
+            isVideo: false
+        ))
+        // Multi-song playlists stay inside the playlist.
+        XCTAssertFalse(MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
+            activeQueueCount: 3,
+            hasQueuedUpNext: false,
+            repeatMode: .off,
+            isVideo: false
+        ))
+        // Videos don't auto-jump into audio Discover Queue.
+        XCTAssertFalse(MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
+            activeQueueCount: 1,
+            hasQueuedUpNext: false,
+            repeatMode: .off,
+            isVideo: true
+        ))
+    }
 }

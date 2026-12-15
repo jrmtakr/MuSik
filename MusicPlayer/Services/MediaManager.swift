@@ -166,6 +166,27 @@ final class MediaManager {
         )
     }
 
+    /// When the user only has a single song in their active playlist/queue and nothing in Up Next,
+    /// fall through to Discover Queue instead of looping the same single track (unless Repeat One is set).
+    nonisolated static func shouldFallbackToDiscoverForSingleTrackQueue(
+        activeQueueCount: Int,
+        hasQueuedUpNext: Bool,
+        repeatMode: RepeatMode,
+        isVideo: Bool
+    ) -> Bool {
+        guard repeatMode != .one, !hasQueuedUpNext, !isVideo else { return false }
+        return activeQueueCount <= 1
+    }
+
+    private var shouldFallbackSingleTrackToDiscover: Bool {
+        Self.shouldFallbackToDiscoverForSingleTrackQueue(
+            activeQueueCount: activeQueue.count,
+            hasQueuedUpNext: !upNextPaths.isEmpty,
+            repeatMode: repeatMode,
+            isVideo: currentItem?.isVideo ?? false
+        )
+    }
+
     /// Next song from the no-repeat shuffle bag. `consume: false` only peeks.
     private func nextShuffledItem(from queue: [MediaItem], consume: Bool, allowNewCycle: Bool) -> MediaItem? {
         let path = shuffleBag.next(
@@ -2952,13 +2973,14 @@ final class MediaManager {
             return
         }
 
-        // Only continue into Discover Queue automatically when streaming online without an active offline queue.
-        if shouldAutoContinueWithDiscover {
+        // Continue into Discover Queue when streaming online without an offline queue, OR when
+        // the active playlist/queue only has 1 song and Up Next is empty (so we play new music instead of replaying the same track).
+        if shouldAutoContinueWithDiscover || shouldFallbackSingleTrackToDiscover {
             let seed = currentItem
             pendingAutoDiscoverTask?.cancel()
             pendingAutoDiscoverTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed)
+                let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: true)
                 guard !Task.isCancelled else { return }
                 if !started {
                     self.playFallbackActiveQueue(fromQueueOnly: fromQueueOnly)
@@ -5489,14 +5511,15 @@ final class MediaManager {
             return
         }
 
-        // Only auto-continue into Discover Queue when streaming online without an offline queue or playlist.
-        if shouldAutoContinueWithDiscover {
+        // Continue into Discover Queue when streaming online without an offline queue, OR when
+        // the active playlist/queue only has 1 song and Up Next is empty (so we play new music instead of replaying the same track).
+        if shouldAutoContinueWithDiscover || shouldFallbackSingleTrackToDiscover {
             let seed = currentItem
             isPlaying = false
             pendingAutoDiscoverTask?.cancel()
             pendingAutoDiscoverTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed)
+                let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: true)
                 guard !Task.isCancelled else { return }
                 if !started {
                     if self.activeQueue.count > 1 {
