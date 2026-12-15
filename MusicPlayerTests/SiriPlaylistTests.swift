@@ -37,4 +37,16 @@ final class SiriPlaylistTests: XCTestCase {
         UserDefaults.standard.set(false, forKey: key)
         XCTAssertFalse(AppSettings.isLyricAnalysisEnabled)
     }
+
+    func testSongEntityBestMatchesTitleAndArtist() {
+        let songs = [
+            SongEntity(id: "warmth.m4a", title: "Warmth", artist: "C418"),
+            SongEntity(id: "showtime.m4a", title: "Showtime", artist: "Ye"),
+            SongEntity(id: "blueming.m4a", title: "Blueming", artist: "IU")
+        ]
+        XCTAssertEqual(SongEntityQuery.bestMatches(for: "warmth", in: songs).map(\.id), ["warmth.m4a"])
+        XCTAssertEqual(SongEntityQuery.bestMatches(for: "c418", in: songs).map(\.id), ["warmth.m4a"])
+        XCTAssertEqual(SongEntityQuery.bestMatches(for: "show", in: songs).map(\.id), ["showtime.m4a"])
+        XCTAssertTrue(SongEntityQuery.bestMatches(for: "nonexistent", in: songs).isEmpty)
+    }
 }

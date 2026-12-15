@@ -172,19 +172,106 @@ struct ShufflePlaylistIntent: AudioPlaybackIntent {
     }
 }
 
+// MARK: - Songs for Siri
+
+/// An offline MuseJRM song, so Siri can understand "Play <song> from JRM" in one sentence.
+struct SongEntity: AppEntity {
+    static var typeDisplayRepresentation: TypeDisplayRepresentation = "Song"
+    static var defaultQuery = SongEntityQuery()
+
+    let id: String // relativePath
+    let title: String
+    let artist: String
+
+    var displayRepresentation: DisplayRepresentation {
+        if artist.isEmpty {
+            return DisplayRepresentation(title: "\(title)")
+        }
+        return DisplayRepresentation(title: "\(title)", subtitle: "\(artist)")
+    }
+}
+
+struct SongEntityQuery: EntityStringQuery {
+    func entities(for identifiers: [String]) async throws -> [SongEntity] {
+        let idSet = Set(identifiers)
+        return await MainActor.run {
+            MediaManager.shared.items
+                .filter { idSet.contains($0.relativePath) }
+                .map {
+                    SongEntity(
+                        id: $0.relativePath,
+                        title: $0.displayTitle,
+                        artist: $0.artist ?? ""
+                    )
+                }
+        }
+    }
+
+    func entities(matching string: String) async throws -> [SongEntity] {
+        let all = await MainActor.run {
+            MediaManager.shared.items.map {
+                SongEntity(
+                    id: $0.relativePath,
+                    title: $0.displayTitle,
+                    artist: $0.artist ?? ""
+                )
+            }
+        }
+        return Self.bestMatches(for: string, in: all)
+    }
+
+    func suggestedEntities() async throws -> [SongEntity] {
+        await MainActor.run {
+            MediaManager.shared.items.prefix(50).map {
+                SongEntity(
+                    id: $0.relativePath,
+                    title: $0.displayTitle,
+                    artist: $0.artist ?? ""
+                )
+            }
+        }
+    }
+
+    static func bestMatches(for spoken: String, in songs: [SongEntity]) -> [SongEntity] {
+        let query = PlaylistEntityQuery.normalized(spoken)
+        guard !query.isEmpty else { return [] }
+        let exact = songs.filter { PlaylistEntityQuery.normalized($0.title) == query }
+        if !exact.isEmpty { return exact }
+        let prefix = songs.filter { PlaylistEntityQuery.normalized($0.title).hasPrefix(query) }
+        if !prefix.isEmpty { return prefix }
+        let titleContains = songs.filter {
+            let t = PlaylistEntityQuery.normalized($0.title)
+            return !t.isEmpty && (t.contains(query) || query.contains(t))
+        }
+        if !titleContains.isEmpty { return titleContains }
+        return songs.filter {
+            let combined = PlaylistEntityQuery.normalized("\($0.title) \($0.artist)")
+            return !combined.isEmpty && (combined.contains(query) || query.contains(combined))
+        }
+    }
+}
+
 struct PlaySongIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Play Offline Song"
     static var description = IntentDescription("Plays a matching offline song or video in MuseJRM.")
     static var openAppWhenRun: Bool = false
 
-    @Parameter(title: "Song or Video Name", optionsProvider: SongTitleOptionsProvider())
-    var songTitle: String
+    @Parameter(title: "Song")
+    var song: SongEntity
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Play \(\.$song)")
+    }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let playedTitle: String? = await MainActor.run {
             MediaManager.shared.loadLocalFiles()
-            if MediaManager.shared.playSong(named: songTitle) {
-                return MediaManager.shared.currentItem?.displayTitle ?? songTitle
+            if let exact = MediaManager.shared.items.first(where: { $0.relativePath == song.id }),
+               MediaManager.shared.play(exact) {
+                return exact.displayTitle
+            }
+            if MediaManager.shared.playSong(named: song.title) {
+                return MediaManager.shared.currentItem?.displayTitle ?? song.title
             }
             return nil
         }
@@ -192,7 +279,26 @@ struct PlaySongIntent: AudioPlaybackIntent {
         if let playedTitle {
             return .result(dialog: "Playing \(playedTitle).")
         }
-        return .result(dialog: "Could not find \"\(songTitle)\" in your offline library.")
+        return .result(dialog: "Could not find \"\(song.title)\" in your offline library.")
+    }
+}
+
+struct PlayDiscoverQueueIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "Play Discover Queue"
+    static var description = IntentDescription("Starts playing fresh recommended music from MuseJRM's Discover Queue.")
+    static var openAppWhenRun: Bool = false
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let seed = await MainActor.run { MediaManager.shared.currentItem }
+        let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: true)
+        if started {
+            let title = await MainActor.run { MediaManager.shared.currentItem?.displayTitle }
+            if let title {
+                return .result(dialog: "Playing \(title) from Discover Queue.")
+            }
+            return .result(dialog: "Starting Discover Queue.")
+        }
+        return .result(dialog: "Couldn't load Discover Queue right now. Check your connection and try again.")
     }
 }
 
@@ -347,18 +453,16 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: PlayPlaylistIntent(),
             phrases: [
-                "Play \(\.$playlist) in \(.applicationName)",
-                "Play \(\.$playlist) on \(.applicationName)",
-                "Play \(\.$playlist) from \(.applicationName)",
+                "Play \(\.$playlist) playlist in \(.applicationName)",
+                "Play \(\.$playlist) playlist from \(.applicationName)",
                 "Play my \(\.$playlist) playlist in \(.applicationName)",
                 "Play my \(\.$playlist) playlist from \(.applicationName)",
                 "Play playlist \(\.$playlist) in \(.applicationName)",
+                "Play playlist \(\.$playlist) from \(.applicationName)",
                 "Play playlist from \(.applicationName)",
                 "Play playlist in \(.applicationName)",
                 "Play a playlist in \(.applicationName)",
-                "Play a playlist from \(.applicationName)",
-                "Start playlist in \(.applicationName)",
-                "Play offline playlist in \(.applicationName)"
+                "Play a playlist from \(.applicationName)"
             ],
             shortTitle: "Play Playlist",
             systemImageName: "music.note.list"
@@ -380,12 +484,30 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: PlaySongIntent(),
             phrases: [
+                "Play \(\.$song) in \(.applicationName)",
+                "Play \(\.$song) from \(.applicationName)",
+                "Play \(\.$song) on \(.applicationName)",
+                "Play song \(\.$song) in \(.applicationName)",
+                "Play song \(\.$song) from \(.applicationName)",
                 "Play song in \(.applicationName)",
                 "Play song from \(.applicationName)",
                 "Play track in \(.applicationName)"
             ],
             shortTitle: "Play Song",
             systemImageName: "music.note"
+        )
+
+        AppShortcut(
+            intent: PlayDiscoverQueueIntent(),
+            phrases: [
+                "Play Discover Queue in \(.applicationName)",
+                "Play Discover Queue from \(.applicationName)",
+                "Play new music from \(.applicationName)",
+                "Play new music in \(.applicationName)",
+                "Discover music in \(.applicationName)"
+            ],
+            shortTitle: "Discover Queue",
+            systemImageName: "sparkles"
         )
 
         AppShortcut(
@@ -412,6 +534,18 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "Resume Music",
             systemImageName: "play.fill"
+        )
+
+        AppShortcut(
+            intent: SetEqualizerPresetIntent(),
+            phrases: [
+                "Set \(\.$presetOption) equalizer in \(.applicationName)",
+                "Turn on \(\.$presetOption) in \(.applicationName)",
+                "Set equalizer in \(.applicationName)",
+                "Change equalizer in \(.applicationName)"
+            ],
+            shortTitle: "Equalizer Preset",
+            systemImageName: "slider.vertical.3"
         )
 
         AppShortcut(
