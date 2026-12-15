@@ -353,6 +353,8 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
                 "Play my \(\.$playlist) playlist in \(.applicationName)",
                 "Play my \(\.$playlist) playlist from \(.applicationName)",
                 "Play playlist \(\.$playlist) in \(.applicationName)",
+                "Play playlist from \(.applicationName)",
+                "Play playlist in \(.applicationName)",
                 "Play a playlist in \(.applicationName)",
                 "Play a playlist from \(.applicationName)",
                 "Start playlist in \(.applicationName)",
@@ -379,6 +381,7 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
             intent: PlaySongIntent(),
             phrases: [
                 "Play song in \(.applicationName)",
+                "Play song from \(.applicationName)",
                 "Play track in \(.applicationName)"
             ],
             shortTitle: "Play Song",
@@ -388,7 +391,13 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: ShuffleOfflineMusicIntent(),
             phrases: [
+                "Play music from \(.applicationName)",
+                "Play music in \(.applicationName)",
+                "Play music on \(.applicationName)",
+                "Play my music from \(.applicationName)",
+                "Play my music in \(.applicationName)",
                 "Shuffle my music in \(.applicationName)",
+                "Shuffle my music from \(.applicationName)",
                 "Shuffle offline songs in \(.applicationName)"
             ],
             shortTitle: "Shuffle Music",

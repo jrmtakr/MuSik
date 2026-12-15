@@ -2953,7 +2953,7 @@ final class MediaManager {
                 let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: true)
                 guard !Task.isCancelled else { return }
                 if !started {
-                    self.playFallbackActiveQueue(fromQueueOnly: fromQueueOnly)
+                    self.playFallbackActiveQueue(fromQueueOnly: true)
                 }
             }
             return
@@ -2983,7 +2983,7 @@ final class MediaManager {
                 let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: true)
                 guard !Task.isCancelled else { return }
                 if !started {
-                    self.playFallbackActiveQueue(fromQueueOnly: fromQueueOnly)
+                    self.playFallbackActiveQueue(fromQueueOnly: true)
                 }
             }
             return
@@ -3001,18 +3001,36 @@ final class MediaManager {
         Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
     }
 
+    private func continueToDiscoverAtEndOfQueue(fromQueueOnly: Bool) {
+        guard !fromQueueOnly, repeatMode != .one, !(currentItem?.isVideo ?? false) else {
+            finishPlaybackAtEndOfQueue()
+            return
+        }
+        let seed = currentItem
+        pause()
+        pendingAutoDiscoverTask?.cancel()
+        pendingAutoDiscoverTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: true)
+            guard !Task.isCancelled else { return }
+            if !started {
+                self.finishPlaybackAtEndOfQueue()
+            }
+        }
+    }
+
     private func playFallbackActiveQueue(fromQueueOnly: Bool) {
         DebugLogBuffer.shared.append("MJRM next: advancing in offline/active queue (shuffle=\(isShuffleEnabled ? "on" : "off"))")
         let queue = activeQueue
         guard !queue.isEmpty else {
-            finishPlaybackAtEndOfQueue()
+            continueToDiscoverAtEndOfQueue(fromQueueOnly: fromQueueOnly)
             return
         }
 
         let preservedScope = activePlaylistID == nil ? activeOfflineScope : nil
 
         if isShuffleEnabled, queue.count > 1 {
-            // No-repeat shuffle: play each offline track once until the cycle runs out (or reshuffle when Repeat All is on).
+            // No-repeat shuffle: play each offline track once; once the last song finishes (with Repeat Off), hand off to Discover Queue.
             if let shuffledNext = nextShuffledItem(
                 from: queue,
                 consume: true,
@@ -3025,7 +3043,7 @@ final class MediaManager {
                     resetExhaustedShuffle: false
                 )
             } else {
-                finishPlaybackAtEndOfQueue()
+                continueToDiscoverAtEndOfQueue(fromQueueOnly: fromQueueOnly)
             }
             return
         }
@@ -3040,10 +3058,10 @@ final class MediaManager {
         let nextIndex = index + 1
         if nextIndex < queue.count {
             play(queue[nextIndex], inPlaylist: activePlaylistID, offlineScope: preservedScope, resetExhaustedShuffle: false)
-        } else if !fromQueueOnly && repeatMode == .all, let first = queue.first {
+        } else if !fromQueueOnly && repeatMode == .all && queue.count > 1, let first = queue.first {
             play(first, inPlaylist: activePlaylistID, offlineScope: preservedScope, resetExhaustedShuffle: false)
         } else {
-            finishPlaybackAtEndOfQueue()
+            continueToDiscoverAtEndOfQueue(fromQueueOnly: fromQueueOnly)
         }
     }
 

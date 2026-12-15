@@ -136,6 +136,12 @@
 	<array>
 		<dict>
 			<key>INAlternativeAppName</key>
+			<string>JRM</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>jay are em</string>
+		</dict>
+		<dict>
+			<key>INAlternativeAppName</key>
 			<string>Muse</string>
 			<key>INAlternativeAppNamePronunciationHint</key>
 			<string>mews</string>
@@ -145,10 +151,6 @@
 			<string>Muse JRM</string>
 			<key>INAlternativeAppNamePronunciationHint</key>
 			<string>mews jay are em</string>
-		</dict>
-		<dict>
-			<key>INAlternativeAppName</key>
-			<string>Muse J R M</string>
 		</dict>
 	</array>
 </dict>

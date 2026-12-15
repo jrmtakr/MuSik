@@ -3869,11 +3869,10 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(Set([first ?? "", second ?? "", third ?? ""]), playlistSet)
         XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
 
-        // Exhausting playlist shuffle with Repeat Off stops cleanly instead of jumping into Discover Queue.
+        // Exhausting playlist shuffle with Repeat Off pauses and hands off to Discover Queue instead of replaying.
         mgr.playNext()
         XCTAssertFalse(mgr.isPlaying)
         XCTAssertEqual(mgr.currentItem?.relativePath, third)
-        XCTAssertFalse(DiscoverQueueService.isPlayingFromDiscoverQueueSync)
 
         // Manually opting into Discover Queue switches next-up source to Discover Queue while saving playlist.
         discover.setDiscoverAutoPlayEnabled(true)
