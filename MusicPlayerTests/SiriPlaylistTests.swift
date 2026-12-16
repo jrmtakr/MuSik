@@ -61,4 +61,55 @@ final class SiriPlaylistTests: XCTestCase {
         XCTAssertEqual(fallback?.title, "Flashing Lights")
         XCTAssertEqual(fallback?.artist, "Kanye West")
     }
+
+    func testThreeSegmentSoundtrackTitlesKeepSongNameNotAlbum() {
+        // Real YouTube #1 for "Moog City C418 official audio"
+        let moogFan = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "C418 - Moog City - Minecraft Volume Alpha",
+            rawAuthor: "SMORT"
+        )
+        XCTAssertEqual(moogFan.title, "Moog City")
+        XCTAssertEqual(moogFan.artist, "C418")
+
+        // Real YouTube #2 (C418 official upload)
+        let moogOfficial = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "Minecraft Volume Alpha - 6 - Moog City",
+            rawAuthor: "C418"
+        )
+        XCTAssertEqual(moogOfficial.title, "Moog City")
+        XCTAssertEqual(moogOfficial.artist, "C418")
+
+        let warmth = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "C418 - Warmth - Minecraft Volume Beta",
+            rawAuthor: "SMORT"
+        )
+        XCTAssertEqual(warmth.title, "Warmth")
+        XCTAssertEqual(warmth.artist, "C418")
+
+        let leadingTrackNum = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "06 - C418 - Moog City",
+            rawAuthor: "SMORT"
+        )
+        XCTAssertEqual(leadingTrackNum.title, "Moog City")
+        XCTAssertEqual(leadingTrackNum.artist, "C418")
+
+        // Existing "Artist - Album - Title" format must stay intact
+        let racionais = ArtistDatabase.sanitizeYouTubeTrackDetails(
+            rawTitle: "Racionais - Sobrevivendo no Inferno - Diário de um Detento",
+            rawAuthor: "Racionais TV"
+        )
+        XCTAssertEqual(racionais.title, "Diário de um Detento")
+        XCTAssertEqual(racionais.artist, "Racionais MC's")
+    }
+
+    func testSiriRankSearchHitsPrefersExactSongOverSequelAmbientAndExtended() {
+        let hits: [PlaySongIntent.YouTubeSearchHit] = [
+            (videoID: "seq2", title: "Moog City 2", artist: "C418", durationSeconds: 180),
+            (videoID: "amb", title: "moog city (ambient)", artist: "exhibit", durationSeconds: 150),
+            (videoID: "ext", title: "Moog City Extended Version", artist: "C418", durationSeconds: 3702),
+            (videoID: "exact", title: "Moog City", artist: "C418", durationSeconds: 160)
+        ]
+        let ranked = PlaySongIntent.rankSearchHits(hits, parsedTitle: "Moog City", parsedArtist: "C418")
+        XCTAssertEqual(ranked.first?.videoID, "exact")
+    }
 }

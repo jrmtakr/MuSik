@@ -382,6 +382,25 @@ enum ArtistDatabase {
         return patterns.contains { lower.range(of: $0, options: .regularExpression) != nil }
     }
 
+    private static func isLikelyAlbumOrReleaseSegment(_ side: String) -> Bool {
+        let trimmed = side.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, lookup(trimmed) == nil else { return false }
+        if isLikelyContextOrShowPrefix(trimmed) { return true }
+        let lower = trimmed.lowercased()
+        let patterns = [
+            #"\b(?:volume|vol\.?)\s+(?:alpha|beta|gamma|delta|one|two|three|four|five|\d+|[ivx]+)\b"#,
+            #"\b(?:original\s+(?:motion\s+picture\s+)?soundtrack|game\s+soundtrack|official\s+soundtrack|film\s+score|full\s+album|deluxe\s+edition|expanded\s+edition|anniversary\s+edition|disc\s*\d+|cd\s*\d+)\b"#,
+            #"(?:^|\s)(?:soundtrack|album|mixtape)\s*$"#,
+            #"^from\s+(?:[\"\'\u201C]|the\s+(?:album|soundtrack|motion\s+picture|original|game|movie|film|series)\b)"#
+        ]
+        return patterns.contains { lower.range(of: $0, options: .regularExpression) != nil }
+    }
+
+    private static func isTrackNumberSegment(_ side: String) -> Bool {
+        let trimmed = side.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.range(of: #"^#?\d{1,3}\.?$"#, options: .regularExpression) != nil
+    }
+
     private static func isLikelyTitleByArtistPrepositionFalsePositive(lhs: String, rhs: String) -> Bool {
         let normRHS = normalizeLookupKey(rhs)
         if normRHS.isEmpty || normRHS == normalizeLookupKey(lhs) { return true }
@@ -1050,13 +1069,33 @@ enum ArtistDatabase {
                 }
             }
 
-            // 3+ dash segments outside parens: "Artist - Album - Title" (e.g. "Racionais - Sobrevivendo no Inferno - Diário de um Detento")
+            // 3+ dash segments outside parens:
+            // Handle "06 - Artist - Title", "Album - 6 - Title" (e.g. "Minecraft Volume Alpha - 6 - Moog City"),
+            // "Artist - Title - Album/OST/Volume" (e.g. "C418 - Moog City - Minecraft Volume Alpha"),
+            // and "Artist - Album - Title" (e.g. "Racionais - Sobrevivendo no Inferno - Diário de um Detento").
             if overridePair == nil {
-                let segs = splitDashSegmentsOutsideParens(working)
-                if segs.count >= 3, !isLikelyContextOrShowPrefix(segs[0]) {
+                var segs = splitDashSegmentsOutsideParens(working)
+                if segs.count >= 3, isTrackNumberSegment(segs[0]) {
+                    segs.removeFirst()
+                }
+                if segs.count == 2 {
                     let firstSeg = stripLeadingTrackNumber(segs[0])
+                    let secondSeg = segs[1]
+                    if !firstSeg.isEmpty && !secondSeg.isEmpty {
+                        overridePair = (firstSeg, secondSeg)
+                    }
+                } else if segs.count >= 3 {
+                    let firstSeg = stripLeadingTrackNumber(segs[0])
+                    let midSeg = segs[1]
                     let lastSeg = segs[segs.count - 1]
-                    if !firstSeg.isEmpty && !lastSeg.isEmpty && (isDualScriptKnownArtist(firstSeg) || lookup(lastSeg) == nil) {
+                    if segs.count == 3, isTrackNumberSegment(midSeg), !firstSeg.isEmpty, !lastSeg.isEmpty {
+                        // e.g. "Minecraft Volume Alpha - 6 - Moog City" or "C418 - 06 - Moog City"
+                        overridePair = (firstSeg, lastSeg)
+                    } else if isLikelyAlbumOrReleaseSegment(lastSeg), !isLikelyAlbumOrReleaseSegment(midSeg), !firstSeg.isEmpty, !midSeg.isEmpty {
+                        // e.g. "C418 - Moog City - Minecraft Volume Alpha", "Toby Fox - Megalovania - Undertale OST"
+                        overridePair = (firstSeg, midSeg)
+                    } else if !isLikelyContextOrShowPrefix(segs[0]),
+                              !firstSeg.isEmpty && !lastSeg.isEmpty && (isDualScriptKnownArtist(firstSeg) || lookup(lastSeg) == nil) {
                         overridePair = (firstSeg, lastSeg)
                     }
                 }
@@ -1106,8 +1145,8 @@ enum ArtistDatabase {
                     dashHandled = true
                     let leftKnown = isDualScriptKnownArtist(left) || isDualScriptKnownArtist(canonicalizeSplitArtistName(left))
                     let rightKnown = isDualScriptKnownArtist(right) || isDualScriptKnownArtist(canonicalizeSplitArtistName(right))
-                    let leftIsContext = isLikelyContextOrShowPrefix(left)
-                    let rightIsContext = isLikelyContextOrShowPrefix(right)
+                    let leftIsContext = isLikelyContextOrShowPrefix(left) || isLikelyAlbumOrReleaseSegment(left)
+                    let rightIsContext = isLikelyContextOrShowPrefix(right) || isLikelyAlbumOrReleaseSegment(right)
                     let leftChannelArtist = classifyYouTubeChannel(
                         rawAuthor,
                         parsedTitleArtist: left,

@@ -432,17 +432,28 @@ struct PlaySongIntent: AudioPlaybackIntent {
             return "Playing \(playedOffline)."
         }
 
-        // 2. Fast online fallback: search YouTube (official audio first), stream immediately, and cache in background.
+        // 2. Fast online fallback: search YouTube (official audio first), pick best matching track, stream immediately, and cache in background.
         let baseQuery = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) \(parsed.artist)"
-        var hits = await searchTracks("\(baseQuery) official audio", 5)
+        var hits = await searchTracks("\(baseQuery) official audio", 8)
         if hits.isEmpty {
-            hits = await searchTracks(baseQuery, 5)
+            hits = await searchTracks(baseQuery, 8)
         }
+        let rankedHits = Self.rankSearchHits(hits, parsedTitle: parsed.title, parsedArtist: parsed.artist)
+        let normParsedTitle = PlaylistEntityQuery.normalized(parsed.title)
 
-        for hit in hits.prefix(3) {
+        for hit in rankedHits.prefix(3) {
             let artworkURL = URL(string: "https://i.ytimg.com/vi/\(hit.videoID)/hqdefault.jpg")
-            let displayTitle = hit.title.isEmpty ? parsed.title : hit.title
-            let displayArtist = hit.artist.isEmpty ? parsed.artist : hit.artist
+            let cleanHitTitle = hit.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normHitTitle = PlaylistEntityQuery.normalized(cleanHitTitle)
+            let hitMatchesRequestedTitle = !normHitTitle.isEmpty && !normParsedTitle.isEmpty
+                && (normHitTitle == normParsedTitle || normHitTitle.contains(normParsedTitle) || normParsedTitle.contains(normHitTitle))
+            // Keep the clean parsed YouTube title when it matches what was requested; if a quirky upload still
+            // parsed into an album/soundtrack label, preserve the song title the user asked for.
+            let displayTitle = (!cleanHitTitle.isEmpty && (normParsedTitle.isEmpty || hitMatchesRequestedTitle))
+                ? cleanHitTitle
+                : parsed.title
+            let cleanHitArtist = hit.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayArtist = !cleanHitArtist.isEmpty ? cleanHitArtist : parsed.artist
             let item = DiscoverQueueItem(
                 id: "siri_\(hit.videoID)",
                 videoID: hit.videoID,
@@ -464,6 +475,79 @@ struct PlaySongIntent: AudioPlaybackIntent {
 
         let label = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) by \(parsed.artist)"
         return "Couldn't play \"\(label)\" right now. Check your connection and try again."
+    }
+
+    /// Ranks YouTube search hits for a spoken Siri request so exact song/artist matches win over
+    /// sequels ("Moog City 2"), ambient/slowed edits, covers, or 1-hour loops.
+    static func rankSearchHits(
+        _ hits: [YouTubeSearchHit],
+        parsedTitle: String,
+        parsedArtist: String
+    ) -> [YouTubeSearchHit] {
+        let normQueryTitle = PlaylistEntityQuery.normalized(parsedTitle)
+        let normQueryArtist = PlaylistEntityQuery.normalized(parsedArtist)
+        guard !normQueryTitle.isEmpty, hits.count > 1 else { return hits }
+
+        let unwantedTags = [
+            "slowed", "reverb", "sped up", "nightcore", "8d", "1 hour", "10 hours",
+            "extended", "loop", "cover", "karaoke", "reaction", "remix", "mashup",
+            "tutorial", "piano", "ambient"
+        ]
+        let queryWantsLong = normQueryTitle.contains("extended") || normQueryTitle.contains("hour")
+            || normQueryTitle.contains("mix") || normQueryTitle.contains("album")
+
+        let scored = hits.enumerated().map { index, hit -> (score: Int, index: Int, hit: YouTubeSearchHit) in
+            let normHitTitle = PlaylistEntityQuery.normalized(hit.title)
+            let normHitArtist = PlaylistEntityQuery.normalized(hit.artist)
+            var score = 0
+
+            if normHitTitle == normQueryTitle {
+                score += 60
+            } else if !normHitTitle.isEmpty && (normHitTitle.contains(normQueryTitle) || normQueryTitle.contains(normHitTitle)) {
+                score += 25
+                // Penalize sequels like "moog city 2" when the user asked for "moog city".
+                if normHitTitle.hasPrefix(normQueryTitle + " ") {
+                    let suffix = String(normHitTitle.dropFirst(normQueryTitle.count + 1))
+                    if let firstTok = suffix.split(separator: " ").first,
+                       firstTok.allSatisfy(\.isNumber) {
+                        score -= 40
+                    }
+                }
+            }
+
+            if !normQueryArtist.isEmpty {
+                if normHitArtist == normQueryArtist {
+                    score += 35
+                } else if !normHitArtist.isEmpty && (normHitArtist.contains(normQueryArtist) || normQueryArtist.contains(normHitArtist)) {
+                    score += 20
+                } else if !normHitArtist.isEmpty {
+                    score -= 10
+                }
+            }
+
+            for tag in unwantedTags {
+                if normHitTitle.contains(tag) && !normQueryTitle.contains(tag) {
+                    score -= 40
+                }
+            }
+
+            if let dur = hit.durationSeconds {
+                if dur > 900 && !queryWantsLong {
+                    score -= 30
+                } else if dur < 30 {
+                    score -= 20
+                }
+            }
+
+            return (score, index, hit)
+        }
+
+        return scored
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.index < rhs.index
+            }
+            .map(\.hit)
     }
 }
 
