@@ -1,5 +1,11 @@
 import AppIntents
+import AVFoundation
 import Foundation
+
+private func activateSiriAudioSession() {
+    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+    try? AVAudioSession.sharedInstance().setActive(true)
+}
 
 struct PlaylistNameOptionsProvider: DynamicOptionsProvider {
     func results() async throws -> [String] {
@@ -123,7 +129,7 @@ struct PlaylistEntityQuery: EntityStringQuery {
     }
 }
 
-struct PlayPlaylistIntent: AppIntent {
+struct PlayPlaylistIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Play Playlist"
     static var description = IntentDescription("Plays one of your MuseJRM playlists.")
     static var openAppWhenRun: Bool = false
@@ -136,6 +142,7 @@ struct PlayPlaylistIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        activateSiriAudioSession()
         let outcome = await MediaManager.shared.playPlaylistFromSiri(id: playlist.id, shuffle: nil)
         return .result(dialog: Self.dialog(for: outcome, spokenName: playlist.name, shuffled: false))
     }
@@ -154,7 +161,7 @@ struct PlayPlaylistIntent: AppIntent {
     }
 }
 
-struct ShufflePlaylistIntent: AppIntent {
+struct ShufflePlaylistIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Shuffle Playlist"
     static var description = IntentDescription("Shuffles one of your MuseJRM playlists.")
     static var openAppWhenRun: Bool = false
@@ -167,6 +174,7 @@ struct ShufflePlaylistIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        activateSiriAudioSession()
         let outcome = await MediaManager.shared.playPlaylistFromSiri(id: playlist.id, shuffle: true)
         return .result(dialog: PlayPlaylistIntent.dialog(for: outcome, spokenName: playlist.name, shuffled: true))
     }
@@ -319,7 +327,7 @@ struct SongEntityQuery: EntityStringQuery {
     }
 }
 
-struct StartCachedSongIntent: AppIntent {
+struct StartCachedSongIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Start Saved Song"
     static var description = IntentDescription("Plays a saved offline song in MuseJRM in one phrase.")
     static var openAppWhenRun: Bool = false
@@ -332,6 +340,12 @@ struct StartCachedSongIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        activateSiriAudioSession()
+        if song.id.hasPrefix(SongEntityQuery.onlineSearchPrefix) {
+            let rawQuery = String(song.id.dropFirst(SongEntityQuery.onlineSearchPrefix.count))
+            let dialog = await PlaySongIntent.execute(query: rawQuery)
+            return .result(dialog: IntentDialog(stringLiteral: dialog))
+        }
         let playedTitle: String? = await MainActor.run {
             MediaManager.shared.loadLocalFiles()
             if let exact = MediaManager.shared.items.first(where: { $0.relativePath == song.id }),
@@ -346,11 +360,13 @@ struct StartCachedSongIntent: AppIntent {
         if let playedTitle {
             return .result(dialog: "Playing \(playedTitle).")
         }
-        return .result(dialog: "Couldn't find \"\(song.title)\" in your saved library. Try \"Play new song in JRM\" to stream it.")
+        let fallbackQuery = song.artist.isEmpty ? song.title : "\(song.title) by \(song.artist)"
+        let dialog = await PlaySongIntent.execute(query: fallbackQuery)
+        return .result(dialog: IntentDialog(stringLiteral: dialog))
     }
 }
 
-struct PlaySongIntent: AppIntent {
+struct PlaySongIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Find & Stream Song"
     static var description = IntentDescription("Plays a matching offline song, or streams and caches it from YouTube if not downloaded yet.")
     static var openAppWhenRun: Bool = false
@@ -365,10 +381,34 @@ struct PlaySongIntent: AppIntent {
         Summary("Start \(\.$query)")
     }
 
+    init() {}
+
+    init(query: String) {
+        self.query = query
+    }
+
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        let dialog = await Self.execute(query: query)
+        return .result(dialog: IntentDialog(stringLiteral: dialog))
+    }
+
+    typealias YouTubeSearchHit = (videoID: String, title: String, artist: String, durationSeconds: Double?)
+
+    static func execute(
+        query: String,
+        searchTracks: (String, Int) async -> [YouTubeSearchHit] = { q, limit in
+            await PlaylistURLImporter.searchYouTubeTracks(query: q, limit: limit)
+        },
+        playDiscoverItem: (DiscoverQueueItem) async -> Bool = { item in
+            await DiscoverQueueService.shared.playItem(item, userTapped: true, autoAdvanceOnFailure: false)
+        }
+    ) async -> String {
+        // Claim playback audio session immediately so cold-launch background Siri requests stay alive.
+        activateSiriAudioSession()
+
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return .result(dialog: "Tell me which song you want to hear.")
+            return "Tell me which song you want to hear."
         }
         let parsed = SongEntityQuery.parseSpokenQuery(trimmed)
 
@@ -389,14 +429,14 @@ struct PlaySongIntent: AppIntent {
             return nil
         }
         if let playedOffline {
-            return .result(dialog: "Playing \(playedOffline).")
+            return "Playing \(playedOffline)."
         }
 
         // 2. Fast online fallback: search YouTube (official audio first), stream immediately, and cache in background.
         let baseQuery = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) \(parsed.artist)"
-        var hits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(baseQuery) official audio", limit: 5)
+        var hits = await searchTracks("\(baseQuery) official audio", 5)
         if hits.isEmpty {
-            hits = await PlaylistURLImporter.searchYouTubeTracks(query: baseQuery, limit: 5)
+            hits = await searchTracks(baseQuery, 5)
         }
 
         for hit in hits.prefix(3) {
@@ -416,23 +456,24 @@ struct PlaySongIntent: AppIntent {
                 localRelativePath: nil,
                 relationReason: "Siri request"
             )
-            if await DiscoverQueueService.shared.playItem(item, userTapped: true) {
+            if await playDiscoverItem(item) {
                 let spokenLabel = displayArtist.isEmpty ? displayTitle : "\(displayTitle) by \(displayArtist)"
-                return .result(dialog: "Playing \(spokenLabel).")
+                return "Playing \(spokenLabel)."
             }
         }
 
         let label = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) by \(parsed.artist)"
-        return .result(dialog: "Couldn't play \"\(label)\" right now. Check your connection and try again.")
+        return "Couldn't play \"\(label)\" right now. Check your connection and try again."
     }
 }
 
-struct PlayDiscoverQueueIntent: AppIntent {
+struct PlayDiscoverQueueIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Play Discover Queue"
     static var description = IntentDescription("Starts playing fresh recommended music from MuseJRM's Discover Queue.")
     static var openAppWhenRun: Bool = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        activateSiriAudioSession()
         let seed = await MainActor.run { MediaManager.shared.currentItem }
         let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: true)
         if started {
@@ -446,12 +487,13 @@ struct PlayDiscoverQueueIntent: AppIntent {
     }
 }
 
-struct ShuffleOfflineMusicIntent: AppIntent {
+struct ShuffleOfflineMusicIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Shuffle Offline Music"
     static var description = IntentDescription("Shuffles and plays your offline music library.")
     static var openAppWhenRun: Bool = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        activateSiriAudioSession()
         let startedTitle: String? = await MainActor.run {
             MediaManager.shared.shuffleAllOfflineMusic()
             return MediaManager.shared.currentItem?.displayTitle
@@ -463,12 +505,13 @@ struct ShuffleOfflineMusicIntent: AppIntent {
     }
 }
 
-struct ResumeLastPlayedIntent: AppIntent {
+struct ResumeLastPlayedIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Resume Last Played"
     static var description = IntentDescription("Resumes the current track or your most recently played song.")
     static var openAppWhenRun: Bool = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        activateSiriAudioSession()
         let playingTitle: String? = await MainActor.run {
             MediaManager.shared.resumeOrPlayMostRecent()
             return MediaManager.shared.currentItem?.displayTitle
@@ -644,7 +687,7 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
                 "Find song in \(.applicationName)",
                 "Find a song in \(.applicationName)",
                 "New song in \(.applicationName)",
-                "Queue song in \(.applicationName)",
+                "Stream song in \(.applicationName)",
                 "Search song in \(.applicationName)",
                 "\(.applicationName) song"
             ],

@@ -454,7 +454,7 @@ final class DiscoverQueueService {
     @discardableResult
     /// `userTapped`: a song tapped in the queue takes over from one still being started (a second tap used to be
     /// ignored while the first song's stream was being found, which felt unresponsive).
-    func playItem(_ discoverItem: DiscoverQueueItem, userTapped: Bool = false) async -> Bool {
+    func playItem(_ discoverItem: DiscoverQueueItem, userTapped: Bool = false, autoAdvanceOnFailure: Bool = true) async -> Bool {
         guard userTapped || !isResolvingPlayback else { return false }
         if userTapped {
             prefetchTask?.cancel()
@@ -537,7 +537,7 @@ final class DiscoverQueueService {
             recordPlayedDiscoverItem(discoverItem)
             items.removeAll { $0.id == discoverItem.id }
             lastPlayAttemptStartedPlayback = false
-            if userTapped {
+            if userTapped && autoAdvanceOnFailure {
                 mm.statusMessage = "\"\(discoverItem.title)\" unavailable — finding next..."
                 Task { @MainActor in
                     await self.playNextAutoDiscover(after: nil, forceAdvance: true)

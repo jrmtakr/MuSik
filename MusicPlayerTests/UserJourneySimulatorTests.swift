@@ -1,3 +1,4 @@
+import AppIntents
 import AVFoundation
 import Network
 import XCTest
@@ -482,5 +483,119 @@ final class UserJourneySimulatorTests: XCTestCase {
         XCTAssertFalse(toDelete.contains("playlist_old.m4a"), "Playlist songs must NEVER be deleted by auto-cleanup")
         XCTAssertFalse(toDelete.contains("playing_old.m4a"), "Currently playing track must NEVER be deleted")
         XCTAssertEqual(toDelete, ["unliked_expired.m4a", "unliked_mid.m4a"])
+    }
+
+    // MARK: - 9. Siri PlaySongIntent End-to-End Execution in Simulator (Offline + Un-Cached Online)
+
+    func testSiriPlaySongIntentExecutesOfflineAndUncachedOnlineFlowsCleanly() async throws {
+        let wav = try makePlayableWAV(named: "siri_flashing_lights.wav", durationSeconds: 3.0, frequency: 440.0)
+        let wavData = try Data(contentsOf: wav)
+        defer { try? FileManager.default.removeItem(at: wav) }
+
+        let mgr = MediaManager.shared
+        guard let imported = mgr.importTemporaryFile(from: wav, preferredFileName: "Flashing Lights.wav") else {
+            return XCTFail("Failed to import Siri test WAV")
+        }
+        _ = mgr.applyAutoIdentifiedMetadata(
+            relativePath: imported.relativePath,
+            title: "Flashing Lights",
+            artist: "Kanye West",
+            album: "Graduation",
+            genre: nil,
+            isrc: nil,
+            coverImage: nil,
+            source: "test"
+        )
+        defer {
+            mgr.stop()
+            mgr.delete(imported)
+        }
+
+        // 1. Offline match: invoke real PlaySongIntent.perform() with "<song> by <artist>".
+        let intent = PlaySongIntent(query: "Flashing Lights by Kanye West")
+        _ = try await intent.perform()
+        XCTAssertEqual(mgr.currentItem?.relativePath, imported.relativePath, "PlaySongIntent must find and start the matching offline song")
+        XCTAssertTrue(mgr.isPlaying, "PlaySongIntent must start playback")
+        mgr.stop()
+
+        // 2. Un-cached song NOT in the library: verify SongEntityQuery returns __search__/ fallback
+        // and PlaySongIntent.execute searches "<title> <artist> official audio", retries hit #2 if hit #1 fails,
+        // and starts real remote playback cleanly on Simulator.
+        let uncachedQuery = "Warmth by C418"
+        let entityMatches = try await SongEntityQuery().entities(matching: uncachedQuery)
+        XCTAssertEqual(entityMatches.first?.id, "\(SongEntityQuery.onlineSearchPrefix)\(uncachedQuery)")
+
+        // Spin up a local HTTP audio stream to verify real MediaManager.playRemoteStream playback deterministically.
+        let listener = try NWListener(using: .tcp, on: .any)
+        let serverQueue = DispatchQueue(label: "musejrm.test.siri.online")
+        let portReady = expectation(description: "Siri online HTTP audio server ready")
+        var boundPort: UInt16 = 0
+        listener.stateUpdateHandler = { state in
+            if case .ready = state, let port = listener.port?.rawValue {
+                boundPort = port
+                portReady.fulfill()
+            }
+        }
+        listener.newConnectionHandler = { conn in
+            conn.start(queue: serverQueue)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { _, _, _, _ in
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: \(wavData.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                var payload = Data(header.utf8)
+                payload.append(wavData)
+                conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+            }
+        }
+        listener.start(queue: serverQueue)
+        defer { listener.cancel() }
+        await fulfillment(of: [portReady], timeout: 5.0)
+        let streamURL = URL(string: "http://127.0.0.1:\(boundPort)/warmth.wav")!
+
+        var searchedQueries: [String] = []
+        var attemptedVideoIDs: [String] = []
+        let dialog = await PlaySongIntent.execute(
+            query: uncachedQuery,
+            searchTracks: { q, _ in
+                searchedQueries.append(q)
+                return [
+                    (videoID: "FAIL_HIT_1", title: "Warmth", artist: "C418", durationSeconds: 238),
+                    (videoID: "GOOD_HIT_2", title: "Warmth", artist: "C418", durationSeconds: 238)
+                ]
+            },
+            playDiscoverItem: { item in
+                attemptedVideoIDs.append(item.videoID ?? "")
+                if item.videoID == "FAIL_HIT_1" {
+                    return false
+                }
+                await MainActor.run {
+                    MediaManager.shared.playRemoteStream(
+                        url: streamURL,
+                        title: item.title,
+                        artist: item.artist,
+                        isVideo: false,
+                        sourceVideoID: item.videoID,
+                        durationSeconds: item.durationSeconds,
+                        fromDiscoverQueue: true
+                    )
+                }
+                return true
+            }
+        )
+
+        XCTAssertEqual(searchedQueries, ["Warmth C418 official audio"], "Un-cached Siri request must search '<title> <artist> official audio' first")
+        XCTAssertEqual(attemptedVideoIDs, ["FAIL_HIT_1", "GOOD_HIT_2"], "If hit #1 fails, Siri must retry hit #2 cleanly")
+        XCTAssertEqual(dialog, "Playing Warmth by C418.")
+        XCTAssertEqual(mgr.currentItem?.displayTitle, "Warmth")
+        XCTAssertEqual(mgr.currentItem?.artist, "C418")
+        XCTAssertTrue(mgr.isPlaying, "Un-cached Siri song stream must start playing")
+        mgr.stop()
+
+        // 3. Also exercise live YouTube search on Simulator (non-fatal if CI datacenter IP is throttled).
+        let liveHits = await PlaylistURLImporter.searchYouTubeTracks(query: "Warmth C418 official audio", limit: 3)
+        print("[USER-JOURNEY] Live YouTube search for 'Warmth C418 official audio' returned \(liveHits.count) hits (first=\(liveHits.first?.videoID ?? "none"))")
+
+        // 4. Verify MusicPlayerShortcuts stays within Apple's 10-shortcut limit & conforms to AudioPlaybackIntent.
+        XCTAssertTrue((intent as Any) is any AudioPlaybackIntent)
+        XCTAssertLessThanOrEqual(MusicPlayerShortcuts.appShortcuts.count, 10)
+        print("[USER-JOURNEY] Siri PlaySongIntent offline + un-cached online flows verified cleanly on Simulator")
     }
 }
