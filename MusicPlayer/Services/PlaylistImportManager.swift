@@ -350,7 +350,7 @@ final class PlaylistImportManager {
         preferred: PlaylistImportPreferredFormat,
         isOnCellular: Bool
     ) -> (format: PlaylistImportPreferredFormat, deferVideoUpgrade: Bool) {
-        if preferred == .video && isOnCellular {
+        if preferred == .videoWithAudio && isOnCellular {
             return (.audioOnly, true)
         }
         return (preferred, false)
@@ -1809,7 +1809,7 @@ final class PlaylistImportManager {
             jobs[jIdx].tracks[tIdx].savedRelativePath = imported.relativePath
             if pendingVideoUpgrade && !imported.isVideo {
                 jobs[jIdx].tracks[tIdx].pendingVideoUpgrade = true
-            } else if jobs[jIdx].preferredFormat == .video && NetworkStatus.shared.isOnCellular && !imported.isVideo {
+            } else if jobs[jIdx].preferredFormat == .videoWithAudio && NetworkStatus.shared.isOnCellular && !imported.isVideo {
                 jobs[jIdx].tracks[tIdx].pendingVideoUpgrade = true
             }
             scheduleDebouncedSave()

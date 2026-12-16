@@ -409,12 +409,12 @@ final class UserJourneySimulatorTests: XCTestCase {
         XCTAssertFalse(mgr.isRateLimited(at: t0.addingTimeInterval(61)))
 
         // Cellular video import forces fast Audio-Only first and tags pendingVideoUpgrade.
-        let cellVid = PlaylistImportManager.effectiveDownloadFormat(preferred: .video, isOnCellular: true)
+        let cellVid = PlaylistImportManager.effectiveDownloadFormat(preferred: .videoWithAudio, isOnCellular: true)
         XCTAssertEqual(cellVid.format, .audioOnly)
         XCTAssertTrue(cellVid.deferVideoUpgrade)
 
-        let wifiVid = PlaylistImportManager.effectiveDownloadFormat(preferred: .video, isOnCellular: false)
-        XCTAssertEqual(wifiVid.format, .video)
+        let wifiVid = PlaylistImportManager.effectiveDownloadFormat(preferred: .videoWithAudio, isOnCellular: false)
+        XCTAssertEqual(wifiVid.format, .videoWithAudio)
         XCTAssertFalse(wifiVid.deferVideoUpgrade)
 
         let cellAud = PlaylistImportManager.effectiveDownloadFormat(preferred: .audioOnly, isOnCellular: true)
