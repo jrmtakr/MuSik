@@ -4731,6 +4731,225 @@ final class MediaManager {
         return items.first(where: { $0.relativePath == newRelPath })
     }
 
+    // MARK: - Smart Storage Manager & Auto-Cleanup (Liked & Playlist Songs Always Protected)
+
+    struct StorageCandidateInfo: Sendable {
+        let relativePath: String
+        let fileSize: Int64
+        let modifiedDate: Date
+        let isVideo: Bool
+    }
+
+    struct StorageBreakdown: Sendable {
+        let likedCount: Int
+        let likedBytes: Int64
+        let playlistProtectedCount: Int
+        let playlistProtectedBytes: Int64
+        let cleanableUnlikedCount: Int
+        let cleanableUnlikedBytes: Int64
+        let videoCount: Int
+        let videoBytes: Int64
+        let totalBytes: Int64
+    }
+
+    /// Selects un-liked, non-playlist tracks eligible for auto-cleanup (oldest first).
+    /// Songs the user pressed Like on (`likedPaths`), songs in any playlist (`playlistPaths`),
+    /// and the currently playing track are ALWAYS protected and never returned.
+    nonisolated static func selectAutoCleanupCandidates(
+        items: [StorageCandidateInfo],
+        likedPaths: Set<String>,
+        playlistPaths: Set<String>,
+        currentlyPlayingPath: String?,
+        maxAgeDays: Int,
+        maxCacheBytes: Int64,
+        now: Date = .now
+    ) -> [String] {
+        let eligible = items
+            .filter { item in
+                !likedPaths.contains(item.relativePath)
+                    && !playlistPaths.contains(item.relativePath)
+                    && item.relativePath != currentlyPlayingPath
+            }
+            .sorted { $0.modifiedDate < $1.modifiedDate }
+
+        var toDelete: [String] = []
+        var kept: [StorageCandidateInfo] = []
+
+        let cutoffDate: Date? = maxAgeDays > 0
+            ? now.addingTimeInterval(-Double(maxAgeDays) * 86_400.0)
+            : nil
+
+        for item in eligible {
+            if let cutoffDate, item.modifiedDate < cutoffDate {
+                toDelete.append(item.relativePath)
+            } else {
+                kept.append(item)
+            }
+        }
+
+        if maxCacheBytes > 0 {
+            var remainingBytes = kept.reduce(Int64(0)) { $0 + $1.fileSize }
+            for item in kept {
+                if remainingBytes <= maxCacheBytes { break }
+                toDelete.append(item.relativePath)
+                remainingBytes -= item.fileSize
+            }
+        }
+
+        return toDelete
+    }
+
+    private var allPlaylistMemberPaths: Set<String> {
+        var set = Set<String>()
+        for pl in playlists {
+            for path in pl.itemFileNames {
+                set.insert(path)
+            }
+        }
+        return set
+    }
+
+    func storageBreakdown() -> StorageBreakdown {
+        let playlistSet = allPlaylistMemberPaths
+        var likedCount = 0
+        var likedBytes: Int64 = 0
+        var plOnlyCount = 0
+        var plOnlyBytes: Int64 = 0
+        var cleanableCount = 0
+        var cleanableBytes: Int64 = 0
+        var videoCount = 0
+        var videoBytes: Int64 = 0
+        var totalBytes: Int64 = 0
+
+        for item in items {
+            let sz = item.fileSize
+            totalBytes += sz
+            if item.isVideo {
+                videoCount += 1
+                videoBytes += sz
+            }
+            if likedPaths.contains(item.relativePath) {
+                likedCount += 1
+                likedBytes += sz
+            } else if playlistSet.contains(item.relativePath) {
+                plOnlyCount += 1
+                plOnlyBytes += sz
+            } else {
+                cleanableCount += 1
+                cleanableBytes += sz
+            }
+        }
+
+        return StorageBreakdown(
+            likedCount: likedCount,
+            likedBytes: likedBytes,
+            playlistProtectedCount: plOnlyCount,
+            playlistProtectedBytes: plOnlyBytes,
+            cleanableUnlikedCount: cleanableCount,
+            cleanableUnlikedBytes: cleanableBytes,
+            videoCount: videoCount,
+            videoBytes: videoBytes,
+            totalBytes: totalBytes
+        )
+    }
+
+    /// Deletes un-liked, non-playlist tracks matching the age/cap limits (or all un-liked non-playlist tracks if both are 0).
+    /// Liked songs and playlist songs are NEVER deleted.
+    @discardableResult
+    func cleanUnlikedStorage(olderThanDays: Int? = nil, maxBytes: Int64? = nil, deleteAllUnliked: Bool = false) -> (removedCount: Int, freedBytes: Int64) {
+        let playlistSet = allPlaylistMemberPaths
+        let activePath = currentItem?.relativePath
+        let candidates: [StorageCandidateInfo] = items.map { item in
+            let mod = (try? item.fileURL.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey]))
+            let date = mod?.contentModificationDate ?? mod?.creationDate ?? item.dateAdded
+            return StorageCandidateInfo(
+                relativePath: item.relativePath,
+                fileSize: item.fileSize,
+                modifiedDate: date,
+                isVideo: item.isVideo
+            )
+        }
+
+        let pathsToRemove: [String]
+        if deleteAllUnliked {
+            pathsToRemove = candidates
+                .filter { !likedPaths.contains($0.relativePath) && !playlistSet.contains($0.relativePath) && $0.relativePath != activePath }
+                .map(\.relativePath)
+        } else {
+            pathsToRemove = Self.selectAutoCleanupCandidates(
+                items: candidates,
+                likedPaths: likedPaths,
+                playlistPaths: playlistSet,
+                currentlyPlayingPath: activePath,
+                maxAgeDays: olderThanDays ?? AppSettings.autoCleanUnlikedAgeDaysValue,
+                maxCacheBytes: maxBytes ?? AppSettings.autoCleanUnlikedMaxBytes
+            )
+        }
+
+        guard !pathsToRemove.isEmpty else { return (0, 0) }
+        let removeSet = Set(pathsToRemove)
+        let matchingItems = items.filter { removeSet.contains($0.relativePath) }
+        var freed: Int64 = 0
+        for item in matchingItems {
+            // Double-guard: never touch a liked song, playlist song, or playing track.
+            guard !likedPaths.contains(item.relativePath),
+                  !playlistSet.contains(item.relativePath),
+                  item.relativePath != currentItem?.relativePath else { continue }
+            freed += item.fileSize
+            delete(item)
+        }
+        return (matchingItems.count, freed)
+    }
+
+    func runAutoStorageCleanupIfNeeded() {
+        guard AppSettings.isAutoCleanUnlikedEnabled else { return }
+        let lastKey = "musicplayer.storage.lastAutoCleanAt"
+        let lastRun = UserDefaults.standard.double(forKey: lastKey)
+        if lastRun > 0 && Date().timeIntervalSince1970 - lastRun < 12 * 3600 {
+            return
+        }
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastKey)
+        let result = cleanUnlikedStorage()
+        if result.removedCount > 0 {
+            let freedStr = ByteCountFormatter.string(fromByteCount: result.freedBytes, countStyle: .file)
+            DebugLogBuffer.shared.append("MJRM storage auto-clean: removed \(result.removedCount) un-liked tracks, freed \(freedStr)")
+        }
+    }
+
+    /// Converts a cached video track to `.m4a` audio-only in place to free ~85-90% storage
+    /// while preserving Likes, Playlists, Artwork, Custom Metadata, and sourceVideoID.
+    @discardableResult
+    func shrinkVideoToAudioOnly(_ item: MediaItem) async -> MediaItem? {
+        guard item.isVideo, currentItem?.relativePath != item.relativePath else { return nil }
+        let tempM4A = FileManager.default.temporaryDirectory
+            .appendingPathComponent("shrink_\(UUID().uuidString).m4a")
+        let sourceURL = item.fileURL
+        let ok = await Task.detached(priority: .userInitiated) {
+            FFmpegMediaService.remuxAudioTrackToM4A(inputURL: sourceURL, outputURL: tempM4A)
+        }.value
+        guard ok, FileManager.default.fileExists(atPath: tempM4A.path) else {
+            try? FileManager.default.removeItem(at: tempM4A)
+            return nil
+        }
+
+        let destURL = uniqueDestinationURL(for: "\(item.name).m4a", inFolder: item.folderRelativePath)
+        do {
+            try FileManager.default.moveItem(at: tempM4A, to: destURL)
+            Self.ensureLockScreenReadableProtection(at: destURL)
+        } catch {
+            try? FileManager.default.removeItem(at: tempM4A)
+            return nil
+        }
+
+        let newRelPath = item.folderRelativePath.isEmpty
+            ? destURL.lastPathComponent
+            : "\(item.folderRelativePath)/\(destURL.lastPathComponent)"
+        rekeyTrackedPath(from: item.relativePath, to: newRelPath)
+        try? FileManager.default.removeItem(at: item.fileURL)
+        loadLocalFiles()
+        return items.first(where: { $0.relativePath == newRelPath })
+    }
+
     func renameOtherFile(_ file: LocalFile, to rawName: String) {
         guard let result = moveRenamedFile(
             from: file.fileURL,

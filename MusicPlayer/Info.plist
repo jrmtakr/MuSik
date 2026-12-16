@@ -77,6 +77,8 @@
 	</array>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>MuseJRM uses Speech Recognition on your device to listen to songs, generate lyrics, and identify the song, album, and artist.</string>
+	<key>NSSiriUsageDescription</key>
+	<string>MuseJRM uses Siri voice shortcuts to find and play songs, playlists, Discover Queue, equalizer presets, and sleep timers hands-free.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

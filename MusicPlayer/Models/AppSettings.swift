@@ -260,6 +260,29 @@ final class AppSettings {
         (UserDefaults.standard.object(forKey: Keys.lyricAnalysisEnabled) as? Bool) ?? true
     }
 
+    /// Automatically removes old un-liked, non-playlist cached tracks so storage never silently fills up.
+    /// Liked songs (heart button) and playlist songs are ALWAYS protected and never auto-deleted.
+    var autoCleanUnlikedEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoCleanUnlikedEnabled, forKey: Keys.autoCleanUnlikedEnabled) }
+    }
+    var autoCleanUnlikedAgeDays: Int {
+        didSet { UserDefaults.standard.set(autoCleanUnlikedAgeDays, forKey: Keys.autoCleanUnlikedAgeDays) }
+    }
+    var autoCleanUnlikedMaxGB: Int {
+        didSet { UserDefaults.standard.set(autoCleanUnlikedMaxGB, forKey: Keys.autoCleanUnlikedMaxGB) }
+    }
+
+    static var isAutoCleanUnlikedEnabled: Bool {
+        (UserDefaults.standard.object(forKey: Keys.autoCleanUnlikedEnabled) as? Bool) ?? true
+    }
+    static var autoCleanUnlikedAgeDaysValue: Int {
+        (UserDefaults.standard.object(forKey: Keys.autoCleanUnlikedAgeDays) as? Int) ?? 30
+    }
+    static var autoCleanUnlikedMaxBytes: Int64 {
+        let gb = (UserDefaults.standard.object(forKey: Keys.autoCleanUnlikedMaxGB) as? Int) ?? 5
+        return gb > 0 ? Int64(gb) * 1_000_000_000 : 0
+    }
+
     static var showsVideoWindowWhenLeavingApp: Bool {
         UserDefaults.standard.bool(forKey: Keys.videoWindowWhenLeavingApp)
     }
@@ -353,6 +376,9 @@ final class AppSettings {
         static let officialAudioForYouTubeSearch = "musicplayer.youtube.officialAudio"
         static let videoWindowWhenLeavingApp = "musicplayer.video.pipWhenLeaving"
         static let lyricAnalysisEnabled = "musicplayer.lyrics.analysisEnabled"
+        static let autoCleanUnlikedEnabled = "musicplayer.storage.autoCleanUnliked"
+        static let autoCleanUnlikedAgeDays = "musicplayer.storage.autoCleanAgeDays"
+        static let autoCleanUnlikedMaxGB = "musicplayer.storage.autoCleanMaxGB"
     }
 
     private static var themeAssetsDirectory: URL {
@@ -438,6 +464,9 @@ final class AppSettings {
         self.officialAudioForYouTubeSearch = (defaults.object(forKey: Keys.officialAudioForYouTubeSearch) as? Bool) ?? true
         self.videoWindowWhenLeavingApp = defaults.bool(forKey: Keys.videoWindowWhenLeavingApp)
         self.lyricAnalysisEnabled = (defaults.object(forKey: Keys.lyricAnalysisEnabled) as? Bool) ?? true
+        self.autoCleanUnlikedEnabled = (defaults.object(forKey: Keys.autoCleanUnlikedEnabled) as? Bool) ?? true
+        self.autoCleanUnlikedAgeDays = (defaults.object(forKey: Keys.autoCleanUnlikedAgeDays) as? Int) ?? 30
+        self.autoCleanUnlikedMaxGB = (defaults.object(forKey: Keys.autoCleanUnlikedMaxGB) as? Int) ?? 5
 
         if FileManager.default.fileExists(atPath: Self.customIconFileURL.path),
            let img = UIImage(contentsOfFile: Self.customIconFileURL.path) {

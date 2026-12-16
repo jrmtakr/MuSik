@@ -450,4 +450,37 @@ final class UserJourneySimulatorTests: XCTestCase {
         XCTAssertEqual(decoded.pendingVideoUpgrade, true)
         XCTAssertEqual(decoded.savedRelativePath, "Warmth.m4a")
     }
+
+    // MARK: - 8. Smart Storage Manager Auto-Cleanup Always Protects Liked & Playlist Songs
+
+    func testStorageAutoCleanupAlwaysProtectsLikedAndPlaylistSongs() {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let oldDate = now.addingTimeInterval(-90 * 86_400) // 90 days old
+        let midDate = now.addingTimeInterval(-10 * 86_400) // 10 days old
+        let recentDate = now.addingTimeInterval(-1 * 86_400) // 1 day old
+
+        let items = [
+            MediaManager.StorageCandidateInfo(relativePath: "liked_old.m4a", fileSize: 10_000_000, modifiedDate: oldDate, isVideo: false),
+            MediaManager.StorageCandidateInfo(relativePath: "playlist_old.m4a", fileSize: 10_000_000, modifiedDate: oldDate, isVideo: false),
+            MediaManager.StorageCandidateInfo(relativePath: "playing_old.m4a", fileSize: 10_000_000, modifiedDate: oldDate, isVideo: false),
+            MediaManager.StorageCandidateInfo(relativePath: "unliked_expired.m4a", fileSize: 4_000_000, modifiedDate: oldDate, isVideo: false),
+            MediaManager.StorageCandidateInfo(relativePath: "unliked_mid.m4a", fileSize: 4_000_000, modifiedDate: midDate, isVideo: false),
+            MediaManager.StorageCandidateInfo(relativePath: "unliked_recent.m4a", fileSize: 4_000_000, modifiedDate: recentDate, isVideo: false)
+        ]
+
+        let toDelete = MediaManager.selectAutoCleanupCandidates(
+            items: items,
+            likedPaths: ["liked_old.m4a"],
+            playlistPaths: ["playlist_old.m4a"],
+            currentlyPlayingPath: "playing_old.m4a",
+            maxAgeDays: 30,
+            maxCacheBytes: 5_000_000, // Only 5 MB allowed for un-liked caches -> unliked_mid (oldest remaining) must also be evicted, keeping unliked_recent (4 MB)
+            now: now
+        )
+
+        XCTAssertFalse(toDelete.contains("liked_old.m4a"), "Liked songs must NEVER be deleted by auto-cleanup")
+        XCTAssertFalse(toDelete.contains("playlist_old.m4a"), "Playlist songs must NEVER be deleted by auto-cleanup")
+        XCTAssertFalse(toDelete.contains("playing_old.m4a"), "Currently playing track must NEVER be deleted")
+        XCTAssertEqual(toDelete, ["unliked_expired.m4a", "unliked_mid.m4a"])
+    }
 }

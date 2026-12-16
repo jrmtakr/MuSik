@@ -123,7 +123,7 @@ struct PlaylistEntityQuery: EntityStringQuery {
     }
 }
 
-struct PlayPlaylistIntent: AudioPlaybackIntent {
+struct PlayPlaylistIntent: AppIntent {
     static var title: LocalizedStringResource = "Play Playlist"
     static var description = IntentDescription("Plays one of your MuseJRM playlists.")
     static var openAppWhenRun: Bool = false
@@ -154,7 +154,7 @@ struct PlayPlaylistIntent: AudioPlaybackIntent {
     }
 }
 
-struct ShufflePlaylistIntent: AudioPlaybackIntent {
+struct ShufflePlaylistIntent: AppIntent {
     static var title: LocalizedStringResource = "Shuffle Playlist"
     static var description = IntentDescription("Shuffles one of your MuseJRM playlists.")
     static var openAppWhenRun: Bool = false
@@ -319,7 +319,7 @@ struct SongEntityQuery: EntityStringQuery {
     }
 }
 
-struct StartCachedSongIntent: AudioPlaybackIntent {
+struct StartCachedSongIntent: AppIntent {
     static var title: LocalizedStringResource = "Start Saved Song"
     static var description = IntentDescription("Plays a saved offline song in MuseJRM in one phrase.")
     static var openAppWhenRun: Bool = false
@@ -350,8 +350,8 @@ struct StartCachedSongIntent: AudioPlaybackIntent {
     }
 }
 
-struct PlaySongIntent: AudioPlaybackIntent {
-    static var title: LocalizedStringResource = "Play New Song"
+struct PlaySongIntent: AppIntent {
+    static var title: LocalizedStringResource = "Find & Stream Song"
     static var description = IntentDescription("Plays a matching offline song, or streams and caches it from YouTube if not downloaded yet.")
     static var openAppWhenRun: Bool = false
 
@@ -427,7 +427,7 @@ struct PlaySongIntent: AudioPlaybackIntent {
     }
 }
 
-struct PlayDiscoverQueueIntent: AudioPlaybackIntent {
+struct PlayDiscoverQueueIntent: AppIntent {
     static var title: LocalizedStringResource = "Play Discover Queue"
     static var description = IntentDescription("Starts playing fresh recommended music from MuseJRM's Discover Queue.")
     static var openAppWhenRun: Bool = false
@@ -446,7 +446,7 @@ struct PlayDiscoverQueueIntent: AudioPlaybackIntent {
     }
 }
 
-struct ShuffleOfflineMusicIntent: AudioPlaybackIntent {
+struct ShuffleOfflineMusicIntent: AppIntent {
     static var title: LocalizedStringResource = "Shuffle Offline Music"
     static var description = IntentDescription("Shuffles and plays your offline music library.")
     static var openAppWhenRun: Bool = false
@@ -463,7 +463,7 @@ struct ShuffleOfflineMusicIntent: AudioPlaybackIntent {
     }
 }
 
-struct ResumeLastPlayedIntent: AudioPlaybackIntent {
+struct ResumeLastPlayedIntent: AppIntent {
     static var title: LocalizedStringResource = "Resume Last Played"
     static var description = IntentDescription("Resumes the current track or your most recently played song.")
     static var openAppWhenRun: Bool = false
@@ -640,15 +640,15 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: PlaySongIntent(),
             phrases: [
-                "Play new song in \(.applicationName)",
-                "Play new song from \(.applicationName)",
-                "Start new song in \(.applicationName)",
+                "Ask \(.applicationName)",
                 "Find song in \(.applicationName)",
                 "Find a song in \(.applicationName)",
-                "\(.applicationName) song",
-                "Ask \(.applicationName)"
+                "New song in \(.applicationName)",
+                "Queue song in \(.applicationName)",
+                "Search song in \(.applicationName)",
+                "\(.applicationName) song"
             ],
-            shortTitle: "Play New Song",
+            shortTitle: "Find & Stream Song",
             systemImageName: "magnifyingglass.circle.fill"
         )
 

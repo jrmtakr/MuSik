@@ -317,6 +317,31 @@ struct SettingsView: View {
                             }
                         }
                     }
+
+                    NavigationLink {
+                        StorageManagerView()
+                    } label: {
+                        HStack {
+                            Label("Storage & Auto-Cleanup", systemImage: "internaldrive")
+                            Spacer()
+                            Text(settings.autoCleanUnlikedEnabled ? "Auto On" : "Manual")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Button {
+                        MusicPlayerShortcuts.updateAppShortcutParameters()
+                        mediaManager.statusMessage = "Refreshed Siri \"JRM\" shortcuts (try \"Hey Siri, ask JRM\")"
+                    } label: {
+                        HStack {
+                            Label("Refresh Siri \"JRM\" Shortcuts", systemImage: "waveform.circle")
+                            Spacer()
+                            Text("Ask JRM")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
                 Section("Video Setting") {
