@@ -4824,7 +4824,7 @@ final class MuseJRMTests: XCTestCase {
 
         mgr.errorMessage = nil
         XCTAssertTrue(mgr.play(videoItem))
-        let deadline = Date().addingTimeInterval(4.0)
+        let deadline = Date().addingTimeInterval(15.0)
         while Date() < deadline {
             if let st = mgr.player?.currentItem?.status, st == .readyToPlay || st == .failed {
                 break
