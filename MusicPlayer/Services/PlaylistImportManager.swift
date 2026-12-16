@@ -626,7 +626,7 @@ final class PlaylistImportManager {
         let capturedInitialJSON = initialJSON
         let token = UUID()
         discoveryTokenByJobID[jobID] = token
-        discoveryTasksByJobID[jobID] = Task { [weak self] in
+        discoveryTasksByJobID[jobID] = Task(priority: .utility) { [weak self] in
             await self?.runDiscoveryStream(
                 jobID: jobID,
                 urlString: urlString,
@@ -1187,7 +1187,7 @@ final class PlaylistImportManager {
                 resolveStartedAtByTrackID[trackID] = .now
                 startedWork = true
 
-                Task { [weak self] in
+                Task(priority: .utility) { [weak self] in
                     await self?.resolveAndScheduleTrack(jobID: jobID, trackID: trackID, attempt: attempt)
                 }
             }
@@ -1445,7 +1445,8 @@ final class PlaylistImportManager {
                     maxDurationMinutes: 0,
                     sourceVideoID: resolvedVideoID,
                     preferAudioOnly: effectiveFormat == .audioOnly,
-                    flushState: false
+                    flushState: false,
+                    publishToActiveDownloads: false
                 ) {
                     guard stillValid() else { return }
                     recordImportedTrackSuccess(
@@ -1493,7 +1494,8 @@ final class PlaylistImportManager {
                     maxDurationMinutes: 0,
                     sourceVideoID: resolvedVideoID,
                     preferAudioOnly: effectiveFormat == .audioOnly,
-                    flushState: false
+                    flushState: false,
+                    publishToActiveDownloads: false
                 ) {
                     guard stillValid() else { return }
                     recordImportedTrackSuccess(
@@ -1661,7 +1663,10 @@ final class PlaylistImportManager {
         guard activeDownloadTasksByTrackID[trackID] != nil else { return }
         lastDownloadProgressAtByTrackID[trackID] = .now
         if let fraction {
-            activeDownloadProgressByTrackID[trackID] = fraction
+            let prev = activeDownloadProgressByTrackID[trackID]
+            if prev == nil || fraction >= 0.99 || abs(fraction - (prev ?? 0)) >= 0.03 {
+                activeDownloadProgressByTrackID[trackID] = fraction
+            }
         }
     }
 
@@ -2384,15 +2389,38 @@ final class PlaylistImportManager {
 
     private final class BackgroundSessionDelegateProxy: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         weak var manager: PlaylistImportManager?
+        private let lock = NSLock()
+        private var cachedMetadataByTaskID: [Int: BackgroundDownloadTaskMetadata] = [:]
+        private var lastProgressEmitAtByTaskID: [Int: TimeInterval] = [:]
 
         init(manager: PlaylistImportManager) {
             self.manager = manager
         }
 
         private func decodeMetadata(from task: URLSessionTask) -> BackgroundDownloadTaskMetadata? {
+            let tid = task.taskIdentifier
+            lock.lock()
+            if let cached = cachedMetadataByTaskID[tid] {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
             guard let desc = task.taskDescription,
-                  let data = desc.data(using: .utf8) else { return nil }
-            return try? JSONDecoder().decode(BackgroundDownloadTaskMetadata.self, from: data)
+                  let data = desc.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(BackgroundDownloadTaskMetadata.self, from: data) else {
+                return nil
+            }
+            lock.lock()
+            cachedMetadataByTaskID[tid] = decoded
+            lock.unlock()
+            return decoded
+        }
+
+        private func clearCachedState(forTaskID tid: Int) {
+            lock.lock()
+            cachedMetadataByTaskID.removeValue(forKey: tid)
+            lastProgressEmitAtByTaskID.removeValue(forKey: tid)
+            lock.unlock()
         }
 
         func urlSession(
@@ -2406,7 +2434,18 @@ final class PlaylistImportManager {
             let fraction: Double? = totalBytesExpectedToWrite > 0
                 ? min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
                 : nil
-            Task { @MainActor [weak self] in
+            let tid = downloadTask.taskIdentifier
+            let now = ProcessInfo.processInfo.systemUptime
+            let isDone = (fraction ?? 0) >= 0.99
+            lock.lock()
+            let last = lastProgressEmitAtByTaskID[tid] ?? 0
+            if !isDone && (now - last) < 0.25 {
+                lock.unlock()
+                return
+            }
+            lastProgressEmitAtByTaskID[tid] = now
+            lock.unlock()
+            Task(priority: .utility) { @MainActor [weak self] in
                 self?.manager?.recordDownloadProgress(trackID: meta.trackID, fraction: fraction)
             }
         }
@@ -2416,7 +2455,10 @@ final class PlaylistImportManager {
             downloadTask: URLSessionDownloadTask,
             didFinishDownloadingTo location: URL
         ) {
-            guard let meta = decodeMetadata(from: downloadTask) else {
+            let tid = downloadTask.taskIdentifier
+            let meta = decodeMetadata(from: downloadTask)
+            clearCachedState(forTaskID: tid)
+            guard let meta else {
                 try? FileManager.default.removeItem(at: location)
                 return
             }
@@ -2458,9 +2500,11 @@ final class PlaylistImportManager {
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            guard let error, let meta = decodeMetadata(from: task) else { return }
             let taskID = task.taskIdentifier
-            Task { @MainActor [weak self] in
+            let meta = decodeMetadata(from: task)
+            clearCachedState(forTaskID: taskID)
+            guard let error, let meta else { return }
+            Task(priority: .utility) { @MainActor [weak self] in
                 self?.manager?.handleBackgroundTaskError(metadata: meta, error: error, taskIdentifier: taskID)
             }
         }

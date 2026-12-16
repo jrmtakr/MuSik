@@ -791,15 +791,30 @@ final class PlaylistTimeMachineService {
     func flushDiskSave() {
         saveTask?.cancel()
         saveTask = nil
-        writeToDisk()
+        writeToDisk(synchronous: true)
     }
 
-    private func writeToDisk() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(snapshots) else { return }
-        try? data.write(to: storageFileURL, options: [.atomic])
-        storageSizeBytes = Int64(data.count)
+    private func writeToDisk(synchronous: Bool = false) {
+        let snapshotCopy = snapshots
+        let url = storageFileURL
+        if synchronous {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(snapshotCopy) else { return }
+            try? data.write(to: url, options: [.atomic])
+            storageSizeBytes = Int64(data.count)
+            return
+        }
+        Task.detached(priority: .utility) { [weak self] in
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(snapshotCopy) else { return }
+            try? data.write(to: url, options: [.atomic])
+            let count = Int64(data.count)
+            await MainActor.run {
+                self?.storageSizeBytes = count
+            }
+        }
     }
 
     private func loadFromDisk() {

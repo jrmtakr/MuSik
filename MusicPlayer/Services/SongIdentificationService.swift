@@ -338,9 +338,11 @@ final class SongIdentificationService {
 
         guard !queuedPaths.contains(item.relativePath) else { return }
         queuedPaths.insert(item.relativePath)
-        progressByPath[item.relativePath] = 0.02
         let queuedLabel = "Queued for full-song matching..."
-        stepLabelByPath[item.relativePath] = queuedLabel
+        if !Self.isImportInProgress() {
+            progressByPath[item.relativePath] = 0.02
+            stepLabelByPath[item.relativePath] = queuedLabel
+        }
         Self.syncStateBox.setPending(item.relativePath, pending: true)
         Self.syncStateBox.setLabel(item.relativePath, label: queuedLabel)
         queue.append(Request(
@@ -380,12 +382,19 @@ final class SongIdentificationService {
                     self.pendingCount = 0
                     return
                 }
-                if !self.queue.isEmpty && !self.queue.contains(where: { !$0.isVocalDeferredPass }) && Self.isImportInProgress() {
+                // While a playlist import is actively downloading, pause ALL non-playing track
+                // identification (metadata + vocal) so imports never compete with scrolling, taps,
+                // or playback on @MainActor or the network. If the user taps a song to play it,
+                // movePlayingSongToFront() lets that single playing song proceed immediately.
+                self.movePlayingSongToFront()
+                if Self.isImportInProgress() && !self.playingSongIsNext {
                     self.isWaitingForImports = true
                     await ForcedAligner.shared.releaseModelKeepingReadyStatus()
                     await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
-                    while Self.isImportInProgress() && !self.queue.isEmpty && !self.queue.contains(where: { !$0.isVocalDeferredPass }) {
+                    while Self.isImportInProgress() && !self.queue.isEmpty {
                         if Task.isCancelled { return }
+                        self.movePlayingSongToFront()
+                        if self.playingSongIsNext { break }
                         let sleepTask = Task<Void, Never> {
                             try? await Task.sleep(nanoseconds: 1_500_000_000)
                         }
@@ -400,8 +409,6 @@ final class SongIdentificationService {
                         return
                     }
                 }
-                // Run lightweight metadata & YouTube/LRCLIB/catalog identification immediately (even while imports run),
-                // reserving heavier vocal transcription/alignment for after imports finish and within thermal budget.
                 self.movePlayingSongToFront()
                 if let firstMetaIdx = self.queue.firstIndex(where: { !$0.isVocalDeferredPass }), firstMetaIdx > 0 {
                     let metaReq = self.queue.remove(at: firstMetaIdx)
@@ -411,7 +418,6 @@ final class SongIdentificationService {
                 let nextNeedsVocal = self.queue[0].isVocalDeferredPass || !self.queue.dropFirst().contains(where: { !$0.isVocalDeferredPass })
                 if nextNeedsVocal && self.queue[0].relativePath != MediaManager.shared.currentItem?.relativePath {
                     if Self.isImportInProgress() {
-                        // Wait only for vocal passes; keep pumping if any metadata pass arrives.
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
                         continue
                     }

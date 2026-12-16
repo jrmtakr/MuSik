@@ -111,7 +111,11 @@ struct FailedCacheEvent: Equatable {
 @Observable
 final class WebMediaDownloader {
     private(set) var activeDownloads: [BrowserDownloadItem] = [] {
-        didSet { handlePendingWorkChanged() }
+        didSet {
+            if oldValue.isEmpty != activeDownloads.isEmpty {
+                handlePendingWorkChanged()
+            }
+        }
     }
     private(set) var isResolvingFallback: Bool = false {
         didSet { handlePendingWorkChanged() }
@@ -3013,7 +3017,8 @@ final class WebMediaDownloader {
         maxDurationMinutes: Int = 0,
         sourceVideoID: String? = nil,
         preferAudioOnly: Bool = false,
-        flushState: Bool = true
+        flushState: Bool = true,
+        publishToActiveDownloads: Bool = true
     ) async -> MediaItem? {
         await downloadResolvedToLibrary(
             media,
@@ -3022,7 +3027,8 @@ final class WebMediaDownloader {
             maxDurationMinutes: maxDurationMinutes,
             sourceVideoID: sourceVideoID,
             preferAudioOnly: preferAudioOnly,
-            flushState: flushState
+            flushState: flushState,
+            publishToActiveDownloads: publishToActiveDownloads
         )
     }
 
@@ -3039,7 +3045,8 @@ final class WebMediaDownloader {
             maxDurationMinutes: 0,
             sourceVideoID: sourceVideoID,
             preferAudioOnly: preferAudioOnly,
-            flushState: true
+            flushState: true,
+            publishToActiveDownloads: false
         )
     }
 
@@ -3051,7 +3058,8 @@ final class WebMediaDownloader {
         sourceVideoID: String?,
         preferAudioOnly: Bool,
         flushState: Bool,
-        allowAlternateFallback: Bool = false
+        allowAlternateFallback: Bool = false,
+        publishToActiveDownloads: Bool = true
     ) async -> MediaItem? {
         var seenCandidateKeys = Set<String>()
         var rawCandidates: [DetectedBrowserMedia] = []
@@ -3094,17 +3102,21 @@ final class WebMediaDownloader {
         }
 
         let downloadID = UUID()
-        activeDownloads.append(
-            BrowserDownloadItem(
-                id: downloadID,
-                title: cleanTitle,
-                sourceURL: candidates.first?.url ?? media.url,
-                progress: 0.05,
-                isHLS: candidates.first?.isHLS ?? media.isHLS
+        if publishToActiveDownloads {
+            activeDownloads.append(
+                BrowserDownloadItem(
+                    id: downloadID,
+                    title: cleanTitle,
+                    sourceURL: candidates.first?.url ?? media.url,
+                    progress: 0.05,
+                    isHLS: candidates.first?.isHLS ?? media.isHLS
+                )
             )
-        )
+        }
         defer {
-            activeDownloads.removeAll { $0.id == downloadID }
+            if publishToActiveDownloads {
+                activeDownloads.removeAll { $0.id == downloadID }
+            }
         }
 
         func attemptCandidate(_ candidate: DetectedBrowserMedia) async -> (item: MediaItem?, exceedMax: Bool) {
@@ -3193,7 +3205,7 @@ final class WebMediaDownloader {
                 updateProgress(downloadID: downloadID, fraction: 0.75)
 
                 let muxedTemp = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
-                let muxOK = await Task.detached(priority: .userInitiated) {
+                let muxOK = await Task.detached(priority: .utility) {
                     FFmpegMediaService.muxVideoAndAudioToMP4(videoURL: vURL, audioURL: aURL, outputURL: muxedTemp)
                 }.value
                 guard muxOK else {
@@ -3249,7 +3261,7 @@ final class WebMediaDownloader {
                 var finalExt = ext
                 if preferAudioOnly && !candidate.isAudio {
                     let m4aURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).m4a")
-                    let remuxed = await Task.detached(priority: .userInitiated) {
+                    let remuxed = await Task.detached(priority: .utility) {
                         FFmpegMediaService.remuxAudioTrackToM4A(inputURL: downloadedURL, outputURL: m4aURL)
                     }.value
                     if remuxed {
@@ -3309,9 +3321,29 @@ final class WebMediaDownloader {
 
 private final class DownloadDelegateProxy: NSObject, AVAssetDownloadDelegate, URLSessionDownloadDelegate {
     weak var owner: WebMediaDownloader?
+    private let progressLock = NSLock()
+    private var lastProgressEmitByTaskID: [Int: TimeInterval] = [:]
 
     init(owner: WebMediaDownloader) {
         self.owner = owner
+    }
+
+    private func shouldEmitProgress(taskID: Int, fraction: Double) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        progressLock.lock()
+        defer { progressLock.unlock() }
+        let last = lastProgressEmitByTaskID[taskID] ?? 0
+        if fraction >= 0.99 || (now - last) >= 0.20 {
+            lastProgressEmitByTaskID[taskID] = now
+            return true
+        }
+        return false
+    }
+
+    private func clearProgressThrottle(taskID: Int) {
+        progressLock.lock()
+        lastProgressEmitByTaskID.removeValue(forKey: taskID)
+        progressLock.unlock()
     }
 
     func urlSession(
@@ -3326,7 +3358,8 @@ private final class DownloadDelegateProxy: NSObject, AVAssetDownloadDelegate, UR
         let loaded = loadedTimeRanges.reduce(0.0) { $0 + CMTimeGetSeconds($1.timeRangeValue.duration) }
         let fraction = min(max(loaded / total, 0), 1)
         let tid = assetDownloadTask.taskIdentifier
-        Task { @MainActor [weak owner] in
+        guard shouldEmitProgress(taskID: tid, fraction: fraction) else { return }
+        Task(priority: .utility) { @MainActor [weak owner] in
             owner?.updateProgress(taskIdentifier: tid, fraction: fraction)
         }
     }
@@ -3337,6 +3370,7 @@ private final class DownloadDelegateProxy: NSObject, AVAssetDownloadDelegate, UR
         didFinishDownloadingTo location: URL
     ) {
         let tid = assetDownloadTask.taskIdentifier
+        clearProgressThrottle(taskID: tid)
         let staged = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(UUID().uuidString).movpkg")
         do {
@@ -3374,7 +3408,8 @@ private final class DownloadDelegateProxy: NSObject, AVAssetDownloadDelegate, UR
             fraction = min(0.92, mbWritten / (mbWritten + 8.0))
         }
         let tid = downloadTask.taskIdentifier
-        Task { @MainActor [weak owner] in
+        guard shouldEmitProgress(taskID: tid, fraction: fraction) else { return }
+        Task(priority: .utility) { @MainActor [weak owner] in
             owner?.updateProgress(taskIdentifier: tid, fraction: fraction)
         }
     }
@@ -3385,6 +3420,7 @@ private final class DownloadDelegateProxy: NSObject, AVAssetDownloadDelegate, UR
         didFinishDownloadingTo location: URL
     ) {
         let tid = downloadTask.taskIdentifier
+        clearProgressThrottle(taskID: tid)
         let responseExt = Self.extensionFrom(response: downloadTask.response, url: downloadTask.originalRequest?.url)
         let mime = downloadTask.response?.mimeType?.lowercased() ?? ""
         let statusCode = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 200
@@ -3411,9 +3447,10 @@ private final class DownloadDelegateProxy: NSObject, AVAssetDownloadDelegate, UR
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else { return }
         let tid = task.taskIdentifier
-        Task { @MainActor [weak owner] in
+        clearProgressThrottle(taskID: tid)
+        guard let error else { return }
+        Task(priority: .utility) { @MainActor [weak owner] in
             owner?.handleFailedDownload(taskIdentifier: tid, error: error)
         }
     }

@@ -598,4 +598,66 @@ final class UserJourneySimulatorTests: XCTestCase {
         XCTAssertLessThanOrEqual(MusicPlayerShortcuts.appShortcuts.count, 10)
         print("[USER-JOURNEY] Siri PlaySongIntent offline + un-cached online flows verified cleanly on Simulator")
     }
+
+    // MARK: - 10. 70-Song Playlist Import Main-Thread Smoothness & Concurrent Playback Protection
+
+    func testBatch70SongPlaylistImportStaysResponsiveAndAllowsPlayback() async throws {
+        let mgr = MediaManager.shared
+        let templateWAV = try makePlayableWAV(named: "batch_perf_template.wav", durationSeconds: 2.0, frequency: 440.0)
+        defer { try? FileManager.default.removeItem(at: templateWAV) }
+
+        guard let playlist = mgr.createPlaylist(name: "Perf70_\(UUID().uuidString.prefix(6))") else {
+            return XCTFail("Failed to create test playlist")
+        }
+        var importedItems: [MediaItem] = []
+        defer {
+            SongIdentificationService.setPlaylistImporting(false)
+            mgr.stop()
+            for item in importedItems {
+                mgr.delete(item)
+            }
+            mgr.deletePlaylist(playlist)
+        }
+
+        SongIdentificationService.setPlaylistImporting(true)
+        let start = Date()
+        for i in 0..<70 {
+            let tmpCopy = FileManager.default.temporaryDirectory
+                .appendingPathComponent("perf70_\(i)_\(UUID().uuidString).wav")
+            try FileManager.default.copyItem(at: templateWAV, to: tmpCopy)
+            if let item = mgr.fastImportDownloadedFile(
+                from: tmpCopy,
+                preferredFileName: "Perf Track \(i).wav",
+                title: "Perf Track \(i)",
+                artist: "Perf Artist",
+                durationSeconds: 2.0,
+                sourceVideoID: "PERFVID\(String(format: "%04d", i))",
+                playlistID: playlist.id,
+                appendToPlaylist: true,
+                recordRecentOnSuccess: false,
+                enqueueSongID: false,
+                flushState: false
+            ) {
+                importedItems.append(item)
+            }
+        }
+
+        // Simulate 50 rapid SwiftUI scroll/render passes reading items(in: playlist).
+        var lastCount = 0
+        for _ in 0..<50 {
+            if let freshPlaylist = mgr.playlists.first(where: { $0.id == playlist.id }) {
+                lastCount = mgr.items(in: freshPlaylist).count
+            }
+        }
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertEqual(importedItems.count, 70)
+        XCTAssertEqual(lastCount, 70, "Cached items(in:) index must match all 70 imported tracks")
+        XCTAssertLessThan(elapsed, 5.0, "70-song batch import + 50 playlist lookups must stay responsive on MainActor (took \(elapsed)s)")
+
+        // User taps a song while import is still active: playback must start immediately.
+        XCTAssertTrue(mgr.play(importedItems[0], inPlaylist: playlist.id), "Song must play immediately while playlist import is active")
+        XCTAssertTrue(mgr.isPlaying, "Playback must stay active during playlist import")
+        print("[USER-JOURNEY] 70-song batch import + 50 scroll lookups (\(String(format: "%.2f", elapsed))s) + live playback verified cleanly")
+    }
 }

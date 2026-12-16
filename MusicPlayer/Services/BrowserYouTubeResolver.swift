@@ -233,7 +233,8 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             let defaultMs = isBackground ? 6_000 : 9_000
             let maxWaitMs = maxWaitSeconds.map { max(1_500, min(defaultMs, Int($0 * 1000))) } ?? defaultMs
             let stepMs = 250
-            let embedURL = URL(string: "https://www.youtube.com/embed/\(cleanID)?autoplay=1&playsinline=1&enablejsapi=1")
+            let autoplayFlag = MediaManager.shared.isPlaying ? "0" : "1"
+            let embedURL = URL(string: "https://www.youtube.com/embed/\(cleanID)?autoplay=\(autoplayFlag)&playsinline=1&enablejsapi=1")
 
             var deadline = Date().addingTimeInterval(Double(maxWaitMs) / 1000)
             self.activeTimeoutTask = Task { [weak self] in
@@ -647,7 +648,9 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                     }
                 }
 
-                // 2. Wake YouTube player & <video> silently so player.js deciphers signatureCipher and assigns stream URL.
+                // 2. Wake YouTube player & <video> silently ONLY when the user isn't playing music in MuseJRM,
+                // so a background playlist fallback never triggers WebKit audio session interruptions.
+                var allowSilentVideoWake = \(MediaManager.shared.isPlaying ? "false" : "true");
                 var p = document.getElementById('movie_player') || document.querySelector('#movie_player') || document.querySelector('.html5-video-player');
                 var isAdShowing = !!(p && p.classList && (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting')));
                 var expectedVid = '\(activeVideoID?.replacingOccurrences(of: "'", with: "\\'") ?? "")';
@@ -657,7 +660,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                     v.muted = true;
                     v.volume = 0;
                     try { v.setAttribute('muted', ''); v.setAttribute('playsinline', ''); } catch (e) {}
-                    if (v.paused) {
+                    if (allowSilentVideoWake && v.paused) {
                         var pPromise = v.play();
                         if (pPromise && typeof pPromise.catch === 'function') pPromise.catch(function(){});
                     }
@@ -672,9 +675,11 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 }
                 if (p) {
                     try { if (typeof p.mute === 'function') p.mute(); } catch (e) {}
-                    try { if (typeof p.playVideo === 'function') p.playVideo(); } catch (e) {}
+                    if (allowSilentVideoWake) {
+                        try { if (typeof p.playVideo === 'function') p.playVideo(); } catch (e) {}
+                    }
                 }
-                if (!v || !(v.currentSrc || v.src)) {
+                if (allowSilentVideoWake && (!v || !(v.currentSrc || v.src))) {
                     document.querySelectorAll('.ytp-large-play-button, .ytm-custom-control-play-button, button[aria-label="Play"], button[aria-label*="Play video" i]').forEach(function(playBtn) {
                         try { playBtn.click(); } catch (e) {}
                     });

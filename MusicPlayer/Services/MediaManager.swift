@@ -309,8 +309,13 @@ final class MediaManager {
     @ObservationIgnored private var needsProtectionRepairRetry = false
     @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
     @ObservationIgnored private var itemsByPath: [String: MediaItem] = [:]
+    @ObservationIgnored private var duplicateFileNamesCache: Set<String> = []
+    @ObservationIgnored private var uniqueItemsByFileName: [String: MediaItem] = [:]
+    @ObservationIgnored private var fileNameIndexValid = false
     @ObservationIgnored private var videoIDToRelativePath: [String: String] = [:]
     @ObservationIgnored private var videoIDIndexValid = false
+    @ObservationIgnored private var pendingPlaylistsSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSiriPlaylistSignature: String = ""
     @ObservationIgnored private var capturedImportPlaylistBaselines: Set<UUID> = []
     @ObservationIgnored private var resumePlaylistTrackPath: String?
 
@@ -375,6 +380,7 @@ final class MediaManager {
         metadataLoadTask?.cancel()
         pendingAutoDiscoverTask?.cancel()
         pendingLibraryStateSaveTask?.cancel()
+        pendingPlaylistsSaveTask?.cancel()
     }
 
     private func setupAudioSession() {
@@ -708,8 +714,8 @@ final class MediaManager {
         }
     }
 
-    private func cacheThumbnail(_ image: UIImage, forPath path: String, maxDimension: CGFloat = 320) {
-        let scaled = Self.scaledCoverImage(image, maxDimension: maxDimension)
+    private func cacheThumbnail(_ image: UIImage, forPath path: String, maxDimension: CGFloat = 320, alreadyScaled: Bool = false) {
+        let scaled = alreadyScaled ? image : Self.scaledCoverImage(image, maxDimension: maxDimension)
         thumbnails[path] = scaled
         thumbnailAccessOrder.removeAll { $0 == path }
         thumbnailAccessOrder.append(path)
@@ -723,31 +729,49 @@ final class MediaManager {
         saveState: Bool = true
     ) {
         guard !relativePath.hasPrefix("__remote__/") else { return }
-        let scaledForDisk = Self.scaledCoverImage(image, maxDimension: maxDimension)
-        if let jpeg = scaledForDisk.jpegData(compressionQuality: 0.85) {
-            var entry = customMetadataByPath[relativePath] ?? CustomTrackMetadata()
-            if let oldCover = entry.coverFileName {
-                try? FileManager.default.removeItem(at: coversDirectoryURL.appendingPathComponent(oldCover))
-            }
-            let coverName = "\(UUID().uuidString).jpg"
-            let destURL = coversDirectoryURL.appendingPathComponent(coverName)
-            try? FileManager.default.createDirectory(at: coversDirectoryURL, withIntermediateDirectories: true)
-            do {
-                try jpeg.write(to: destURL, options: [.atomic])
-                Self.ensureLockScreenReadableProtection(at: destURL)
-                entry.coverFileName = coverName
-                customMetadataByPath[relativePath] = entry
-                if saveState {
-                    saveLibraryState()
+        let oldCover = customMetadataByPath[relativePath]?.coverFileName
+        let coversDir = coversDirectoryURL
+        let coverName = "\(UUID().uuidString).jpg"
+        let destURL = coversDir.appendingPathComponent(coverName)
+        let displayMax = min(maxDimension, 420)
+        // Perform all CoreGraphics image scaling, JPEG compression, and atomic disk writes off @MainActor
+        // so scrolling, taps, and playback never stutter during batch playlist imports.
+        Task.detached(priority: .utility) { [weak self] in
+            let scaledForDisk = Self.scaledCoverImage(image, maxDimension: maxDimension)
+            let displayThumb = Self.scaledCoverImage(scaledForDisk, maxDimension: displayMax)
+            var wroteCoverName: String?
+            if let jpeg = scaledForDisk.jpegData(compressionQuality: 0.85) {
+                try? FileManager.default.createDirectory(at: coversDir, withIntermediateDirectories: true)
+                do {
+                    try jpeg.write(to: destURL, options: [.atomic])
+                    _ = Self.ensureLockScreenReadableProtection(at: destURL)
+                    wroteCoverName = coverName
+                    if let oldCover, oldCover != coverName {
+                        try? FileManager.default.removeItem(at: coversDir.appendingPathComponent(oldCover))
+                    }
+                } catch {
+                    try? FileManager.default.removeItem(at: destURL)
                 }
-            } catch {
-                try? FileManager.default.removeItem(at: destURL)
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let wroteCoverName {
+                    var entry = self.customMetadataByPath[relativePath] ?? CustomTrackMetadata()
+                    entry.coverFileName = wroteCoverName
+                    self.customMetadataByPath[relativePath] = entry
+                    if saveState {
+                        self.saveLibraryState()
+                    }
+                }
+                self.cacheThumbnail(displayThumb, forPath: relativePath, maxDimension: displayMax, alreadyScaled: true)
+                if self.currentItem?.relativePath == relativePath, let current = self.currentItem {
+                    self.updateNowPlayingInfo(for: current)
+                }
             }
         }
-        cacheThumbnail(scaledForDisk, forPath: relativePath, maxDimension: min(maxDimension, 420))
     }
 
-    private static func fetchYouTubeFallbackArtwork(videoID: String) async -> UIImage? {
+    nonisolated private static func fetchYouTubeFallbackArtwork(videoID: String) async -> UIImage? {
         let cleanID = videoID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanID.isEmpty else { return nil }
         for variant in ["hqdefault.jpg", "mqdefault.jpg"] {
@@ -3569,12 +3593,35 @@ final class MediaManager {
         case notFound
     }
 
-    private func duplicateLibraryFileNames() -> Set<String> {
+    private func ensureFileNameLookupIndex() {
+        if fileNameIndexValid && itemsByPath.count == items.count { return }
+        var byPath: [String: MediaItem] = [:]
+        byPath.reserveCapacity(items.count)
         var counts: [String: Int] = [:]
+        counts.reserveCapacity(items.count)
         for item in items {
+            if byPath[item.relativePath] == nil {
+                byPath[item.relativePath] = item
+            }
             counts[item.fileName, default: 0] += 1
         }
-        return Set(counts.compactMap { $0.value > 1 ? $0.key : nil })
+        let dupes = Set(counts.compactMap { $0.value > 1 ? $0.key : nil })
+        var uniqueByName: [String: MediaItem] = [:]
+        uniqueByName.reserveCapacity(items.count)
+        for item in items where !dupes.contains(item.fileName) {
+            if uniqueByName[item.fileName] == nil {
+                uniqueByName[item.fileName] = item
+            }
+        }
+        itemsByPath = byPath
+        duplicateFileNamesCache = dupes
+        uniqueItemsByFileName = uniqueByName
+        fileNameIndexValid = true
+    }
+
+    private func duplicateLibraryFileNames() -> Set<String> {
+        ensureFileNameLookupIndex()
+        return duplicateFileNamesCache
     }
 
     private func playlistKeyMatches(_ storedKey: String, item: MediaItem, duplicateNames: Set<String>) -> Bool {
@@ -3588,15 +3635,11 @@ final class MediaManager {
     }
 
     func items(in playlist: Playlist) -> [MediaItem] {
-        let byPath = Dictionary(items.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
-        let duplicateNames = duplicateLibraryFileNames()
-        let uniqueByName = Dictionary(
-            items.filter { !duplicateNames.contains($0.fileName) }.map { ($0.fileName, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        ensureFileNameLookupIndex()
         var seenPaths = Set<String>()
+        seenPaths.reserveCapacity(playlist.itemFileNames.count)
         return playlist.itemFileNames.compactMap { key in
-            guard let match = byPath[key] ?? (!key.contains("/") ? uniqueByName[key] : nil) else {
+            guard let match = itemsByPath[key] ?? (!key.contains("/") ? uniqueItemsByFileName[key] : nil) else {
                 return nil
             }
             guard seenPaths.insert(match.relativePath).inserted else { return nil }
@@ -3659,7 +3702,7 @@ final class MediaManager {
         statusMessage = "Deleted playlist \"\(playlist.name)\""
     }
 
-    private static func scaledCoverImage(_ image: UIImage, maxDimension: CGFloat = 800) -> UIImage {
+    nonisolated private static func scaledCoverImage(_ image: UIImage, maxDimension: CGFloat = 800) -> UIImage {
         let size = image.size
         let longest = max(size.width, size.height)
         guard longest > maxDimension, longest > 0 else { return image }
@@ -3861,6 +3904,7 @@ final class MediaManager {
     }
 
     private func rebuildMediaLookupIndexes() {
+        fileNameIndexValid = false
         itemsByPath = Dictionary(items.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
         var vidIndex: [String: String] = [:]
         vidIndex.reserveCapacity(customMetadataByPath.count)
@@ -4058,6 +4102,7 @@ final class MediaManager {
         if let cleanArtist, !cleanArtist.isEmpty { artistsByPath[relPath] = cleanArtist }
         items.insert(newItem, at: 0)
         itemsByPath[relPath] = newItem
+        fileNameIndexValid = false
         if videoIDIndexValid, let cleanVID, !cleanVID.isEmpty, videoIDToRelativePath[cleanVID] == nil {
             videoIDToRelativePath[cleanVID] = relPath
         }
@@ -4145,9 +4190,12 @@ final class MediaManager {
                 )
             }
         }
-        if let cleanVID, !cleanVID.isEmpty, customMetadataByPath[relPath]?.coverFileName == nil {
+        // During batch playlist imports (flushState == false), avoid launching 70+ simultaneous
+        // fallback thumbnail downloads & MainActor thumbnail mutations at once; visible rows load
+        // artwork lazily on demand via ensureThumbnailLoaded(for:).
+        if flushState, let cleanVID, !cleanVID.isEmpty, customMetadataByPath[relPath]?.coverFileName == nil {
             let capturedPath = relPath
-            Task { @MainActor [weak self] in
+            Task(priority: .utility) { @MainActor [weak self] in
                 guard let self,
                       self.customMetadataByPath[capturedPath]?.coverFileName == nil,
                       !self.failedYouTubeThumbnailIDs.contains(cleanVID) else { return }
@@ -4211,14 +4259,17 @@ final class MediaManager {
         reloadLibrary: Bool = false
     ) {
         saveLibraryState()
-        savePlaylists()
+        savePlaylists(updateSiriShortcuts: reloadLibrary)
         if reloadLibrary {
             loadLocalFiles()
             capturedImportPlaylistBaselines.removeAll()
         } else if playlistID == nil {
             capturedImportPlaylistBaselines.removeAll()
         }
-        if let playlistID,
+        // Only record a Time-Machine snapshot when the import pauses or finishes (reloadLibrary == true),
+        // never every 10 tracks mid-import while the user is scrolling and playing music.
+        if reloadLibrary,
+           let playlistID,
            let playlist = playlists.first(where: { $0.id == playlistID }) {
             let label = (summary?.isEmpty == false)
                 ? summary!
@@ -5317,12 +5368,38 @@ final class MediaManager {
         playlists = decoded
     }
 
-    private func savePlaylists() {
-        guard let data = try? JSONEncoder().encode(playlists) else { return }
-        try? data.write(to: playlistsFileURL, options: [.atomic])
-        scheduleSpotlightReindex()
-        // Teach Siri the current playlist names ("Hey Siri, play Gym in MuseJRM").
-        MusicPlayerShortcuts.updateAppShortcutParameters()
+    private func savePlaylists(updateSiriShortcuts: Bool = true, synchronous: Bool = false) {
+        let snapshot = playlists
+        let url = playlistsFileURL
+        let queue = libraryStateSaveQueue
+        pendingPlaylistsSaveTask?.cancel()
+        if synchronous {
+            pendingPlaylistsSaveTask = nil
+            queue.sync {
+                if let data = try? JSONEncoder().encode(snapshot) {
+                    try? data.write(to: url, options: [.atomic])
+                }
+            }
+        } else {
+            pendingPlaylistsSaveTask = Task(priority: .utility) {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled else { return }
+                queue.async {
+                    if let data = try? JSONEncoder().encode(snapshot) {
+                        try? data.write(to: url, options: [.atomic])
+                    }
+                }
+            }
+        }
+        if updateSiriShortcuts {
+            scheduleSpotlightReindex()
+            let sig = snapshot.map { "\($0.id.uuidString):\($0.name)" }.joined(separator: "|")
+            if sig != lastSiriPlaylistSignature {
+                lastSiriPlaylistSignature = sig
+                // Teach Siri the current playlist names without hammering LinkDaemon mid-import.
+                MusicPlayerShortcuts.updateAppShortcutParameters()
+            }
+        }
     }
 
     /// Playlists for Siri / Shortcuts. Loads them from disk when Siri wakes the app in the background.
@@ -5413,7 +5490,7 @@ final class MediaManager {
         libraryStateSaveQueue.sync {
             Self.writeLibraryState(state, to: libraryStateFileURL)
         }
-        savePlaylists()
+        savePlaylists(updateSiriShortcuts: false, synchronous: true)
     }
 
     private func snapshotLibraryState() -> LibraryPersistedState {
@@ -5482,6 +5559,7 @@ final class MediaManager {
             customMetadataByPath[newPath] = custom
         }
         itemsByPath.removeValue(forKey: oldPath)
+        fileNameIndexValid = false
         videoIDIndexValid = false
         if likedPaths.remove(oldPath) != nil {
             likedPaths.insert(newPath)
@@ -5534,6 +5612,7 @@ final class MediaManager {
             }
         }
         for key in itemsByPath.keys where predicate(key) { itemsByPath.removeValue(forKey: key) }
+        fileNameIndexValid = false
         videoIDIndexValid = false
 
         let matchedPaths = Set(items.map(\.relativePath).filter(predicate))
