@@ -319,8 +319,39 @@ struct SongEntityQuery: EntityStringQuery {
     }
 }
 
+struct StartCachedSongIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "Start Saved Song"
+    static var description = IntentDescription("Plays a saved offline song in MuseJRM in one phrase.")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Song")
+    var song: SongEntity
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Start \(\.$song)")
+    }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let playedTitle: String? = await MainActor.run {
+            MediaManager.shared.loadLocalFiles()
+            if let exact = MediaManager.shared.items.first(where: { $0.relativePath == song.id }),
+               MediaManager.shared.play(exact) {
+                return exact.displayTitle
+            }
+            if MediaManager.shared.playSong(named: song.title) {
+                return MediaManager.shared.currentItem?.displayTitle ?? song.title
+            }
+            return nil
+        }
+        if let playedTitle {
+            return .result(dialog: "Playing \(playedTitle).")
+        }
+        return .result(dialog: "Couldn't find \"\(song.title)\" in your saved library. Try \"Play new song in JRM\" to stream it.")
+    }
+}
+
 struct PlaySongIntent: AudioPlaybackIntent {
-    static var title: LocalizedStringResource = "Start Song"
+    static var title: LocalizedStringResource = "Play New Song"
     static var description = IntentDescription("Plays a matching offline song, or streams and caches it from YouTube if not downloaded yet.")
     static var openAppWhenRun: Bool = false
 
@@ -571,7 +602,6 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
             intent: PlayPlaylistIntent(),
             phrases: [
                 "Start \(\.$playlist) playlist in \(.applicationName)",
-                "Start \(\.$playlist) in \(.applicationName)",
                 "Open \(\.$playlist) playlist in \(.applicationName)",
                 "Start playlist \(\.$playlist) in \(.applicationName)",
                 "Start playlist in \(.applicationName)",
@@ -596,18 +626,30 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
         )
 
         AppShortcut(
+            intent: StartCachedSongIntent(),
+            phrases: [
+                "Start \(\.$song) in \(.applicationName)",
+                "Start \(\.$song) from \(.applicationName)",
+                "Queue \(\.$song) in \(.applicationName)",
+                "Spin \(\.$song) in \(.applicationName)"
+            ],
+            shortTitle: "Start Saved Song",
+            systemImageName: "music.note"
+        )
+
+        AppShortcut(
             intent: PlaySongIntent(),
             phrases: [
-                "Find a song in \(.applicationName)",
+                "Play new song in \(.applicationName)",
+                "Play new song from \(.applicationName)",
+                "Start new song in \(.applicationName)",
                 "Find song in \(.applicationName)",
-                "Start a song in \(.applicationName)",
-                "Start song in \(.applicationName)",
-                "Queue a song in \(.applicationName)",
-                "Search song in \(.applicationName)",
-                "Request a song in \(.applicationName)"
+                "Find a song in \(.applicationName)",
+                "\(.applicationName) song",
+                "Ask \(.applicationName)"
             ],
-            shortTitle: "Find & Play Song",
-            systemImageName: "music.note"
+            shortTitle: "Play New Song",
+            systemImageName: "magnifyingglass.circle.fill"
         )
 
         AppShortcut(
@@ -617,8 +659,8 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
                 "Discover music from \(.applicationName)",
                 "Start Discover in \(.applicationName)",
                 "Start Discover Queue in \(.applicationName)",
-                "Find new music in \(.applicationName)",
-                "Start new music in \(.applicationName)"
+                "DJ \(.applicationName)",
+                "Find new music in \(.applicationName)"
             ],
             shortTitle: "Discover Queue",
             systemImageName: "sparkles"
@@ -632,7 +674,7 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
                 "Start my music in \(.applicationName)",
                 "Shuffle music in \(.applicationName)",
                 "Shuffle my music in \(.applicationName)",
-                "Shuffle offline songs in \(.applicationName)"
+                "\(.applicationName) shuffle"
             ],
             shortTitle: "Start / Shuffle Music",
             systemImageName: "shuffle"
