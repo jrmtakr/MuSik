@@ -729,23 +729,32 @@ final class MediaManager {
         saveState: Bool = true
     ) {
         guard !relativePath.hasPrefix("__remote__/") else { return }
-        let oldCover = customMetadataByPath[relativePath]?.coverFileName
+        var entry = customMetadataByPath[relativePath] ?? CustomTrackMetadata()
+        let oldCover = entry.coverFileName
         let coversDir = coversDirectoryURL
         let coverName = "\(UUID().uuidString).jpg"
         let destURL = coversDir.appendingPathComponent(coverName)
         let displayMax = min(maxDimension, 420)
-        // Perform all CoreGraphics image scaling, JPEG compression, and atomic disk writes off @MainActor
-        // so scrolling, taps, and playback never stutter during batch playlist imports.
+
+        // Reserve cover filename & show artwork immediately on @MainActor (0ms, no CoreGraphics or disk I/O),
+        // then perform all scaling, JPEG compression, and atomic disk writes off-main-thread.
+        entry.coverFileName = coverName
+        customMetadataByPath[relativePath] = entry
+        cacheThumbnail(image, forPath: relativePath, maxDimension: displayMax, alreadyScaled: true)
+        if currentItem?.relativePath == relativePath, let current = currentItem {
+            updateNowPlayingInfo(for: current)
+        }
+
         Task.detached(priority: .utility) { [weak self] in
             let scaledForDisk = Self.scaledCoverImage(image, maxDimension: maxDimension)
             let displayThumb = Self.scaledCoverImage(scaledForDisk, maxDimension: displayMax)
-            var wroteCoverName: String?
+            var wroteOK = false
             if let jpeg = scaledForDisk.jpegData(compressionQuality: 0.85) {
                 try? FileManager.default.createDirectory(at: coversDir, withIntermediateDirectories: true)
                 do {
                     try jpeg.write(to: destURL, options: [.atomic])
                     _ = Self.ensureLockScreenReadableProtection(at: destURL)
-                    wroteCoverName = coverName
+                    wroteOK = true
                     if let oldCover, oldCover != coverName {
                         try? FileManager.default.removeItem(at: coversDir.appendingPathComponent(oldCover))
                     }
@@ -755,17 +764,15 @@ final class MediaManager {
             }
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                if let wroteCoverName {
-                    var entry = self.customMetadataByPath[relativePath] ?? CustomTrackMetadata()
-                    entry.coverFileName = wroteCoverName
-                    self.customMetadataByPath[relativePath] = entry
+                if wroteOK {
                     if saveState {
                         self.saveLibraryState()
                     }
-                }
-                self.cacheThumbnail(displayThumb, forPath: relativePath, maxDimension: displayMax, alreadyScaled: true)
-                if self.currentItem?.relativePath == relativePath, let current = self.currentItem {
-                    self.updateNowPlayingInfo(for: current)
+                    self.cacheThumbnail(displayThumb, forPath: relativePath, maxDimension: displayMax, alreadyScaled: true)
+                } else if self.customMetadataByPath[relativePath]?.coverFileName == coverName {
+                    var revert = self.customMetadataByPath[relativePath] ?? CustomTrackMetadata()
+                    revert.coverFileName = oldCover
+                    self.customMetadataByPath[relativePath] = revert
                 }
             }
         }
