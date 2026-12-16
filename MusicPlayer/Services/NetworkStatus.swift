@@ -5,19 +5,31 @@ import Network
 /// and wait for the song that's playing.
 final class NetworkStatus: @unchecked Sendable {
     static let shared = NetworkStatus()
+    static let didChangeNotification = Notification.Name("musejrm.networkStatusDidChange")
 
     private let monitor = NWPathMonitor()
     private let lock = NSLock()
     private var metered = false
+    private var constrained = false
+    private var satisfied = true
     private var generation: UInt64 = 0
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             self.lock.lock()
+            let wasWiFi = self.satisfied && !self.metered && !self.constrained
+            self.satisfied = (path.status == .satisfied)
             self.metered = path.isExpensive || path.isConstrained
+            self.constrained = path.isConstrained
+            let isNowWiFi = self.satisfied && !self.metered && !self.constrained
             self.generation &+= 1
             self.lock.unlock()
+            if isNowWiFi && !wasWiFi {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+                }
+            }
         }
         monitor.start(queue: DispatchQueue(label: "musejrm.network-status"))
     }
@@ -27,6 +39,20 @@ final class NetworkStatus: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return metered
+    }
+
+    /// True when the user enabled iOS Low Data Mode.
+    var isConstrained: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return constrained
+    }
+
+    /// True on unconstrained Wi-Fi (not cellular, not Low Data Mode, and connected).
+    var isUnconstrainedWiFi: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return satisfied && !metered && !constrained
     }
 
     /// Increments whenever the active network path changes (used to avoid stale IP-bound stream caches).

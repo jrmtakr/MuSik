@@ -367,27 +367,87 @@ final class UserJourneySimulatorTests: XCTestCase {
         ))
     }
 
-    // MARK: - 7. Fast Foreground & Background Playlist Import Concurrency Limits
+    // MARK: - 7. Fast Cellular + Wi-Fi Playlist Import Concurrency, 429 Backoff & pendingVideoUpgrade
 
-    func testPlaylistImportFastConcurrencyAndThermalThrottling() {
-        let wifiFg = PlaylistImportManager.concurrencyLimits(isOnCellular: false, isLowPowerMode: false, thermalState: .nominal, isBackgrounded: false)
-        XCTAssertEqual(wifiFg.maxResolvers, 2)
-        XCTAssertEqual(wifiFg.maxDownloads, 3)
+    func testPlaylistImportFastConcurrency429BackoffAndPendingVideoUpgrade() throws {
+        // Wi-Fi & unconstrained 5G/cellular (both foreground and background) -> (2 resolvers, 4 downloads).
+        let fg = PlaylistImportManager.concurrencyLimits(isConstrained: false, isLowPowerMode: false, thermalState: .nominal, isBackgrounded: false)
+        XCTAssertEqual(fg.maxResolvers, 2)
+        XCTAssertEqual(fg.maxDownloads, 4)
 
-        let wifiBg = PlaylistImportManager.concurrencyLimits(isOnCellular: false, isLowPowerMode: false, thermalState: .fair, isBackgrounded: true)
-        XCTAssertEqual(wifiBg.maxResolvers, 2)
-        XCTAssertEqual(wifiBg.maxDownloads, 3)
+        let bg = PlaylistImportManager.concurrencyLimits(isConstrained: false, isLowPowerMode: false, thermalState: .fair, isBackgrounded: true)
+        XCTAssertEqual(bg.maxResolvers, 2)
+        XCTAssertEqual(bg.maxDownloads, 4)
 
-        let cell = PlaylistImportManager.concurrencyLimits(isOnCellular: true, isLowPowerMode: false, thermalState: .nominal, isBackgrounded: true)
-        XCTAssertEqual(cell.maxResolvers, 1)
-        XCTAssertEqual(cell.maxDownloads, 2)
+        // Low Data Mode (isConstrained) or warm thermals (.serious) -> (1, 2).
+        let constrained = PlaylistImportManager.concurrencyLimits(isConstrained: true, isLowPowerMode: false, thermalState: .nominal, isBackgrounded: true)
+        XCTAssertEqual(constrained.maxResolvers, 1)
+        XCTAssertEqual(constrained.maxDownloads, 2)
 
-        let hot = PlaylistImportManager.concurrencyLimits(isOnCellular: false, isLowPowerMode: false, thermalState: .serious, isBackgrounded: false)
+        let warm = PlaylistImportManager.concurrencyLimits(isConstrained: false, isLowPowerMode: false, thermalState: .serious, isBackgrounded: false)
+        XCTAssertEqual(warm.maxResolvers, 1)
+        XCTAssertEqual(warm.maxDownloads, 2)
+
+        // Low Power Mode, hot thermals (.critical), or HTTP 429 rate-limit backoff -> (1, 1).
+        let lpm = PlaylistImportManager.concurrencyLimits(isConstrained: false, isLowPowerMode: true, thermalState: .nominal, isBackgrounded: false)
+        XCTAssertEqual(lpm.maxResolvers, 1)
+        XCTAssertEqual(lpm.maxDownloads, 1)
+
+        let hot = PlaylistImportManager.concurrencyLimits(isConstrained: false, isLowPowerMode: false, thermalState: .critical, isBackgrounded: false)
         XCTAssertEqual(hot.maxResolvers, 1)
         XCTAssertEqual(hot.maxDownloads, 1)
 
-        let lpm = PlaylistImportManager.concurrencyLimits(isOnCellular: false, isLowPowerMode: true, thermalState: .nominal, isBackgrounded: false)
-        XCTAssertEqual(lpm.maxResolvers, 1)
-        XCTAssertEqual(lpm.maxDownloads, 1)
+        let rateLimited = PlaylistImportManager.concurrencyLimits(isConstrained: false, isLowPowerMode: false, thermalState: .nominal, isBackgrounded: false, isRateLimited: true)
+        XCTAssertEqual(rateLimited.maxResolvers, 1)
+        XCTAssertEqual(rateLimited.maxDownloads, 1)
+
+        // 60-second 429 backoff window check.
+        let mgr = PlaylistImportManager.shared
+        let t0 = Date(timeIntervalSince1970: 2_000_000_000)
+        mgr.noteRateLimitHit(now: t0)
+        XCTAssertTrue(mgr.isRateLimited(at: t0.addingTimeInterval(30)))
+        XCTAssertFalse(mgr.isRateLimited(at: t0.addingTimeInterval(61)))
+
+        // Cellular video import forces fast Audio-Only first and tags pendingVideoUpgrade.
+        let cellVid = PlaylistImportManager.effectiveDownloadFormat(preferred: .video, isOnCellular: true)
+        XCTAssertEqual(cellVid.format, .audioOnly)
+        XCTAssertTrue(cellVid.deferVideoUpgrade)
+
+        let wifiVid = PlaylistImportManager.effectiveDownloadFormat(preferred: .video, isOnCellular: false)
+        XCTAssertEqual(wifiVid.format, .video)
+        XCTAssertFalse(wifiVid.deferVideoUpgrade)
+
+        let cellAud = PlaylistImportManager.effectiveDownloadFormat(preferred: .audioOnly, isOnCellular: true)
+        XCTAssertEqual(cellAud.format, .audioOnly)
+        XCTAssertFalse(cellAud.deferVideoUpgrade)
+
+        // Background Wi-Fi video upgrade eligibility (> 5 GB free, cool, not LPM, unconstrained Wi-Fi).
+        XCTAssertTrue(PlaylistImportManager.canRunBackgroundVideoUpgrades(
+            isUnconstrainedWiFi: true, isLowPowerMode: false, thermalState: .nominal, availableStorageBytes: 6_000_000_000
+        ))
+        XCTAssertFalse(PlaylistImportManager.canRunBackgroundVideoUpgrades(
+            isUnconstrainedWiFi: false, isLowPowerMode: false, thermalState: .nominal, availableStorageBytes: 20_000_000_000
+        ))
+        XCTAssertFalse(PlaylistImportManager.canRunBackgroundVideoUpgrades(
+            isUnconstrainedWiFi: true, isLowPowerMode: true, thermalState: .nominal, availableStorageBytes: 20_000_000_000
+        ))
+        XCTAssertFalse(PlaylistImportManager.canRunBackgroundVideoUpgrades(
+            isUnconstrainedWiFi: true, isLowPowerMode: false, thermalState: .serious, availableStorageBytes: 20_000_000_000
+        ))
+        XCTAssertFalse(PlaylistImportManager.canRunBackgroundVideoUpgrades(
+            isUnconstrainedWiFi: true, isLowPowerMode: false, thermalState: .nominal, availableStorageBytes: 4_000_000_000
+        ))
+
+        // pendingVideoUpgrade + savedRelativePath Codable round-trip.
+        var track = PlaylistImportTrackJob(
+            id: UUID(), index: 0, title: "Warmth", artist: "C418", youtubeVideoID: "tMjk9wgrPAc",
+            durationText: "3:59", status: .completed, errorMessage: nil, resolvedViaBrowser: false, retryCount: 0
+        )
+        track.pendingVideoUpgrade = true
+        track.savedRelativePath = "Warmth.m4a"
+        let encoded = try JSONEncoder().encode(track)
+        let decoded = try JSONDecoder().decode(PlaylistImportTrackJob.self, from: encoded)
+        XCTAssertEqual(decoded.pendingVideoUpgrade, true)
+        XCTAssertEqual(decoded.savedRelativePath, "Warmth.m4a")
     }
 }

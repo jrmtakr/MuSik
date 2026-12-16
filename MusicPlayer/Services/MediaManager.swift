@@ -4707,6 +4707,30 @@ final class MediaManager {
         statusMessage = "Renamed to \(result.displayName)"
     }
 
+    /// Atomically upgrades a cached audio-only track (`.m4a`) to a muxed `.mp4` video in the same folder
+    /// while preserving its UUID, playlists, artwork, favorites, recents, custom metadata, and sourceVideoID.
+    @discardableResult
+    func upgradeAudioTrackToVideo(from oldItem: MediaItem, muxedMP4URL: URL) -> MediaItem? {
+        guard currentItem?.relativePath != oldItem.relativePath else { return nil }
+        guard FileManager.default.fileExists(atPath: muxedMP4URL.path) else { return nil }
+        let destURL = uniqueDestinationURL(for: "\(oldItem.name).mp4", inFolder: oldItem.folderRelativePath)
+        do {
+            try FileManager.default.moveItem(at: muxedMP4URL, to: destURL)
+            Self.ensureLockScreenReadableProtection(at: destURL)
+        } catch {
+            return nil
+        }
+
+        let newRelPath = oldItem.folderRelativePath.isEmpty
+            ? destURL.lastPathComponent
+            : "\(oldItem.folderRelativePath)/\(destURL.lastPathComponent)"
+
+        rekeyTrackedPath(from: oldItem.relativePath, to: newRelPath)
+        try? FileManager.default.removeItem(at: oldItem.fileURL)
+        loadLocalFiles()
+        return items.first(where: { $0.relativePath == newRelPath })
+    }
+
     func renameOtherFile(_ file: LocalFile, to rawName: String) {
         guard let result = moveRenamedFile(
             from: file.fileURL,

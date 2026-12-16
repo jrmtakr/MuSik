@@ -143,6 +143,11 @@ struct PlaylistImportTrackJob: Identifiable, Codable, Hashable, Sendable {
     var smallLabels: [String]? = nil
     var rawVideoTitle: String? = nil
     var rawChannelName: String? = nil
+    /// True when the user requested Video while on cellular so we cached fast Audio-Only first
+    /// and will automatically upgrade to muxed MP4 once back on unconstrained Wi-Fi.
+    var pendingVideoUpgrade: Bool? = nil
+    /// Relative path of the saved offline track (used to locate the `.m4a` during Wi-Fi video upgrade).
+    var savedRelativePath: String? = nil
 }
 
 struct PlaylistImportJob: Identifiable, Codable, Sendable {
@@ -299,28 +304,67 @@ final class PlaylistImportManager {
     private static let downloadStallTimeout: TimeInterval = 75
 
     private static let maxConcurrentForegroundResolvers = 2
-    private static let maxConcurrentDownloadsForeground = 3
-    private static let maxConcurrentDownloadsBackground = 3
+    private static let maxConcurrentDownloadsForeground = 4
+    private static let maxConcurrentDownloadsBackground = 4
     private static let lookaheadResolveBuffer = 1
+    nonisolated static let rateLimitBackoffDuration: TimeInterval = 60
+    nonisolated static let minimumFreeStorageForVideoUpgradeBytes: Int64 = 5_000_000_000
+
+    @ObservationIgnored private var rateLimitedUntil: Date = .distantPast
+    @ObservationIgnored private var videoUpgradeTask: Task<Void, Never>?
+
+    func noteRateLimitHit(now: Date = .now) {
+        let target = now.addingTimeInterval(Self.rateLimitBackoffDuration)
+        if target > rateLimitedUntil {
+            rateLimitedUntil = target
+        }
+    }
+
+    func isRateLimited(at now: Date = .now) -> Bool {
+        now < rateLimitedUntil
+    }
 
     /// Dynamically chooses safe resolver & download concurrency for both foreground and background
-    /// (screen-locked / switched-app) imports so Wi-Fi imports run ~3x faster while never overheating
-    /// or hammering cellular/Low Power Mode.
+    /// (screen-locked / switched-app) imports on Wi-Fi and unconstrained 5G/cellular.
     nonisolated static func concurrencyLimits(
-        isOnCellular: Bool,
+        isConstrained: Bool,
         isLowPowerMode: Bool,
         thermalState: ProcessInfo.ThermalState,
-        isBackgrounded: Bool
+        isBackgrounded: Bool,
+        isRateLimited: Bool = false
     ) -> (maxResolvers: Int, maxDownloads: Int) {
-        if isLowPowerMode || thermalState == .serious || thermalState == .critical {
+        if isRateLimited || isLowPowerMode || thermalState == .critical {
             return (1, 1)
         }
-        if isOnCellular {
+        if isConstrained || thermalState == .serious {
             return (1, 2)
         }
-        // Wi-Fi + nominal/fair thermals: run parallel downloads + pipelined resolver in both foreground and background.
+        // Wi-Fi and unconstrained 5G/cellular (foreground & background): 2 resolvers + 4 parallel downloads.
         let downloads = isBackgrounded ? maxConcurrentDownloadsBackground : maxConcurrentDownloadsForeground
         return (maxConcurrentForegroundResolvers, downloads)
+    }
+
+    /// On cellular, Video-format playlist imports download Audio-Only (`.m4a`) first so every song is
+    /// fast and immediately playable, tagging them `pendingVideoUpgrade` for background Wi-Fi upgrade.
+    nonisolated static func effectiveDownloadFormat(
+        preferred: PlaylistImportPreferredFormat,
+        isOnCellular: Bool
+    ) -> (format: PlaylistImportPreferredFormat, deferVideoUpgrade: Bool) {
+        if preferred == .video && isOnCellular {
+            return (.audioOnly, true)
+        }
+        return (preferred, false)
+    }
+
+    nonisolated static func canRunBackgroundVideoUpgrades(
+        isUnconstrainedWiFi: Bool,
+        isLowPowerMode: Bool,
+        thermalState: ProcessInfo.ThermalState,
+        availableStorageBytes: Int64
+    ) -> Bool {
+        guard isUnconstrainedWiFi, !isLowPowerMode else { return false }
+        guard thermalState == .nominal || thermalState == .fair else { return false }
+        return availableStorageBytes > minimumFreeStorageForVideoUpgradeBytes
     }
 
     private static var jobsFileURL: URL {
@@ -427,6 +471,16 @@ final class PlaylistImportManager {
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.handleWillEnterForeground()
+                self?.triggerPendingVideoUpgradesIfEligible()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NetworkStatus.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.triggerPendingVideoUpgradesIfEligible()
             }
         }
     }
@@ -1108,10 +1162,11 @@ final class PlaylistImportManager {
 
         while true {
             let limits = Self.concurrencyLimits(
-                isOnCellular: NetworkStatus.shared.isOnCellular,
+                isConstrained: NetworkStatus.shared.isConstrained,
                 isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
                 thermalState: ProcessInfo.processInfo.thermalState,
-                isBackgrounded: UIApplication.shared.applicationState == .background
+                isBackgrounded: UIApplication.shared.applicationState == .background,
+                isRateLimited: isRateLimited()
             )
             let maxDownloads = limits.maxDownloads
             let maxResolvers = limits.maxResolvers
@@ -1357,6 +1412,13 @@ final class PlaylistImportManager {
             return merged
         }()
 
+        let downloadDecision = Self.effectiveDownloadFormat(
+            preferred: job.preferredFormat,
+            isOnCellular: NetworkStatus.shared.isOnCellular
+        )
+        let effectiveFormat = downloadDecision.format
+        let deferVideoUpgrade = downloadDecision.deferVideoUpgrade
+
         if track.retryCount > 0 || UIApplication.shared.applicationState == .active {
             setTrackStatus(jobID: jobID, trackID: trackID, status: .downloading)
             resolveStartedAtByTrackID.removeValue(forKey: trackID)
@@ -1382,7 +1444,7 @@ final class PlaylistImportManager {
                     targetPlaylistID: job.targetPlaylistID,
                     maxDurationMinutes: 0,
                     sourceVideoID: resolvedVideoID,
-                    preferAudioOnly: job.preferredFormat == .audioOnly,
+                    preferAudioOnly: effectiveFormat == .audioOnly,
                     flushState: false
                 ) {
                     guard stillValid() else { return }
@@ -1393,7 +1455,8 @@ final class PlaylistImportManager {
                         artist: finalTrackArtist,
                         jobID: jobID,
                         trackID: trackID,
-                        usedBrowser: usedBrowser
+                        usedBrowser: usedBrowser,
+                        pendingVideoUpgrade: deferVideoUpgrade && !downloaded.isVideo
                     )
                     return
                 }
@@ -1402,7 +1465,7 @@ final class PlaylistImportManager {
         }
 
         // Select best stream & enqueue into URLSession
-        guard let picked = selectBestStream(from: resolvedResult.streams, format: job.preferredFormat) else {
+        guard let picked = selectBestStream(from: resolvedResult.streams, format: effectiveFormat) else {
             // HLS-only fallback via foreground WebMediaDownloader if available
             if let rawHLS = resolvedResult.streams.first(where: { $0.isHLS }) {
                 setTrackStatus(jobID: jobID, trackID: trackID, status: .downloading)
@@ -1429,7 +1492,7 @@ final class PlaylistImportManager {
                     targetPlaylistID: job.targetPlaylistID,
                     maxDurationMinutes: 0,
                     sourceVideoID: resolvedVideoID,
-                    preferAudioOnly: job.preferredFormat == .audioOnly,
+                    preferAudioOnly: effectiveFormat == .audioOnly,
                     flushState: false
                 ) {
                     guard stillValid() else { return }
@@ -1440,7 +1503,8 @@ final class PlaylistImportManager {
                         artist: finalTrackArtist,
                         jobID: jobID,
                         trackID: trackID,
-                        usedBrowser: usedBrowser
+                        usedBrowser: usedBrowser,
+                        pendingVideoUpgrade: deferVideoUpgrade && !downloaded.isVideo
                     )
                     return
                 }
@@ -1735,10 +1799,21 @@ final class PlaylistImportManager {
         artist: String?,
         jobID: UUID,
         trackID: UUID,
-        usedBrowser: Bool
+        usedBrowser: Bool,
+        pendingVideoUpgrade: Bool = false
     ) {
         cachedMediaByVideoID[videoID] = imported
         markTrackCompleted(jobID: jobID, trackID: trackID, viaBrowser: usedBrowser)
+        if let jIdx = jobs.firstIndex(where: { $0.id == jobID }),
+           let tIdx = jobs[jIdx].tracks.firstIndex(where: { $0.id == trackID }) {
+            jobs[jIdx].tracks[tIdx].savedRelativePath = imported.relativePath
+            if pendingVideoUpgrade && !imported.isVideo {
+                jobs[jIdx].tracks[tIdx].pendingVideoUpgrade = true
+            } else if jobs[jIdx].preferredFormat == .video && NetworkStatus.shared.isOnCellular && !imported.isVideo {
+                jobs[jIdx].tracks[tIdx].pendingVideoUpgrade = true
+            }
+            scheduleDebouncedSave()
+        }
         SongIdentificationService.shared.enqueue(
             imported,
             hintTitle: title,
@@ -1995,6 +2070,137 @@ final class PlaylistImportManager {
         UNUserNotificationCenter.current().add(req)
     }
 
+    // MARK: - Background Wi-Fi Video Upgrade (Cellular Audio-First -> Muxed MP4 on Wi-Fi)
+
+    private static func availableDiskStorageBytes() -> Int64 {
+        let vals = try? MediaItem.documentsDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let important = vals?.volumeAvailableCapacityForImportantUsage {
+            return important
+        }
+        if let regular = vals?.volumeAvailableCapacity {
+            return Int64(regular)
+        }
+        return 0
+    }
+
+    func triggerPendingVideoUpgradesIfEligible() {
+        guard videoUpgradeTask == nil else { return }
+        let hasPending = jobs.contains { job in
+            job.tracks.contains { $0.pendingVideoUpgrade == true && $0.youtubeVideoID != nil && $0.savedRelativePath != nil }
+        }
+        guard hasPending else { return }
+        guard Self.canRunBackgroundVideoUpgrades(
+            isUnconstrainedWiFi: NetworkStatus.shared.isUnconstrainedWiFi,
+            isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            thermalState: ProcessInfo.processInfo.thermalState,
+            availableStorageBytes: Self.availableDiskStorageBytes()
+        ) else {
+            return
+        }
+
+        videoUpgradeTask = Task { @MainActor [weak self] in
+            defer { self?.videoUpgradeTask = nil }
+            guard let self else { return }
+            while !Task.isCancelled {
+                guard Self.canRunBackgroundVideoUpgrades(
+                    isUnconstrainedWiFi: NetworkStatus.shared.isUnconstrainedWiFi,
+                    isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                    thermalState: ProcessInfo.processInfo.thermalState,
+                    availableStorageBytes: Self.availableDiskStorageBytes()
+                ) else {
+                    break
+                }
+                guard let next = self.nextPendingVideoUpgradeTrack() else { break }
+                await self.upgradeSingleTrackToVideo(jobID: next.jobID, trackID: next.trackID)
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    private func nextPendingVideoUpgradeTrack() -> (jobID: UUID, trackID: UUID)? {
+        for job in jobs where !job.isCancelled {
+            if let track = job.tracks.first(where: {
+                $0.pendingVideoUpgrade == true && $0.youtubeVideoID != nil && $0.savedRelativePath != nil
+            }) {
+                return (job.id, track.id)
+            }
+        }
+        return nil
+    }
+
+    private func upgradeSingleTrackToVideo(jobID: UUID, trackID: UUID) async {
+        guard let (_, track) = lookup(jobID: jobID, trackID: trackID),
+              let videoID = track.youtubeVideoID,
+              let relPath = track.savedRelativePath,
+              let oldItem = MediaManager.shared.items.first(where: { $0.relativePath == relPath }),
+              !oldItem.isVideo else {
+            clearPendingVideoUpgrade(jobID: jobID, trackID: trackID, newRelativePath: nil)
+            return
+        }
+        // Never replace a track while it is actively playing.
+        guard MediaManager.shared.currentItem?.relativePath != oldItem.relativePath else { return }
+
+        guard let watchURL = URL(string: "https://www.youtube.com/watch?v=\(videoID)"),
+              let resolved = await YouTubeStreamResolver.resolveStreams(
+                  for: watchURL,
+                  preferAudio: false
+              ) else {
+            return
+        }
+
+        // Prefer a direct H.264/MP4 video stream to mux onto the existing .m4a without re-downloading audio.
+        guard let videoStream = resolved.streams.first(where: { !$0.isAudio && !$0.isHLS }) else {
+            return
+        }
+
+        var req = URLRequest(url: videoStream.url)
+        req.timeoutInterval = 90
+        for (k, v) in videoStream.customHeaders ?? [:] {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        let tempVideoURL = FileManager.default.temporaryDirectory.appendingPathComponent("vid_upgrade_\(UUID().uuidString).mp4")
+        let tempMuxedURL = FileManager.default.temporaryDirectory.appendingPathComponent("mux_upgrade_\(UUID().uuidString).mp4")
+        defer {
+            try? FileManager.default.removeItem(at: tempVideoURL)
+            try? FileManager.default.removeItem(at: tempMuxedURL)
+        }
+
+        do {
+            let (downloadedTmp, response) = try await URLSession.shared.download(for: req)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 200
+            if status == 429 {
+                noteRateLimitHit()
+                return
+            }
+            guard (200..<300).contains(status) else { return }
+            try? FileManager.default.removeItem(at: tempVideoURL)
+            try FileManager.default.moveItem(at: downloadedTmp, to: tempVideoURL)
+        } catch {
+            return
+        }
+
+        let audioURL = oldItem.fileURL
+        let muxOK = await Task.detached(priority: .utility) {
+            FFmpegMediaService.muxVideoAndAudioToMP4(videoURL: tempVideoURL, audioURL: audioURL, outputURL: tempMuxedURL)
+        }.value
+        guard muxOK else { return }
+
+        if let upgraded = MediaManager.shared.upgradeAudioTrackToVideo(from: oldItem, muxedMP4URL: tempMuxedURL) {
+            cachedMediaByVideoID[videoID] = upgraded
+            clearPendingVideoUpgrade(jobID: jobID, trackID: trackID, newRelativePath: upgraded.relativePath)
+        }
+    }
+
+    private func clearPendingVideoUpgrade(jobID: UUID, trackID: UUID, newRelativePath: String?) {
+        guard let jIdx = jobs.firstIndex(where: { $0.id == jobID }),
+              let tIdx = jobs[jIdx].tracks.firstIndex(where: { $0.id == trackID }) else { return }
+        jobs[jIdx].tracks[tIdx].pendingVideoUpgrade = false
+        if let newRelativePath {
+            jobs[jIdx].tracks[tIdx].savedRelativePath = newRelativePath
+        }
+        scheduleDebouncedSave()
+    }
+
     // MARK: - Paired Stream Sidecar Helper (Safe Across Background Relaunch)
 
     private struct PairedVideoRef: Codable {
@@ -2096,12 +2302,17 @@ final class PlaylistImportManager {
               let tIdx = jobs[jIdx].tracks.firstIndex(where: { $0.id == trackID }) else { return }
         // Never resurrect a track the user stopped.
         guard jobs[jIdx].tracks[tIdx].status != .cancelled else { return }
+        let effectiveReason = reason ?? PlaylistImportFailureReason.classify(error)
+        let lowerErr = error.lowercased()
+        if effectiveReason == .blockedByYouTube || lowerErr.contains("429") || lowerErr.contains("too many requests") {
+            noteRateLimitHit()
+        }
         if retryable && jobs[jIdx].tracks[tIdx].retryCount < 2 && !jobs[jIdx].isPaused && !jobs[jIdx].isCancelled {
             jobs[jIdx].tracks[tIdx].retryCount += 1
             jobs[jIdx].tracks[tIdx].status = .pending
             // Keep the first error around so the report can show it if the retry fails differently.
             jobs[jIdx].tracks[tIdx].errorMessage = error
-            jobs[jIdx].tracks[tIdx].failureReason = reason ?? PlaylistImportFailureReason.classify(error)
+            jobs[jIdx].tracks[tIdx].failureReason = effectiveReason
             jobs[jIdx].tracks[tIdx].failureStage = stage
             scheduleDebouncedSave()
             return
@@ -2112,7 +2323,7 @@ final class PlaylistImportManager {
         }
         jobs[jIdx].tracks[tIdx].status = .failed
         jobs[jIdx].tracks[tIdx].errorMessage = error
-        jobs[jIdx].tracks[tIdx].failureReason = reason ?? PlaylistImportFailureReason.classify(error)
+        jobs[jIdx].tracks[tIdx].failureReason = effectiveReason
         jobs[jIdx].tracks[tIdx].failureStage = stage
         jobs[jIdx].updatedAt = .now
         scheduleDebouncedSave()
