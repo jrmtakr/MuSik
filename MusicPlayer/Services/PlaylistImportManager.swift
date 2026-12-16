@@ -298,10 +298,30 @@ final class PlaylistImportManager {
     /// A foreground download receiving no bytes for this long is treated as stalled.
     private static let downloadStallTimeout: TimeInterval = 75
 
-    private static let maxConcurrentForegroundResolvers = 1
-    private static let maxConcurrentDownloadsForeground = 1
-    private static let maxConcurrentDownloadsBackground = 1
-    private static let lookaheadResolveBuffer = 0
+    private static let maxConcurrentForegroundResolvers = 2
+    private static let maxConcurrentDownloadsForeground = 3
+    private static let maxConcurrentDownloadsBackground = 3
+    private static let lookaheadResolveBuffer = 1
+
+    /// Dynamically chooses safe resolver & download concurrency for both foreground and background
+    /// (screen-locked / switched-app) imports so Wi-Fi imports run ~3x faster while never overheating
+    /// or hammering cellular/Low Power Mode.
+    nonisolated static func concurrencyLimits(
+        isOnCellular: Bool,
+        isLowPowerMode: Bool,
+        thermalState: ProcessInfo.ThermalState,
+        isBackgrounded: Bool
+    ) -> (maxResolvers: Int, maxDownloads: Int) {
+        if isLowPowerMode || thermalState == .serious || thermalState == .critical {
+            return (1, 1)
+        }
+        if isOnCellular {
+            return (1, 2)
+        }
+        // Wi-Fi + nominal/fair thermals: run parallel downloads + pipelined resolver in both foreground and background.
+        let downloads = isBackgrounded ? maxConcurrentDownloadsBackground : maxConcurrentDownloadsForeground
+        return (maxConcurrentForegroundResolvers, downloads)
+    }
 
     private static var jobsFileURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -326,7 +346,7 @@ final class PlaylistImportManager {
         config.allowsCellularAccess = true
         config.allowsExpensiveNetworkAccess = true
         config.allowsConstrainedNetworkAccess = true
-        config.httpMaximumConnectionsPerHost = 2
+        config.httpMaximumConnectionsPerHost = 6
 
         self.backgroundSession = URLSession(configuration: config, delegate: proxy, delegateQueue: nil)
 
@@ -1087,15 +1107,22 @@ final class PlaylistImportManager {
         }
 
         while true {
-            let maxDownloads = 1
-            let maxResolvers = 1
+            let limits = Self.concurrencyLimits(
+                isOnCellular: NetworkStatus.shared.isOnCellular,
+                isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                thermalState: ProcessInfo.processInfo.thermalState,
+                isBackgrounded: UIApplication.shared.applicationState == .background
+            )
+            let maxDownloads = limits.maxDownloads
+            let maxResolvers = limits.maxResolvers
+            let maxTotalInFlight = maxDownloads + Self.lookaheadResolveBuffer
 
             var startedWork = false
-            // Strictly resolve & download ONE song/video at a time so URL imports proceed
-            // cleanly in order without flooding YouTube with concurrent connections.
-            if activeResolvingTrackIDs.isEmpty,
-               activeDownloadTasksByTrackID.isEmpty,
-               let nextPair = nextResolvableTrack() {
+            // Pipeline resolving + parallel downloading up to safe thermal/network limits so
+            // both foreground and background (locked-screen) playlist imports run at full speed.
+            while activeResolvingTrackIDs.count < maxResolvers,
+                  (activeResolvingTrackIDs.count + activeDownloadTasksByTrackID.count) < maxTotalInFlight,
+                  let nextPair = nextResolvableTrack() {
                 let (jobID, trackID) = nextPair
                 setTrackStatus(jobID: jobID, trackID: trackID, status: .resolving)
                 markAttemptStarted(jobID: jobID, trackID: trackID)
@@ -1123,12 +1150,10 @@ final class PlaylistImportManager {
                 }
             }
 
-            _ = maxDownloads
-            _ = maxResolvers
-            if !startedWork || activeResolvingTrackIDs.count >= 1 || !activeDownloadTasksByTrackID.isEmpty {
+            let slotsFull = activeResolvingTrackIDs.count >= maxResolvers
+                || (activeResolvingTrackIDs.count + activeDownloadTasksByTrackID.count) >= maxTotalInFlight
+            if !startedWork || slotsFull || nextResolvableTrack() == nil {
                 await waitForQueueEvent()
-            } else {
-                try? await Task.sleep(nanoseconds: 650_000_000)
             }
         }
     }

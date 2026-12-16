@@ -366,4 +366,28 @@ final class UserJourneySimulatorTests: XCTestCase {
             isVideo: true
         ))
     }
+
+    // MARK: - 7. Fast Foreground & Background Playlist Import Concurrency Limits
+
+    func testPlaylistImportFastConcurrencyAndThermalThrottling() {
+        let wifiFg = PlaylistImportManager.concurrencyLimits(isOnCellular: false, isLowPowerMode: false, thermalState: .nominal, isBackgrounded: false)
+        XCTAssertEqual(wifiFg.maxResolvers, 2)
+        XCTAssertEqual(wifiFg.maxDownloads, 3)
+
+        let wifiBg = PlaylistImportManager.concurrencyLimits(isOnCellular: false, isLowPowerMode: false, thermalState: .fair, isBackgrounded: true)
+        XCTAssertEqual(wifiBg.maxResolvers, 2)
+        XCTAssertEqual(wifiBg.maxDownloads, 3)
+
+        let cell = PlaylistImportManager.concurrencyLimits(isOnCellular: true, isLowPowerMode: false, thermalState: .nominal, isBackgrounded: true)
+        XCTAssertEqual(cell.maxResolvers, 1)
+        XCTAssertEqual(cell.maxDownloads, 2)
+
+        let hot = PlaylistImportManager.concurrencyLimits(isOnCellular: false, isLowPowerMode: false, thermalState: .serious, isBackgrounded: false)
+        XCTAssertEqual(hot.maxResolvers, 1)
+        XCTAssertEqual(hot.maxDownloads, 1)
+
+        let lpm = PlaylistImportManager.concurrencyLimits(isOnCellular: false, isLowPowerMode: true, thermalState: .nominal, isBackgrounded: false)
+        XCTAssertEqual(lpm.maxResolvers, 1)
+        XCTAssertEqual(lpm.maxDownloads, 1)
+    }
 }
