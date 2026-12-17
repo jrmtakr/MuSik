@@ -891,6 +891,7 @@ final class UserJourneySimulatorTests: XCTestCase {
             title: "BT Only Song",
             artist: "Test Artist",
             durationSeconds: 2.0,
+            sourceVideoID: nil,
             playlistID: pl.id,
             appendToPlaylist: true,
             recordRecentOnSuccess: false,
