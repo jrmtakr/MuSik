@@ -195,82 +195,42 @@ struct GroupPlaylistDetailView: View {
             if let group {
                 List {
                     Section {
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 8) {
+                                HStack(spacing: 5) {
                                     Circle()
                                         .fill(isLiveConnected ? Color.green : Color.orange)
-                                        .frame(width: 9, height: 9)
-                                    Text(isLiveConnected ? "Live Sync Active" : "Syncing...")
+                                        .frame(width: 8, height: 8)
+                                    Text(isLiveConnected ? "Live" : "Syncing…")
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(isLiveConnected ? .green : .orange)
                                 }
-                                Spacer()
-                                Button {
-                                    nicknameInput = groupService.userDisplayName
-                                    showEditNicknameAlert = true
-                                } label: {
-                                    Label(groupService.userDisplayName, systemImage: "person.circle")
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background((isLiveConnected ? Color.green : Color.orange).opacity(0.14), in: Capsule())
+
+                                if !group.knownMembers.isEmpty {
+                                    Text("\(group.knownMembers.count) \(group.knownMembers.count == 1 ? "member" : "members")")
                                         .font(.caption.weight(.medium))
-                                        .lineLimit(1)
+                                        .foregroundStyle(.secondary)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
 
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Share Code with Friends")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                HStack {
-                                    Text(group.formattedCode)
-                                        .font(.title2.monospaced().weight(.bold))
-                                        .textSelection(.enabled)
-                                    Spacer()
-                                    Button {
-                                        UIPasteboard.general.string = group.formattedCode
-                                        copiedFeedback = "Copied code \(group.formattedCode)"
-                                    } label: {
-                                        Label("Copy Code", systemImage: "doc.on.doc")
-                                            .font(.caption.weight(.semibold))
-                                    }
-                                    .buttonStyle(.bordered)
-                                }
-                            }
+                                Spacer()
 
-                            HStack(spacing: 10) {
                                 Button {
-                                    UIPasteboard.general.string = group.inviteLinkString
-                                    copiedFeedback = "Copied invite link"
+                                    UIPasteboard.general.string = group.formattedCode
+                                    copiedFeedback = "Copied \(group.formattedCode)"
                                 } label: {
-                                    Label("Copy Link", systemImage: "link")
-                                        .font(.caption.weight(.semibold))
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(.bordered)
-
-                                ShareLink(item: group.shareMessage) {
-                                    Label("Share Invite", systemImage: "square.and.arrow.up")
-                                        .font(.caption.weight(.semibold))
-                                        .frame(maxWidth: .infinity)
-                                }
-                                .buttonStyle(.borderedProminent)
-                            }
-
-                            if let copiedFeedback {
-                                Text(copiedFeedback)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.green)
-                            }
-
-                            if !group.knownMembers.isEmpty {
-                                Text("Members: \(group.knownMembers.joined(separator: ", "))")
-                                    .font(.caption)
+                                    HStack(spacing: 4) {
+                                        Text(group.formattedCode)
+                                            .font(.caption.monospaced().weight(.semibold))
+                                        Image(systemName: "doc.on.doc")
+                                            .font(.caption2)
+                                    }
                                     .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
                             }
-
-                            Toggle("Auto-Save Friends' Songs Offline", isOn: $groupService.autoSaveIncomingTracks)
-                                .font(.caption)
 
                             HStack(spacing: 10) {
                                 Button {
@@ -282,15 +242,16 @@ struct GroupPlaylistDetailView: View {
                                                 downloader: downloader,
                                                 saveOfflineOnly: false
                                             )
-                                            if played && mediaManager.currentItem?.isVideo == true {
+                                            if played {
                                                 showPlayerSheet = true
                                             }
                                         }
                                     }
                                 } label: {
-                                    Label("Play Group", systemImage: "play.fill")
+                                    Label("Play", systemImage: "play.fill")
                                         .font(.subheadline.weight(.semibold))
                                         .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 4)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .disabled(group.tracks.isEmpty)
@@ -298,36 +259,50 @@ struct GroupPlaylistDetailView: View {
                                 Button {
                                     showAddSongsSheet = true
                                 } label: {
-                                    Label("Add Songs", systemImage: "plus.circle.fill")
+                                    Label("Add Songs", systemImage: "plus")
                                         .font(.subheadline.weight(.semibold))
                                         .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 4)
                                 }
                                 .buttonStyle(.bordered)
                             }
 
-                            Button {
-                                showMessagesSheet = true
-                            } label: {
-                                HStack {
-                                    Label("Collab Messages & Stickers", systemImage: "bubble.left.and.bubble.right.fill")
-                                        .font(.subheadline.weight(.semibold))
-                                    Spacer()
-                                    if !group.messages.isEmpty {
-                                        Text("\(group.messages.count)")
-                                            .font(.caption.weight(.bold))
-                                            .monospacedDigit()
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 2)
-                                            .background(Color.accentColor.opacity(0.18), in: Capsule())
-                                    }
-                                    Image(systemName: "chevron.right")
+                            HStack(spacing: 10) {
+                                ShareLink(item: group.shareMessage) {
+                                    Label("Invite Friends", systemImage: "square.and.arrow.up")
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 2)
                                 }
+                                .buttonStyle(.bordered)
+
+                                Button {
+                                    showMessagesSheet = true
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Label("Messages", systemImage: "bubble.left.and.bubble.right")
+                                            .font(.caption.weight(.semibold))
+                                        if !group.messages.isEmpty {
+                                            Text("\(group.messages.count)")
+                                                .font(.caption2.weight(.bold).monospacedDigit())
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Color.accentColor.opacity(0.2), in: Capsule())
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 2)
+                                }
+                                .buttonStyle(.bordered)
                             }
-                            .buttonStyle(.bordered)
+
+                            if let copiedFeedback {
+                                Text(copiedFeedback)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.green)
+                            }
                         }
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 4)
                     }
 
                     Section("Shared Queue (\(group.tracks.count))") {
@@ -391,11 +366,27 @@ struct GroupPlaylistDetailView: View {
                             }
 
                             Button {
+                                nicknameInput = groupService.userDisplayName
+                                showEditNicknameAlert = true
+                            } label: {
+                                Label("Edit Nickname (\(groupService.userDisplayName))", systemImage: "person.circle")
+                            }
+
+                            Button {
+                                UIPasteboard.general.string = group.formattedCode
+                                copiedFeedback = "Copied code \(group.formattedCode)"
+                            } label: {
+                                Label("Copy Share Code", systemImage: "doc.on.doc")
+                            }
+
+                            Button {
                                 UIPasteboard.general.string = group.inviteLinkString
                                 copiedFeedback = "Copied invite link"
                             } label: {
                                 Label("Copy Invite Link", systemImage: "link")
                             }
+
+                            Toggle("Auto-Save Friends' Songs", isOn: $groupService.autoSaveIncomingTracks)
 
                             Divider()
 
@@ -657,10 +648,18 @@ struct CollaborativeAddSongsSheet: View {
     var allowOptionalNoteComposer: Bool = false
     var targetGroupID: UUID? = nil
 
+    private struct SearchSongHitRow: Identifiable, Hashable {
+        let id = UUID()
+        let videoID: String
+        let title: String
+        let artist: String
+        let durationSeconds: Double?
+    }
+
     @State private var sourceTab: GroupAddSourceTab = .library
     @State private var libraryFilter = ""
     @State private var searchQuery = ""
-    @State private var searchResults: [(videoID: String, title: String, artist: String, durationSeconds: Double?)] = []
+    @State private var searchResults: [SearchSongHitRow] = []
     @State private var isSearching = false
     @State private var sentKeys: Set<String> = []
     @State private var composerTarget: CollabSongNoteTarget?
@@ -791,7 +790,7 @@ struct CollaborativeAddSongsSheet: View {
                                 description: Text("Find a song by name or artist and send it live.")
                             )
                         } else {
-                            List(searchResults, id: \.videoID) { hit in
+                            List(searchResults) { hit in
                                 let alreadySent = sentKeys.contains(hit.videoID)
                                 HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 2) {
@@ -882,8 +881,21 @@ struct CollaborativeAddSongsSheet: View {
         guard !query.isEmpty else { return }
         isSearching = true
         Task {
-            searchResults = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 15)
-            isSearching = false
+            let rawHits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 15)
+            var seen = Set<String>()
+            let deduped = rawHits.compactMap { hit -> SearchSongHitRow? in
+                guard !hit.videoID.isEmpty, seen.insert(hit.videoID).inserted else { return nil }
+                return SearchSongHitRow(
+                    videoID: hit.videoID,
+                    title: hit.title,
+                    artist: hit.artist,
+                    durationSeconds: hit.durationSeconds
+                )
+            }
+            await MainActor.run {
+                searchResults = deduped
+                isSearching = false
+            }
         }
     }
 }
