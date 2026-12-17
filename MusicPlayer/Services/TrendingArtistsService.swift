@@ -2037,11 +2037,11 @@ final class TrendingArtistsService {
         }
         // Also surface matching local trending artists if remote search missed them.
         let lowerQuery = trimmed.lowercased()
-        for rec in state.artists where rec.name.lowercased().contains(lowerQuery) {
+        for rec in state.artists where rec.canonicalName.lowercased().contains(lowerQuery) {
             let k = rec.normalizedKey
             guard seenArtistKeys.insert(k).inserted else { continue }
             mergedArtists.append(LookupArtistMatch(
-                name: rec.name,
+                name: rec.canonicalName,
                 genre: rec.genre,
                 iTunesArtistID: rec.iTunesArtistID,
                 artworkURL: rec.imageURL ?? state.artistImageURLByKey?[k].flatMap(URL.init(string:))

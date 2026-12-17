@@ -1181,23 +1181,23 @@ struct LookupTabView: View {
                     ForEach(Array(trendingService.artists.prefix(15).enumerated()), id: \.element.id) { idx, artist in
                         NavigationLink {
                             ArtistProfileView(
-                                artistName: artist.name,
+                                artistName: artist.canonicalName,
                                 seedITunesID: artist.iTunesArtistID,
                                 seedDeezerID: artist.deezerArtistID,
                                 seedImageURL: artist.imageURL,
                                 showPlayerSheet: $showPlayerSheet
                             )
-                            .onAppear { trendingService.recordLookupArtist(artist.name) }
+                            .onAppear { trendingService.recordLookupArtist(artist.canonicalName) }
                         } label: {
                             HStack(spacing: 12) {
-                                artistAvatar(url: artist.imageURL, name: artist.name)
+                                artistAvatar(url: artist.imageURL, name: artist.canonicalName)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(artist.name)
+                                    Text(artist.canonicalName)
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
-                                    if let genre = artist.genre, !genre.isEmpty {
-                                        Text(genre)
+                                    if !artist.genre.isEmpty {
+                                        Text(artist.genre)
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
