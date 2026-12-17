@@ -4,8 +4,9 @@ import Foundation
 import UIKit
 
 private func activateSiriAudioSession() {
+    // Configure .playback without eagerly calling setActive(true) while Siri / Apple Maps navigation
+    // are still speaking; MediaManager activates the session cleanly the moment playback starts.
     try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-    try? AVAudioSession.sharedInstance().setActive(true)
 }
 
 struct PlaylistNameOptionsProvider: DynamicOptionsProvider {
@@ -389,34 +390,38 @@ struct PlaySongIntent: AudioPlaybackIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let bgTaskID: UIBackgroundTaskIdentifier = await MainActor.run {
-            UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.SiriPlaySong") {}
-        }
-        defer {
-            Task { @MainActor in
-                if bgTaskID != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTaskID)
-                }
-            }
-        }
-        let dialog = await Self.execute(query: query)
-        // Give the audio player up to 3.5s to start producing real sound before Siri releases the background process.
-        let deadline = Date().addingTimeInterval(3.5)
-        while Date() < deadline {
-            let started: Bool = await MainActor.run {
-                let mgr = MediaManager.shared
-                return mgr.currentTime > 0.1 || mgr.isPlaying && mgr.currentItem?.relativePath.hasPrefix("__remote__/") == false
-            }
-            if started { break }
-            try? await Task.sleep(nanoseconds: 150_000_000)
-        }
+        let dialog = await Self.execute(query: query, siriTimeBudgetSeconds: 5.5)
         return .result(dialog: IntentDialog(stringLiteral: dialog))
     }
 
     typealias YouTubeSearchHit = (videoID: String, title: String, artist: String, durationSeconds: Double?)
 
+    /// Detects lyric-snippet or soundtrack queries like "Step Up to the Plate from Persona 4" where
+    /// appending "official audio" hurts YouTube search results.
+    static func isLyricOrSoundtrackQuery(_ rawQuery: String, parsedArtist: String) -> Bool {
+        let lower = rawQuery.lowercased()
+        if lower.contains(" from ") || lower.contains(" ost") || lower.contains(" soundtrack") || lower.contains(" theme") {
+            return true
+        }
+        let wordCount = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).count
+        return parsedArtist.isEmpty && wordCount >= 5
+    }
+
+    static func buildSearchQueries(rawQuery: String, parsedTitle: String, parsedArtist: String) -> [String] {
+        let baseQuery = parsedArtist.isEmpty ? parsedTitle : "\(parsedTitle) \(parsedArtist)"
+        if isLyricOrSoundtrackQuery(rawQuery, parsedArtist: parsedArtist) {
+            let cleaned = rawQuery
+                .replacingOccurrences(of: " from ", with: " ", options: .caseInsensitive)
+                .split(separator: " ")
+                .joined(separator: " ")
+            return [cleaned, "\(cleaned) song"]
+        }
+        return ["\(baseQuery) official audio", baseQuery]
+    }
+
     static func execute(
         query: String,
+        siriTimeBudgetSeconds: Double? = nil,
         searchTracks: (String, Int) async -> [YouTubeSearchHit] = { q, limit in
             await PlaylistURLImporter.searchYouTubeTracks(query: q, limit: limit)
         },
@@ -424,9 +429,9 @@ struct PlaySongIntent: AudioPlaybackIntent {
             await DiscoverQueueService.shared.playItem(item, userTapped: true, autoAdvanceOnFailure: false)
         }
     ) async -> String {
-        // Claim playback audio session immediately so cold-launch background Siri requests stay alive.
-        activateSiriAudioSession()
-
+        // NOTE: Do NOT eagerly call AVAudioSession.setActive(true) before search/playback starts.
+        // Calling setActive(true) while Siri + Apple Maps navigation are active causes iOS to abort the Siri session.
+        let startedAt = Date()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return "Tell me which song you want to hear."
@@ -453,24 +458,25 @@ struct PlaySongIntent: AudioPlaybackIntent {
             return "Playing \(playedOffline)."
         }
 
-        // 2. Fast online fallback: search YouTube (official audio first), pick best matching track, stream immediately, and cache in background.
-        let baseQuery = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) \(parsed.artist)"
-        var hits = await searchTracks("\(baseQuery) official audio", 8)
-        if hits.isEmpty {
-            hits = await searchTracks(baseQuery, 8)
+        // 2. Fast online fallback: smart query selection (lyric/OST queries skip "official audio" so YouTube finds them #1).
+        let isLyricOST = Self.isLyricOrSoundtrackQuery(trimmed, parsedArtist: parsed.artist)
+        let searchQueries = Self.buildSearchQueries(rawQuery: trimmed, parsedTitle: parsed.title, parsedArtist: parsed.artist)
+        var hits: [YouTubeSearchHit] = []
+        for q in searchQueries {
+            hits = await searchTracks(q, 8)
+            if !hits.isEmpty { break }
         }
         let rankedHits = Self.rankSearchHits(hits, parsedTitle: parsed.title, parsedArtist: parsed.artist)
         let normParsedTitle = PlaylistEntityQuery.normalized(parsed.title)
 
-        for hit in rankedHits.prefix(3) {
+        let candidateItems: [(item: DiscoverQueueItem, spokenLabel: String)] = rankedHits.prefix(3).map { hit in
             let artworkURL = URL(string: "https://i.ytimg.com/vi/\(hit.videoID)/hqdefault.jpg")
             let cleanHitTitle = hit.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let normHitTitle = PlaylistEntityQuery.normalized(cleanHitTitle)
             let hitMatchesRequestedTitle = !normHitTitle.isEmpty && !normParsedTitle.isEmpty
                 && (normHitTitle == normParsedTitle || normHitTitle.contains(normParsedTitle) || normParsedTitle.contains(normHitTitle))
-            // Keep the clean parsed YouTube title when it matches what was requested; if a quirky upload still
-            // parsed into an album/soundtrack label, preserve the song title the user asked for.
-            let displayTitle = (!cleanHitTitle.isEmpty && (normParsedTitle.isEmpty || hitMatchesRequestedTitle))
+            // Keep the matched YouTube title when it matches or when the user searched by a lyric/OST phrase.
+            let displayTitle = (!cleanHitTitle.isEmpty && (isLyricOST || normParsedTitle.isEmpty || hitMatchesRequestedTitle))
                 ? cleanHitTitle
                 : parsed.title
             let cleanHitArtist = hit.artist.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -488,9 +494,56 @@ struct PlaySongIntent: AudioPlaybackIntent {
                 localRelativePath: nil,
                 relationReason: "Siri request"
             )
-            if await playDiscoverItem(item) {
-                let spokenLabel = displayArtist.isEmpty ? displayTitle : "\(displayTitle) by \(displayArtist)"
-                return "Playing \(spokenLabel)."
+            let spokenLabel = displayArtist.isEmpty ? displayTitle : "\(displayTitle) by \(displayArtist)"
+            return (item, spokenLabel)
+        }
+
+        guard !candidateItems.isEmpty else {
+            let label = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) by \(parsed.artist)"
+            return "Couldn't find \"\(label)\" right now."
+        }
+
+        // When invoked live from Siri (especially over Apple Maps navigation), keep a strict time budget so
+        // Siri never hangs on the rainbow glow or gets killed by iOS while stream resolution finishes in background.
+        if let budget = siriTimeBudgetSeconds {
+            let bgTaskID: UIBackgroundTaskIdentifier = await MainActor.run {
+                UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.SiriStreamStart") {}
+            }
+            let playTask = Task { () -> String? in
+                defer {
+                    Task { @MainActor in
+                        if bgTaskID != .invalid {
+                            UIApplication.shared.endBackgroundTask(bgTaskID)
+                        }
+                    }
+                }
+                for candidate in candidateItems {
+                    if await DiscoverQueueService.shared.playItem(candidate.item, userTapped: true, autoAdvanceOnFailure: false) {
+                        return candidate.spokenLabel
+                    }
+                }
+                return nil
+            }
+            let remaining = max(1.5, budget - Date().timeIntervalSince(startedAt))
+            let deadline = Date().addingTimeInterval(remaining)
+            while Date() < deadline {
+                let alreadyRunning: Bool = await MainActor.run {
+                    MediaManager.shared.currentTime > 0.1 || MediaManager.shared.isPlaying
+                }
+                if alreadyRunning {
+                    return "Playing \(candidateItems[0].spokenLabel)."
+                }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+            // Still resolving/buffering over cellular: let playTask finish in the background with bgTaskID
+            // and return immediately so Siri dismisses cleanly without freezing over Maps.
+            _ = playTask
+            return "Playing \(candidateItems[0].spokenLabel)."
+        }
+
+        for candidate in candidateItems {
+            if await playDiscoverItem(candidate.item) {
+                return "Playing \(candidate.spokenLabel)."
             }
         }
 

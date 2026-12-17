@@ -989,4 +989,33 @@ final class UserJourneySimulatorTests: XCTestCase {
         let emptyResults = LookupCatalogResults(artists: [], albums: [], songs: [])
         XCTAssertTrue(emptyResults.isEmpty)
     }
+
+    // MARK: - 17. Siri Lyric / Soundtrack Query ("Step Up to the Plate from Persona 4")
+
+    func testSiriLyricAndSoundtrackQuerySkipsOfficialAudioAndPreservesRealTitle() async {
+        XCTAssertTrue(PlaySongIntent.isLyricOrSoundtrackQuery("Step Up to the Plate from Persona 4", parsedArtist: ""))
+        XCTAssertFalse(PlaySongIntent.isLyricOrSoundtrackQuery("Warmth by C418", parsedArtist: "C418"))
+
+        let queries = PlaySongIntent.buildSearchQueries(
+            rawQuery: "Step Up to the Plate from Persona 4",
+            parsedTitle: "Step Up to the Plate from Persona 4",
+            parsedArtist: ""
+        )
+        XCTAssertEqual(queries.first, "Step Up to the Plate Persona 4", "Lyric/OST query must not append 'official audio'")
+
+        var capturedTitle: String?
+        let dialog = await PlaySongIntent.execute(
+            query: "Step Up to the Plate from Persona 4",
+            searchTracks: { q, _ in
+                XCTAssertFalse(q.lowercased().contains("official audio"))
+                return [(videoID: "P4_HIST", title: "Time To Make History", artist: "Shoji Meguro", durationSeconds: 185)]
+            },
+            playDiscoverItem: { item in
+                capturedTitle = item.title
+                return true
+            }
+        )
+        XCTAssertEqual(capturedTitle, "Time To Make History", "Lyric/OST search must keep the real resolved song title")
+        XCTAssertEqual(dialog, "Playing Time To Make History by Shoji Meguro.")
+    }
 }
