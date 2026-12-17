@@ -186,6 +186,15 @@ struct SettingsView: View {
                 Section("Player & Tools") {
                     Toggle("Quick access to Last Playlist", isOn: $settings.quickAccessLastPlaylist)
 
+                    Toggle(isOn: $settings.autoPlayOnBluetoothConnect) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Auto-Play on Bluetooth Connect")
+                            Text("Starts a shuffled playlist when Bluetooth headphones or car audio connect (rolls into Discover Queue after the last song). Tip: add a Shortcuts Automation for Bluetooth → \"Auto-Play Random Playlist\" to wake MuseJRM from closed and take priority over Apple Music.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     Toggle(isOn: $settings.officialAudioForYouTubeSearch) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Official audio for YouTube search")

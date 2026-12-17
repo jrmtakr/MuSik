@@ -271,6 +271,15 @@ final class AppSettings {
     var autoCleanUnlikedMaxGB: Int {
         didSet { UserDefaults.standard.set(autoCleanUnlikedMaxGB, forKey: Keys.autoCleanUnlikedMaxGB) }
     }
+    var autoPlayOnBluetoothConnect: Bool {
+        didSet { UserDefaults.standard.set(autoPlayOnBluetoothConnect, forKey: Keys.autoPlayOnBluetoothConnect) }
+    }
+
+    static var isAutoPlayOnBluetoothEnabled: Bool {
+        let d = UserDefaults.standard
+        if d.object(forKey: Keys.autoPlayOnBluetoothConnect) == nil { return true }
+        return d.bool(forKey: Keys.autoPlayOnBluetoothConnect)
+    }
 
     static var isAutoCleanUnlikedEnabled: Bool {
         (UserDefaults.standard.object(forKey: Keys.autoCleanUnlikedEnabled) as? Bool) ?? true
@@ -379,6 +388,7 @@ final class AppSettings {
         static let autoCleanUnlikedEnabled = "musicplayer.storage.autoCleanUnliked"
         static let autoCleanUnlikedAgeDays = "musicplayer.storage.autoCleanAgeDays"
         static let autoCleanUnlikedMaxGB = "musicplayer.storage.autoCleanMaxGB"
+        static let autoPlayOnBluetoothConnect = "musicplayer.bluetooth.autoPlayOnConnect"
     }
 
     private static var themeAssetsDirectory: URL {
@@ -467,6 +477,7 @@ final class AppSettings {
         self.autoCleanUnlikedEnabled = (defaults.object(forKey: Keys.autoCleanUnlikedEnabled) as? Bool) ?? true
         self.autoCleanUnlikedAgeDays = (defaults.object(forKey: Keys.autoCleanUnlikedAgeDays) as? Int) ?? 30
         self.autoCleanUnlikedMaxGB = (defaults.object(forKey: Keys.autoCleanUnlikedMaxGB) as? Int) ?? 5
+        self.autoPlayOnBluetoothConnect = (defaults.object(forKey: Keys.autoPlayOnBluetoothConnect) as? Bool) ?? true
 
         if FileManager.default.fileExists(atPath: Self.customIconFileURL.path),
            let img = UIImage(contentsOfFile: Self.customIconFileURL.path) {

@@ -693,6 +693,25 @@ struct SetEqualizerPresetIntent: AppIntent {
     }
 }
 
+struct AutoPlayRandomPlaylistIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "Auto-Play Random Playlist"
+    static var description = IntentDescription("Starts a random shuffled playlist in MuseJRM (ideal for Bluetooth / Car Shortcuts Automations) and takes audio priority over Apple Music. Rolls into Discover Queue after the last song.")
+    static var openAppWhenRun: Bool = false
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let dialog: String = await MainActor.run {
+            activatePlaybackAudioSessionForIntent()
+            let manager = MediaManager.shared
+            if manager.startBluetoothAutoPlay(forceTakeover: true),
+               let playing = manager.currentItem {
+                return "Playing \(playing.displayTitle) on MuseJRM."
+            }
+            return "Add a song to your playlists in MuseJRM first."
+        }
+        return .result(dialog: IntentDialog(stringLiteral: dialog))
+    }
+}
+
 struct SaveMediaLinkIntent: AppIntent {
     static var title: LocalizedStringResource = "Save URL in MuseJRM"
     static var description = IntentDescription("Downloads a direct video/audio/YouTube URL or opens the Playlist Importer for Spotify/Apple Music links.")

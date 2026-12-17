@@ -659,6 +659,10 @@ final class MediaManager {
             } else if reason == .newDeviceAvailable || reason == .categoryChange || reason == .routeConfigurationChange {
                 if !self.isAudioInterrupted && self.shouldResumeAfterInterruption && self.currentItem != nil {
                     self.resumeAfterInterruptionWithRetries()
+                } else if reason == .newDeviceAvailable,
+                          AppSettings.isAutoPlayOnBluetoothEnabled,
+                          Self.isBluetoothAudioOutput(AVAudioSession.sharedInstance().currentRoute) {
+                    self.handleBluetoothConnectAutoPlay()
                 }
             }
         }
@@ -683,6 +687,82 @@ final class MediaManager {
         ) { [weak self] _ in
             self?.handleMemoryWarning()
         }
+    }
+
+    private var lastBluetoothAutoPlayAt: Date = .distantPast
+    private var bluetoothTakeoverTask: Task<Void, Never>?
+
+    nonisolated static func isBluetoothAudioOutput(_ route: AVAudioSessionRouteDescription) -> Bool {
+        route.outputs.contains { port in
+            port.portType == .bluetoothA2DP || port.portType == .bluetoothHFP || port.portType == .bluetoothLE
+        }
+    }
+
+    private func handleBluetoothConnectAutoPlay() {
+        guard !isPlaying, !isAudioInterrupted else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastBluetoothAutoPlayAt) >= 4.0 else { return }
+        lastBluetoothAutoPlayAt = now
+        if currentItem != nil {
+            resume()
+            if !isPlaying {
+                _ = startBluetoothAutoPlay(forceTakeover: true)
+            }
+        } else {
+            _ = startBluetoothAutoPlay(forceTakeover: true)
+        }
+    }
+
+    /// Starts a random shuffled song from the user's playlists (or offline library if no playlists exist),
+    /// activating a non-mixing `.playback` audio session so MuseJRM interrupts Apple Music and takes
+    /// priority on Bluetooth headphones / car stereos. If the chosen playlist only has 1 song,
+    /// end-of-track handling automatically transitions into the Discover Queue.
+    @discardableResult
+    func startBluetoothAutoPlay(forceTakeover: Bool = true) -> Bool {
+        if isPlaying, currentItem != nil {
+            return true
+        }
+        if forceTakeover {
+            ImportKeepAlive.shared.stop(preservingPlaybackSession: true)
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default)
+            try? session.setActive(true)
+        }
+
+        let nonEmptyPlaylists = playlists.compactMap { pl -> (MediaPlaylist, [MediaItem])? in
+            let tracks = items(in: pl)
+            return tracks.isEmpty ? nil : (pl, tracks)
+        }
+
+        let started: Bool
+        if let chosen = nonEmptyPlaylists.randomElement(),
+           let firstTrack = chosen.1.randomElement() {
+            isShuffleEnabled = true
+            started = play(firstTrack, inPlaylist: chosen.0.id)
+        } else {
+            let offlineTracks = items.filter { !$0.relativePath.hasPrefix("__remote__/") }
+            if let firstTrack = offlineTracks.randomElement() {
+                isShuffleEnabled = true
+                started = play(firstTrack)
+            } else {
+                started = false
+            }
+        }
+
+        if started && forceTakeover {
+            // Car stereos often fire a delayed AVRCP Play command ~0.5–1.5s after Bluetooth connects,
+            // which can briefly wake Apple Music. Re-assert our active playback session once if interrupted.
+            bluetoothTakeoverTask?.cancel()
+            bluetoothTakeoverTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_400_000_000)
+                guard let self, !Task.isCancelled, !self.userDidPause, self.currentItem != nil else { return }
+                if !self.isPlaying {
+                    _ = self.tryActivatePlaybackAudioSession()
+                    self.resume()
+                }
+            }
+        }
+        return started
     }
 
     private func handleMemoryWarning() {
@@ -6161,7 +6241,14 @@ final class MediaManager {
 
     private func setupRemoteCommands() {
         NowPlayingManager.setupRemoteCommands(
-            onPlay: { [weak self] in self?.resume() },
+            onPlay: { [weak self] in
+                guard let self else { return }
+                if self.currentItem != nil {
+                    self.resume()
+                } else if AppSettings.isAutoPlayOnBluetoothEnabled {
+                    _ = self.startBluetoothAutoPlay(forceTakeover: true)
+                }
+            },
             onPause: { [weak self] in self?.pause() },
             onNext: { [weak self] in self?.playNext() },
             onPrev: { [weak self] in self?.playPrevious() },

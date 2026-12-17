@@ -874,4 +874,56 @@ final class UserJourneySimulatorTests: XCTestCase {
             "User-edited Custom lyrics must NEVER be overwritten or re-checked"
         )
     }
+
+    // MARK: - 14. Bluetooth Auto-Play Random Playlist & Single-Song Discover Queue Handoff
+
+    func testBluetoothAutoPlayRandomPlaylistAndSingleSongDiscoverHandoff() async throws {
+        let mgr = MediaManager.shared
+        let wavURL = try makePlayableWAV(named: "bt_autoplay_test.wav", durationSeconds: 2.0)
+        defer { try? FileManager.default.removeItem(at: wavURL) }
+
+        guard let pl = mgr.createPlaylist(name: "BTAutoPlay_\(UUID().uuidString.prefix(6))") else {
+            return XCTFail("Failed to create test playlist")
+        }
+        guard let track = mgr.fastImportDownloadedFile(
+            from: wavURL,
+            preferredFileName: "BT Only Song.wav",
+            title: "BT Only Song",
+            artist: "Test Artist",
+            durationSeconds: 2.0,
+            playlistID: pl.id,
+            appendToPlaylist: true,
+            recordRecentOnSuccess: false,
+            enqueueSongID: false
+        ) else {
+            mgr.deletePlaylist(pl)
+            return XCTFail("Failed to import test track")
+        }
+        defer {
+            mgr.stop()
+            mgr.delete(track)
+            mgr.deletePlaylist(pl)
+        }
+
+        mgr.stop()
+        let started = mgr.startBluetoothAutoPlay(forceTakeover: true)
+        XCTAssertTrue(started, "Bluetooth auto-play must start a random playlist track")
+        XCTAssertTrue(mgr.isShuffleEnabled, "Bluetooth auto-play must enable shuffled playlist queue")
+        XCTAssertNotNil(mgr.currentItem)
+
+        // Verify single-song playlist handoff to Discover Queue stays active when repeat != .one.
+        XCTAssertTrue(
+            MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
+                activeQueueCount: 1,
+                hasQueuedUpNext: false,
+                repeatMode: .off,
+                isVideo: false
+            ),
+            "Single-song playlist must roll into Discover Queue when the song finishes"
+        )
+
+        // Verify AutoPlayRandomPlaylistIntent conforms to AudioPlaybackIntent for Bluetooth Shortcuts Automation.
+        let intent = AutoPlayRandomPlaylistIntent()
+        XCTAssertTrue((intent as Any) is any AudioPlaybackIntent)
+    }
 }
