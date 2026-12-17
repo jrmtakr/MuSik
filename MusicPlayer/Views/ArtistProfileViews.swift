@@ -1085,7 +1085,7 @@ struct LookupTabView: View {
             .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
             .task {
                 if trendingService.artists.isEmpty {
-                    await trendingService.refreshTrendingArtistsIfNeeded(force: false)
+                    _ = await trendingService.refreshTrendingArtists(force: false)
                 }
             }
             .onChange(of: query) { _, newValue in
