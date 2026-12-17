@@ -1924,9 +1924,10 @@ final class MediaManager {
                 }
             }
 
+            holdLockScreenTransitionAssertion()
             remoteLoadWatchdogTask?.cancel()
             remoteLoadWatchdogTask = Task { @MainActor [weak self, weak playerItem] in
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
                 guard !Task.isCancelled,
                       let self,
                       let playerItem,
@@ -1936,7 +1937,7 @@ final class MediaManager {
                       self.currentTime <= 0.15 else {
                     return
                 }
-                DebugLogBuffer.shared.append("MJRM remote AVPlayer stalled loading stream; trying fallback")
+                DebugLogBuffer.shared.append("MJRM remote AVPlayer stalled loading stream after 3.5s; trying fallback")
                 if !self.remotePlaybackFallbackQueue.isEmpty || self.remoteFallbackRetryHandler != nil {
                     self.handleRemotePlaybackFailure(forToken: token, errorDescription: "Timed out loading remote stream.")
                 } else {
@@ -1953,7 +1954,6 @@ final class MediaManager {
             newPlayer.playImmediately(atRate: rate)
             isPlaying = true
             attachAutoPlayReadyObservers(to: newPlayer, playerItem: playerItem)
-            scheduleAutoPlayStartupGuard()
             scheduleAutoPlayStartupGuard()
             updateNowPlayingInfo(for: virtualItem)
             syncWrappedSessionStart(for: virtualItem)
@@ -2473,7 +2473,11 @@ final class MediaManager {
                 guard let self, self.player === observedPlayer else { return }
                 switch observedPlayer.timeControlStatus {
                 case .playing:
+                    let wasWaiting = !self.hasObservedPlaybackAdvance
                     self.hasObservedPlaybackAdvance = true
+                    if wasWaiting, let item = self.currentItem {
+                        self.updateNowPlayingInfo(for: item)
+                    }
                 case .paused:
                     let elapsed = Date().timeIntervalSince(self.lastPlaybackStartAt)
                     if Self.shouldEnforceStartupAutoPlay(
@@ -6065,6 +6069,9 @@ final class MediaManager {
         let resolvedAlbum = custom?.album ?? item.album ?? albumsByPath[item.relativePath]
         let queue = activeQueue
         let queueIdx = queue.firstIndex(where: { $0.relativePath == item.relativePath })
+        let isBufferingRemoteAtStart = item.relativePath.hasPrefix("__remote__/")
+            && !hasObservedPlaybackAdvance
+            && currentTime <= 0.05
         NowPlayingManager.updateNowPlayingInfo(
             title: resolvedTitle,
             artist: resolvedArtist,
@@ -6072,7 +6079,7 @@ final class MediaManager {
             duration: duration,
             elapsed: currentTime,
             artworkImage: thumbnails[item.relativePath],
-            playbackRate: isPlaying ? Double(playbackRate) : 0.0,
+            playbackRate: (isPlaying && !isBufferingRemoteAtStart) ? Double(playbackRate) : 0.0,
             mediaType: item.isVideo ? .movie : .music,
             isFavorite: isFavorite(item),
             queueIndex: queueIdx,

@@ -1,6 +1,7 @@
 import AppIntents
 import AVFoundation
 import Foundation
+import UIKit
 
 private func activateSiriAudioSession() {
     try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
@@ -369,7 +370,7 @@ struct StartCachedSongIntent: AudioPlaybackIntent {
 struct PlaySongIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Find & Stream Song"
     static var description = IntentDescription("Plays a matching offline song, or streams and caches it from YouTube if not downloaded yet.")
-    static var openAppWhenRun: Bool = true
+    static var openAppWhenRun: Bool = false
 
     @Parameter(
         title: "Song",
@@ -388,7 +389,27 @@ struct PlaySongIntent: AudioPlaybackIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        let bgTaskID: UIBackgroundTaskIdentifier = await MainActor.run {
+            UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.SiriPlaySong") {}
+        }
+        defer {
+            Task { @MainActor in
+                if bgTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskID)
+                }
+            }
+        }
         let dialog = await Self.execute(query: query)
+        // Give the audio player up to 3.5s to start producing real sound before Siri releases the background process.
+        let deadline = Date().addingTimeInterval(3.5)
+        while Date() < deadline {
+            let started: Bool = await MainActor.run {
+                let mgr = MediaManager.shared
+                return mgr.currentTime > 0.1 || mgr.isPlaying && mgr.currentItem?.relativePath.hasPrefix("__remote__/") == false
+            }
+            if started { break }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
         return .result(dialog: IntentDialog(stringLiteral: dialog))
     }
 
