@@ -6,6 +6,23 @@ struct MiniPlayerBar: View {
     let onExpand: () -> Void
     var onQueueTap: (() -> Void)? = nil
 
+    @State private var swipeOffsetX: CGFloat = 0
+    @State private var isDismissing = false
+
+    private func dismissMiniPlayer(direction: CGFloat) {
+        guard !isDismissing else { return }
+        isDismissing = true
+        AppHaptics.light()
+        withAnimation(.easeOut(duration: 0.2)) {
+            swipeOffsetX = direction >= 0 ? 420 : -420
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+            mediaManager.stop()
+            swipeOffsetX = 0
+            isDismissing = false
+        }
+    }
+
     var body: some View {
         if let item = mediaManager.currentItem {
             VStack(spacing: 0) {
@@ -101,8 +118,37 @@ struct MiniPlayerBar: View {
             .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
+            .offset(x: swipeOffsetX)
+            .opacity(max(0.15, 1.0 - min(abs(swipeOffsetX) / 220.0, 0.85)))
             .contentShape(Rectangle())
             .onTapGesture(perform: onExpand)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24, coordinateSpace: .local)
+                    .onChanged { value in
+                        guard !isDismissing else { return }
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if abs(dx) > abs(dy) * 1.15 {
+                            swipeOffsetX = dx
+                        }
+                    }
+                    .onEnded { value in
+                        guard !isDismissing else { return }
+                        let dx = value.translation.width
+                        let predicted = value.predictedEndTranslation.width
+                        if abs(dx) > 90 || abs(predicted) > 150 {
+                            dismissMiniPlayer(direction: dx != 0 ? dx : predicted)
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                swipeOffsetX = 0
+                            }
+                        }
+                    }
+            )
+            .onChange(of: item.relativePath) { _, _ in
+                swipeOffsetX = 0
+                isDismissing = false
+            }
         } else if !mediaManager.upNextItems.isEmpty, let onQueueTap {
             let queued = mediaManager.upNextItems
             HStack(spacing: 12) {

@@ -2440,6 +2440,17 @@ final class MediaManager {
             return sessionActive && engineActive
         }
 
+        if !isUsingFFmpegBackend && !isUsingEqualizerBackend {
+            let remoteIsDead = currentItem.relativePath.hasPrefix("__remote__/")
+                && (player == nil || player?.currentItem == nil || player?.currentItem?.status == .failed)
+            if remoteIsDead {
+                if triggerRecoveryIfInactive {
+                    recoverFailedRemoteTrackPlayback(for: currentItem)
+                }
+                return false
+            }
+        }
+
         guard let player else { return false }
         let rate = Self.effectivePlaybackRate(playbackRate)
         player.defaultRate = rate
@@ -2454,6 +2465,35 @@ final class MediaManager {
             resumeAfterInterruptionWithRetries()
         }
         return running
+    }
+
+    private func recoverFailedRemoteTrackPlayback(for item: MediaItem) {
+        let vid = remoteTrackSourceVideoID ?? customMetadataByPath[item.relativePath]?.sourceVideoID
+        let title = item.displayTitle
+        let artist = item.artist ?? ""
+        let artworkURL = vid.flatMap { URL(string: "https://i.ytimg.com/vi/\($0)/hqdefault.jpg") }
+        let dur = item.durationSeconds ?? (duration > 0 ? duration : nil)
+        Task { @MainActor in
+            if let vid, !vid.isEmpty {
+                let discoverItem = DiscoverQueueItem(
+                    id: "retry_\(vid)_\(UUID().uuidString.prefix(6))",
+                    videoID: vid,
+                    title: title,
+                    artist: artist,
+                    album: nil,
+                    artworkURL: artworkURL,
+                    durationSeconds: dur,
+                    durationText: nil,
+                    kind: item.isVideo ? .video : .song,
+                    localRelativePath: nil,
+                    relationReason: "Retry playback"
+                )
+                _ = await DiscoverQueueService.shared.playItem(discoverItem, userTapped: true, autoAdvanceOnFailure: false)
+            } else {
+                let query = artist.isEmpty ? title : "\(title) by \(artist)"
+                _ = await PlaySongIntent.execute(query: query)
+            }
+        }
     }
 
     private func resumeAfterInterruptionWithRetries() {

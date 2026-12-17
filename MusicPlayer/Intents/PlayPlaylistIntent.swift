@@ -369,7 +369,7 @@ struct StartCachedSongIntent: AudioPlaybackIntent {
 struct PlaySongIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Find & Stream Song"
     static var description = IntentDescription("Plays a matching offline song, or streams and caches it from YouTube if not downloaded yet.")
-    static var openAppWhenRun: Bool = false
+    static var openAppWhenRun: Bool = true
 
     @Parameter(
         title: "Song",
