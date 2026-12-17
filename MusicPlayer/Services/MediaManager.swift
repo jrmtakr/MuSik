@@ -384,12 +384,15 @@ final class MediaManager {
     }
 
     private func setupAudioSession() {
+        // Configure the playback category at launch without eagerly calling setActive(true)
+        // before playback starts — cold-launching in the background (e.g. via Siri while Siri
+        // still owns the audio session) otherwise triggers AVAudioSessionErrorInsufficientPriority
+        // and surfaces a spurious "Audio session error: Session activation failed" alert.
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default)
-            try session.setActive(true)
         } catch {
-            errorMessage = "Audio session error: \(error.localizedDescription)"
+            DebugLogBuffer.shared.append("MJRM setupAudioSession category failed: \(error.localizedDescription)")
         }
     }
 
