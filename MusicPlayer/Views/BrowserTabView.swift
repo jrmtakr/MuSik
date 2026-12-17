@@ -1784,6 +1784,21 @@ struct BrowserTabView: View {
                         }
 
                         Menu {
+                            ForEach(CacheAudioOnlyMode.allCases) { mode in
+                                Button {
+                                    settings.cacheAudioOnlyMode = mode
+                                } label: {
+                                    Label(
+                                        mode.label,
+                                        systemImage: settings.cacheAudioOnlyMode == mode ? "checkmark" : "waveform"
+                                    )
+                                }
+                            }
+                        } label: {
+                            Label("Cache Audio Only: \(settings.cacheAudioOnlyMode.label)", systemImage: "waveform")
+                        }
+
+                        Menu {
                             Button {
                                 settings.autoAddDownloadsToPlaylist = true
                                 settings.targetDownloadPlaylistIDString = ""

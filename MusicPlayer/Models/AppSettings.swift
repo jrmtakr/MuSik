@@ -138,6 +138,30 @@ enum ReadingDirection: String, CaseIterable, Identifiable {
     }
 }
 
+enum CacheAudioOnlyMode: String, CaseIterable, Identifiable, Sendable {
+    case always = "always"
+    case onCellular = "onCellular"
+    case off = "off"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .always: return "Always (Fastest)"
+        case .onCellular: return "On Cellular Only"
+        case .off: return "Off (Full Video)"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .always: return "Caches fast audio-only (.m4a) on both Wi-Fi and cellular."
+        case .onCellular: return "Caches fast audio-only on 5G/LTE and full video on Wi-Fi."
+        case .off: return "Always caches full video when available."
+        }
+    }
+}
+
 @Observable
 final class AppSettings {
     var appearanceMode: AppearanceMode {
@@ -274,11 +298,33 @@ final class AppSettings {
     var autoPlayOnBluetoothConnect: Bool {
         didSet { UserDefaults.standard.set(autoPlayOnBluetoothConnect, forKey: Keys.autoPlayOnBluetoothConnect) }
     }
+    var cacheAudioOnlyMode: CacheAudioOnlyMode {
+        didSet { UserDefaults.standard.set(cacheAudioOnlyMode.rawValue, forKey: Keys.cacheAudioOnlyMode) }
+    }
 
     static var isAutoPlayOnBluetoothEnabled: Bool {
         let d = UserDefaults.standard
         if d.object(forKey: Keys.autoPlayOnBluetoothConnect) == nil { return true }
         return d.bool(forKey: Keys.autoPlayOnBluetoothConnect)
+    }
+
+    nonisolated static var storedCacheAudioOnlyMode: CacheAudioOnlyMode {
+        if let raw = UserDefaults.standard.string(forKey: Keys.cacheAudioOnlyMode),
+           let mode = CacheAudioOnlyMode(rawValue: raw) {
+            return mode
+        }
+        return .always
+    }
+
+    nonisolated static func shouldCacheAudioOnly(
+        isOnCellular: Bool,
+        mode: CacheAudioOnlyMode = storedCacheAudioOnlyMode
+    ) -> Bool {
+        switch mode {
+        case .always: return true
+        case .onCellular: return isOnCellular
+        case .off: return false
+        }
     }
 
     static var isAutoCleanUnlikedEnabled: Bool {
@@ -389,6 +435,7 @@ final class AppSettings {
         static let autoCleanUnlikedAgeDays = "musicplayer.storage.autoCleanAgeDays"
         static let autoCleanUnlikedMaxGB = "musicplayer.storage.autoCleanMaxGB"
         static let autoPlayOnBluetoothConnect = "musicplayer.bluetooth.autoPlayOnConnect"
+        static let cacheAudioOnlyMode = "musicplayer.cache.audioOnlyMode"
     }
 
     private static var themeAssetsDirectory: URL {
@@ -478,6 +525,7 @@ final class AppSettings {
         self.autoCleanUnlikedAgeDays = (defaults.object(forKey: Keys.autoCleanUnlikedAgeDays) as? Int) ?? 30
         self.autoCleanUnlikedMaxGB = (defaults.object(forKey: Keys.autoCleanUnlikedMaxGB) as? Int) ?? 5
         self.autoPlayOnBluetoothConnect = (defaults.object(forKey: Keys.autoPlayOnBluetoothConnect) as? Bool) ?? true
+        self.cacheAudioOnlyMode = defaults.string(forKey: Keys.cacheAudioOnlyMode).flatMap(CacheAudioOnlyMode.init(rawValue:)) ?? .always
 
         if FileManager.default.fileExists(atPath: Self.customIconFileURL.path),
            let img = UIImage(contentsOfFile: Self.customIconFileURL.path) {

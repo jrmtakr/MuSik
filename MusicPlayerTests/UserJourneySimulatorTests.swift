@@ -927,4 +927,41 @@ final class UserJourneySimulatorTests: XCTestCase {
         let intent = AutoPlayRandomPlaylistIntent()
         XCTAssertTrue((intent as Any) is any AudioPlaybackIntent)
     }
+
+    // MARK: - 15. Cache Audio Only Mode (Always / On Cellular / Off) & Fast Audio Stream Selection
+
+    func testCacheAudioOnlyModeAndPreferredStreamSelection() {
+        XCTAssertTrue(AppSettings.shouldCacheAudioOnly(isOnCellular: false, mode: .always))
+        XCTAssertTrue(AppSettings.shouldCacheAudioOnly(isOnCellular: true, mode: .always))
+        XCTAssertFalse(AppSettings.shouldCacheAudioOnly(isOnCellular: false, mode: .onCellular))
+        XCTAssertTrue(AppSettings.shouldCacheAudioOnly(isOnCellular: true, mode: .onCellular))
+        XCTAssertFalse(AppSettings.shouldCacheAudioOnly(isOnCellular: false, mode: .off))
+        XCTAssertFalse(AppSettings.shouldCacheAudioOnly(isOnCellular: true, mode: .off))
+
+        let videoWithPairedAudio = DetectedBrowserMedia(
+            url: URL(string: "https://example.com/video.mp4")!,
+            pairedAudioURL: URL(string: "https://example.com/audio.m4a")!,
+            isHLS: false,
+            isAudio: false,
+            title: "Last Call",
+            author: "Kanye West"
+        )
+        let audioChoice = WebMediaDownloader.preferredStreamForCaching(
+            primary: videoWithPairedAudio,
+            fallbacks: [],
+            preferAudioOnly: true
+        )
+        XCTAssertTrue(audioChoice.audioOnly)
+        XCTAssertTrue(audioChoice.media.isAudio)
+        XCTAssertEqual(audioChoice.media.url.absoluteString, "https://example.com/audio.m4a", "Audio-only mode must download only the paired audio stream directly without video muxing")
+        XCTAssertNil(audioChoice.media.pairedAudioURL)
+
+        let fullVideoChoice = WebMediaDownloader.preferredStreamForCaching(
+            primary: videoWithPairedAudio,
+            fallbacks: [],
+            preferAudioOnly: false
+        )
+        XCTAssertFalse(fullVideoChoice.audioOnly)
+        XCTAssertEqual(fullVideoChoice.media.url.absoluteString, "https://example.com/video.mp4")
+    }
 }

@@ -354,6 +354,17 @@ struct SettingsView: View {
                 }
 
                 Section("Video Setting") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("Cache Audio Only", selection: $settings.cacheAudioOnlyMode) {
+                            ForEach(CacheAudioOnlyMode.allCases) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                        Text(settings.cacheAudioOnlyMode.summary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Toggle(
                         "Ask before caching",
                         isOn: Binding(

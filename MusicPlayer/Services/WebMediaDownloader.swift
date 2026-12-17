@@ -325,6 +325,47 @@ final class WebMediaDownloader {
         return list
     }
 
+    /// Selects the fastest audio-only stream when `preferAudioOnly` is active (e.g. `CacheAudioOnlyMode.always`
+    /// or `.onCellular` while on 5G/LTE), avoiding huge video downloads and FFmpeg muxing.
+    nonisolated static func preferredStreamForCaching(
+        primary: DetectedBrowserMedia,
+        fallbacks: [DetectedBrowserMedia],
+        preferAudioOnly: Bool
+    ) -> (media: DetectedBrowserMedia, fallbacks: [DetectedBrowserMedia], audioOnly: Bool) {
+        guard preferAudioOnly else {
+            return (primary, fallbacks, primary.isAudio)
+        }
+        if primary.isAudio {
+            return (primary, fallbacks, true)
+        }
+        if let audioFallbackIdx = fallbacks.firstIndex(where: { $0.isAudio }) {
+            let chosen = fallbacks[audioFallbackIdx]
+            var remaining = fallbacks
+            remaining.remove(at: audioFallbackIdx)
+            remaining.append(primary)
+            return (chosen, remaining, true)
+        }
+        if let pairedAudio = primary.pairedAudioURL {
+            let audioMedia = DetectedBrowserMedia(
+                url: pairedAudio,
+                pairedAudioURL: nil,
+                isHLS: false,
+                isAudio: true,
+                title: primary.title,
+                author: primary.author,
+                uploader: primary.uploader,
+                releaseTags: primary.releaseTags,
+                qualityLabel: "Audio Only",
+                referer: primary.referer,
+                customHeaders: primary.customHeaders,
+                durationSeconds: primary.durationSeconds,
+                isActivelyPlaying: primary.isActivelyPlaying
+            )
+            return (audioMedia, [primary] + fallbacks, true)
+        }
+        return (primary, fallbacks, true)
+    }
+
     func cacheMediaStream(
         _ media: DetectedBrowserMedia,
         fallbackStreams: [DetectedBrowserMedia] = [],
@@ -333,6 +374,16 @@ final class WebMediaDownloader {
         youTubeVideoID: String? = nil,
         allowAlternateFallback: Bool = false
     ) {
+        let preferAudioOnly = AppSettings.shouldCacheAudioOnly(isOnCellular: NetworkStatus.shared.isOnCellular)
+        let resolvedChoice = Self.preferredStreamForCaching(
+            primary: media,
+            fallbacks: fallbackStreams,
+            preferAudioOnly: preferAudioOnly
+        )
+        let media = resolvedChoice.media
+        let fallbackStreams = resolvedChoice.fallbacks
+        let useAudioOnly = resolvedChoice.audioOnly
+
         let cleanMainURL = cleanedStreamURLIfRangeFragment(media.url)
         let extractedID = youTubeVideoID
             ?? media.referer.flatMap(URL.init(string:)).flatMap { YouTubeStreamResolver.extractVideoID(from: $0) }
@@ -368,7 +419,7 @@ final class WebMediaDownloader {
                 maxDurationMinutes: maxDurationMinutes,
                 destinationFolder: destinationFolder,
                 fallbackStreams: fallbackStreams,
-                audioOnly: media.isAudio
+                audioOnly: useAudioOnly
             )
         } else if let pairedAudio = media.pairedAudioURL {
             downloadMuxedVideoAndAudio(
