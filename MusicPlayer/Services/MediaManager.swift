@@ -1866,6 +1866,7 @@ final class MediaManager {
             isPlaying = true
             attachAutoPlayReadyObservers(to: newPlayer, playerItem: playerItem)
             scheduleAutoPlayStartupGuard()
+            scheduleAutoPlayStartupGuard()
             updateNowPlayingInfo(for: virtualItem)
             syncWrappedSessionStart(for: virtualItem)
         } else {
@@ -2328,6 +2329,8 @@ final class MediaManager {
             guard tryActivatePlaybackAudioSession() else { return }
             isAudioInterrupted = false
             shouldResumeAfterInterruption = false
+        } else {
+            _ = tryActivatePlaybackAudioSession()
         }
         _ = performSingleResumeAttempt(triggerRecoveryIfInactive: false)
     }
@@ -2336,7 +2339,12 @@ final class MediaManager {
         let gen = playbackIntentGeneration
         startupAutoPlayTask?.cancel()
         startupAutoPlayTask = Task { @MainActor [weak self] in
-            for delayNs: UInt64 in [120_000_000, 400_000_000, 950_000_000] {
+            // Cover both fast local starts (150ms) and Siri spoken-dialog handoffs (~2-8s while Siri
+            // finishes speaking "Playing ..." and releases the iOS audio session).
+            for delayNs: UInt64 in [
+                150_000_000, 450_000_000, 900_000_000,
+                1_000_000_000, 1_200_000_000, 1_500_000_000, 1_500_000_000, 1_500_000_000
+            ] {
                 try? await Task.sleep(nanoseconds: delayNs)
                 guard !Task.isCancelled,
                       let self,
