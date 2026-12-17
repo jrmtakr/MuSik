@@ -744,6 +744,13 @@ actor WhisperTranscriptionEngine {
     }
 
     private func ensureLoaded(allowDownload requestedDownload: Bool) async -> WhisperKit? {
+        // Never load or initialize heavy WhisperKit CoreML/Metal models while backgrounded
+        // (e.g. Siri or lock-screen Discover Queue playback): iOS enforces strict background
+        // Jetsam memory limits and kills background apps that spike RAM or touch GPU.
+        let isBackground = await MainActor.run { UIApplication.shared.applicationState == .background }
+        if isBackground {
+            return nil
+        }
         if let whisperKit { return whisperKit }
         // While a saved copy is waiting to be restored, nothing downloads on its own.
         let waiting = await ModelKeeper.shared.waitingForRestore

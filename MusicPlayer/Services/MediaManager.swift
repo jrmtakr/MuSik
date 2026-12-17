@@ -414,7 +414,14 @@ final class MediaManager {
         ) { [weak self] _ in
             self?.isInBackground = true
             self?.flushLibraryStateInBackground()
+            self?.trimThumbnailsIfNeeded(maxEntries: 60)
             MainThreadHangWatchdog.shared.setPaused(true)
+            // Immediately release idle ML models on background entry so Siri / lock-screen audio
+            // playback stays well below iOS's strict background Jetsam memory ceiling.
+            Task(priority: .utility) {
+                await ForcedAligner.shared.releaseModelKeepingReadyStatus()
+                await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
+            }
             guard let self, self.isPlaying else { return }
             Task { @MainActor [weak self] in
                 for _ in 0..<8 {
@@ -451,6 +458,7 @@ final class MediaManager {
             MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
             guard let self else { return }
             self.isInBackground = false
+            SongIdentificationService.shared.notifyImportStateChanged()
             if self.needsProtectionRepairRetry {
                 self.repairLibraryFileProtectionIfNeeded(urls: self.items.filter { !$0.relativePath.hasPrefix("__remote__/") }.map(\.fileURL))
             }

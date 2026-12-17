@@ -161,6 +161,12 @@ actor ForcedAligner {
 
     /// Downloads (once) and loads the model. Nil when it isn't available; lyric timing then works as before.
     func loadedModel(allowDownload: Bool = true, retryNow: Bool = false) async -> MLModel? {
+        // Never compile or load the CoreML aligner while backgrounded (prevents iOS Jetsam kills
+        // during Siri or lock-screen Discover Queue playback).
+        let isBackground = await MainActor.run { UIApplication.shared.applicationState == .background }
+        if isBackground {
+            return nil
+        }
         if let model { return model }
         if let loadTask { return await loadTask.value }
         if !retryNow, let lastFailure, Date().timeIntervalSince(lastFailure) < 300 { return nil }

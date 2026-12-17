@@ -660,4 +660,21 @@ final class UserJourneySimulatorTests: XCTestCase {
         XCTAssertTrue(mgr.isPlaying, "Playback must stay active during playlist import")
         print("[USER-JOURNEY] 70-song batch import + 50 scroll lookups (\(String(format: "%.2f", elapsed))s) + live playback verified cleanly")
     }
+
+    // MARK: - 11. Background Audio Jetsam Protection (Never Load Heavy ML Models While Backgrounded)
+
+    func testBackgroundPlaybackBlocksHeavyMLModelLoadingToPreventJetsamCrash() {
+        XCTAssertFalse(
+            SongIdentificationService.shouldAllowHeavyVocalML(isImporting: false, isBackgrounded: true),
+            "Heavy Whisper/ForcedAligner ML models must NEVER load while backgrounded (Siri / lock-screen playback)"
+        )
+        XCTAssertFalse(
+            SongIdentificationService.shouldAllowHeavyVocalML(isImporting: true, isBackgrounded: false),
+            "Heavy vocal ML must stay paused during active playlist imports"
+        )
+        XCTAssertTrue(
+            SongIdentificationService.shouldAllowHeavyVocalML(isImporting: false, isBackgrounded: false),
+            "Heavy vocal ML runs cleanly when foregrounded and not importing"
+        )
+    }
 }

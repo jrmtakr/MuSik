@@ -369,6 +369,14 @@ final class SongIdentificationService {
         }
     }
 
+    nonisolated static func shouldAllowHeavyVocalML(isImporting: Bool, isBackgrounded: Bool) -> Bool {
+        !isImporting && !isBackgrounded
+    }
+
+    private static var isAppBackgrounded: Bool {
+        UIApplication.shared.applicationState == .background
+    }
+
     private func startWorkerIfNeeded() {
         guard worker == nil else { return }
         // Background matching runs below playback priority so importing videos & playing come first.
@@ -416,6 +424,19 @@ final class SongIdentificationService {
                 }
                 guard !self.queue.isEmpty else { continue }
                 let nextNeedsVocal = self.queue[0].isVocalDeferredPass || !self.queue.dropFirst().contains(where: { !$0.isVocalDeferredPass })
+                if self.queue[0].isVocalDeferredPass && Self.isAppBackgrounded {
+                    // Defer heavy vocal ML passes until the user opens the app in the foreground so
+                    // background Siri / Discover playback never hits iOS Jetsam memory limits.
+                    await ForcedAligner.shared.releaseModelKeepingReadyStatus()
+                    await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
+                    let sleepTask = Task<Void, Never> {
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    }
+                    self.importWaitSleepTask = sleepTask
+                    await sleepTask.value
+                    self.importWaitSleepTask = nil
+                    continue
+                }
                 if nextNeedsVocal && self.queue[0].relativePath != MediaManager.shared.currentItem?.relativePath {
                     if Self.isImportInProgress() {
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -426,7 +447,8 @@ final class SongIdentificationService {
                 guard !self.queue.isEmpty else { continue }
                 let request = self.queue.removeFirst()
                 let hasRemainingMetadataPasses = self.queue.contains { !$0.isVocalDeferredPass }
-                let allowVocal = (request.isVocalDeferredPass || !hasRemainingMetadataPasses) && !Self.isImportInProgress()
+                let allowVocal = (request.isVocalDeferredPass || !hasRemainingMetadataPasses)
+                    && Self.shouldAllowHeavyVocalML(isImporting: Self.isImportInProgress(), isBackgrounded: Self.isAppBackgrounded)
                 self.pendingCount = self.queue.count
                 self.activePath = request.relativePath
                 Self.syncStateBox.setPending(request.relativePath, pending: true)
