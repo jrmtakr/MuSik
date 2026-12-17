@@ -31,6 +31,7 @@ struct DiscoveryView: View {
         var id: String { rawValue }
     }
     @State private var trendingFilter: TrendingFilterOption = .all
+    @State private var showAllTrendingSongs = false
 
     private var filteredTrendingSongs: [TrendingSongItem] {
         switch trendingFilter {
@@ -92,6 +93,8 @@ struct DiscoveryView: View {
                     mangaShelfSection
 
                     trendingSongsSection
+
+                    buzzingAlbumsSection
 
                     wrappedBannerCard
 
@@ -647,9 +650,105 @@ struct DiscoveryView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
             } else {
+                let visibleSongs = showAllTrendingSongs
+                    ? filteredTrendingSongs
+                    : Array(filteredTrendingSongs.prefix(4))
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(filteredTrendingSongs) { song in
+                    ForEach(visibleSongs) { song in
                         trendingSongRow(song)
+                    }
+                }
+                if filteredTrendingSongs.count > 4 {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showAllTrendingSongs.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(showAllTrendingSongs
+                                 ? "Show Less"
+                                 : "Load More (\(filteredTrendingSongs.count - 4) more)")
+                                .font(.caption.weight(.semibold))
+                            Image(systemName: showAllTrendingSongs ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                        .foregroundStyle(.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 4)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var buzzingAlbumsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("New & Buzzing Albums")
+                        .font(.headline)
+                    Text("Tap any album to browse tracks, lengths & play")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    Task { await trendingService.refreshBuzzingAlbumsIfNeeded(force: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.subheadline.weight(.medium))
+                }
+            }
+
+            if trendingService.buzzingAlbums.isEmpty {
+                if trendingService.isLoadingBuzzingAlbums {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Loading buzzing albums…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 12)
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        ForEach(trendingService.buzzingAlbums) { album in
+                            NavigationLink {
+                                ArtistReleaseDetailView(release: album, showPlayerSheet: $showPlayerSheet)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    AsyncImage(url: album.artworkURL) { img in
+                                        img.resizable().scaledToFill()
+                                    } placeholder: {
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(Color.secondary.opacity(0.2))
+                                            .overlay {
+                                                Image(systemName: "square.stack")
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                    }
+                                    .frame(width: 132, height: 132)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                                    Text(album.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(album.artistName)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(width: 132, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
             }
@@ -967,6 +1066,9 @@ struct DiscoveryView: View {
             }
             group.addTask {
                 await TrendingArtistsService.shared.refreshTrendingSongsIfNeeded(force: force)
+            }
+            group.addTask {
+                await TrendingArtistsService.shared.refreshBuzzingAlbumsIfNeeded(force: force)
             }
         }
     }

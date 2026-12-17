@@ -31,6 +31,7 @@ struct NowPlayingView: View {
     @State private var showFullscreenFFmpegVideo = false
     @State private var editingInfoItem: MediaItem?
     @State private var verifyArtistItem: MediaItem?
+    @State private var selectedArtistProfileName: String?
     @State private var lyricsTarget: GeniusLyricsTarget?
     @State private var collabSendTarget: CollabSongNoteTarget?
     @State private var collabAddSongsGroupID: IdentifiableUUID?
@@ -214,6 +215,21 @@ struct NowPlayingView: View {
             }
             .sheet(item: $verifyArtistItem) { item in
                 VerifyTrackArtistSheet(item: item)
+            }
+            .sheet(isPresented: Binding(
+                get: { selectedArtistProfileName != nil },
+                set: { if !$0 { selectedArtistProfileName = nil } }
+            )) {
+                if let name = selectedArtistProfileName {
+                    NavigationStack {
+                        ArtistProfileView(artistName: name, showPlayerSheet: .constant(false))
+                            .toolbar {
+                                ToolbarItem(placement: .topBarLeading) {
+                                    Button("Done") { selectedArtistProfileName = nil }
+                                }
+                            }
+                    }
+                }
             }
             .sheet(item: $lyricsTarget) { target in
                 GeniusLyricsSheetView(target: target)
@@ -417,25 +433,43 @@ struct NowPlayingView: View {
             if !item.relativePath.hasPrefix("__remote__/") {
                 let verified = mediaManager.isArtistVerified(for: item)
                 let artistLabel = item.displayArtist
-                Button {
-                    verifyArtistItem = item
-                } label: {
-                    HStack(spacing: 5) {
+                HStack(spacing: 6) {
+                    Button {
+                        if artistLabel.lowercased() != "unknown artist" && !artistLabel.isEmpty {
+                            selectedArtistProfileName = artistLabel
+                        } else {
+                            verifyArtistItem = item
+                        }
+                    } label: {
                         Text(artistLabel)
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        verifyArtistItem = item
+                    } label: {
                         Image(systemName: verified ? "checkmark.seal.fill" : "checkmark.seal")
                             .font(.caption)
                             .foregroundStyle(verified ? .green : .orange)
                     }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                let artistLabel = item.displayArtist
+                Button {
+                    if artistLabel.lowercased() != "unknown artist" && !artistLabel.isEmpty {
+                        selectedArtistProfileName = artistLabel
+                    }
+                } label: {
+                    Text(artistLabel)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 .buttonStyle(.plain)
-            } else {
-                Text(item.displayArtist)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
 
             if let uploader = item.uploaderName, !uploader.isEmpty {

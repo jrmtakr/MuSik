@@ -4,6 +4,7 @@ import UIKit
 enum AppTab: Hashable {
     case discovery
     case playlists
+    case lookup
     case browser
     case files
     case setting
@@ -21,11 +22,26 @@ struct ContentView: View {
     @Binding var quickLookTarget: QuickLookTarget?
 
     @State private var selectedTab: AppTab = .discovery
+    @State private var lastNonBrowserTab: AppTab = .discovery
+    @State private var showBrowserSheet = false
     @State private var quickPlaylistName = ""
     @State private var shortcutImportURLItem: ShortcutImportItem?
 
     var body: some View {
         mainTabView
+            .onChange(of: selectedTab) { _, newTab in
+                if newTab == .browser {
+                    showBrowserSheet = true
+                    selectedTab = lastNonBrowserTab
+                } else {
+                    lastNonBrowserTab = newTab
+                }
+            }
+            .sheet(isPresented: $showBrowserSheet) {
+                BrowserTabView(showPlayerSheet: $showPlayerSheet)
+                    .preferredColorScheme(settings.appearanceMode.colorScheme)
+                    .applyCustomTextStyle()
+            }
             .modifier(
                 ContentSystemEventsModifier(
                     selectedTab: $selectedTab,
@@ -59,11 +75,11 @@ struct ContentView: View {
                 }
                 .tag(AppTab.playlists)
 
-            BrowserTabView(showPlayerSheet: $showPlayerSheet)
+            LookupTabView(showPlayerSheet: $showPlayerSheet)
                 .tabItem {
-                    Label("Browser", systemImage: "globe")
+                    Label("Lookup", systemImage: "magnifyingglass")
                 }
-                .tag(AppTab.browser)
+                .tag(AppTab.lookup)
 
             LibraryView(showPlayerSheet: $showPlayerSheet, quickLookTarget: $quickLookTarget)
                 .tabItem {

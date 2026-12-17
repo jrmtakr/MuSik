@@ -17,7 +17,7 @@ final class MuseJRMUITests: XCTestCase {
         XCTAssertTrue(tabBar.waitForExistence(timeout: 15), "Main tab bar must appear on launch")
 
         // Walk through every tab just like a real user exploring the app.
-        let tabNames = ["Discovery", "Playlists", "Browser", "Files", "Setting"]
+        let tabNames = ["Discovery", "Playlists", "Lookup", "Files", "Setting"]
         for name in tabNames {
             let tabButton = tabBar.buttons[name]
             XCTAssertTrue(tabButton.waitForExistence(timeout: 5), "Tab '\(name)' must exist")

@@ -964,4 +964,29 @@ final class UserJourneySimulatorTests: XCTestCase {
         XCTAssertFalse(fullVideoChoice.audioOnly)
         XCTAssertEqual(fullVideoChoice.media.url.absoluteString, "https://example.com/video.mp4")
     }
+
+    // MARK: - 16. Lookup Tab Recent Artist History & Catalog Results
+
+    func testLookupRecentArtistsDeduplicationAndClear() {
+        let svc = TrendingArtistsService.shared
+        let original = svc.recentLookupArtists
+        defer {
+            svc.clearRecentLookups()
+            for name in original.reversed() {
+                svc.recordLookupArtist(name)
+            }
+        }
+
+        svc.clearRecentLookups()
+        XCTAssertTrue(svc.recentLookupArtists.isEmpty)
+
+        svc.recordLookupArtist("Kanye West")
+        svc.recordLookupArtist("C418")
+        svc.recordLookupArtist("kanye west")
+        XCTAssertEqual(svc.recentLookupArtists.count, 2, "Duplicate artist lookups must deduplicate case-insensitively")
+        XCTAssertEqual(svc.recentLookupArtists.first?.lowercased(), "kanye west", "Most recent lookup must move to front")
+
+        let emptyResults = LookupCatalogResults(artists: [], albums: [], songs: [])
+        XCTAssertTrue(emptyResults.isEmpty)
+    }
 }

@@ -677,9 +677,17 @@ struct ArtistReleaseDetailView: View {
                         .font(.title3.weight(.heavy))
                         .multilineTextAlignment(.center)
 
-                    Text("\(release.artistName)\(release.releaseYearText.isEmpty ? "" : " • \(release.releaseYearText)")")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.red)
+                    NavigationLink {
+                        ArtistProfileView(
+                            artistName: release.artistName,
+                            showPlayerSheet: showPlayerSheet
+                        )
+                    } label: {
+                        Text("\(release.artistName)\(release.releaseYearText.isEmpty ? "" : " • \(release.releaseYearText)")")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.red)
+                    }
+                    .buttonStyle(.plain)
 
                     if let genre = release.genre {
                         Text("\(genre) • \(release.trackCount) \(release.trackCount == 1 ? "Track" : "Tracks")")
@@ -723,6 +731,7 @@ struct ArtistReleaseDetailView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(tracks) { track in
+                        let localMatch = offlineTrackMatch(for: track)
                         HStack(spacing: 12) {
                             Text("\(track.trackNumber)")
                                 .font(.caption.weight(.bold).monospacedDigit())
@@ -731,19 +740,34 @@ struct ArtistReleaseDetailView: View {
 
                             Button {
                                 Task {
+                                    if let localMatch {
+                                        _ = mediaManager.play(localMatch)
+                                        showPlayerSheet?.wrappedValue = true
+                                        return
+                                    }
                                     busyTrackKey = track.id
-                                    _ = await trendingService.playArtistTrackAdFree(
+                                    let played = await trendingService.playArtistTrackAdFree(
                                         title: track.title,
                                         artist: track.artistName.isEmpty ? release.artistName : track.artistName
                                     )
                                     busyTrackKey = nil
+                                    if played {
+                                        showPlayerSheet?.wrappedValue = true
+                                    }
                                 }
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(track.title)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
+                                    HStack(spacing: 5) {
+                                        Text(track.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if localMatch != nil {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(.green)
+                                        }
+                                    }
                                     if let d = track.durationSeconds {
                                         Text(MediaTimeFormatter.format(d))
                                             .font(.caption2.monospacedDigit())
@@ -757,6 +781,10 @@ struct ArtistReleaseDetailView: View {
 
                             if busyTrackKey == track.id {
                                 ProgressView().scaleEffect(0.8)
+                            } else if localMatch != nil {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.green.opacity(0.85))
                             } else {
                                 Button {
                                     Task {
@@ -788,6 +816,16 @@ struct ArtistReleaseDetailView: View {
             isLoadingTracks = true
             tracks = await trendingService.fetchReleaseTracks(collectionId: release.collectionId)
             isLoadingTracks = false
+        }
+    }
+
+    private func offlineTrackMatch(for track: ArtistReleaseTrackItem) -> MediaItem? {
+        let targetTitle = ArtistDatabase.normalizeLookupKey(track.title)
+        guard !targetTitle.isEmpty else { return nil }
+        return mediaManager.items.first { item in
+            guard !item.relativePath.hasPrefix("__remote__/") else { return false }
+            let itemKey = ArtistDatabase.normalizeLookupKey(item.displayTitle)
+            return itemKey == targetTitle || itemKey.contains(targetTitle)
         }
     }
 
@@ -982,6 +1020,449 @@ struct TrendingArtistsHubView: View {
                 " Next auto-refresh: 12:00 AM (\($0.formatted(date: .abbreviated, time: .omitted)))."
             } ?? ""
             Text("\(lastText)\(nextText) Big chart stars and emerging indie/underground artists discovered daily at 12:00 AM are automatically added to your Artist Database (\(ArtistDatabase.totalCatalogCount) total).")
+        }
+    }
+}
+
+// MARK: - Middle Tab: Artist, Album & Song Lookup
+
+struct LookupTabView: View {
+    @Environment(MediaManager.self) private var mediaManager
+    @Environment(TrendingArtistsService.self) private var trendingService
+    @Binding var showPlayerSheet: Bool
+
+    @State private var query = ""
+    @State private var results = LookupCatalogResults(artists: [], albums: [], songs: [])
+    @State private var isSearching = false
+    @State private var searchTask: Task<Void, Never>?
+    @State private var busySongID: String?
+    @FocusState private var isSearchFocused: Bool
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    searchBar
+
+                    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.count < 2 {
+                        emptyQueryContent
+                    } else if isSearching && results.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Searching artists, albums & songs…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 40)
+                    } else if results.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                            Text("No matches for \"\(trimmed)\"")
+                                .font(.subheadline.weight(.semibold))
+                            NavigationLink {
+                                ArtistProfileView(artistName: trimmed, showPlayerSheet: $showPlayerSheet)
+                            } label: {
+                                Label("Open \"\(trimmed)\" Artist Profile", systemImage: "person.crop.circle")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 36)
+                    } else {
+                        liveResultsContent
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("Lookup")
+            .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+            .task {
+                if trendingService.artists.isEmpty {
+                    await trendingService.refreshTrendingArtistsIfNeeded(force: false)
+                }
+            }
+            .onChange(of: query) { _, newValue in
+                scheduleSearch(for: newValue)
+            }
+        }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search any artist, album, or song", text: $query)
+                    .textInputAutocapitalization(.words)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .focused($isSearchFocused)
+                    .onSubmit {
+                        scheduleSearch(for: query, immediate: true)
+                    }
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        results = LookupCatalogResults(artists: [], albums: [], songs: [])
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            if isSearchFocused || !query.isEmpty {
+                Button("Cancel") {
+                    query = ""
+                    results = LookupCatalogResults(artists: [], albums: [], songs: [])
+                    isSearchFocused = false
+                }
+                .font(.subheadline.weight(.medium))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var emptyQueryContent: some View {
+        if !trendingService.recentLookupArtists.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Recent Lookups")
+                        .font(.headline)
+                    Spacer()
+                    Button("Clear") {
+                        trendingService.clearRecentLookups()
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(trendingService.recentLookupArtists, id: \.self) { name in
+                            NavigationLink {
+                                ArtistProfileView(artistName: name, showPlayerSheet: $showPlayerSheet)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text(name)
+                                        .font(.subheadline.weight(.medium))
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(Color(.secondarySystemBackground), in: Capsule())
+                                .foregroundStyle(.primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+
+        if !trendingService.artists.isEmpty {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Trending Artists")
+                    .font(.headline)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(trendingService.artists.prefix(15).enumerated()), id: \.element.id) { idx, artist in
+                        NavigationLink {
+                            ArtistProfileView(
+                                artistName: artist.name,
+                                seedITunesID: artist.iTunesArtistID,
+                                seedDeezerID: artist.deezerArtistID,
+                                seedImageURL: artist.imageURL,
+                                showPlayerSheet: $showPlayerSheet
+                            )
+                            .onAppear { trendingService.recordLookupArtist(artist.name) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                artistAvatar(url: artist.imageURL, name: artist.name)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(artist.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if let genre = artist.genre, !genre.isEmpty {
+                                        Text(genre)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx < min(trendingService.artists.count, 15) - 1 {
+                            Divider().padding(.leading, 68)
+                        }
+                    }
+                }
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var liveResultsContent: some View {
+        if !results.artists.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Artists")
+                    .font(.headline)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(results.artists.enumerated()), id: \.element.id) { idx, artist in
+                        NavigationLink {
+                            ArtistProfileView(
+                                artistName: artist.name,
+                                seedITunesID: artist.iTunesArtistID,
+                                seedImageURL: artist.artworkURL,
+                                showPlayerSheet: $showPlayerSheet
+                            )
+                            .onAppear { trendingService.recordLookupArtist(artist.name) }
+                        } label: {
+                            HStack(spacing: 12) {
+                                artistAvatar(url: artist.artworkURL, name: artist.name)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(artist.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if let genre = artist.genre, !genre.isEmpty {
+                                        Text(genre)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx < results.artists.count - 1 {
+                            Divider().padding(.leading, 68)
+                        }
+                    }
+                }
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+
+        if !results.albums.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Albums")
+                    .font(.headline)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(results.albums.enumerated()), id: \.element.id) { idx, album in
+                        NavigationLink {
+                            ArtistReleaseDetailView(release: album, showPlayerSheet: $showPlayerSheet)
+                        } label: {
+                            HStack(spacing: 12) {
+                                AsyncImage(url: album.artworkURL) { img in
+                                    img.resizable().scaledToFill()
+                                } placeholder: {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.secondary.opacity(0.2))
+                                        .overlay {
+                                            Image(systemName: "square.stack")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                }
+                                .frame(width: 48, height: 48)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(album.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    let metaParts = [
+                                        album.artistName,
+                                        album.releaseYearText.isEmpty ? nil : album.releaseYearText,
+                                        album.trackCount > 0 ? "\(album.trackCount) songs" : nil
+                                    ].compactMap { $0 }
+                                    Text(metaParts.joined(separator: " • "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx < results.albums.count - 1 {
+                            Divider().padding(.leading, 72)
+                        }
+                    }
+                }
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+
+        if !results.songs.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Songs")
+                    .font(.headline)
+
+                VStack(spacing: 0) {
+                    ForEach(Array(results.songs.enumerated()), id: \.element.id) { idx, song in
+                        let localMatch = offlineSongMatch(title: song.title)
+                        Button {
+                            Task {
+                                if let localMatch {
+                                    _ = mediaManager.play(localMatch)
+                                    showPlayerSheet = true
+                                    return
+                                }
+                                busySongID = song.id
+                                let played = await trendingService.playArtistTrackAdFree(
+                                    title: song.title,
+                                    artist: song.artistName
+                                )
+                                busySongID = nil
+                                if played {
+                                    showPlayerSheet = true
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                AsyncImage(url: song.artworkURL) { img in
+                                    img.resizable().scaledToFill()
+                                } placeholder: {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.secondary.opacity(0.2))
+                                        .overlay {
+                                            Image(systemName: "music.note")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                }
+                                .frame(width: 44, height: 44)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 5) {
+                                        Text(song.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if localMatch != nil {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(.green)
+                                        }
+                                    }
+                                    let durText = song.durationSeconds.map { MediaTimeFormatter.format($0) }
+                                    let sub = [song.artistName, durText].compactMap { $0 }.joined(separator: " • ")
+                                    Text(sub)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if busySongID == song.id {
+                                    ProgressView().scaleEffect(0.8)
+                                } else {
+                                    Image(systemName: "play.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if idx < results.songs.count - 1 {
+                            Divider().padding(.leading, 68)
+                        }
+                    }
+                }
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+    }
+
+    private func artistAvatar(url: URL?, name: String) -> some View {
+        AsyncImage(url: url) { img in
+            img.resizable().scaledToFill()
+        } placeholder: {
+            Circle()
+                .fill(Color.accentColor.opacity(0.18))
+                .overlay {
+                    Text(String(name.prefix(1)).uppercased())
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color.accentColor)
+                }
+        }
+        .frame(width: 44, height: 44)
+        .clipShape(Circle())
+    }
+
+    private func offlineSongMatch(title: String) -> MediaItem? {
+        let key = ArtistDatabase.normalizeLookupKey(title)
+        guard !key.isEmpty else { return nil }
+        return mediaManager.items.first { item in
+            guard !item.relativePath.hasPrefix("__remote__/") else { return false }
+            let itemKey = ArtistDatabase.normalizeLookupKey(item.displayTitle)
+            return itemKey == key || itemKey.contains(key)
+        }
+    }
+
+    private func scheduleSearch(for text: String, immediate: Bool = false) {
+        searchTask?.cancel()
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else {
+            isSearching = false
+            results = LookupCatalogResults(artists: [], albums: [], songs: [])
+            return
+        }
+        isSearching = true
+        searchTask = Task {
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            let found = await trendingService.searchCatalog(query: trimmed)
+            guard !Task.isCancelled else { return }
+            results = found
+            isSearching = false
         }
     }
 }

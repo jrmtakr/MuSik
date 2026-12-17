@@ -142,6 +142,33 @@ struct SimilarArtistItem: Identifiable, Hashable {
     let deezerArtistID: Int?
 }
 
+struct LookupArtistMatch: Identifiable, Hashable, Sendable {
+    var id: String { "\(iTunesArtistID ?? 0)-\(ArtistDatabase.normalizeLookupKey(name))" }
+    let name: String
+    let genre: String?
+    let iTunesArtistID: Int?
+    let artworkURL: URL?
+}
+
+struct LookupSongMatch: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let artistName: String
+    let albumName: String?
+    let durationSeconds: Double?
+    let artworkURL: URL?
+}
+
+struct LookupCatalogResults: Sendable {
+    let artists: [LookupArtistMatch]
+    let albums: [ArtistReleaseItem]
+    let songs: [LookupSongMatch]
+
+    var isEmpty: Bool {
+        artists.isEmpty && albums.isEmpty && songs.isEmpty
+    }
+}
+
 struct ArtistProfileBundle {
     let canonicalName: String
     let genre: String?
@@ -171,9 +198,13 @@ final class TrendingArtistsService {
     private var state = TrendingArtistsPersistedState()
     var isRefreshing = false
     var isLoadingSongs = false
+    var isLoadingBuzzingAlbums = false
+    var buzzingAlbums: [ArtistReleaseItem] = []
+    var recentLookupArtists: [String] = UserDefaults.standard.stringArray(forKey: "musicplayer.lookup.recentArtists") ?? []
     var resolvingSongID: String?
     var lastStatusMessage: String?
     var artistPhotoVersion: Int = 0
+    @ObservationIgnored private var lastBuzzingAlbumsRefreshedAt: Date?
 
     @ObservationIgnored private var midnightRefreshTimer: Timer?
     @ObservationIgnored private var didRegisterBGTask = false
@@ -1869,6 +1900,262 @@ final class TrendingArtistsService {
             }
         }
         return out
+    }
+
+    // MARK: - Artist / Album / Song Catalog Lookup & Buzzing Albums
+
+    func recordLookupArtist(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let key = ArtistDatabase.normalizeLookupKey(trimmed)
+        var updated = recentLookupArtists.filter { ArtistDatabase.normalizeLookupKey($0) != key }
+        updated.insert(trimmed, at: 0)
+        if updated.count > 10 {
+            updated = Array(updated.prefix(10))
+        }
+        recentLookupArtists = updated
+        UserDefaults.standard.set(updated, forKey: "musicplayer.lookup.recentArtists")
+    }
+
+    func clearRecentLookups() {
+        recentLookupArtists = []
+        UserDefaults.standard.removeObject(forKey: "musicplayer.lookup.recentArtists")
+    }
+
+    func refreshBuzzingAlbumsIfNeeded(force: Bool = false) async {
+        if !force, !buzzingAlbums.isEmpty,
+           let last = lastBuzzingAlbumsRefreshedAt,
+           Date().timeIntervalSince(last) < 60 * 30 {
+            return
+        }
+        guard !isLoadingBuzzingAlbums else { return }
+        isLoadingBuzzingAlbums = true
+        defer { isLoadingBuzzingAlbums = false }
+
+        let fetched = await Self.fetchBuzzingAlbumsFeed()
+        if !fetched.isEmpty {
+            buzzingAlbums = fetched
+            lastBuzzingAlbumsRefreshedAt = Date()
+        }
+    }
+
+    private static func fetchBuzzingAlbumsFeed() async -> [ArtistReleaseItem] {
+        guard let url = URL(string: "https://rss.applemarketingtools.com/api/v2/us/music/most-played/20/albums.json") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let feed = root["feed"] as? [String: Any],
+              let results = feed["results"] as? [[String: Any]] else {
+            return []
+        }
+
+        let isoFmt = DateFormatter()
+        isoFmt.dateFormat = "yyyy-MM-dd"
+        isoFmt.locale = Locale(identifier: "en_US_POSIX")
+
+        var out: [ArtistReleaseItem] = []
+        var seenIDs = Set<Int>()
+        for entry in results {
+            guard let idStr = entry["id"] as? String,
+                  let collectionId = Int(idStr),
+                  seenIDs.insert(collectionId).inserted,
+                  let title = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty,
+                  let artist = (entry["artistName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !artist.isEmpty,
+                  artist.lowercased() != "various artists",
+                  !isBlockedCompilationTitle(title) else {
+                continue
+            }
+            let artRaw = (entry["artworkUrl100"] as? String)?.replacingOccurrences(of: "100x100", with: "600x600")
+            let releaseDateStr = entry["releaseDate"] as? String
+            let parsedDate = releaseDateStr.flatMap { isoFmt.date(from: $0) }
+            let yearText = releaseDateStr.map { String($0.prefix(4)) } ?? ""
+            let genres = (entry["genres"] as? [[String: Any]])?.compactMap { $0["name"] as? String }
+            let primaryGenre = genres?.first(where: { $0.lowercased() != "music" }) ?? genres?.first
+
+            out.append(ArtistReleaseItem(
+                collectionId: collectionId,
+                title: title,
+                artistName: artist,
+                releaseDate: parsedDate,
+                releaseYearText: yearText,
+                artworkURL: artRaw.flatMap(URL.init(string:)),
+                trackCount: 0,
+                genre: primaryGenre,
+                isSingleOrEP: title.lowercased().contains(" - single")
+            ))
+            if out.count >= 12 { break }
+        }
+        return out
+    }
+
+    func searchCatalog(query: String) async -> LookupCatalogResults {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2,
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            return LookupCatalogResults(artists: [], albums: [], songs: [])
+        }
+
+        async let artistsTask = Self.searchITunesArtists(encoded: encoded)
+        async let albumsTask = Self.searchITunesAlbums(encoded: encoded)
+        async let songsTask = Self.searchITunesSongs(encoded: encoded)
+        let (remoteArtists, albums, songs) = await (artistsTask, albumsTask, songsTask)
+
+        // Enrich artist matches with cached artist artwork or matching album/song artwork.
+        var artByArtistKey: [String: URL] = [:]
+        for album in albums {
+            let k = ArtistDatabase.normalizeLookupKey(album.artistName)
+            if artByArtistKey[k] == nil, let url = album.artworkURL {
+                artByArtistKey[k] = url
+            }
+        }
+        for song in songs {
+            let k = ArtistDatabase.normalizeLookupKey(song.artistName)
+            if artByArtistKey[k] == nil, let url = song.artworkURL {
+                artByArtistKey[k] = url
+            }
+        }
+
+        var mergedArtists: [LookupArtistMatch] = []
+        var seenArtistKeys = Set<String>()
+        for a in remoteArtists {
+            let k = ArtistDatabase.normalizeLookupKey(a.name)
+            guard !k.isEmpty, seenArtistKeys.insert(k).inserted else { continue }
+            let cachedArt = state.artistImageURLByKey?[k].flatMap(URL.init(string:))
+            mergedArtists.append(LookupArtistMatch(
+                name: a.name,
+                genre: a.genre ?? ArtistDatabase.genre(forArtist: a.name),
+                iTunesArtistID: a.iTunesArtistID,
+                artworkURL: a.artworkURL ?? cachedArt ?? artByArtistKey[k]
+            ))
+        }
+        // Also surface matching local trending artists if remote search missed them.
+        let lowerQuery = trimmed.lowercased()
+        for rec in state.artists where rec.name.lowercased().contains(lowerQuery) {
+            let k = rec.normalizedKey
+            guard seenArtistKeys.insert(k).inserted else { continue }
+            mergedArtists.append(LookupArtistMatch(
+                name: rec.name,
+                genre: rec.genre,
+                iTunesArtistID: rec.iTunesArtistID,
+                artworkURL: rec.imageURL ?? state.artistImageURLByKey?[k].flatMap(URL.init(string:))
+            ))
+            if mergedArtists.count >= 10 { break }
+        }
+
+        return LookupCatalogResults(
+            artists: Array(mergedArtists.prefix(8)),
+            albums: Array(albums.prefix(8)),
+            songs: Array(songs.prefix(8))
+        )
+    }
+
+    private static func searchITunesArtists(encoded: String) async -> [LookupArtistMatch] {
+        guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=musicArtist&limit=8") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = root["results"] as? [[String: Any]] else {
+            return []
+        }
+        return results.compactMap { row in
+            guard let name = (row["artistName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { return nil }
+            let id = row["artistId"] as? Int
+            let genre = row["primaryGenreName"] as? String
+            return LookupArtistMatch(name: name, genre: genre, iTunesArtistID: id, artworkURL: nil)
+        }
+    }
+
+    private static func searchITunesAlbums(encoded: String) async -> [ArtistReleaseItem] {
+        guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=album&limit=10") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = root["results"] as? [[String: Any]] else {
+            return []
+        }
+        let iso = ISO8601DateFormatter()
+        var seen = Set<Int>()
+        return results.compactMap { row in
+            guard let cid = row["collectionId"] as? Int,
+                  seen.insert(cid).inserted,
+                  let title = (row["collectionName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty,
+                  let artist = (row["artistName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !artist.isEmpty else { return nil }
+            let art = (row["artworkUrl100"] as? String)?.replacingOccurrences(of: "100x100", with: "600x600")
+            let dateStr = row["releaseDate"] as? String
+            let parsedDate = dateStr.flatMap { iso.date(from: $0) }
+            let yearText = dateStr.map { String($0.prefix(4)) } ?? ""
+            let trackCount = row["trackCount"] as? Int ?? 0
+            let genre = row["primaryGenreName"] as? String
+            let isSingle = title.lowercased().contains("- single") || (trackCount > 0 && trackCount <= 3)
+            return ArtistReleaseItem(
+                collectionId: cid,
+                title: title,
+                artistName: artist,
+                releaseDate: parsedDate,
+                releaseYearText: yearText,
+                artworkURL: art.flatMap(URL.init(string:)),
+                trackCount: trackCount,
+                genre: genre,
+                isSingleOrEP: isSingle
+            )
+        }
+    }
+
+    private static func searchITunesSongs(encoded: String) async -> [LookupSongMatch] {
+        guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=song&limit=8") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = root["results"] as? [[String: Any]] else {
+            return []
+        }
+        var seen = Set<String>()
+        return results.compactMap { row in
+            guard let title = (row["trackName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty,
+                  let artist = (row["artistName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !artist.isEmpty else { return nil }
+            let dedupeKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))"
+            guard seen.insert(dedupeKey).inserted else { return nil }
+            let tid = (row["trackId"] as? Int).map(String.init) ?? dedupeKey
+            let album = row["collectionName"] as? String
+            let millis = row["trackTimeMillis"] as? Double
+            let dur = millis.map { $0 / 1000.0 }
+            let art = (row["artworkUrl100"] as? String)?.replacingOccurrences(of: "100x100", with: "300x300")
+            return LookupSongMatch(
+                id: tid,
+                title: title,
+                artistName: artist,
+                albumName: album,
+                durationSeconds: dur,
+                artworkURL: art.flatMap(URL.init(string:))
+            )
+        }
     }
 
     // MARK: - Persistence
