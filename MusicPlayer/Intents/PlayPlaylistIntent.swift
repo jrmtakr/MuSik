@@ -700,7 +700,7 @@ struct AutoPlayRandomPlaylistIntent: AudioPlaybackIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let dialog: String = await MainActor.run {
-            activatePlaybackAudioSessionForIntent()
+            activateSiriAudioSession()
             let manager = MediaManager.shared
             if manager.startBluetoothAutoPlay(forceTakeover: true),
                let playing = manager.currentItem {
