@@ -59,6 +59,7 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
 
 enum SearchEngineOption: String, CaseIterable, Identifiable {
     case youtube = "YouTube"
+    case soundcloud = "SoundCloud"
     case google = "Google"
     case brave = "Brave"
     case duckDuckGo = "DuckDuckGo"
@@ -70,6 +71,7 @@ enum SearchEngineOption: String, CaseIterable, Identifiable {
     var shortBadge: String {
         switch self {
         case .youtube: return "YT"
+        case .soundcloud: return "SC"
         case .google: return "G"
         case .brave: return "Br"
         case .duckDuckGo: return "D"
@@ -81,11 +83,24 @@ enum SearchEngineOption: String, CaseIterable, Identifiable {
     var systemIcon: String {
         switch self {
         case .youtube: return "play.rectangle.fill"
+        case .soundcloud: return "waveform"
         case .google: return "magnifyingglass"
         case .brave: return "shield.fill"
         case .duckDuckGo: return "globe"
         case .bing: return "sparkle.magnifyingglass"
         case .yahoo: return "sparkles"
+        }
+    }
+
+    var homeURLString: String {
+        switch self {
+        case .youtube: return "https://m.youtube.com"
+        case .soundcloud: return "https://m.soundcloud.com"
+        case .google: return "https://www.google.com"
+        case .brave: return "https://search.brave.com"
+        case .duckDuckGo: return "https://duckduckgo.com"
+        case .bing: return "https://www.bing.com"
+        case .yahoo: return "https://search.yahoo.com"
         }
     }
 
@@ -97,6 +112,7 @@ enum SearchEngineOption: String, CaseIterable, Identifiable {
         }
         switch self {
         case .youtube: return URL(string: "https://www.youtube.com/results?search_query=\(encoded)")
+        case .soundcloud: return URL(string: "https://soundcloud.com/search?q=\(encoded)")
         case .google: return URL(string: "https://www.google.com/search?q=\(encoded)")
         case .brave: return URL(string: "https://search.brave.com/search?q=\(encoded)")
         case .duckDuckGo: return URL(string: "https://duckduckgo.com/?q=\(encoded)")
@@ -436,6 +452,7 @@ final class AppSettings {
         static let autoCleanUnlikedMaxGB = "musicplayer.storage.autoCleanMaxGB"
         static let autoPlayOnBluetoothConnect = "musicplayer.bluetooth.autoPlayOnConnect"
         static let cacheAudioOnlyMode = "musicplayer.cache.audioOnlyMode"
+        static let searchEngineDefaultYouTubeV1 = "musicplayer.defaults.searchEngineYouTubeV1"
     }
 
     private static var themeAssetsDirectory: URL {
@@ -483,7 +500,11 @@ final class AppSettings {
         }
 
         self.appearanceMode = AppearanceMode(rawValue: defaults.string(forKey: Keys.appearance) ?? "") ?? .system
-        self.searchEngine = SearchEngineOption(rawValue: defaults.string(forKey: Keys.searchEngine) ?? "") ?? .google
+        if !defaults.bool(forKey: Keys.searchEngineDefaultYouTubeV1) {
+            defaults.set(SearchEngineOption.youtube.rawValue, forKey: Keys.searchEngine)
+            defaults.set(true, forKey: Keys.searchEngineDefaultYouTubeV1)
+        }
+        self.searchEngine = SearchEngineOption(rawValue: defaults.string(forKey: Keys.searchEngine) ?? "") ?? .youtube
         self.adBlockEnabled = defaults.bool(forKey: Keys.adBlockEnabled)
         self.webDarkModeEnabled = defaults.bool(forKey: Keys.webDarkMode)
         self.inlineVideoPlayback = defaults.bool(forKey: Keys.inlineVideoPlayback)

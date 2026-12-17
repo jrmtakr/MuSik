@@ -65,8 +65,6 @@ struct DiscoveryView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     searchBarSection
 
-                    speedDialSection
-
                     if !offlineSongs.isEmpty {
                         shelfSection(
                             title: "Offline Songs",
@@ -208,12 +206,21 @@ struct DiscoveryView: View {
         }
     }
 
+    private func engineAccentColor(_ engine: SearchEngineOption) -> Color {
+        switch engine {
+        case .youtube: return .red
+        case .soundcloud: return .orange
+        default: return .accentColor
+        }
+    }
+
     private var searchBarSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let activeColor = engineAccentColor(settings.searchEngine)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 Menu {
                     Picker("Search Engine", selection: Bindable(settings).searchEngine) {
-                        ForEach(SearchEngineOption.allCases) { engine in
+                        ForEach([SearchEngineOption.youtube, .soundcloud, .google]) { engine in
                             Label(engine.rawValue, systemImage: engine.systemIcon).tag(engine)
                         }
                     }
@@ -221,11 +228,8 @@ struct DiscoveryView: View {
                     Text(settings.searchEngine.shortBadge)
                         .font(.caption.weight(.bold))
                         .frame(width: 28, height: 28)
-                        .background(
-                            (settings.searchEngine == .youtube ? Color.red : Color.accentColor).opacity(0.18),
-                            in: Circle()
-                        )
-                        .foregroundStyle(settings.searchEngine == .youtube ? Color.red : Color.accentColor)
+                        .background(activeColor.opacity(0.18), in: Circle())
+                        .foregroundStyle(activeColor)
                 }
 
                 TextField("Search \(settings.searchEngine.rawValue) or enter web address", text: $searchInput)
@@ -251,77 +255,52 @@ struct DiscoveryView: View {
 
                 Button(action: submitSearch) {
                     Image(systemName: "magnifyingglass")
-                        .foregroundStyle(searchInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .secondary : Color.accentColor)
+                        .foregroundStyle(searchInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .secondary : activeColor)
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    let featuredEngines: [SearchEngineOption] = [.youtube, .google, .brave]
-                    ForEach(featuredEngines) { engine in
-                        let selected = settings.searchEngine == engine
-                        Button {
-                            AppHaptics.selection()
+            HStack(spacing: 8) {
+                let featuredEngines: [SearchEngineOption] = [.youtube, .soundcloud, .google]
+                ForEach(featuredEngines) { engine in
+                    let selected = settings.searchEngine == engine
+                    let color = engineAccentColor(engine)
+                    Button {
+                        AppHaptics.selection()
+                        if selected && searchInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            openURLInBrowser(engine.homeURLString, title: engine.rawValue)
+                        } else {
                             settings.searchEngine = engine
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: engine.systemIcon)
-                                    .font(.caption2.weight(.bold))
-                                Text(engine.rawValue)
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(
-                                selected
-                                    ? (engine == .youtube ? Color.red.opacity(0.20) : Color.accentColor.opacity(0.20))
-                                    : Color(.secondarySystemBackground),
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule().strokeBorder(
-                                    selected
-                                        ? (engine == .youtube ? Color.red.opacity(0.55) : Color.accentColor.opacity(0.55))
-                                        : Color.clear,
-                                    lineWidth: 1
-                                )
-                            )
-                            .foregroundStyle(
-                                selected
-                                    ? (engine == .youtube ? Color.red : Color.accentColor)
-                                    : Color.primary
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Menu {
-                        ForEach(SearchEngineOption.allCases) { engine in
-                            Button {
-                                settings.searchEngine = engine
-                            } label: {
-                                Label(engine.rawValue, systemImage: settings.searchEngine == engine ? "checkmark" : engine.systemIcon)
+                            if !searchInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                submitSearch()
                             }
                         }
                     } label: {
-                        let extraSelected = !featuredEngines.contains(settings.searchEngine)
-                        HStack(spacing: 4) {
-                            Text(extraSelected ? settings.searchEngine.rawValue : "More")
-                                .font(.caption.weight(.semibold))
-                            Image(systemName: "chevron.down")
+                        HStack(spacing: 5) {
+                            Image(systemName: engine.systemIcon)
                                 .font(.caption2.weight(.bold))
+                                .foregroundStyle(color)
+                            Text(engine.rawValue)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
                         }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
                         .background(
-                            extraSelected ? Color.accentColor.opacity(0.20) : Color(.secondarySystemBackground),
+                            selected ? color.opacity(0.18) : Color(.secondarySystemBackground),
                             in: Capsule()
                         )
-                        .foregroundStyle(extraSelected ? Color.accentColor : .secondary)
+                        .overlay(
+                            Capsule().strokeBorder(
+                                selected ? color.opacity(0.55) : Color.clear,
+                                lineWidth: 1
+                            )
+                        )
+                        .foregroundStyle(selected ? color : Color.primary)
                     }
+                    .buttonStyle(.plain)
                 }
             }
         }
