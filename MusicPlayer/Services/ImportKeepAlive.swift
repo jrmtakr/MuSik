@@ -30,11 +30,19 @@ final class ImportKeepAlive {
 
     private init() {}
 
+    /// When the user has a loaded/paused track in MuseJRM, keep `.playback` WITHOUT `.mixWithOthers`
+    /// so iOS never evicts MuseJRM from Control Center or the Lock Screen when the user pauses.
+    /// Only mix with other apps when MuseJRM has no loaded track (e.g. importing while listening to Spotify).
+    nonisolated static func audioSessionOptions(hasLoadedTrack: Bool) -> AVAudioSession.CategoryOptions {
+        hasLoadedTrack ? [] : [.mixWithOthers]
+    }
+
     func start() {
         guard Self.isEnabled, player == nil else { return }
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            let options = Self.audioSessionOptions(hasLoadedTrack: MediaManager.shared.currentItem != nil)
+            try session.setCategory(.playback, mode: .default, options: options)
             try session.setActive(true)
             let silent = try AVAudioPlayer(data: Self.silentWAV(seconds: 2))
             silent.numberOfLoops = -1

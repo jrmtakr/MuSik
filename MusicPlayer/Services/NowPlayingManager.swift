@@ -156,12 +156,16 @@ final class NowPlayingManager {
             info[MPMediaItemPropertyArtwork] = artwork
         }
 
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = info
+        center.playbackState = playbackRate > 0 ? .playing : .paused
         MPRemoteCommandCenter.shared().likeCommand.isActive = isFavorite
     }
 
     static func clear() {
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        let center = MPNowPlayingInfoCenter.default()
+        center.nowPlayingInfo = nil
+        center.playbackState = .stopped
         MPRemoteCommandCenter.shared().likeCommand.isActive = false
     }
 }

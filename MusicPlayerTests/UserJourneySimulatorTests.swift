@@ -1,5 +1,6 @@
 import AppIntents
 import AVFoundation
+import MediaPlayer
 import Network
 import XCTest
 @testable import MusicPlayer
@@ -676,5 +677,44 @@ final class UserJourneySimulatorTests: XCTestCase {
             SongIdentificationService.shouldAllowHeavyVocalML(isImporting: false, isBackgrounded: false),
             "Heavy vocal ML runs cleanly when foregrounded and not importing"
         )
+    }
+
+    // MARK: - 12. Control Center / Lock Screen Now Playing Persistence on Pause
+
+    func testControlCenterNowPlayingPersistsWhenPausedInBackground() {
+        XCTAssertFalse(
+            ImportKeepAlive.audioSessionOptions(hasLoadedTrack: true).contains(.mixWithOthers),
+            "Must NOT set .mixWithOthers when a track is loaded/paused — iOS immediately removes the app from Control Center if .mixWithOthers is active"
+        )
+        XCTAssertTrue(
+            ImportKeepAlive.audioSessionOptions(hasLoadedTrack: false).contains(.mixWithOthers),
+            "When no track is loaded in MuseJRM, background import keep-alive should still mix with other audio apps"
+        )
+
+        NowPlayingManager.updateNowPlayingInfo(
+            title: "Stronger",
+            artist: "Kanye West",
+            duration: 311,
+            elapsed: 42,
+            artworkImage: nil,
+            playbackRate: 1.0
+        )
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().playbackState, .playing)
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "Stronger")
+
+        NowPlayingManager.updateNowPlayingInfo(
+            title: "Stronger",
+            artist: "Kanye West",
+            duration: 311,
+            elapsed: 42,
+            artworkImage: nil,
+            playbackRate: 0.0
+        )
+        XCTAssertNotNil(MPNowPlayingInfoCenter.default().nowPlayingInfo, "Paused track must stay in Control Center / Lock Screen")
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().playbackState, .paused)
+
+        NowPlayingManager.clear()
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().playbackState, .stopped)
     }
 }
