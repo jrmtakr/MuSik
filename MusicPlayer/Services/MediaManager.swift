@@ -723,22 +723,30 @@ final class MediaManager {
             return true
         }
         if forceTakeover {
-            ImportKeepAlive.shared.stop(preservingPlaybackSession: true)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    ImportKeepAlive.shared.stop(preservingPlaybackSession: true)
+                }
+            } else {
+                Task { @MainActor in
+                    ImportKeepAlive.shared.stop(preservingPlaybackSession: true)
+                }
+            }
             let session = AVAudioSession.sharedInstance()
             try? session.setCategory(.playback, mode: .default)
             try? session.setActive(true)
         }
 
-        let nonEmptyPlaylists = playlists.compactMap { pl -> (MediaPlaylist, [MediaItem])? in
+        let nonEmptyPlaylists = playlists.compactMap { pl -> (id: UUID, tracks: [MediaItem])? in
             let tracks = items(in: pl)
-            return tracks.isEmpty ? nil : (pl, tracks)
+            return tracks.isEmpty ? nil : (pl.id, tracks)
         }
 
         let started: Bool
         if let chosen = nonEmptyPlaylists.randomElement(),
-           let firstTrack = chosen.1.randomElement() {
+           let firstTrack = chosen.tracks.randomElement() {
             isShuffleEnabled = true
-            started = play(firstTrack, inPlaylist: chosen.0.id)
+            started = play(firstTrack, inPlaylist: chosen.id)
         } else {
             let offlineTracks = items.filter { !$0.relativePath.hasPrefix("__remote__/") }
             if let firstTrack = offlineTracks.randomElement() {
