@@ -189,6 +189,7 @@ enum SongAudioListener {
         maxSeconds: Double = 15 * 60,
         allowModelDownload: Bool = true,
         languageHint: String? = nil,
+        lyricHintLines: [String]? = nil,
         onProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
     ) async -> ListenSummary {
         let langCtx = detectLanguageContext(title: titleHint ?? fileURL.deletingPathExtension().lastPathComponent, artist: artistHint)
@@ -200,7 +201,16 @@ enum SongAudioListener {
             return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental)
         }
         let effectiveHint = languageHint ?? whisperLanguageHint(title: titleHint, artist: artistHint)
-        let promptHint = speechPromptHint(title: titleHint, artist: artistHint)
+        let promptHint: String?
+        if let lyricHintLines, !lyricHintLines.isEmpty {
+            promptHint = WhisperTranscriptionEngine.buildTranscriptionPrompt(
+                title: titleHint,
+                artist: artistHint,
+                nearbyLines: lyricHintLines
+            )
+        } else {
+            promptHint = speechPromptHint(title: titleHint, artist: artistHint)
+        }
 
         if let summary = await WhisperTranscriptionEngine.shared.transcribeWholeFileSummary(
             fileURL: fileURL,

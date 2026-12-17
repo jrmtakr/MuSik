@@ -100,6 +100,42 @@ actor WhisperTranscriptionEngine {
     /// Whisper large-v3 turbo (compressed, 632 MB): far more accurate on sung and rapped lyrics than small. If it
     /// can't load on this phone, small and then base are used instead.
     static let primaryVariantName = "openai_whisper-large-v3-v20240930_turbo_632MB"
+    /// Saved onto finalized lyrics so shipping a newer Whisper model triggers a one-time re-check on low-confidence tracks.
+    nonisolated static let currentModelVersion = primaryVariantName
+    /// Maximum prompt tokens passed to `DecodingOptions.promptTokens` (~200 tokens keeps Whisper focused without bloating context).
+    nonisolated static let maxPromptTokens = 200
+
+    /// Builds a clean Whisper context prompt from song title, artist, and nearby lyric or previously transcribed lines.
+    nonisolated static func buildTranscriptionPrompt(
+        title: String?,
+        artist: String?,
+        nearbyLines: [String] = [],
+        maxChars: Int = 680
+    ) -> String? {
+        var parts: [String] = []
+        let cleanTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTitle.isEmpty && !cleanArtist.isEmpty {
+            parts.append("\(cleanTitle) by \(cleanArtist).")
+        } else if !cleanTitle.isEmpty {
+            parts.append("\(cleanTitle).")
+        } else if !cleanArtist.isEmpty {
+            parts.append("\(cleanArtist).")
+        }
+
+        let cleanedLines = nearbyLines
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !cleanedLines.isEmpty {
+            parts.append(cleanedLines.joined(separator: " / "))
+        }
+        guard !parts.isEmpty else { return nil }
+        let combined = parts.joined(separator: " ")
+        if combined.count <= maxChars {
+            return combined
+        }
+        return String(combined.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     static let fallbackVariantNames = ["openai_whisper-small", "openai_whisper-base"]
     private static let savedFolderDefaultsKey = "musejrm.whisper.modelFolder.v3"
     /// Time cap for loading/compiling the model on device (the download itself is not capped). The first setup of
@@ -483,13 +519,12 @@ actor WhisperTranscriptionEngine {
             noSpeechThreshold: 0.92,
             chunkingStrategy: nil
         )
-        // Context hint (song title / artist only, never candidate lyrics, so the transcript can't just echo
-        // the lyrics we are trying to verify). Helps names, slang and script choice (e.g. Japanese titles).
+        // Context hint (title, artist, and optional nearby downloaded or previous transcribed lines), capped at ~200 tokens.
         if let promptHint, !promptHint.isEmpty, let tokenizer = kit.tokenizer {
             let promptTokens = tokenizer.encode(text: " " + promptHint)
                 .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
             if !promptTokens.isEmpty {
-                options.promptTokens = Array(promptTokens.prefix(48))
+                options.promptTokens = Array(promptTokens.prefix(Self.maxPromptTokens))
             }
         }
 
@@ -662,7 +697,7 @@ actor WhisperTranscriptionEngine {
                 if openingRMS > 0.03 {
                     let rescueSamples = Array(pcm.samples[0..<min(pcm.samples.count, Int(16.0 * Double(WhisperKit.sampleRate)))])
                     let rescueLang = dominantLang ?? languageHint ?? "en"
-                    let rescueOpts = DecodingOptions(
+                    var rescueOpts = DecodingOptions(
                         verbose: false,
                         task: .transcribe,
                         language: rescueLang,
@@ -678,6 +713,21 @@ actor WhisperTranscriptionEngine {
                         noSpeechThreshold: 0.96,
                         chunkingStrategy: nil
                     )
+                    if let tokenizer = kit.tokenizer {
+                        let existingSnippet = words.prefix(24).map(\.rawText).joined(separator: " ")
+                        let rescuePrompt = Self.buildTranscriptionPrompt(
+                            title: promptHint,
+                            artist: nil,
+                            nearbyLines: existingSnippet.isEmpty ? [] : [existingSnippet]
+                        )
+                        if let rescuePrompt, !rescuePrompt.isEmpty {
+                            let rescueTokens = tokenizer.encode(text: " " + rescuePrompt)
+                                .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+                            if !rescueTokens.isEmpty {
+                                rescueOpts.promptTokens = Array(rescueTokens.prefix(Self.maxPromptTokens))
+                            }
+                        }
+                    }
                     if let rescueResults = try? await kit.transcribe(audioArray: rescueSamples, decodeOptions: rescueOpts) {
                         let rescued = extractWords(from: rescueResults, timeUpperBound: firstWordTime - 0.15).words
                         if !rescued.isEmpty {

@@ -717,4 +717,161 @@ final class UserJourneySimulatorTests: XCTestCase {
         XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo)
         XCTAssertEqual(MPNowPlayingInfoCenter.default().playbackState, .stopped)
     }
+
+    // MARK: - 13. Safer Line-by-Line Lyrics Check, Prompt Hints, Model Metadata & Poor-Fit Timing Fallback
+
+    func testSaferLyricsCheckAllFourScenarios() {
+        func makeHeard(_ lines: [(Double, String)]) -> [HeardWord] {
+            var out: [HeardWord] = []
+            for (t, text) in lines {
+                let words = text.split(separator: " ").map(String.init)
+                for (i, w) in words.enumerated() {
+                    let wt = t + Double(i) * 0.25
+                    out.append(HeardWord(token: w.lowercased(), rawText: w, time: wt, endTime: wt + 0.2))
+                }
+            }
+            return out
+        }
+
+        // 1. Song with correct lyrics (even with parentheticals, punctuation, and ~20-30% Whisper word errors):
+        //    No line changes, no unsure lines, high matchScore, and ForcedAligner tightens good lines while
+        //    keeping downloaded line time for any poor-fit line.
+        let correctLyrics = ResolvedTrackLyrics(
+            cacheKey: "k_correct",
+            trackTitle: "Stronger",
+            artistName: "Kanye West",
+            isTimeSynced: true,
+            sourceLabel: "Synced Lyrics",
+            attributionText: "LRCLIB",
+            syncedOffsetSeconds: 0,
+            expectedDurationSeconds: 180,
+            lines: [
+                SyncedLyricLine(startTime: 10, endTime: 14, text: "Work it, make it, do it, makes us (yeah)"),
+                SyncedLyricLine(startTime: 15, endTime: 19, text: "Harder, better, faster, stronger!"),
+                SyncedLyricLine(startTime: 20, endTime: 24, text: "N-now that that don't kill me"),
+                SyncedLyricLine(startTime: 25, endTime: 29, text: "Can only make me stronger")
+            ]
+        )
+        let heardCorrect = makeHeard([
+            (10.2, "work it make it do it makes us"),
+            (15.1, "harder better faster strong"), // 1 word off (75% match >= 60%)
+            (20.0, "now that that dont kill me"),
+            (25.2, "can only make me stronger")
+        ])
+        let evalCorrect = SyncedLyricsService.evaluateLineByLine(lyrics: correctLyrics, heard: heardCorrect, audioDuration: 180)
+        XCTAssertFalse(evalCorrect.shouldFallbackToWhisper, "Correct lyrics must NOT fall back to Whisper")
+        XCTAssertEqual(evalCorrect.unsureLineCount, 0, "Matching lines with minor Whisper noise must not be marked unsure")
+        XCTAssertEqual(evalCorrect.lyrics.lines.map(\.text), correctLyrics.lines.map(\.text), "No line text changes on correct lyrics")
+        XCTAssertGreaterThanOrEqual(evalCorrect.matchScore, 0.99)
+
+        // ForcedAligner per-line poor-fit fallback: line 0 fits well (word times applied),
+        // line 1 has poor fit (downloaded line time 15..19 preserved instead of bad word times).
+        let alignTarget = ResolvedTrackLyrics(
+            cacheKey: "k_align", trackTitle: "Stronger", artistName: "Kanye West",
+            isTimeSynced: true, sourceLabel: "Synced Lyrics", attributionText: nil, syncedOffsetSeconds: 0,
+            lines: [
+                SyncedLyricLine(startTime: 10.0, endTime: 14.0, text: "ai"),
+                SyncedLyricLine(startTime: 15.0, endTime: 19.0, text: "ou")
+            ]
+        )
+        let alignWords = ForcedAligner.wordsToAlign(alignTarget.lines)
+        let timed = ForcedAligner.applyTimings(
+            to: alignTarget,
+            words: alignWords,
+            tokenFrames: [50, 55, 800, 805],
+            lineScores: [0: -0.5, 1: -9.5]
+        )
+        XCTAssertEqual(timed.lines.count, 2)
+        XCTAssertEqual(timed.lines[0].startTime, 1.0, accuracy: 0.01, "Good-fit line gets tightened aligner timing")
+        XCTAssertTrue(timed.lines[0].hasNativeWordTimings)
+        XCTAssertEqual(timed.lines[1].startTime, 15.0, accuracy: 0.01, "Poor-fit line keeps downloaded line start time")
+        XCTAssertEqual(timed.lines[1].endTime, 19.0, accuracy: 0.01, "Poor-fit line keeps downloaded line end time")
+        XCTAssertFalse(timed.lines[1].hasNativeWordTimings, "Poor-fit line clears bad word timings")
+
+        // 2. Sped-up / remix upload (0.8x duration = 144s instead of 180s, with 1 truly different remix line):
+        //    Downloaded lyrics kept, timing scales to fit the file, and ONLY the truly different line is marked unsure.
+        let heardSpedUpRemix = makeHeard([
+            (8.0, "work it make it do it makes us"),         // 10 * 0.8 = 8.0
+            (12.0, "harder better faster stronger"),         // 15 * 0.8 = 12.0
+            (16.0, "dj khaled another one remix drop"),      // truly different remix line at 20 * 0.8 = 16.0
+            (20.0, "can only make me stronger")              // 25 * 0.8 = 20.0
+        ])
+        let evalRemix = SyncedLyricsService.evaluateLineByLine(lyrics: correctLyrics, heard: heardSpedUpRemix, audioDuration: 144)
+        XCTAssertFalse(evalRemix.shouldFallbackToWhisper, "Sped-up remix with mostly matching lines must keep downloaded lyrics")
+        XCTAssertEqual(evalRemix.lyrics.lines.map(\.text), correctLyrics.lines.map(\.text), "Single mismatched line keeps downloaded text")
+        XCTAssertFalse(evalRemix.lyrics.lines[0].isUnsure)
+        XCTAssertFalse(evalRemix.lyrics.lines[1].isUnsure)
+        XCTAssertTrue(evalRemix.lyrics.lines[2].isUnsure, "Only the truly different remix line is marked unsure")
+        XCTAssertFalse(evalRemix.lyrics.lines[3].isUnsure)
+
+        // 3. Wrong upload (completely different song):
+        //    Falls back to Whisper's text, marked low confidence, and re-checks once when a newer model ships.
+        let heardWrongSong = makeHeard([
+            (10.0, "never gonna give you up tonight"),
+            (15.0, "never gonna let you down forever"),
+            (20.0, "never gonna run around and desert"),
+            (25.0, "never gonna make you cry goodbye")
+        ])
+        let evalWrong = SyncedLyricsService.evaluateLineByLine(lyrics: correctLyrics, heard: heardWrongSong, audioDuration: 180)
+        XCTAssertTrue(evalWrong.shouldFallbackToWhisper, "Wrong upload must fall back to Whisper text")
+        XCTAssertLessThan(evalWrong.matchScore, SyncedLyricsService.wholeSongFallbackThreshold)
+
+        let lowConfFinalized = ResolvedTrackLyrics(
+            cacheKey: "k_wrong", trackTitle: "Stronger", artistName: "Kanye West",
+            isTimeSynced: true, sourceLabel: "Transcribed Lyrics", attributionText: nil,
+            syncedOffsetSeconds: 0, alignmentVersion: SyncedLyricsService.currentAlignmentVersion,
+            lyricsModelVersion: "old-whisper-v1", alignerVersion: ForcedAligner.currentAlignerVersion,
+            matchScore: evalWrong.matchScore, usedWhisperText: true, lines: correctLyrics.lines
+        )
+        XCTAssertTrue(
+            SyncedLyricsService.needsModelUpgradeRecheck(
+                lowConfFinalized,
+                currentLyricsModelVersion: "new-whisper-v2",
+                currentAlignerVersion: ForcedAligner.currentAlignerVersion
+            ),
+            "Low-confidence / Whisper-text songs must re-check once when a newer model ships"
+        )
+        let highConfFinalized = ResolvedTrackLyrics(
+            cacheKey: "k_good", trackTitle: "Stronger", artistName: "Kanye West",
+            isTimeSynced: true, sourceLabel: "Synced Lyrics", attributionText: nil,
+            syncedOffsetSeconds: 0, alignmentVersion: SyncedLyricsService.currentAlignmentVersion,
+            lyricsModelVersion: "old-whisper-v1", alignerVersion: ForcedAligner.currentAlignerVersion,
+            matchScore: 0.95, usedWhisperText: false, lines: correctLyrics.lines
+        )
+        XCTAssertFalse(
+            SyncedLyricsService.needsModelUpgradeRecheck(
+                highConfFinalized,
+                currentLyricsModelVersion: "new-whisper-v2",
+                currentAlignerVersion: ForcedAligner.currentAlignerVersion
+            ),
+            "High-confidence downloaded lyrics should not be re-checked unnecessarily on model upgrade"
+        )
+
+        // 4. Song with no lyrics: title + artist + previous 2-3 transcribed lines prompt, and Custom user edits never overwritten.
+        let prompt = WhisperTranscriptionEngine.buildTranscriptionPrompt(
+            title: "Flashing Lights",
+            artist: "Kanye West",
+            nearbyLines: ["She don't believe in shooting stars", "But she believe in shoes and cars"]
+        )
+        XCTAssertNotNil(prompt)
+        XCTAssertTrue(prompt!.contains("Flashing Lights by Kanye West"))
+        XCTAssertTrue(prompt!.contains("shooting stars"))
+        XCTAssertLessThanOrEqual(WhisperTranscriptionEngine.maxPromptTokens, 200)
+
+        let customUserLyrics = ResolvedTrackLyrics(
+            cacheKey: "k_custom", trackTitle: "Stronger", artistName: "Kanye West",
+            isTimeSynced: true, sourceLabel: "Custom Lyrics", attributionText: "User Edited",
+            syncedOffsetSeconds: 0, alignmentVersion: 1,
+            lyricsModelVersion: "old-whisper-v1", alignerVersion: "old-aligner",
+            matchScore: 0.1, usedWhisperText: true, lines: correctLyrics.lines
+        )
+        XCTAssertFalse(
+            SyncedLyricsService.needsModelUpgradeRecheck(
+                customUserLyrics,
+                currentLyricsModelVersion: "new-whisper-v2",
+                currentAlignerVersion: "new-aligner-v2"
+            ),
+            "User-edited Custom lyrics must NEVER be overwritten or re-checked"
+        )
+    }
 }

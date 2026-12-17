@@ -48,9 +48,10 @@ struct SyncedLyricLine: Identifiable, Codable, Hashable, Sendable {
     let isInstrumentalBreak: Bool
     var hasNativeWordTimings: Bool = false
     var isSpokenDialogue: Bool = false
+    var isUnsure: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, startTime, endTime, text, words, isInstrumentalBreak, hasNativeWordTimings, isSpokenDialogue
+        case id, startTime, endTime, text, words, isInstrumentalBreak, hasNativeWordTimings, isSpokenDialogue, isUnsure
     }
 
     init(
@@ -61,7 +62,8 @@ struct SyncedLyricLine: Identifiable, Codable, Hashable, Sendable {
         words: [LyricWordTiming] = [],
         isInstrumentalBreak: Bool = false,
         hasNativeWordTimings: Bool = false,
-        isSpokenDialogue: Bool = false
+        isSpokenDialogue: Bool = false,
+        isUnsure: Bool = false
     ) {
         self.id = id
         self.startTime = startTime
@@ -71,6 +73,7 @@ struct SyncedLyricLine: Identifiable, Codable, Hashable, Sendable {
         self.isInstrumentalBreak = isInstrumentalBreak
         self.hasNativeWordTimings = hasNativeWordTimings
         self.isSpokenDialogue = isSpokenDialogue
+        self.isUnsure = isUnsure
     }
 
     init(from decoder: Decoder) throws {
@@ -83,6 +86,7 @@ struct SyncedLyricLine: Identifiable, Codable, Hashable, Sendable {
         isInstrumentalBreak = try c.decodeIfPresent(Bool.self, forKey: .isInstrumentalBreak) ?? false
         hasNativeWordTimings = try c.decodeIfPresent(Bool.self, forKey: .hasNativeWordTimings) ?? false
         isSpokenDialogue = try c.decodeIfPresent(Bool.self, forKey: .isSpokenDialogue) ?? false
+        isUnsure = try c.decodeIfPresent(Bool.self, forKey: .isUnsure) ?? false
     }
 }
 
@@ -97,11 +101,16 @@ struct ResolvedTrackLyrics: Codable, Sendable {
     var tempoScale: Double = 1.0
     var expectedDurationSeconds: Double? = nil
     var alignmentVersion: Int = 1
+    var lyricsModelVersion: String? = nil
+    var alignerVersion: String? = nil
+    var matchScore: Double? = nil
+    var usedWhisperText: Bool = false
     let lines: [SyncedLyricLine]
 
     enum CodingKeys: String, CodingKey {
         case cacheKey, trackTitle, artistName, isTimeSynced, sourceLabel, attributionText
-        case syncedOffsetSeconds, tempoScale, expectedDurationSeconds, alignmentVersion, lines
+        case syncedOffsetSeconds, tempoScale, expectedDurationSeconds, alignmentVersion
+        case lyricsModelVersion, alignerVersion, matchScore, usedWhisperText, lines
     }
 
     init(
@@ -115,6 +124,10 @@ struct ResolvedTrackLyrics: Codable, Sendable {
         tempoScale: Double = 1.0,
         expectedDurationSeconds: Double? = nil,
         alignmentVersion: Int = 1,
+        lyricsModelVersion: String? = nil,
+        alignerVersion: String? = nil,
+        matchScore: Double? = nil,
+        usedWhisperText: Bool = false,
         lines: [SyncedLyricLine]
     ) {
         self.cacheKey = cacheKey
@@ -127,6 +140,10 @@ struct ResolvedTrackLyrics: Codable, Sendable {
         self.tempoScale = tempoScale
         self.expectedDurationSeconds = expectedDurationSeconds
         self.alignmentVersion = alignmentVersion
+        self.lyricsModelVersion = lyricsModelVersion
+        self.alignerVersion = alignerVersion
+        self.matchScore = matchScore
+        self.usedWhisperText = usedWhisperText
         self.lines = lines
     }
 
@@ -142,6 +159,10 @@ struct ResolvedTrackLyrics: Codable, Sendable {
         tempoScale = try c.decodeIfPresent(Double.self, forKey: .tempoScale) ?? 1.0
         expectedDurationSeconds = try c.decodeIfPresent(Double.self, forKey: .expectedDurationSeconds)
         alignmentVersion = try c.decodeIfPresent(Int.self, forKey: .alignmentVersion) ?? 1
+        lyricsModelVersion = try c.decodeIfPresent(String.self, forKey: .lyricsModelVersion)
+        alignerVersion = try c.decodeIfPresent(String.self, forKey: .alignerVersion)
+        matchScore = try c.decodeIfPresent(Double.self, forKey: .matchScore)
+        usedWhisperText = try c.decodeIfPresent(Bool.self, forKey: .usedWhisperText) ?? false
         lines = try c.decode([SyncedLyricLine].self, forKey: .lines)
     }
 }
@@ -170,6 +191,282 @@ final class SyncedLyricsService {
     nonisolated static let maxLRCLIBDurationDiffSeconds: Double = 3.0
     nonisolated static let minimumHeardWordsForCoverageCheck = 30
     nonisolated static let minimumLyricsCoverage = 0.50
+    /// Allow ~30–40% word differences on a single line (Whisper misses ~1 in 5 words on hard songs).
+    nonisolated static let lineWordMatchThreshold = 0.60
+    /// Keep downloaded text on isolated mismatches unless this many lines in a row fail.
+    nonisolated static let consecutiveMismatchRunThreshold = 3
+    /// Fall back to Whisper's text for the whole song only when fewer than 35% of evaluated lines match.
+    nonisolated static let wholeSongFallbackThreshold = 0.35
+    /// Finalized songs below this match score (or using Whisper text) are re-checked once when a newer model ships.
+    nonisolated static let lowMatchScoreThreshold = 0.70
+
+    struct LineByLineEvaluation: Sendable {
+        let lyrics: ResolvedTrackLyrics
+        let matchedLines: Int
+        let evaluatedLines: Int
+        let matchScore: Double
+        let unsureLineCount: Int
+        let maxConsecutiveMismatches: Int
+        let shouldFallbackToWhisper: Bool
+    }
+
+    /// Normalizes a lyric or transcript line into lowercase alphanumeric words, ignoring parenthetical text
+    /// like `(yeah)`, `(x2)`, `[Chorus]`, or `（背景）` and stripping punctuation.
+    nonisolated static func normalizeWordsForLineMatch(_ text: String) -> [String] {
+        var stripped = text
+        for pattern in [#"\([^)]*\)"#, #"\[[^\]]*\]"#, #"（[^）]*）"#] {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
+                stripped = regex.stringByReplacingMatches(in: stripped, range: range, withTemplate: " ")
+            }
+        }
+        let lowered = stripped.lowercased()
+        var words: [String] = []
+        var current = ""
+        for scalar in lowered.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                current.unicodeScalars.append(scalar)
+            } else if scalar == "'" || scalar == "\u{2019}" {
+                // Keep contractions together (e.g. "don't" -> "dont").
+                continue
+            } else if !current.isEmpty {
+                words.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty {
+            words.append(current)
+        }
+        return words
+    }
+
+    /// Fraction of normalized words in `lineText` that appear in `heardWords` (0.0...1.0).
+    nonisolated static func lineWordMatchRatio(lineText: String, heardWords: [String]) -> Double {
+        let expected = normalizeWordsForLineMatch(lineText)
+        guard !expected.isEmpty else { return 1.0 }
+        var heardBag: [String: Int] = [:]
+        for raw in heardWords {
+            for token in normalizeWordsForLineMatch(raw) {
+                heardBag[token, default: 0] += 1
+            }
+        }
+        guard !heardBag.isEmpty else { return 0.0 }
+        var matched = 0
+        for word in expected {
+            if let count = heardBag[word], count > 0 {
+                heardBag[word] = count - 1
+                matched += 1
+            } else if word.count >= 4,
+                      let fuzzyKey = heardBag.keys.first(where: { key in
+                          (heardBag[key] ?? 0) > 0 && key.count >= 4 && (key.hasPrefix(word) || word.hasPrefix(key))
+                      }) {
+                heardBag[fuzzyKey] = (heardBag[fuzzyKey] ?? 1) - 1
+                matched += 1
+            }
+        }
+        return Double(matched) / Double(expected.count)
+    }
+
+    /// Compares downloaded lyrics line-by-line against what Whisper heard around each line's timestamp:
+    /// - Matching line (>= 60% normalized words): kept as-is (`isUnsure = false`).
+    /// - Isolated mismatch (1–2 lines): marked `isUnsure = true`, downloaded text kept.
+    /// - Several mismatched lines in a row (>= 3): marked `isUnsure = true`; replaced with Whisper's heard text
+    ///   for that span if Whisper heard real words there (only when the overall song still matches).
+    /// - Most of the song fails (< 35% lines match): `shouldFallbackToWhisper = true`.
+    nonisolated static func evaluateLineByLine(
+        lyrics: ResolvedTrackLyrics,
+        heard: [HeardWord],
+        audioDuration: Double? = nil
+    ) -> LineByLineEvaluation {
+        guard !heard.isEmpty else {
+            return LineByLineEvaluation(
+                lyrics: lyrics,
+                matchedLines: 0,
+                evaluatedLines: 0,
+                matchScore: 1.0,
+                unsureLineCount: 0,
+                maxConsecutiveMismatches: 0,
+                shouldFallbackToWhisper: false
+            )
+        }
+
+        // Support sped-up / slowed uploads by scaling line windows when audio duration differs from expected.
+        var scale = lyrics.tempoScale
+        if abs(scale - 1.0) < 0.01,
+           let expected = lyrics.expectedDurationSeconds, expected > 15,
+           let actual = audioDuration, actual > 15 {
+            let ratio = actual / expected
+            if ratio >= 0.55 && ratio <= 1.65 && abs(ratio - 1.0) >= 0.04 {
+                scale = ratio
+            }
+        }
+        let offset = lyrics.syncedOffsetSeconds
+
+        var lineMatched: [Bool?] = Array(repeating: nil, count: lyrics.lines.count)
+        var heardInLineWindow: [[HeardWord]] = Array(repeating: [], count: lyrics.lines.count)
+        var matchedLines = 0
+        var evaluatedLines = 0
+
+        for (idx, line) in lyrics.lines.enumerated() {
+            if line.isInstrumentalBreak || line.isSpokenDialogue { continue }
+            let expectedWords = normalizeWordsForLineMatch(line.text)
+            guard !expectedWords.isEmpty else { continue }
+
+            let winStart: Double
+            let winEnd: Double
+            if lyrics.isTimeSynced && line.startTime >= 0 {
+                let scaledStart = line.startTime * scale + offset
+                let rawEnd = max(line.endTime, line.startTime + 2.5)
+                let scaledEnd = rawEnd * scale + offset
+                winStart = scaledStart - 2.5
+                winEnd = scaledEnd + 2.5
+            } else {
+                // Unsynced fallback: search whole transcript.
+                winStart = -Double.greatestFiniteMagnitude
+                winEnd = Double.greatestFiniteMagnitude
+            }
+
+            let windowHeard = heard.filter { $0.time >= winStart && $0.time <= winEnd }
+            heardInLineWindow[idx] = windowHeard
+            let windowTokens = windowHeard.map { $0.rawText.isEmpty ? $0.token : $0.rawText }
+            let ratio = lineWordMatchRatio(lineText: line.text, heardWords: windowTokens)
+            let isMatch = ratio >= lineWordMatchThreshold
+            lineMatched[idx] = isMatch
+            evaluatedLines += 1
+            if isMatch {
+                matchedLines += 1
+            }
+        }
+
+        let matchScore = evaluatedLines > 0 ? Double(matchedLines) / Double(evaluatedLines) : 1.0
+        let shouldFallback = evaluatedLines >= 4 && matchScore < wholeSongFallbackThreshold
+
+        // Measure consecutive mismatch runs across evaluated lines.
+        var runLengthAt: [Int] = Array(repeating: 0, count: lyrics.lines.count)
+        var maxConsecutive = 0
+        var currentRunIndices: [Int] = []
+        func flushRun() {
+            let count = currentRunIndices.count
+            if count > maxConsecutive { maxConsecutive = count }
+            for idx in currentRunIndices {
+                runLengthAt[idx] = count
+            }
+            currentRunIndices.removeAll(keepingCapacity: true)
+        }
+        for idx in lyrics.lines.indices {
+            if let matched = lineMatched[idx] {
+                if !matched {
+                    currentRunIndices.append(idx)
+                } else {
+                    flushRun()
+                }
+            }
+        }
+        flushRun()
+
+        var updatedLines = lyrics.lines
+        var unsureCount = 0
+        for idx in updatedLines.indices {
+            guard let matched = lineMatched[idx] else { continue }
+            if matched {
+                updatedLines[idx].isUnsure = false
+            } else {
+                unsureCount += 1
+                let inLongFailureRun = runLengthAt[idx] >= consecutiveMismatchRunThreshold
+                if inLongFailureRun && !shouldFallback {
+                    let tightHeard = heardInLineWindow[idx].filter {
+                        let lineStart = updatedLines[idx].startTime * scale + offset
+                        let lineEnd = max(updatedLines[idx].endTime, updatedLines[idx].startTime + 2.0) * scale + offset
+                        return $0.time >= (lineStart - 0.5) && $0.time <= (lineEnd + 0.5)
+                    }
+                    let heardText = tightHeard.map(\.rawText).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if tightHeard.count >= 2 && !heardText.isEmpty {
+                        let old = updatedLines[idx]
+                        updatedLines[idx] = SyncedLyricLine(
+                            id: old.id,
+                            startTime: old.startTime,
+                            endTime: old.endTime,
+                            text: heardText,
+                            words: [],
+                            isInstrumentalBreak: false,
+                            hasNativeWordTimings: false,
+                            isSpokenDialogue: false,
+                            isUnsure: true
+                        )
+                        continue
+                    }
+                }
+                updatedLines[idx].isUnsure = true
+            }
+        }
+
+        let updatedLyrics = ResolvedTrackLyrics(
+            cacheKey: lyrics.cacheKey,
+            trackTitle: lyrics.trackTitle,
+            artistName: lyrics.artistName,
+            isTimeSynced: lyrics.isTimeSynced,
+            sourceLabel: lyrics.sourceLabel,
+            attributionText: lyrics.attributionText,
+            syncedOffsetSeconds: lyrics.syncedOffsetSeconds,
+            tempoScale: lyrics.tempoScale,
+            expectedDurationSeconds: lyrics.expectedDurationSeconds,
+            alignmentVersion: lyrics.alignmentVersion,
+            lyricsModelVersion: WhisperTranscriptionEngine.currentModelVersion,
+            alignerVersion: lyrics.alignerVersion,
+            matchScore: matchScore,
+            usedWhisperText: lyrics.usedWhisperText,
+            lines: updatedLines
+        )
+
+        return LineByLineEvaluation(
+            lyrics: updatedLyrics,
+            matchedLines: matchedLines,
+            evaluatedLines: evaluatedLines,
+            matchScore: matchScore,
+            unsureLineCount: unsureCount,
+            maxConsecutiveMismatches: maxConsecutive,
+            shouldFallbackToWhisper: shouldFallback
+        )
+    }
+
+    /// Returns true if a finalized song should be re-checked once in the background because a newer
+    /// lyrics model or aligner shipped and the song previously had a low match score or used Whisper text.
+    /// Custom/user-edited lyrics are never overwritten or re-checked.
+    nonisolated static func needsModelUpgradeRecheck(
+        _ lyrics: ResolvedTrackLyrics,
+        currentLyricsModelVersion: String = WhisperTranscriptionEngine.currentModelVersion,
+        currentAlignerVersion: String = ForcedAligner.currentAlignerVersion
+    ) -> Bool {
+        if lyrics.sourceLabel.localizedCaseInsensitiveContains("Custom") {
+            return false
+        }
+        if lyrics.alignmentVersion < Self.currentAlignmentVersion {
+            return true
+        }
+        let modelChanged = (lyrics.lyricsModelVersion != nil && lyrics.lyricsModelVersion != currentLyricsModelVersion)
+            || (lyrics.alignerVersion != nil && lyrics.alignerVersion != currentAlignerVersion)
+        guard modelChanged else { return false }
+        let usedWhisper = lyrics.usedWhisperText || lyrics.sourceLabel.localizedCaseInsensitiveContains("Transcribed")
+        let lowConfidence = (lyrics.matchScore ?? 1.0) < Self.lowMatchScoreThreshold
+        return usedWhisper || lowConfidence
+    }
+
+    /// Clears the finalized cache for `item` and re-runs the lyrics + timing check fresh.
+    func reportLyricsOrTimingWrong(for item: MediaItem) {
+        let key = cacheKey(for: item)
+        activeFetchTask?.cancel()
+        activeRefinementTask?.cancel()
+        memoryCache.removeValue(forKey: key)
+        autoAttemptedKeys.remove(key)
+        syncCheckedPaths.remove(item.relativePath)
+        let diskURL = Self.cacheDirectoryURL.appendingPathComponent("\(key).json")
+        try? FileManager.default.removeItem(at: diskURL)
+        if currentLyrics?.cacheKey == key {
+            currentLyrics = nil
+        }
+        lastError = nil
+        loadLyricsIfNeeded(for: item, forceReload: true)
+    }
 
     private func beginRefinement(_ key: String) {
         refiningKey = key
@@ -286,7 +583,7 @@ final class SyncedLyricsService {
                 lastRecognizedTrackInfo = nil
             }
             if currentLoadingKey == key && activeFetchTask != nil { return }
-            if let inMem = memoryCache[key], inMem.alignmentVersion >= Self.currentAlignmentVersion {
+            if let inMem = memoryCache[key], !Self.needsModelUpgradeRecheck(inMem) {
                 currentLoadingKey = nil
                 currentLyrics = inMem
                 lastError = nil
@@ -300,11 +597,12 @@ final class SyncedLyricsService {
                 currentLyrics = disk
                 lastError = nil
                 recordCachedLyricsPlaybackDiagnostics(for: item, lyrics: disk)
-                if disk.alignmentVersion < Self.currentAlignmentVersion, item.relativePath.hasPrefix("__remote__/") {
+                let needsRecheck = Self.needsModelUpgradeRecheck(disk)
+                if needsRecheck, item.relativePath.hasPrefix("__remote__/") {
                     // A stream can't be timed; its lyrics show once the saved copy has been.
                     finalizingKey = key
                 }
-                if disk.alignmentVersion < Self.currentAlignmentVersion,
+                if needsRecheck,
                    !item.relativePath.hasPrefix("__remote__/"),
                    !item.isHLS,
                    !disk.sourceLabel.localizedCaseInsensitiveContains("Custom") {
@@ -329,26 +627,30 @@ final class SyncedLyricsService {
                             guard let lang = summary.detectedLanguage?.lowercased(), !lang.isEmpty else { return false }
                             return !lang.hasPrefix("en")
                         }()
+                        var workingDisk = disk
                         var isContradicted = false
                         if let heard, !disk.sourceLabel.contains("Transcribed"),
                            !disk.sourceLabel.contains("Full-Song"),
                            !disk.sourceLabel.contains("Custom") {
-                            if heard.count >= Self.minimumHeardWordsForCoverageCheck {
-                                let cov = Self.heardWordsCoverage(lyrics: disk, heard: heard)
-                                if cov < Self.minimumLyricsCoverage {
-                                    Self.logRejectedLyricsMatch(
-                                        title: disk.trackTitle,
-                                        artist: disk.artistName,
-                                        durationDifference: Self.durationDifference(
-                                            candidateDuration: disk.expectedDurationSeconds,
-                                            audioDuration: item.durationSeconds
-                                        ),
-                                        coverage: cov,
-                                        reason: "cached lyrics Whisper coverage < 0.50"
-                                    )
-                                    isContradicted = true
-                                }
-                            } else if !isNonEnglish,
+                            let eval = Self.evaluateLineByLine(
+                                lyrics: disk,
+                                heard: heard,
+                                audioDuration: item.durationSeconds
+                            )
+                            workingDisk = eval.lyrics
+                            if eval.shouldFallbackToWhisper {
+                                Self.logRejectedLyricsMatch(
+                                    title: disk.trackTitle,
+                                    artist: disk.artistName,
+                                    durationDifference: Self.durationDifference(
+                                        candidateDuration: disk.expectedDurationSeconds,
+                                        audioDuration: item.durationSeconds
+                                    ),
+                                    coverage: eval.matchScore,
+                                    reason: String(format: "line-by-line match %.2f < %.2f", eval.matchScore, Self.wholeSongFallbackThreshold)
+                                )
+                                isContradicted = true
+                            } else if !isNonEnglish, eval.evaluatedLines < 4,
                                       case .contradicted = await SongAudioListener.verdictOffMain(heard: heard, lyrics: disk) {
                                 isContradicted = true
                             }
@@ -356,12 +658,10 @@ final class SyncedLyricsService {
                         let isLegacyStudioCache = disk.sourceLabel.contains("Studio")
                             || disk.attributionText?.contains("Kugou") == true
                             || disk.attributionText?.contains("NetEase") == true
-                        // Dots-only fallbacks and lyrics we already warped must be rebuilt from the original
-                        // candidates; re-aligning the cached copy would keep the dots or compound the warp.
                         let needsFreshCandidates = Self.cachedLyricsNeedFreshCandidates(disk, title: item.displayTitle)
                         let isDotsOnly = Self.isDotsOnlyLyrics(disk)
-                        if !isContradicted && !isLegacyStudioCache && !needsFreshCandidates && (disk.isTimeSynced || disk.lines.count >= 4) {
-                            let reAligned = await SongAudioListener.autoAlign(lyrics: disk, heard: heard, fileURL: item.fileURL)
+                        if !isContradicted && !isLegacyStudioCache && !needsFreshCandidates && (workingDisk.isTimeSynced || workingDisk.lines.count >= 4) {
+                            let reAligned = await SongAudioListener.autoAlign(lyrics: workingDisk, heard: heard, fileURL: item.fileURL)
                             guard !Task.isCancelled else { return }
                             storeAlignedLyrics(reAligned, for: item, heard: heard)
                         } else {
@@ -372,10 +672,10 @@ final class SyncedLyricsService {
                                 duration: item.durationSeconds,
                                 heard: heard
                             )
-                            if !updatedOk && !isContradicted && !isDotsOnly && (disk.isTimeSynced || disk.lines.count >= 4) && !Task.isCancelled {
-                                let reAligned = await SongAudioListener.autoAlign(lyrics: disk, heard: heard, fileURL: item.fileURL)
+                            if !updatedOk && !isContradicted && !isDotsOnly && (workingDisk.isTimeSynced || workingDisk.lines.count >= 4) && !Task.isCancelled {
+                                let reAligned = await SongAudioListener.autoAlign(lyrics: workingDisk, heard: heard, fileURL: item.fileURL)
                                 guard !Task.isCancelled else { return }
-                                storeAlignedLyrics(reAligned, for: item)
+                                storeAlignedLyrics(reAligned, for: item, heard: heard)
                             }
                         }
                     }
@@ -940,10 +1240,64 @@ final class SyncedLyricsService {
                 )
             }
 
+            // Line-by-line check on the best downloaded candidate (even if a remix/sped-up upload had a
+            // lower global coverage score) before ever falling back to Whisper's text for the whole song.
+            var finalHeard = heard
+            var fallbackMatchScore: Double? = nil
+            if refinedCandidate == nil, let bestDownloaded = candidates.first(where: { !$0.lines.isEmpty }) {
+                var eval = Self.evaluateLineByLine(
+                    lyrics: bestDownloaded,
+                    heard: finalHeard,
+                    audioDuration: item.durationSeconds
+                )
+                if eval.shouldFallbackToWhisper {
+                    // Re-transcribe once using the title, artist, and nearby downloaded lyric lines as a Whisper prompt
+                    // (capped at ~200 tokens) so remixes / sped-up takes / different mixes get a fair second pass.
+                    let hintLines = bestDownloaded.lines
+                        .filter { !$0.isInstrumentalBreak && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                        .prefix(12)
+                        .map(\.text)
+                    let hintedSummary = await Self.listenSummaryBounded(
+                        to: item.fileURL,
+                        titleHint: rawTitle,
+                        artistHint: rawArtist.isEmpty ? nil : rawArtist,
+                        maxSeconds: 15 * 60,
+                        timeoutSeconds: 40.0,
+                        lyricHintLines: hintLines
+                    )
+                    guard !Task.isCancelled else { return }
+                    if !hintedSummary.words.isEmpty {
+                        finalHeard = hintedSummary.words
+                        eval = Self.evaluateLineByLine(
+                            lyrics: bestDownloaded,
+                            heard: finalHeard,
+                            audioDuration: item.durationSeconds
+                        )
+                    }
+                }
+                if !eval.shouldFallbackToWhisper {
+                    refinedCandidate = eval.lyrics
+                } else {
+                    fallbackMatchScore = eval.matchScore
+                }
+            } else if let candidate = refinedCandidate {
+                let eval = Self.evaluateLineByLine(
+                    lyrics: candidate,
+                    heard: finalHeard,
+                    audioDuration: item.durationSeconds
+                )
+                if !eval.shouldFallbackToWhisper {
+                    refinedCandidate = eval.lyrics
+                } else {
+                    fallbackMatchScore = eval.matchScore
+                    refinedCandidate = nil
+                }
+            }
+
             if var refined = refinedCandidate {
                 refined = await SongAudioListener.autoAlign(
                     lyrics: refined,
-                    heard: heard,
+                    heard: finalHeard,
                     fileURL: item.fileURL,
                     precomputedCurve: vocalCurve
                 )
@@ -952,26 +1306,29 @@ final class SyncedLyricsService {
                    existing.sourceLabel.localizedCaseInsensitiveContains("Custom") {
                     return
                 }
-                storeAlignedLyrics(refined, for: item, heard: heard)
+                storeAlignedLyrics(refined, for: item, heard: finalHeard)
                 return
             }
 
-            if heard.count >= Self.minimumHeardWordsForCoverageCheck || !englishASROnForeignTrack {
+            if finalHeard.count >= Self.minimumHeardWordsForCoverageCheck || !englishASROnForeignTrack {
                 let split = splitArtistAndSong(rawTitle: rawTitle, rawArtist: rawArtist)
                 if let heardLines = SongAudioListener.buildSyncedLyricsFromHeard(
-                    heard,
+                    finalHeard,
                     trackTitle: split.song.isEmpty ? item.displayTitle : split.song,
                     artistName: split.artist.isEmpty ? item.displayArtist : split.artist,
                     cacheKey: key,
                     duration: item.durationSeconds
                 ) {
-                    let transcribed = await SongAudioListener.recheckedWithWordTiming(heardLines, fileURL: item.fileURL)
+                    var transcribed = await SongAudioListener.recheckedWithWordTiming(heardLines, fileURL: item.fileURL)
+                    transcribed.usedWhisperText = true
+                    transcribed.matchScore = fallbackMatchScore ?? 0.25
+                    transcribed.lyricsModelVersion = WhisperTranscriptionEngine.currentModelVersion
                     guard !Task.isCancelled else { return }
                     if let existing = memoryCache[key],
                        existing.sourceLabel.localizedCaseInsensitiveContains("Custom") {
                         return
                     }
-                    storeAlignedLyrics(transcribed, for: item, heard: heard)
+                    storeAlignedLyrics(transcribed, for: item, heard: finalHeard)
                 }
             }
         }
@@ -996,7 +1353,8 @@ final class SyncedLyricsService {
         titleHint: String?,
         artistHint: String?,
         maxSeconds: Double,
-        timeoutSeconds: Double
+        timeoutSeconds: Double,
+        lyricHintLines: [String]? = nil
     ) async -> SongAudioListener.ListenSummary {
         final class SummaryGate: @unchecked Sendable {
             private let lock = NSLock()
@@ -1042,7 +1400,8 @@ final class SyncedLyricsService {
                 titleHint: titleHint,
                 artistHint: artistHint,
                 maxSeconds: maxSeconds,
-                allowModelDownload: false
+                allowModelDownload: false,
+                lyricHintLines: lyricHintLines
             )
             gate.resolve(summary)
         }
@@ -2157,6 +2516,11 @@ final class SyncedLyricsService {
         if oldKey != key {
             memoryCache.removeValue(forKey: oldKey)
         }
+        let usedWhisper = lyrics.usedWhisperText || lyrics.sourceLabel.localizedCaseInsensitiveContains("Transcribed")
+        let computedMatchScore: Double? = lyrics.matchScore ?? {
+            guard let heard, !heard.isEmpty else { return nil }
+            return Self.evaluateLineByLine(lyrics: lyrics, heard: heard, audioDuration: effectiveItem.durationSeconds).matchScore
+        }()
         let stored = ResolvedTrackLyrics(
             cacheKey: key,
             trackTitle: lyrics.trackTitle,
@@ -2168,6 +2532,10 @@ final class SyncedLyricsService {
             tempoScale: lyrics.tempoScale,
             expectedDurationSeconds: effectiveItem.durationSeconds,
             alignmentVersion: Self.currentAlignmentVersion,
+            lyricsModelVersion: lyrics.lyricsModelVersion ?? WhisperTranscriptionEngine.currentModelVersion,
+            alignerVersion: lyrics.alignerVersion ?? ForcedAligner.currentAlignerVersion,
+            matchScore: computedMatchScore,
+            usedWhisperText: usedWhisper,
             lines: lyrics.lines
         )
         memoryCache[key] = stored

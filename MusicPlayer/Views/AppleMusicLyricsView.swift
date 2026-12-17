@@ -541,6 +541,14 @@ struct AppleMusicLyricsView: View {
             } label: {
                 Label("Copy Full Lyrics", systemImage: "text.alignleft")
             }
+            Divider()
+            Button {
+                AppHaptics.light()
+                lyricsService.reportLyricsOrTimingWrong(for: item)
+                showCopiedToast("Re-checking lyrics & timing…")
+            } label: {
+                Label("Lyrics or timing wrong", systemImage: "arrow.triangle.2.circlepath")
+            }
         }
     }
 
@@ -624,6 +632,19 @@ struct AppleMusicLyricsView: View {
                     }
                 }
                 Spacer()
+                Button {
+                    AppHaptics.light()
+                    lyricsService.reportLyricsOrTimingWrong(for: item)
+                    showCopiedToast("Re-checking lyrics & timing…")
+                } label: {
+                    Label("Lyrics or timing wrong", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.82))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.white.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
         }
     }
