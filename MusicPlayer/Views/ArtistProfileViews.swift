@@ -277,18 +277,23 @@ struct ArtistProfileView: View {
     }
 
     private func streamSongAdFree(_ song: ArtistTopSongItem) async {
-        busyStreamKey = song.id
-        let played = await trendingService.playArtistTrackAdFree(
+        let artistName = profile?.canonicalName ?? song.artistName
+        mediaManager.preparePendingRemoteTrack(
             title: song.title,
-            artist: profile?.canonicalName ?? song.artistName,
+            artist: artistName,
+            artworkURL: song.artworkURL,
+            durationSeconds: song.durationSeconds
+        )
+        playerSheetBinding.wrappedValue = true
+        busyStreamKey = song.id
+        _ = await trendingService.playArtistTrackAdFree(
+            title: song.title,
+            artist: artistName,
             isVideo: false,
             artworkURL: song.artworkURL,
             expectedDurationSeconds: song.durationSeconds
         )
         busyStreamKey = nil
-        if played {
-            playerSheetBinding.wrappedValue = true
-        }
     }
 
     private func playMusicVideo(_ video: ArtistMusicVideoItem) async {
@@ -750,17 +755,22 @@ struct ArtistReleaseDetailView: View {
                                         showPlayerSheet?.wrappedValue = true
                                         return
                                     }
-                                    busyTrackKey = track.id
-                                    let played = await trendingService.playArtistTrackAdFree(
+                                    let trackArtist = track.artistName.isEmpty ? release.artistName : track.artistName
+                                    mediaManager.preparePendingRemoteTrack(
                                         title: track.title,
-                                        artist: track.artistName.isEmpty ? release.artistName : track.artistName,
+                                        artist: trackArtist,
+                                        artworkURL: release.artworkURL,
+                                        durationSeconds: track.durationSeconds
+                                    )
+                                    showPlayerSheet?.wrappedValue = true
+                                    busyTrackKey = track.id
+                                    _ = await trendingService.playArtistTrackAdFree(
+                                        title: track.title,
+                                        artist: trackArtist,
                                         artworkURL: release.artworkURL,
                                         expectedDurationSeconds: track.durationSeconds
                                     )
                                     busyTrackKey = nil
-                                    if played {
-                                        showPlayerSheet?.wrappedValue = true
-                                    }
                                 }
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -1357,17 +1367,21 @@ struct LookupTabView: View {
                                     showPlayerSheet = true
                                     return
                                 }
+                                mediaManager.preparePendingRemoteTrack(
+                                    title: song.title,
+                                    artist: song.artistName,
+                                    artworkURL: song.artworkURL,
+                                    durationSeconds: song.durationSeconds
+                                )
+                                showPlayerSheet = true
                                 busySongID = song.id
-                                let played = await trendingService.playArtistTrackAdFree(
+                                _ = await trendingService.playArtistTrackAdFree(
                                     title: song.title,
                                     artist: song.artistName,
                                     artworkURL: song.artworkURL,
                                     expectedDurationSeconds: song.durationSeconds
                                 )
                                 busySongID = nil
-                                if played {
-                                    showPlayerSheet = true
-                                }
                             }
                         } label: {
                             HStack(spacing: 12) {

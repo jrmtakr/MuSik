@@ -1794,6 +1794,54 @@ final class MediaManager {
         return virtualItem
     }
 
+    /// Immediately stages a pending remote track (title, artist, duration, and 600px artwork) so tapping a song
+    /// in Lookup / Artist Profile / Album Tracklist opens the player in 0ms while the audio stream resolves.
+    @MainActor
+    func preparePendingRemoteTrack(
+        title: String,
+        artist: String?,
+        artworkURL: URL?,
+        durationSeconds: Double?
+    ) {
+        stopCurrentEngines()
+        let placeholderURL = URL(string: "https://music.youtube.com/pending/\(UUID().uuidString)")!
+        let candidate = RemoteStreamCandidate(url: placeholderURL, headers: nil, isVideo: false)
+        let pendingItem = makeRemoteVirtualItem(
+            for: candidate,
+            title: title,
+            artist: artist,
+            sourceVideoID: nil,
+            durationSeconds: durationSeconds
+        )
+        remoteTrackTitle = title
+        remoteTrackArtist = artist
+        remoteTrackSourceVideoID = nil
+        remoteTrackDurationSeconds = durationSeconds
+        currentItem = pendingItem
+        currentTime = 0
+        duration = durationSeconds ?? 0
+        isPlaying = false
+
+        if let artworkURL {
+            let capturedPath = pendingItem.relativePath
+            let targetTitle = title
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let (data, _) = try? await URLSession.shared.data(from: artworkURL),
+                      let img = UIImage(data: data) else { return }
+                self.cacheThumbnail(img, forPath: capturedPath, maxDimension: 600)
+                if let activePath = self.currentItem?.relativePath,
+                   activePath.hasPrefix("__remote__/"),
+                   self.remoteTrackTitle == targetTitle {
+                    self.cacheThumbnail(img, forPath: activePath, maxDimension: 600)
+                    if let current = self.currentItem {
+                        self.updateNowPlayingInfo(for: current)
+                    }
+                }
+            }
+        }
+    }
+
     func playRemoteStream(
         url: URL,
         title: String,
@@ -1927,7 +1975,7 @@ final class MediaManager {
             holdLockScreenTransitionAssertion()
             remoteLoadWatchdogTask?.cancel()
             remoteLoadWatchdogTask = Task { @MainActor [weak self, weak playerItem] in
-                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                try? await Task.sleep(nanoseconds: 6_500_000_000)
                 guard !Task.isCancelled,
                       let self,
                       let playerItem,
@@ -1937,7 +1985,22 @@ final class MediaManager {
                       self.currentTime <= 0.15 else {
                     return
                 }
-                DebugLogBuffer.shared.append("MJRM remote AVPlayer stalled loading stream after 3.5s; trying fallback")
+                // If AVPlayer has already downloaded buffer data over cellular and is actively waiting to play,
+                // give it an extra 4s grace instead of falsely failing & auto-skipping on Control Center skips.
+                let loadedSeconds = playerItem.loadedTimeRanges.compactMap { $0.timeRangeValue.duration.seconds }.filter(\.isFinite).max() ?? 0
+                if loadedSeconds > 0.25 && self.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                    self.activatePlaybackAudioSession()
+                    self.player?.playImmediately(atRate: Self.effectivePlaybackRate(self.playbackRate))
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                    guard !Task.isCancelled,
+                          self.isPlaying,
+                          self.remoteAttemptToken == token,
+                          self.player?.currentItem === playerItem,
+                          self.currentTime <= 0.15 else {
+                        return
+                    }
+                }
+                DebugLogBuffer.shared.append("MJRM remote AVPlayer stalled loading stream; trying fallback")
                 if !self.remotePlaybackFallbackQueue.isEmpty || self.remoteFallbackRetryHandler != nil {
                     self.handleRemotePlaybackFailure(forToken: token, errorDescription: "Timed out loading remote stream.")
                 } else {

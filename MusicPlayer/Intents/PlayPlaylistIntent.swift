@@ -426,7 +426,12 @@ struct PlaySongIntent: AudioPlaybackIntent {
             await PlaylistURLImporter.searchYouTubeTracks(query: q, limit: limit)
         },
         playDiscoverItem: (DiscoverQueueItem) async -> Bool = { item in
-            await DiscoverQueueService.shared.playItem(item, userTapped: true, autoAdvanceOnFailure: false)
+            await DiscoverQueueService.shared.playItem(
+                item,
+                userTapped: true,
+                autoAdvanceOnFailure: false,
+                reseedDiscoverQueue: true
+            )
         }
     ) async -> String {
         // NOTE: Do NOT eagerly call AVAudioSession.setActive(true) before search/playback starts.
@@ -518,7 +523,12 @@ struct PlaySongIntent: AudioPlaybackIntent {
                     }
                 }
                 for candidate in candidateItems {
-                    if await DiscoverQueueService.shared.playItem(candidate.item, userTapped: true, autoAdvanceOnFailure: false) {
+                    if await DiscoverQueueService.shared.playItem(
+                        candidate.item,
+                        userTapped: true,
+                        autoAdvanceOnFailure: false,
+                        reseedDiscoverQueue: true
+                    ) {
                         return candidate.spokenLabel
                     }
                 }
@@ -786,6 +796,144 @@ struct AutoPlayRandomPlaylistIntent: AudioPlaybackIntent {
     }
 }
 
+struct QueueNextSongIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "Queue Song Up Next"
+    static var description = IntentDescription("Queues a song to play right after the current song finishes while keeping your current Discover Queue vibe.")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(
+        title: "Song",
+        requestValueDialog: IntentDialog("What song would you like to queue next?")
+    )
+    var query: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Queue \(\.$query) up next")
+    }
+
+    init() {}
+    init(query: String) { self.query = query }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let dialog = await Self.executeQueue(query: query, switchDiscoverVibe: false)
+        return .result(dialog: IntentDialog(stringLiteral: dialog))
+    }
+
+    static func executeQueue(
+        query: String,
+        switchDiscoverVibe: Bool,
+        searchTracks: (String, Int) async -> [PlaySongIntent.YouTubeSearchHit] = { q, limit in
+            await PlaylistURLImporter.searchYouTubeTracks(query: q, limit: limit)
+        }
+    ) async -> String {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return "Tell me which song you want to queue next."
+        }
+        let parsed = SongEntityQuery.parseSpokenQuery(trimmed)
+
+        // 1. Check offline library first.
+        let queuedOffline: String? = await MainActor.run {
+            MediaManager.shared.loadLocalFiles()
+            let allEntities = MediaManager.shared.items.map {
+                SongEntity(id: $0.relativePath, title: $0.displayTitle, artist: $0.artist ?? "")
+            }
+            if let best = SongEntityQuery.bestMatches(for: trimmed, in: allEntities).first,
+               let item = MediaManager.shared.items.first(where: { $0.relativePath == best.id }) {
+                let dItem = DiscoverQueueItem(
+                    id: "siri_queue_\(item.relativePath)",
+                    videoID: MediaManager.shared.sourceVideoID(for: item),
+                    title: item.displayTitle,
+                    artist: item.artist ?? "",
+                    album: item.album,
+                    artworkURL: nil,
+                    durationSeconds: item.durationSeconds,
+                    durationText: nil,
+                    kind: item.isVideo ? .video : .song,
+                    localRelativePath: item.relativePath,
+                    relationReason: switchDiscoverVibe ? "Up Next + New Radio" : "Queued Up Next",
+                    reseedDiscoverQueueOnPlay: switchDiscoverVibe
+                )
+                DiscoverQueueService.shared.queueUpNext(dItem, switchDiscoverVibe: switchDiscoverVibe)
+                return item.displayTitle
+            }
+            return nil
+        }
+        if let queuedOffline {
+            return switchDiscoverVibe
+                ? "Queued \(queuedOffline) up next, then switching Discover radio to match."
+                : "Queued \(queuedOffline) up next."
+        }
+
+        // 2. Online YouTube lookup.
+        let isLyricOST = PlaySongIntent.isLyricOrSoundtrackQuery(trimmed, parsedArtist: parsed.artist)
+        let searchQueries = PlaySongIntent.buildSearchQueries(rawQuery: trimmed, parsedTitle: parsed.title, parsedArtist: parsed.artist)
+        var hits: [PlaySongIntent.YouTubeSearchHit] = []
+        for q in searchQueries {
+            hits = await searchTracks(q, 8)
+            if !hits.isEmpty { break }
+        }
+        let ranked = PlaySongIntent.rankSearchHits(hits, parsedTitle: parsed.title, parsedArtist: parsed.artist)
+        guard let top = ranked.first else {
+            return "Couldn't find \"\(trimmed)\" to queue right now."
+        }
+
+        let cleanTitle = top.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normParsed = PlaylistEntityQuery.normalized(parsed.title)
+        let normHit = PlaylistEntityQuery.normalized(cleanTitle)
+        let titleMatches = !normHit.isEmpty && !normParsed.isEmpty && (normHit == normParsed || normHit.contains(normParsed) || normParsed.contains(normHit))
+        let displayTitle = (!cleanTitle.isEmpty && (isLyricOST || normParsed.isEmpty || titleMatches)) ? cleanTitle : parsed.title
+        let cleanArtist = top.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayArtist = !cleanArtist.isEmpty ? cleanArtist : parsed.artist
+
+        let discoverItem = DiscoverQueueItem(
+            id: "siri_queue_\(top.videoID)",
+            videoID: top.videoID,
+            title: displayTitle,
+            artist: displayArtist,
+            album: nil,
+            artworkURL: URL(string: "https://i.ytimg.com/vi/\(top.videoID)/hqdefault.jpg"),
+            durationSeconds: top.durationSeconds,
+            durationText: nil,
+            kind: .song,
+            localRelativePath: nil,
+            relationReason: switchDiscoverVibe ? "Up Next + New Radio" : "Queued Up Next",
+            reseedDiscoverQueueOnPlay: switchDiscoverVibe
+        )
+        await MainActor.run {
+            DiscoverQueueService.shared.queueUpNext(discoverItem, switchDiscoverVibe: switchDiscoverVibe)
+        }
+        let spoken = displayArtist.isEmpty ? displayTitle : "\(displayTitle) by \(displayArtist)"
+        return switchDiscoverVibe
+            ? "Queued \(spoken) up next, then switching Discover radio to match."
+            : "Queued \(spoken) up next."
+    }
+}
+
+struct QueueRadioSongIntent: AudioPlaybackIntent {
+    static var title: LocalizedStringResource = "Queue Song & Switch Discover Radio"
+    static var description = IntentDescription("Queues a song to play right after the current song finishes, then switches Discover Queue to that song's vibe.")
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(
+        title: "Song",
+        requestValueDialog: IntentDialog("What song should play next and start the new radio?")
+    )
+    var query: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Queue \(\.$query) then switch radio")
+    }
+
+    init() {}
+    init(query: String) { self.query = query }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let dialog = await QueueNextSongIntent.executeQueue(query: query, switchDiscoverVibe: true)
+        return .result(dialog: IntentDialog(stringLiteral: dialog))
+    }
+}
+
 struct SaveMediaLinkIntent: AppIntent {
     static var title: LocalizedStringResource = "Save URL in MuseJRM"
     static var description = IntentDescription("Downloads a direct video/audio/YouTube URL or opens the Playlist Importer for Spotify/Apple Music links.")
@@ -912,15 +1060,27 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
         )
 
         AppShortcut(
-            intent: SetEqualizerPresetIntent(),
+            intent: QueueNextSongIntent(),
             phrases: [
-                "Set \(\.$presetOption) equalizer in \(.applicationName)",
-                "Turn on \(\.$presetOption) in \(.applicationName)",
-                "Set equalizer in \(.applicationName)",
-                "Change equalizer in \(.applicationName)"
+                "Queue next in \(.applicationName)",
+                "Queue a song in \(.applicationName)",
+                "Up next in \(.applicationName)",
+                "Line up a song in \(.applicationName)"
             ],
-            shortTitle: "Equalizer Preset",
-            systemImageName: "slider.vertical.3"
+            shortTitle: "Queue Song Next",
+            systemImageName: "text.badge.plus"
+        )
+
+        AppShortcut(
+            intent: QueueRadioSongIntent(),
+            phrases: [
+                "Queue radio in \(.applicationName)",
+                "Switch radio in \(.applicationName)",
+                "Switch next in \(.applicationName)",
+                "New radio next in \(.applicationName)"
+            ],
+            shortTitle: "Queue & Switch Radio",
+            systemImageName: "dot.radiowaves.left.and.right"
         )
 
         AppShortcut(
@@ -931,15 +1091,6 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "Favorite Song",
             systemImageName: "heart.fill"
-        )
-
-        AppShortcut(
-            intent: SetSleepTimerIntent(),
-            phrases: [
-                "Set sleep timer in \(.applicationName)"
-            ],
-            shortTitle: "Sleep Timer",
-            systemImageName: "moon.zzz.fill"
         )
     }
 }

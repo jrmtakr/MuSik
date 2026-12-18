@@ -28,6 +28,7 @@ struct DiscoverQueueItem: Identifiable, Hashable, Sendable {
     let kind: MediaKind
     let localRelativePath: String?
     let relationReason: String
+    var reseedDiscoverQueueOnPlay: Bool = false
 }
 
 /// Curates & auto-plays related songs and music videos for whatever track is currently playing.
@@ -452,10 +453,31 @@ final class DiscoverQueueService {
     // MARK: - Playback & Auto-Play
 
     @discardableResult
+    /// Inserts a song at the very front of the Discover Queue so the currently playing track finishes first,
+    /// then this track plays next. When `switchDiscoverVibe` is true, once this track starts playing,
+    /// Discover Queue automatically re-seeds around this track's artist/vibe instead of keeping the old radio.
+    func queueUpNext(_ discoverItem: DiscoverQueueItem, switchDiscoverVibe: Bool) {
+        var queued = discoverItem
+        queued.reseedDiscoverQueueOnPlay = switchDiscoverVibe
+        items.removeAll { $0.id == queued.id || (queued.videoID != nil && $0.videoID == queued.videoID) }
+        items.insert(queued, at: 0)
+        if !isAutoPlayEnabled {
+            isAutoPlayEnabled = true
+        }
+        // Pre-warm stream in background so the transition when the current song finishes is instant.
+        scheduleDeferredPrefetch()
+    }
+
     /// `userTapped`: a song tapped in the queue takes over from one still being started (a second tap used to be
     /// ignored while the first song's stream was being found, which felt unresponsive).
-    func playItem(_ discoverItem: DiscoverQueueItem, userTapped: Bool = false, autoAdvanceOnFailure: Bool = true) async -> Bool {
+    func playItem(
+        _ discoverItem: DiscoverQueueItem,
+        userTapped: Bool = false,
+        autoAdvanceOnFailure: Bool = true,
+        reseedDiscoverQueue: Bool = false
+    ) async -> Bool {
         guard userTapped || !isResolvingPlayback else { return false }
+        let shouldReseed = reseedDiscoverQueue || discoverItem.reseedDiscoverQueueOnPlay
         if userTapped {
             prefetchTask?.cancel()
             prefetchTask = nil
@@ -475,7 +497,12 @@ final class DiscoverQueueService {
 
         let removedIndex = items.firstIndex(where: { $0.id == discoverItem.id })
         let mm = MediaManager.shared
-        enterDiscoverPlaybackMode(preservingPlaylistID: mm.activePlaylistID)
+        if !shouldReseed {
+            enterDiscoverPlaybackMode(preservingPlaylistID: mm.activePlaylistID)
+        } else {
+            isPlayingFromDiscoverQueue = false
+            isAutoPlayEnabled = true
+        }
 
         if let localMatch = findCachedLocalMatch(for: discoverItem, in: mm.items) {
             recordPlayedDiscoverItem(discoverItem)
@@ -484,7 +511,7 @@ final class DiscoverQueueService {
             if playedDiscoverStack.count > 40 {
                 playedDiscoverStack.removeFirst(playedDiscoverStack.count - 40)
             }
-            let startedLocal = mm.play(localMatch, inPlaylist: nil, fromDiscoverQueue: true)
+            let startedLocal = mm.play(localMatch, inPlaylist: nil, fromDiscoverQueue: !shouldReseed)
             lastPlayAttemptStartedPlayback = startedLocal
             scheduleDeferredPrefetch()
             return startedLocal
@@ -575,7 +602,7 @@ final class DiscoverQueueService {
             sourceVideoID: videoID,
             artworkURL: discoverItem.artworkURL,
             durationSeconds: discoverItem.durationSeconds ?? resolved?.durationSeconds,
-            fromDiscoverQueue: true,
+            fromDiscoverQueue: !shouldReseed,
             fallbackCandidates: fallbackCandidates,
             onRetryResolve: {
                 var fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
@@ -981,8 +1008,10 @@ final class DiscoverQueueService {
 
         let tryWave: ([DiscoverQueueItem]) async -> Bool = { wave in
             for candidate in wave.prefix(10) {
+                guard !Task.isCancelled else { return false }
                 if !self.isPlayingFromDiscoverQueue { return true }
                 if await self.playItem(candidate, userTapped: forceAdvance) {
+                    guard !Task.isCancelled else { return false }
                     DebugLogBuffer.shared.append("MJRM discover next: playing \(candidate.title)")
                     return true
                 }

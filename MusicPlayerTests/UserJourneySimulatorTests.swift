@@ -1041,4 +1041,39 @@ final class UserJourneySimulatorTests: XCTestCase {
         )
         XCTAssertEqual(best?.videoID, "GOOD_1240", "Must pick the 12m40s track instead of a 25-minute padded silent video")
     }
+
+    // MARK: - 19. Siri Queue Next (Keep Vibe) vs Queue Radio (Switch Discover Vibe)
+
+    func testSiriQueueNextAndQueueRadioSwitchDiscoverVibe() async {
+        let discover = DiscoverQueueService.shared
+        let priorItems = discover.items
+        defer { discover.items = priorItems }
+
+        // 1. Queue Next keeps current Discover vibe (reseedDiscoverQueueOnPlay == false).
+        let nextDialog = await QueueNextSongIntent.executeQueue(
+            query: "All Caps by MF DOOM",
+            switchDiscoverVibe: false,
+            searchTracks: { _, _ in
+                [(videoID: "MFDOOM_ALLCAPS", title: "All Caps", artist: "MF DOOM", durationSeconds: 130)]
+            }
+        )
+        XCTAssertTrue(nextDialog.contains("All Caps"))
+        XCTAssertEqual(discover.items.first?.videoID, "MFDOOM_ALLCAPS")
+        XCTAssertEqual(discover.items.first?.reseedDiscoverQueueOnPlay, false, "Queue Next must preserve the existing Discover Queue vibe")
+
+        // 2. Queue Radio switches Discover vibe once the queued song starts (reseedDiscoverQueueOnPlay == true).
+        let radioDialog = await QueueNextSongIntent.executeQueue(
+            query: "All Caps by MF DOOM",
+            switchDiscoverVibe: true,
+            searchTracks: { _, _ in
+                [(videoID: "MFDOOM_ALLCAPS", title: "All Caps", artist: "MF DOOM", durationSeconds: 130)]
+            }
+        )
+        XCTAssertTrue(radioDialog.contains("switching Discover radio"))
+        XCTAssertEqual(discover.items.first?.videoID, "MFDOOM_ALLCAPS")
+        XCTAssertEqual(discover.items.first?.reseedDiscoverQueueOnPlay, true, "Queue Radio must re-seed Discover Queue to MF DOOM")
+
+        // Verify AppShortcuts stay within Apple's 10-shortcut limit.
+        XCTAssertLessThanOrEqual(MusicPlayerShortcuts.appShortcuts.count, 10)
+    }
 }
