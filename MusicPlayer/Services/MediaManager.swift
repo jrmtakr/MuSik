@@ -703,13 +703,46 @@ final class MediaManager {
         let now = Date()
         guard now.timeIntervalSince(lastBluetoothAutoPlayAt) >= 4.0 else { return }
         lastBluetoothAutoPlayAt = now
-        if currentItem != nil {
-            resume()
-            if !isPlaying {
-                _ = startBluetoothAutoPlay(forceTakeover: true)
+        bluetoothTakeoverTask?.cancel()
+        bluetoothTakeoverTask = Task { @MainActor [weak self] in
+            // Wait 350ms for the iOS Bluetooth A2DP audio route to finish switching before calling play;
+            // calling AVPlayer.play() at 0ms during routeChangeNotification can freeze the timer with no audio.
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard let self, !Task.isCancelled, !self.isAudioInterrupted else { return }
+            if let item = self.currentItem {
+                let startTimeSnapshot = self.currentTime
+                _ = self.tryActivatePlaybackAudioSession()
+                self.resume()
+                if !self.isPlaying {
+                    _ = self.startBluetoothAutoPlay(forceTakeover: true)
+                    return
+                }
+                // Verify 1.2s later that audio actually started advancing (not stuck showing pause icon with frozen timer).
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                guard !Task.isCancelled, !self.userDidPause, self.currentItem?.relativePath == item.relativePath else { return }
+                let advanced = abs(self.currentTime - startTimeSnapshot) > 0.15
+                if !advanced {
+                    _ = self.tryActivatePlaybackAudioSession()
+                    if item.relativePath.hasPrefix("__remote__/") {
+                        self.recoverFailedRemoteTrackPlayback(for: item)
+                    } else if let player = self.player {
+                        let rate = Self.effectivePlaybackRate(self.playbackRate)
+                        player.defaultRate = rate
+                        player.playImmediately(atRate: rate)
+                        // If AVPlayer is still stuck after re-kicking the route, reload the local track at the saved timestamp.
+                        try? await Task.sleep(nanoseconds: 800_000_000)
+                        guard !Task.isCancelled, !self.userDidPause, self.currentItem?.relativePath == item.relativePath else { return }
+                        if abs(self.currentTime - startTimeSnapshot) <= 0.15 {
+                            _ = self.play(item, inPlaylist: self.activePlaylistID, offlineScope: self.activeOfflineScope)
+                            if startTimeSnapshot > 1.0 {
+                                self.seek(to: startTimeSnapshot)
+                            }
+                        }
+                    }
+                }
+            } else {
+                _ = self.startBluetoothAutoPlay(forceTakeover: true)
             }
-        } else {
-            _ = startBluetoothAutoPlay(forceTakeover: true)
         }
     }
 
