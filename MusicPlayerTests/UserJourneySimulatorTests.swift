@@ -1076,4 +1076,24 @@ final class UserJourneySimulatorTests: XCTestCase {
         // Verify AppShortcuts stay within Apple's 10-shortcut limit.
         XCTAssertLessThanOrEqual(MusicPlayerShortcuts.appShortcuts.count, 10)
     }
+
+    // MARK: - 20. Full Song Always Beats Short Clips, While Legitimately Short Songs Still Play
+
+    func testSiriFullSongBeatsShortClipWhileAllowingGenuineShortSongs() {
+        // Case 1: Full 3m30s song exists alongside a 45s YouTube Short with exact title -> full song MUST win.
+        let withClip: [PlaySongIntent.YouTubeSearchHit] = [
+            (videoID: "CLIP_45S", title: "All Caps", artist: "MF DOOM", durationSeconds: 45),
+            (videoID: "FULL_130S", title: "All Caps", artist: "MF DOOM", durationSeconds: 130)
+        ]
+        let rankedFull = PlaySongIntent.rankSearchHits(withClip, parsedTitle: "All Caps", parsedArtist: "MF DOOM")
+        XCTAssertEqual(rankedFull.first?.videoID, "FULL_130S", "Full song must ALWAYS beat a 45s clip/Short")
+
+        // Case 2: Legitimately short 58-second track (e.g. Frank Ocean - Fertilizer) with no >105s full version -> 58s track plays cleanly over a 15s snippet.
+        let genuineShort: [PlaySongIntent.YouTubeSearchHit] = [
+            (videoID: "SNIPPET_15S", title: "Fertilizer (snippet)", artist: "Frank Ocean", durationSeconds: 15),
+            (videoID: "REAL_58S", title: "Fertilizer", artist: "Frank Ocean", durationSeconds: 58)
+        ]
+        let rankedShort = PlaySongIntent.rankSearchHits(genuineShort, parsedTitle: "Fertilizer", parsedArtist: "Frank Ocean")
+        XCTAssertEqual(rankedShort.first?.videoID, "REAL_58S", "Legitimately short ~1-minute song must still win cleanly")
+    }
 }

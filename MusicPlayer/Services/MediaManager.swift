@@ -1940,6 +1940,10 @@ final class MediaManager {
                 : nil
             let asset = AVURLAsset(url: playURL, options: assetOptions)
             let playerItem = AVPlayerItem(asset: asset)
+            // Keep initial buffer threshold tight (1.5s) so 5G/cellular streams begin playing immediately
+            // without waiting for iOS's default 5-10s buffer fill.
+            playerItem.preferredForwardBufferDuration = 1.5
+            playerItem.canUseNetworkResourcesForLiveStreamingWhilePaused = true
             let newPlayer = AVPlayer(playerItem: playerItem)
             newPlayer.actionAtItemEnd = .pause
             newPlayer.defaultRate = playbackRate

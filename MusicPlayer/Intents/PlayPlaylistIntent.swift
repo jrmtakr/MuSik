@@ -577,8 +577,20 @@ struct PlaySongIntent: AudioPlaybackIntent {
             "extended", "loop", "cover", "karaoke", "reaction", "remix", "mashup",
             "tutorial", "piano", "ambient"
         ]
+        let clipTags = [
+            "snippet", "clip", "shorts", "short", "teaser", "preview", "trailer", "tiktok"
+        ]
         let queryWantsLong = normQueryTitle.contains("extended") || normQueryTitle.contains("hour")
             || normQueryTitle.contains("mix") || normQueryTitle.contains("album")
+
+        // Check if at least one full-length song (>= 105s) exists in the results.
+        // If so, heavily penalize short clips (< 95s) so YouTube Shorts / snippets NEVER beat a real full song.
+        // If NO full-length version exists (e.g. a genuine 1-minute interlude/track), allow 45-95s tracks cleanly!
+        let hasFullLengthCandidate = hits.contains { hit in
+            guard let dur = hit.durationSeconds, dur >= 105, dur <= 900 else { return false }
+            let normT = PlaylistEntityQuery.normalized(hit.title)
+            return !clipTags.contains(where: { normT.contains($0) })
+        }
 
         let scored = hits.enumerated().map { index, hit -> (score: Int, index: Int, hit: YouTubeSearchHit) in
             let normHitTitle = PlaylistEntityQuery.normalized(hit.title)
@@ -614,12 +626,28 @@ struct PlaySongIntent: AudioPlaybackIntent {
                     score -= 40
                 }
             }
+            for tag in clipTags {
+                if normHitTitle.contains(tag) && !normQueryTitle.contains(tag) {
+                    score -= 90
+                }
+            }
 
             if let dur = hit.durationSeconds {
                 if dur > 900 && !queryWantsLong {
-                    score -= 30
-                } else if dur < 30 {
-                    score -= 20
+                    score -= 35
+                } else if dur < 25 {
+                    score -= 120
+                } else if hasFullLengthCandidate {
+                    if dur < 65 {
+                        score -= 130
+                    } else if dur < 95 {
+                        score -= 55
+                    } else if dur >= 105 && dur <= 900 {
+                        score += 45
+                    }
+                } else if dur >= 45 && dur <= 900 {
+                    // Legitimately short song (e.g. ~1 minute track with no longer full version).
+                    score += 25
                 }
             }
 
