@@ -729,7 +729,6 @@ final class TrendingArtistsService {
 
     // MARK: - Play & Save Offline Helpers
 
-    @MainActor
     /// Picks the best YouTube hit for a song, enforcing duration matching when iTunes provides the real track
     /// length so 25-minute silent/padded uploads or 1-hour loops never beat the real song.
     nonisolated static func pickBestYouTubeHit(
@@ -762,6 +761,7 @@ final class TrendingArtistsService {
         return -40
     }
 
+    @MainActor
     func playArtistTrackAdFree(
         title: String,
         artist: String,
