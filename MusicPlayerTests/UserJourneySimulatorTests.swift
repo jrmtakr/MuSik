@@ -1096,4 +1096,43 @@ final class UserJourneySimulatorTests: XCTestCase {
         let rankedShort = PlaySongIntent.rankSearchHits(genuineShort, parsedTitle: "Fertilizer", parsedArtist: "Frank Ocean")
         XCTAssertEqual(rankedShort.first?.videoID, "REAL_58S", "Legitimately short ~1-minute song must still win cleanly")
     }
+
+    // MARK: - 21. Artist Profile & Lookup Rejects Unofficial Covers / Tributes / Karaoke
+
+    func testArtistProfileFiltersOutCoversAndTributes() {
+        XCTAssertTrue(
+            TrendingArtistsService.isUnofficialCoverOrTribute(
+                title: "Talking to the Moon (Bruno Mars Cover)",
+                artist: "Acoustic Covers Band",
+                expectedArtist: "Bruno Mars"
+            ),
+            "Cover tracks must be filtered out of Bruno Mars's artist profile"
+        )
+        XCTAssertTrue(
+            TrendingArtistsService.isUnofficialCoverOrTribute(
+                title: "Locked Out of Heaven (Karaoke Version)",
+                artist: "Bruno Mars",
+                expectedArtist: "Bruno Mars"
+            ),
+            "Karaoke / tribute versions must be filtered out"
+        )
+        XCTAssertFalse(
+            TrendingArtistsService.isUnofficialCoverOrTribute(
+                title: "Locked Out of Heaven",
+                artist: "Bruno Mars",
+                album: "Unorthodox Jukebox",
+                expectedArtist: "Bruno Mars"
+            ),
+            "Official Bruno Mars tracks must pass cleanly"
+        )
+        XCTAssertFalse(
+            TrendingArtistsService.isUnofficialCoverOrTribute(
+                title: "Die With A Smile",
+                artist: "Lady Gaga & Bruno Mars",
+                album: "Die With A Smile - Single",
+                expectedArtist: "Bruno Mars"
+            ),
+            "Official collaborations featuring Bruno Mars must pass cleanly"
+        )
+    }
 }

@@ -1166,6 +1166,59 @@ final class TrendingArtistsService {
         )
     }
 
+    /// Rejects unofficial covers, karaoke versions, tribute bands, "in the style of", and compilation/non-artist
+    /// tracks so Artist Profiles and Lookup only show official songs & releases by the actual artist.
+    nonisolated static func isUnofficialCoverOrTribute(
+        title: String,
+        artist: String,
+        album: String? = nil,
+        expectedArtist: String? = nil,
+        queryAllowsCover: Bool = false
+    ) -> Bool {
+        let lowerTitle = title.lowercased()
+        let lowerArtist = artist.lowercased()
+        let lowerAlbum = (album ?? "").lowercased()
+
+        if !queryAllowsCover {
+            let coverMarkers = [
+                "karaoke", "tribute", "in the style of", "made famous by",
+                "originally performed by", "piano cover", "acoustic cover",
+                "guitar cover", "vocal cover", "drum cover", "cover version",
+                "lullaby rendition", "8-bit tribute", "instrumental tribute",
+                "(cover)", "[cover]", "- cover"
+            ]
+            for marker in coverMarkers {
+                if lowerTitle.contains(marker) || lowerArtist.contains(marker) || lowerAlbum.contains(marker) {
+                    return true
+                }
+            }
+            // Catch "... cover" at word boundary in title or artist (e.g. "Locked Out of Heaven (Bruno Mars Cover)").
+            let words = (lowerTitle + " " + lowerArtist)
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map(String.init)
+            if words.contains("cover") || words.contains("covers") || words.contains("karaoke") || words.contains("tribute") {
+                return true
+            }
+        }
+
+        if let expectedArtist, !expectedArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if lowerArtist == "various artists" {
+                return true
+            }
+            let normExpected = ArtistDatabase.normalizeLookupKey(expectedArtist)
+            let normActual = ArtistDatabase.normalizeLookupKey(artist)
+            if !normExpected.isEmpty && !normActual.isEmpty {
+                let matches = normActual == normExpected
+                    || normActual.contains(normExpected)
+                    || normExpected.contains(normActual)
+                if !matches {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private static func fetchITunesArtistReleases(artistId: Int?, fallbackName: String) async -> [ArtistReleaseItem] {
         var rows: [[String: Any]] = []
         if let artistId,
@@ -1192,6 +1245,9 @@ final class TrendingArtistsService {
                 continue
             }
             let art = (row["artistName"] as? String) ?? fallbackName
+            if isUnofficialCoverOrTribute(title: title, artist: art, expectedArtist: fallbackName) {
+                continue
+            }
             let relStr = (row["releaseDate"] as? String) ?? ""
             let relDate = parseISODate(relStr)
             let yearText = relStr.count >= 4 ? String(relStr.prefix(4)) : ""
@@ -1245,6 +1301,9 @@ final class TrendingArtistsService {
             guard let title = row["trackName"] as? String else { return nil }
             let art = (row["artistName"] as? String) ?? fallbackName
             let album = row["collectionName"] as? String
+            if isUnofficialCoverOrTribute(title: title, artist: art, album: album, expectedArtist: fallbackName) {
+                return nil
+            }
             let ms = row["trackTimeMillis"] as? Double
             let artURL = ((row["artworkUrl100"] as? String)?
                 .replacingOccurrences(of: "100x100bb", with: "600x600bb"))
@@ -1306,6 +1365,9 @@ final class TrendingArtistsService {
             let artist = (row["artist"] as? [String: Any])?["name"] as? String ?? ""
             let albumDict = row["album"] as? [String: Any]
             let albumTitle = albumDict?["title"] as? String
+            if isUnofficialCoverOrTribute(title: title, artist: artist, album: albumTitle) {
+                return nil
+            }
             let artURL = ((albumDict?["cover_big"] as? String) ?? (albumDict?["cover_medium"] as? String))
                 .flatMap { URL(string: $0) }
             let dur = row["duration"] as? Double
@@ -2138,8 +2200,16 @@ final class TrendingArtistsService {
             if mergedArtists.count >= 10 { break }
         }
 
-        let rankedSongs = Self.rankLookupSongs(songs, query: trimmed)
-        let rankedAlbums = Self.rankLookupAlbums(albums, query: trimmed)
+        let queryLower = trimmed.lowercased()
+        let allowCovers = queryLower.contains("cover") || queryLower.contains("karaoke") || queryLower.contains("tribute")
+        let filteredAlbums = albums.filter {
+            !Self.isUnofficialCoverOrTribute(title: $0.title, artist: $0.artistName, queryAllowsCover: allowCovers)
+        }
+        let filteredSongs = songs.filter {
+            !Self.isUnofficialCoverOrTribute(title: $0.title, artist: $0.artistName, album: $0.albumName, queryAllowsCover: allowCovers)
+        }
+        let rankedSongs = Self.rankLookupSongs(filteredSongs, query: trimmed)
+        let rankedAlbums = Self.rankLookupAlbums(filteredAlbums, query: trimmed)
 
         return LookupCatalogResults(
             artists: Array(mergedArtists.prefix(8)),
