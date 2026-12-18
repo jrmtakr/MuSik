@@ -730,20 +730,69 @@ final class TrendingArtistsService {
     // MARK: - Play & Save Offline Helpers
 
     @MainActor
-    func playArtistTrackAdFree(title: String, artist: String, isVideo: Bool = false) async -> Bool {
+    /// Picks the best YouTube hit for a song, enforcing duration matching when iTunes provides the real track
+    /// length so 25-minute silent/padded uploads or 1-hour loops never beat the real song.
+    nonisolated static func pickBestYouTubeHit(
+        _ hits: [(videoID: String, title: String, artist: String, durationSeconds: Double?)],
+        title: String,
+        artist: String,
+        expectedDurationSeconds: Double?
+    ) -> (videoID: String, title: String, artist: String, durationSeconds: Double?)? {
+        guard !hits.isEmpty else { return nil }
+        let ranked = PlaySongIntent.rankSearchHits(hits, parsedTitle: title, parsedArtist: artist)
+        guard let expected = expectedDurationSeconds, expected > 20 else {
+            return ranked.first
+        }
+        return ranked.enumerated().max { lhs, rhs in
+            let lScore = durationFitScore(hitDuration: lhs.element.durationSeconds, expected: expected) - (lhs.offset * 8)
+            let rScore = durationFitScore(hitDuration: rhs.element.durationSeconds, expected: expected) - (rhs.offset * 8)
+            return lScore < rScore
+        }?.element
+    }
+
+    private nonisolated static func durationFitScore(hitDuration: Double?, expected: Double) -> Int {
+        guard let d = hitDuration, d > 10 else { return 0 }
+        let diff = abs(d - expected)
+        if diff <= 15 { return 100 }
+        if diff <= 40 { return 65 }
+        if diff <= 90 { return 20 }
+        // Heavily penalize padded/silent uploads (e.g. 25 min video for a 12m40s song) or truncated clips.
+        if d > expected * 1.45 || d > expected + 120 { return -180 }
+        if d < expected * 0.55 { return -140 }
+        return -40
+    }
+
+    func playArtistTrackAdFree(
+        title: String,
+        artist: String,
+        isVideo: Bool = false,
+        artworkURL: URL? = nil,
+        expectedDurationSeconds: Double? = nil
+    ) async -> Bool {
         var found: YouTubeResolvedResult?
-        if !isVideo { found = await resolveOfficialAudioStream(title: title, artist: artist) }
+        if !isVideo {
+            found = await resolveOfficialAudioStream(
+                title: title,
+                artist: artist,
+                expectedDurationSeconds: expectedDurationSeconds
+            )
+        }
         if found == nil {
-            let query = isVideo ? "\(artist) \(title) official music video" : "\(artist) \(title)"
-            let hits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 5)
-            if let best = hits.first,
+            let query = isVideo ? "\(artist) \(title) official music video" : "\(artist) \(title) official audio"
+            var hits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 8)
+            if hits.isEmpty && !isVideo {
+                hits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 8)
+            }
+            if let best = Self.pickBestYouTubeHit(hits, title: title, artist: artist, expectedDurationSeconds: expectedDurationSeconds),
                let watchURL = URL(string: "https://www.youtube.com/watch?v=\(best.videoID)") {
                 found = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
                     for: watchURL,
                     videoID: best.videoID,
                     titleHint: title,
                     authorHint: artist,
-                    durationHint: best.durationSeconds
+                    durationHint: expectedDurationSeconds ?? best.durationSeconds,
+                    interactiveFast: true,
+                    preferAudio: !isVideo
                 )
             }
         }
@@ -751,12 +800,6 @@ final class TrendingArtistsService {
             MediaManager.shared.errorMessage = "Could not find an ad-free stream for \"\(title)\"."
             return false
         }
-
-        let audioOnly = resolved.streams.filter { $0.isAudio }
-        let videoDirect = resolved.streams.filter { !$0.isHLS && !$0.isAudio }
-        let preferred: [DetectedBrowserMedia] = isVideo
-            ? (videoDirect.isEmpty ? resolved.streams : (videoDirect + resolved.streams.filter(\.isHLS)))
-            : (audioOnly.isEmpty ? videoDirect : (audioOnly + videoDirect))
 
         let ordered = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: isVideo)
         guard let stream = ordered.first else { return false }
@@ -769,6 +812,7 @@ final class TrendingArtistsService {
         }
         let resolvedVID = resolved.videoID
         let watchURL = URL(string: "https://www.youtube.com/watch?v=\(resolvedVID)")
+        let resolvedArtwork = artworkURL ?? URL(string: "https://i.ytimg.com/vi/\(resolvedVID)/hqdefault.jpg")
         MediaManager.shared.playRemoteStream(
             url: stream.url,
             title: title,
@@ -776,7 +820,8 @@ final class TrendingArtistsService {
             headers: stream.customHeaders,
             isVideo: DiscoverQueueService.candidateIsVideo(stream, preferVideo: isVideo),
             sourceVideoID: resolvedVID,
-            durationSeconds: resolved.durationSeconds,
+            artworkURL: resolvedArtwork,
+            durationSeconds: expectedDurationSeconds ?? resolved.durationSeconds,
             fallbackCandidates: fallbackCandidates,
             onRetryResolve: {
                 guard let watchURL,
@@ -785,7 +830,7 @@ final class TrendingArtistsService {
                           videoID: resolvedVID,
                           titleHint: title,
                           authorHint: artist,
-                          durationHint: resolved.durationSeconds,
+                          durationHint: expectedDurationSeconds ?? resolved.durationSeconds,
                           bypassCache: true,
                           interactiveFast: true,
                           preferAudio: !isVideo,
@@ -800,6 +845,36 @@ final class TrendingArtistsService {
                 }
             }
         )
+        // Automatically cache the Lookup / Artist track in the background (fast audio-only) while it streams
+        // so future plays are instant 0ms offline playback.
+        let alreadyOffline = MediaManager.shared.items.contains { item in
+            guard !item.relativePath.hasPrefix("__remote__/") else { return false }
+            let itemKey = ArtistDatabase.normalizeLookupKey(item.displayTitle)
+            let targetKey = ArtistDatabase.normalizeLookupKey(title)
+            return !targetKey.isEmpty && (itemKey == targetKey || itemKey.contains(targetKey))
+        }
+        if !alreadyOffline {
+            let cacheMedia = DetectedBrowserMedia(
+                url: stream.url,
+                pairedAudioURL: stream.pairedAudioURL,
+                isHLS: stream.isHLS,
+                isAudio: stream.isAudio,
+                title: title,
+                author: artist,
+                qualityLabel: stream.qualityLabel,
+                referer: watchURL?.absoluteString,
+                customHeaders: stream.customHeaders,
+                durationSeconds: expectedDurationSeconds ?? resolved.durationSeconds
+            )
+            let cacheFallbacks = Array(ordered.dropFirst())
+            Task(priority: .utility) { @MainActor in
+                WebMediaDownloader.shared.cacheMediaStream(
+                    cacheMedia,
+                    fallbackStreams: cacheFallbacks,
+                    youTubeVideoID: resolvedVID
+                )
+            }
+        }
         return true
     }
 
@@ -1534,16 +1609,30 @@ final class TrendingArtistsService {
 
     /// The album version of a song resolved to streams, when "Official audio for YouTube search" is on and YouTube
     /// Music has one that clearly matches. nil otherwise, so callers fall back to the music video.
-    private func resolveOfficialAudioStream(title: String, artist: String) async -> YouTubeResolvedResult? {
+    private func resolveOfficialAudioStream(
+        title: String,
+        artist: String,
+        expectedDurationSeconds: Double? = nil
+    ) async -> YouTubeResolvedResult? {
         guard AppSettings.prefersOfficialAudio,
-              let official = await PlaylistURLImporter.findOfficialAudio(title: title, artist: artist),
-              let watchURL = URL(string: "https://www.youtube.com/watch?v=\(official.videoID)"),
+              let official = await PlaylistURLImporter.findOfficialAudio(title: title, artist: artist) else {
+            return nil
+        }
+        if let expected = expectedDurationSeconds, expected > 20,
+           let officialDur = official.durationSeconds, officialDur > 10,
+           (officialDur > expected * 1.45 || officialDur > expected + 120 || officialDur < expected * 0.55) {
+            // Skip mismatched official-audio durations (e.g. padded 25-min video vs 12m40s track).
+            return nil
+        }
+        guard let watchURL = URL(string: "https://www.youtube.com/watch?v=\(official.videoID)"),
               let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
                   for: watchURL,
                   videoID: official.videoID,
                   titleHint: title,
                   authorHint: artist,
-                  durationHint: official.durationSeconds
+                  durationHint: expectedDurationSeconds ?? official.durationSeconds,
+                  interactiveFast: true,
+                  preferAudio: true
               ),
               !resolved.streams.isEmpty else { return nil }
         return resolved
@@ -2049,11 +2138,74 @@ final class TrendingArtistsService {
             if mergedArtists.count >= 10 { break }
         }
 
+        let rankedSongs = Self.rankLookupSongs(songs, query: trimmed)
+        let rankedAlbums = Self.rankLookupAlbums(albums, query: trimmed)
+
         return LookupCatalogResults(
             artists: Array(mergedArtists.prefix(8)),
-            albums: Array(albums.prefix(8)),
-            songs: Array(songs.prefix(8))
+            albums: Array(rankedAlbums.prefix(8)),
+            songs: Array(rankedSongs.prefix(8))
         )
+    }
+
+    /// Ranks Lookup song matches so queries like "Last Call Kanye West" always put Kanye West's
+    /// "Last Call" above unrelated artists who happen to share the song title (e.g. "Fancy Feast").
+    nonisolated static func rankLookupSongs(_ songs: [LookupSongMatch], query: String) -> [LookupSongMatch] {
+        let queryTokens = Set(
+            query.lowercased()
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map(String.init)
+                .filter { $0.count >= 2 }
+        )
+        guard !queryTokens.isEmpty, songs.count > 1 else { return songs }
+
+        return songs.enumerated().sorted { lhs, rhs in
+            let lScore = lookupItemScore(title: lhs.element.title, artist: lhs.element.artistName, queryTokens: queryTokens, originalIndex: lhs.offset)
+            let rScore = lookupItemScore(title: rhs.element.title, artist: rhs.element.artistName, queryTokens: queryTokens, originalIndex: rhs.offset)
+            return lScore > rScore
+        }.map(\.element)
+    }
+
+    nonisolated static func rankLookupAlbums(_ albums: [ArtistReleaseItem], query: String) -> [ArtistReleaseItem] {
+        let queryTokens = Set(
+            query.lowercased()
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map(String.init)
+                .filter { $0.count >= 2 }
+        )
+        guard !queryTokens.isEmpty, albums.count > 1 else { return albums }
+
+        return albums.enumerated().sorted { lhs, rhs in
+            let lScore = lookupItemScore(title: lhs.element.title, artist: lhs.element.artistName, queryTokens: queryTokens, originalIndex: lhs.offset)
+            let rScore = lookupItemScore(title: rhs.element.title, artist: rhs.element.artistName, queryTokens: queryTokens, originalIndex: rhs.offset)
+            return lScore > rScore
+        }.map(\.element)
+    }
+
+    private nonisolated static func lookupItemScore(
+        title: String,
+        artist: String,
+        queryTokens: Set<String>,
+        originalIndex: Int
+    ) -> Int {
+        let titleTokens = Set(title.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        let artistTokens = Set(artist.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        let titleHits = queryTokens.intersection(titleTokens).count
+        let artistHits = queryTokens.intersection(artistTokens).count
+        var score = (titleHits * 25) + (artistHits * 45)
+        // Huge bonus when BOTH song/album title AND artist match tokens from the user's query!
+        if titleHits > 0 && artistHits > 0 {
+            score += 100
+        }
+        // Bonus if every token of the artist name appears in the query (e.g. "kanye west").
+        if !artistTokens.isEmpty && artistTokens.isSubset(of: queryTokens) {
+            score += 60
+        }
+        if ArtistDatabase.genre(forArtist: artist) != nil {
+            score += 15
+        }
+        score -= originalIndex * 2
+        return score
     }
 
     private static func searchITunesArtists(encoded: String) async -> [LookupArtistMatch] {
@@ -2146,7 +2298,7 @@ final class TrendingArtistsService {
             let album = row["collectionName"] as? String
             let millis = row["trackTimeMillis"] as? Double
             let dur = millis.map { $0 / 1000.0 }
-            let art = (row["artworkUrl100"] as? String)?.replacingOccurrences(of: "100x100", with: "300x300")
+            let art = (row["artworkUrl100"] as? String)?.replacingOccurrences(of: "100x100", with: "600x600")
             return LookupSongMatch(
                 id: tid,
                 title: title,

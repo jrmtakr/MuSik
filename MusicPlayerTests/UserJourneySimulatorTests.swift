@@ -1018,4 +1018,27 @@ final class UserJourneySimulatorTests: XCTestCase {
         XCTAssertEqual(capturedTitle, "Time To Make History", "Lyric/OST search must keep the real resolved song title")
         XCTAssertEqual(dialog, "Playing Time To Make History by Shoji Meguro.")
     }
+
+    // MARK: - 18. Lookup Song Ranking ("Last Call Kanye West") & Duration-Matched YouTube Hit Selection
+
+    func testLookupSongRankingAndDurationMatchedStreamSelection() {
+        let songs = [
+            LookupSongMatch(id: "1", title: "Last Call", artistName: "Fancy Feast", albumName: nil, durationSeconds: 210, artworkURL: nil),
+            LookupSongMatch(id: "2", title: "Last Call", artistName: "Kanye West", albumName: "The College Dropout", durationSeconds: 760, artworkURL: URL(string: "https://example.com/tcd.jpg"))
+        ]
+        let ranked = TrendingArtistsService.rankLookupSongs(songs, query: "Last Call Kanye West")
+        XCTAssertEqual(ranked.first?.artistName, "Kanye West", "Query matching both title and artist must rank Kanye West above unrelated Fancy Feast")
+
+        let ytHits: [(videoID: String, title: String, artist: String, durationSeconds: Double?)] = [
+            (videoID: "BAD_25MIN", title: "Last Call", artist: "Kanye West", durationSeconds: 1500),
+            (videoID: "GOOD_1240", title: "Last Call", artist: "Kanye West", durationSeconds: 761)
+        ]
+        let best = TrendingArtistsService.pickBestYouTubeHit(
+            ytHits,
+            title: "Last Call",
+            artist: "Kanye West",
+            expectedDurationSeconds: 760
+        )
+        XCTAssertEqual(best?.videoID, "GOOD_1240", "Must pick the 12m40s track instead of a 25-minute padded silent video")
+    }
 }

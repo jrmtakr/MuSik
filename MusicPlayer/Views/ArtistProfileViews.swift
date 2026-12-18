@@ -278,12 +278,17 @@ struct ArtistProfileView: View {
 
     private func streamSongAdFree(_ song: ArtistTopSongItem) async {
         busyStreamKey = song.id
-        _ = await trendingService.playArtistTrackAdFree(
+        let played = await trendingService.playArtistTrackAdFree(
             title: song.title,
             artist: profile?.canonicalName ?? song.artistName,
-            isVideo: false
+            isVideo: false,
+            artworkURL: song.artworkURL,
+            expectedDurationSeconds: song.durationSeconds
         )
         busyStreamKey = nil
+        if played {
+            playerSheetBinding.wrappedValue = true
+        }
     }
 
     private func playMusicVideo(_ video: ArtistMusicVideoItem) async {
@@ -748,7 +753,9 @@ struct ArtistReleaseDetailView: View {
                                     busyTrackKey = track.id
                                     let played = await trendingService.playArtistTrackAdFree(
                                         title: track.title,
-                                        artist: track.artistName.isEmpty ? release.artistName : track.artistName
+                                        artist: track.artistName.isEmpty ? release.artistName : track.artistName,
+                                        artworkURL: release.artworkURL,
+                                        expectedDurationSeconds: track.durationSeconds
                                     )
                                     busyTrackKey = nil
                                     if played {
@@ -1353,7 +1360,9 @@ struct LookupTabView: View {
                                 busySongID = song.id
                                 let played = await trendingService.playArtistTrackAdFree(
                                     title: song.title,
-                                    artist: song.artistName
+                                    artist: song.artistName,
+                                    artworkURL: song.artworkURL,
+                                    expectedDurationSeconds: song.durationSeconds
                                 )
                                 busySongID = nil
                                 if played {
