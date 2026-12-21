@@ -355,13 +355,17 @@ final class DiscoverQueueService {
             artworkURL: first.artworkURL,
             durationSeconds: first.durationSeconds
         )
-        return await TrendingArtistsService.shared.playArtistTrackAdFree(
+        let started = await TrendingArtistsService.shared.playArtistTrackAdFree(
             title: first.title,
             artist: first.artistName,
             isVideo: false,
             artworkURL: first.artworkURL,
             expectedDurationSeconds: first.durationSeconds
         )
+        // Speculatively pre-warm the next 2 Genre Radio tracks so skipping/advancing is instant on 5G.
+        let upcomingForWarm = remaining.prefix(2).map { ($0.title, $0.artistName, $0.durationSeconds) }
+        TrendingArtistsService.shared.prewarmTopTracks(upcomingForWarm)
+        return started
     }
 
     // MARK: - Playback Tracking & Auto-Refresh
@@ -640,6 +644,10 @@ final class DiscoverQueueService {
                 expectedDurationSeconds: discoverItem.durationSeconds
             )
             lastPlayAttemptStartedPlayback = started
+            if started {
+                let nextToWarm = visibleItems.prefix(2).map { ($0.title, $0.artist, $0.durationSeconds) }
+                TrendingArtistsService.shared.prewarmTopTracks(nextToWarm)
+            }
             if !started && autoAdvanceOnFailure && !items.isEmpty {
                 return await playNextAutoDiscover(after: mm.currentItem, forceAdvance: true)
             }

@@ -407,7 +407,7 @@ enum YouTubeStreamResolver {
         let cachedSTS = await stsCache.current()
 
         @Sendable
-        func evaluateCandidate(_ candidate: YouTubeResolvedResult?) async -> Bool {
+        func evaluateCandidate(_ candidate: YouTubeResolvedResult?, forceSkipProbe: Bool = false) async -> Bool {
             guard !Task.isCancelled, let candidate else { return false }
             if fallbackMeta == nil { fallbackMeta = candidate }
             if let reason = candidate.errorReason, !reason.isEmpty {
@@ -418,7 +418,7 @@ enum YouTubeStreamResolver {
             }
             guard !candidate.streams.isEmpty else { return false }
 
-            if skipReachabilityProbe {
+            if skipReachabilityProbe || forceSkipProbe {
                 workingResults.append(candidate)
                 return true
             }
@@ -500,11 +500,49 @@ enum YouTubeStreamResolver {
                     ))
                 }
                 var resultsByIndex: [(Int, YouTubeResolvedResult)] = []
-                for await (idx, res) in stage1 {
-                    if let res { resultsByIndex.append((idx, res)) }
-                }
-                for (_, res) in resultsByIndex.sorted(by: { $0.0 < $1.0 }) {
-                    _ = await evaluateCandidate(res)
+                if interactiveFast {
+                    // Race to the first working stream on interactive taps instead of blocking on the slowest client.
+                    var scheduledGrace = false
+                    var completed = 0
+                    for await (idx, res) in stage1 {
+                        if idx == -1 {
+                            stage1.cancelAll()
+                            break
+                        }
+                        completed += 1
+                        if let res {
+                            resultsByIndex.append((idx, res))
+                            if !res.streams.isEmpty {
+                                // VISIONOS (idx 0) or IOS (idx 2) responded with fresh streams; take immediately or allow 180ms grace for VISIONOS.
+                                if idx == 0 || completed >= 3 {
+                                    stage1.cancelAll()
+                                    break
+                                } else if !scheduledGrace {
+                                    scheduledGrace = true
+                                    stage1.addTask {
+                                        try? await Task.sleep(nanoseconds: 180_000_000)
+                                        return (-1, nil)
+                                    }
+                                }
+                            }
+                        }
+                        if completed >= 3 {
+                            stage1.cancelAll()
+                            break
+                        }
+                    }
+                    for (_, res) in resultsByIndex.sorted(by: { $0.0 < $1.0 }) {
+                        // Skip the extra HEAD/Range RTT on freshly signed Stage-1 InnerTube streams;
+                        // AVPlayer starts streaming on the very first round-trip and falls back automatically if needed.
+                        _ = await evaluateCandidate(res, forceSkipProbe: true)
+                    }
+                } else {
+                    for await (idx, res) in stage1 {
+                        if let res { resultsByIndex.append((idx, res)) }
+                    }
+                    for (_, res) in resultsByIndex.sorted(by: { $0.0 < $1.0 }) {
+                        _ = await evaluateCandidate(res)
+                    }
                 }
             }
 

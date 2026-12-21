@@ -967,6 +967,145 @@ final class TrendingArtistsService {
         return -40
     }
 
+    /// Short-lived in-memory cache of pre-resolved streams for top Lookup/Artist/Album/Genre songs
+    /// so tapping a song starts streaming in ~200ms without waiting for YouTube search + InnerTube resolution.
+    @ObservationIgnored private var prewarmedStreamsByTrackKey: [String: (result: YouTubeResolvedResult, at: Date, pathGen: UInt64)] = [:]
+    @ObservationIgnored private var prewarmTask: Task<Void, Never>?
+
+    private static func prewarmKey(title: String, artist: String) -> String {
+        "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))"
+    }
+
+    /// Speculatively pre-resolves metadata + signed stream URLs (~2 KB JSON each, zero audio bytes downloaded)
+    /// for the top 2 visible tracks so tapping them feels instant on 5G & Wi-Fi.
+    /// Automatically skipped on Low Data Mode or Low Power Mode.
+    @MainActor
+    func prewarmTopTracks(_ tracks: [(title: String, artist: String, durationSeconds: Double?)]) {
+        guard !tracks.isEmpty,
+              !NetworkStatus.shared.isConstrained,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+            return
+        }
+        prewarmTask?.cancel()
+        let candidates = Array(tracks.prefix(2))
+        let currentGen = NetworkStatus.shared.pathGeneration
+        prewarmTask = Task(priority: .utility) { [weak self] in
+            // Tiny debounce so rapid typing doesn't launch wasted lookups.
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self else { return }
+            for track in candidates {
+                guard !Task.isCancelled else { return }
+                let key = Self.prewarmKey(title: track.title, artist: track.artist)
+                if let existing = self.prewarmedStreamsByTrackKey[key],
+                   existing.pathGen == currentGen,
+                   Date().timeIntervalSince(existing.at) < 15 * 60 {
+                    continue
+                }
+                // Skip if already downloaded offline (already 0ms).
+                let normTitle = ArtistDatabase.normalizeLookupKey(track.title)
+                let alreadyLocal = MediaManager.shared.items.contains {
+                    !$0.relativePath.hasPrefix("__remote__/") && ArtistDatabase.normalizeLookupKey($0.displayTitle) == normTitle
+                }
+                if alreadyLocal { continue }
+
+                if let resolved = await self.resolveFastTrackStream(
+                    title: track.title,
+                    artist: track.artist,
+                    isVideo: false,
+                    expectedDurationSeconds: track.durationSeconds
+                ), !Task.isCancelled {
+                    self.prewarmedStreamsByTrackKey[key] = (resolved, Date(), NetworkStatus.shared.pathGeneration)
+                    if self.prewarmedStreamsByTrackKey.count > 24 {
+                        let oldest = self.prewarmedStreamsByTrackKey.min(by: { $0.value.at < $1.value.at })?.key
+                        if let oldest { self.prewarmedStreamsByTrackKey.removeValue(forKey: oldest) }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolves a track as fast as possible by running Official Audio lookup and YouTube search in parallel.
+    @MainActor
+    private func resolveFastTrackStream(
+        title: String,
+        artist: String,
+        isVideo: Bool,
+        expectedDurationSeconds: Double?
+    ) async -> YouTubeResolvedResult? {
+        if !isVideo {
+            async let officialHitTask: (videoID: String, durationSeconds: Double?)? = AppSettings.prefersOfficialAudio
+                ? PlaylistURLImporter.findOfficialAudio(title: title, artist: artist)
+                : nil
+            async let ytHitsTask = PlaylistURLImporter.searchYouTubeTracks(
+                query: "\(artist) \(title) official audio",
+                limit: 8
+            )
+            let (officialHit, ytHits) = await (officialHitTask, ytHitsTask)
+
+            // Prefer official audio if duration matches; otherwise immediately use the already-fetched YouTube search hit.
+            var chosenVideoID: String?
+            var chosenDuration: Double?
+            if let official = officialHit {
+                let durMismatch: Bool = {
+                    guard let expected = expectedDurationSeconds, expected > 20,
+                          let officialDur = official.durationSeconds, officialDur > 10 else { return false }
+                    return officialDur > expected * 1.45 || officialDur > expected + 120 || officialDur < expected * 0.55
+                }()
+                if !durMismatch {
+                    chosenVideoID = official.videoID
+                    chosenDuration = official.durationSeconds
+                }
+            }
+            if chosenVideoID == nil,
+               let best = Self.pickBestYouTubeHit(ytHits, title: title, artist: artist, expectedDurationSeconds: expectedDurationSeconds) {
+                chosenVideoID = best.videoID
+                chosenDuration = best.durationSeconds
+            }
+            if chosenVideoID == nil {
+                let fallbackHits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 8)
+                if let best = Self.pickBestYouTubeHit(fallbackHits, title: title, artist: artist, expectedDurationSeconds: expectedDurationSeconds) {
+                    chosenVideoID = best.videoID
+                    chosenDuration = best.durationSeconds
+                }
+            }
+            if let videoID = chosenVideoID,
+               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(videoID)") {
+                let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                    for: watchURL,
+                    videoID: videoID,
+                    titleHint: title,
+                    authorHint: artist,
+                    durationHint: expectedDurationSeconds ?? chosenDuration,
+                    interactiveFast: true,
+                    preferAudio: true
+                )
+                if let resolved, !resolved.streams.isEmpty {
+                    return resolved
+                }
+            }
+            return nil
+        }
+
+        let query = "\(artist) \(title) official music video"
+        let hits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 8)
+        if let best = Self.pickBestYouTubeHit(hits, title: title, artist: artist, expectedDurationSeconds: expectedDurationSeconds),
+           let watchURL = URL(string: "https://www.youtube.com/watch?v=\(best.videoID)") {
+            let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                for: watchURL,
+                videoID: best.videoID,
+                titleHint: title,
+                authorHint: artist,
+                durationHint: expectedDurationSeconds ?? best.durationSeconds,
+                interactiveFast: true,
+                preferAudio: false
+            )
+            if let resolved, !resolved.streams.isEmpty {
+                return resolved
+            }
+        }
+        return nil
+    }
+
     @MainActor
     func playArtistTrackAdFree(
         title: String,
@@ -976,31 +1115,21 @@ final class TrendingArtistsService {
         expectedDurationSeconds: Double? = nil
     ) async -> Bool {
         var found: YouTubeResolvedResult?
-        if !isVideo {
-            found = await resolveOfficialAudioStream(
-                title: title,
-                artist: artist,
-                expectedDurationSeconds: expectedDurationSeconds
-            )
+        let cacheKey = Self.prewarmKey(title: title, artist: artist)
+        if !isVideo,
+           let cached = prewarmedStreamsByTrackKey.removeValue(forKey: cacheKey),
+           cached.pathGen == NetworkStatus.shared.pathGeneration,
+           Date().timeIntervalSince(cached.at) < 15 * 60,
+           !cached.result.streams.isEmpty {
+            found = cached.result
         }
         if found == nil {
-            let query = isVideo ? "\(artist) \(title) official music video" : "\(artist) \(title) official audio"
-            var hits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 8)
-            if hits.isEmpty && !isVideo {
-                hits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 8)
-            }
-            if let best = Self.pickBestYouTubeHit(hits, title: title, artist: artist, expectedDurationSeconds: expectedDurationSeconds),
-               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(best.videoID)") {
-                found = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
-                    for: watchURL,
-                    videoID: best.videoID,
-                    titleHint: title,
-                    authorHint: artist,
-                    durationHint: expectedDurationSeconds ?? best.durationSeconds,
-                    interactiveFast: true,
-                    preferAudio: !isVideo
-                )
-            }
+            found = await resolveFastTrackStream(
+                title: title,
+                artist: artist,
+                isVideo: isVideo,
+                expectedDurationSeconds: expectedDurationSeconds
+            )
         }
         guard let resolved = found, !resolved.streams.isEmpty else {
             MediaManager.shared.errorMessage = "Could not find an ad-free stream for \"\(title)\"."
@@ -1051,8 +1180,8 @@ final class TrendingArtistsService {
                 }
             }
         )
-        // Automatically cache the Lookup / Artist track in the background (fast audio-only) while it streams
-        // so future plays are instant 0ms offline playback.
+        // Automatically cache the Lookup / Artist track in the background AFTER AVPlayer has started audio
+        // so the background download never competes with 5G initial playback buffering.
         let alreadyOffline = MediaManager.shared.items.contains { item in
             guard !item.relativePath.hasPrefix("__remote__/") else { return false }
             let itemKey = ArtistDatabase.normalizeLookupKey(item.displayTitle)
@@ -1074,6 +1203,12 @@ final class TrendingArtistsService {
             )
             let cacheFallbacks = Array(ordered.dropFirst())
             Task(priority: .utility) { @MainActor in
+                // Give AVPlayer 1.8s (or until audio actually advances past 0.4s) of uncontested 5G bandwidth first.
+                let startDeadline = Date().addingTimeInterval(2.2)
+                while Date() < startDeadline {
+                    if MediaManager.shared.currentTime > 0.4 { break }
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
                 WebMediaDownloader.shared.cacheMediaStream(
                     cacheMedia,
                     fallbackStreams: cacheFallbacks,
@@ -1082,6 +1217,73 @@ final class TrendingArtistsService {
             }
         }
         return true
+    }
+
+    /// Queues a Lookup / Artist / Album / Genre track to Play Next or Add to Queue (or saves to a playlist).
+    /// Immediately shows the transparent HUD popup and caches in the background if not already offline.
+    @MainActor
+    func queueCatalogTrack(
+        title: String,
+        artist: String,
+        playNext: Bool,
+        downloader: WebMediaDownloader
+    ) {
+        let mm = MediaManager.shared
+        let normTitle = ArtistDatabase.normalizeLookupKey(title)
+        let normArtist = ArtistDatabase.normalizeLookupKey(artist)
+        if let local = mm.items.first(where: {
+            !$0.relativePath.hasPrefix("__remote__/")
+            && ArtistDatabase.normalizeLookupKey($0.displayTitle) == normTitle
+            && (normArtist.isEmpty || ArtistDatabase.normalizeLookupKey($0.artist ?? "") == normArtist)
+        }) {
+            if playNext {
+                mm.addToNextPlay(local)
+            } else {
+                mm.addToQueue(local)
+            }
+            return
+        }
+
+        mm.statusMessage = playNext ? "Playing Next: \(title)" : "Added to Queue: \(title)"
+        Task { @MainActor in
+            if let saved = await downloadArtistTrackOffline(title: title, artist: artist, downloader: downloader) {
+                if playNext {
+                    mm.addToNextPlay(saved)
+                } else {
+                    mm.addToQueue(saved)
+                }
+            }
+        }
+    }
+
+    /// Starts Discover Radio seeded directly from a Lookup / Artist / Album track.
+    @MainActor
+    func startRadioFromCatalogTrack(
+        title: String,
+        artist: String,
+        artworkURL: URL?,
+        durationSeconds: Double?
+    ) async -> Bool {
+        let mm = MediaManager.shared
+        mm.preparePendingRemoteTrack(
+            title: title,
+            artist: artist,
+            artworkURL: artworkURL,
+            durationSeconds: durationSeconds
+        )
+        let started = await playArtistTrackAdFree(
+            title: title,
+            artist: artist,
+            isVideo: false,
+            artworkURL: artworkURL,
+            expectedDurationSeconds: durationSeconds
+        )
+        if started, let current = mm.currentItem {
+            DiscoverQueueService.shared.switchToDiscoverQueue(playNextNow: false)
+            DiscoverQueueService.shared.refreshIfNeeded(for: current, force: true)
+            mm.statusMessage = "Started Radio: \(title)"
+        }
+        return started
     }
 
     @MainActor

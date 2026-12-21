@@ -222,27 +222,38 @@ struct ArtistProfileView: View {
                         }
                         .buttonStyle(.plain)
 
-                        if isPlayingThis {
-                            ProgressView()
-                                .scaleEffect(0.8)
-                        } else if localMatch == nil {
-                            if isDownloading {
-                                ProgressView()
-                                    .scaleEffect(0.8)
-                            } else {
-                                Button {
-                                    Task { await saveSongOffline(song) }
-                                } label: {
-                                    Image(systemName: "arrow.down.circle")
-                                        .font(.title3)
-                                        .foregroundStyle(Color.accentColor)
+                        CatalogSongMenuButton(
+                            title: song.title,
+                            artist: song.artistName,
+                            artworkURL: song.artworkURL,
+                            durationSeconds: song.durationSeconds,
+                            localMatch: localMatch,
+                            isBusy: isPlayingThis || isDownloading,
+                            onStartRadio: {
+                                playerSheetBinding.wrappedValue = true
+                                busyStreamKey = song.id
+                                Task {
+                                    _ = await trendingService.startRadioFromCatalogTrack(
+                                        title: song.title,
+                                        artist: song.artistName,
+                                        artworkURL: song.artworkURL,
+                                        durationSeconds: song.durationSeconds
+                                    )
+                                    busyStreamKey = nil
                                 }
-                                .buttonStyle(.plain)
+                            },
+                            onGoToArtist: nil,
+                            onSaveOffline: {
+                                Task { await saveSongOffline(song) }
                             }
-                        }
+                        )
                     }
                     .padding(.vertical, 2)
                 }
+            }
+            .onAppear {
+                let toWarm = songs.prefix(2).map { ($0.title, $0.artistName, $0.durationSeconds) }
+                trendingService.prewarmTopTracks(toWarm)
             }
         }
     }
@@ -796,30 +807,41 @@ struct ArtistReleaseDetailView: View {
                             }
                             .buttonStyle(.plain)
 
-                            if busyTrackKey == track.id {
-                                ProgressView().scaleEffect(0.8)
-                            } else if localMatch != nil {
-                                Image(systemName: "arrow.down.circle.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(.green.opacity(0.85))
-                            } else {
-                                Button {
+                            let resolvedTrackArtist = track.artistName.isEmpty ? release.artistName : track.artistName
+                            CatalogSongMenuButton(
+                                title: track.title,
+                                artist: resolvedTrackArtist,
+                                artworkURL: release.artworkURL,
+                                durationSeconds: track.durationSeconds,
+                                localMatch: localMatch,
+                                isBusy: busyTrackKey == track.id,
+                                onStartRadio: {
+                                    showPlayerSheet?.wrappedValue = true
+                                    busyTrackKey = track.id
+                                    Task {
+                                        _ = await trendingService.startRadioFromCatalogTrack(
+                                            title: track.title,
+                                            artist: resolvedTrackArtist,
+                                            artworkURL: release.artworkURL,
+                                            durationSeconds: track.durationSeconds
+                                        )
+                                        busyTrackKey = nil
+                                    }
+                                },
+                                onGoToArtist: nil,
+                                onSaveOffline: {
                                     Task {
                                         busyTrackKey = track.id
+                                        mediaManager.statusMessage = "Saving Offline: \(track.title)"
                                         _ = await trendingService.downloadArtistTrackOffline(
                                             title: track.title,
-                                            artist: track.artistName.isEmpty ? release.artistName : track.artistName,
+                                            artist: resolvedTrackArtist,
                                             downloader: downloader
                                         )
                                         busyTrackKey = nil
                                     }
-                                } label: {
-                                    Image(systemName: "arrow.down.circle")
-                                        .font(.title3)
-                                        .foregroundStyle(Color.accentColor)
                                 }
-                                .buttonStyle(.plain)
-                            }
+                            )
                         }
                     }
                 }
@@ -833,6 +855,10 @@ struct ArtistReleaseDetailView: View {
             isLoadingTracks = true
             tracks = await trendingService.fetchReleaseTracks(collectionId: release.collectionId)
             isLoadingTracks = false
+            let toWarm = tracks.prefix(2).map {
+                ($0.title, $0.artistName.isEmpty ? release.artistName : $0.artistName, $0.durationSeconds)
+            }
+            trendingService.prewarmTopTracks(toWarm)
         }
     }
 
@@ -1046,6 +1072,7 @@ struct TrendingArtistsHubView: View {
 struct LookupTabView: View {
     @Environment(MediaManager.self) private var mediaManager
     @Environment(TrendingArtistsService.self) private var trendingService
+    @Environment(WebMediaDownloader.self) private var downloader
     @Binding var showPlayerSheet: Bool
 
     @State private var query = ""
@@ -1055,6 +1082,7 @@ struct LookupTabView: View {
     @State private var busySongID: String?
     @State private var isStartingRadio = false
     @State private var displayedGenreTracks: [LookupSongMatch] = []
+    @State private var navigateToArtistName: String?
     @FocusState private var isSearchFocused: Bool
 
     var body: some View {
@@ -1109,6 +1137,10 @@ struct LookupTabView: View {
             }
             .onChange(of: query) { _, newValue in
                 scheduleSearch(for: newValue)
+            }
+            .navigationDestination(item: $navigateToArtistName) { artistName in
+                ArtistProfileView(artistName: artistName, showPlayerSheet: $showPlayerSheet)
+                    .onAppear { trendingService.recordLookupArtist(artistName) }
             }
         }
     }
@@ -1407,77 +1439,109 @@ struct LookupTabView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(results.songs.enumerated()), id: \.element.id) { idx, song in
                         let localMatch = offlineSongMatch(title: song.title)
-                        Button {
-                            Task {
-                                if let localMatch {
-                                    _ = mediaManager.play(localMatch)
-                                    showPlayerSheet = true
-                                    return
-                                }
-                                mediaManager.preparePendingRemoteTrack(
-                                    title: song.title,
-                                    artist: song.artistName,
-                                    artworkURL: song.artworkURL,
-                                    durationSeconds: song.durationSeconds
-                                )
-                                showPlayerSheet = true
-                                busySongID = song.id
-                                _ = await trendingService.playArtistTrackAdFree(
-                                    title: song.title,
-                                    artist: song.artistName,
-                                    artworkURL: song.artworkURL,
-                                    expectedDurationSeconds: song.durationSeconds
-                                )
-                                busySongID = nil
-                            }
-                        } label: {
-                            HStack(spacing: 12) {
-                                AsyncImage(url: song.artworkURL) { img in
-                                    img.resizable().scaledToFill()
-                                } placeholder: {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(Color.secondary.opacity(0.2))
-                                        .overlay {
-                                            Image(systemName: "music.note")
-                                                .foregroundStyle(.secondary)
-                                        }
-                                }
-                                .frame(width: 44, height: 44)
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 5) {
-                                        Text(song.title)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        if localMatch != nil {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .font(.caption2)
-                                                .foregroundStyle(.green)
-                                        }
+                        HStack(spacing: 8) {
+                            Button {
+                                Task {
+                                    if let localMatch {
+                                        _ = mediaManager.play(localMatch)
+                                        showPlayerSheet = true
+                                        return
                                     }
-                                    let durText = song.durationSeconds.map { MediaTimeFormatter.format($0) }
-                                    let sub = [song.artistName, durText].compactMap { $0 }.joined(separator: " • ")
-                                    Text(sub)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                    mediaManager.preparePendingRemoteTrack(
+                                        title: song.title,
+                                        artist: song.artistName,
+                                        artworkURL: song.artworkURL,
+                                        durationSeconds: song.durationSeconds
+                                    )
+                                    showPlayerSheet = true
+                                    busySongID = song.id
+                                    _ = await trendingService.playArtistTrackAdFree(
+                                        title: song.title,
+                                        artist: song.artistName,
+                                        artworkURL: song.artworkURL,
+                                        expectedDurationSeconds: song.durationSeconds
+                                    )
+                                    busySongID = nil
                                 }
-                                Spacer()
-                                if busySongID == song.id {
-                                    ProgressView().scaleEffect(0.8)
-                                } else {
-                                    Image(systemName: "play.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(Color.accentColor)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    AsyncImage(url: song.artworkURL) { img in
+                                        img.resizable().scaledToFill()
+                                    } placeholder: {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Color.secondary.opacity(0.2))
+                                            .overlay {
+                                                Image(systemName: "music.note")
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                    }
+                                    .frame(width: 44, height: 44)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 5) {
+                                            Text(song.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            if localMatch != nil {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.green)
+                                            }
+                                        }
+                                        let durText = song.durationSeconds.map { MediaTimeFormatter.format($0) }
+                                        let sub = [song.artistName, durText].compactMap { $0 }.joined(separator: " • ")
+                                        Text(sub)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
                                 }
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+
+                            CatalogSongMenuButton(
+                                title: song.title,
+                                artist: song.artistName,
+                                artworkURL: song.artworkURL,
+                                durationSeconds: song.durationSeconds,
+                                localMatch: localMatch,
+                                isBusy: busySongID == song.id,
+                                onStartRadio: {
+                                    showPlayerSheet = true
+                                    busySongID = song.id
+                                    Task {
+                                        _ = await trendingService.startRadioFromCatalogTrack(
+                                            title: song.title,
+                                            artist: song.artistName,
+                                            artworkURL: song.artworkURL,
+                                            durationSeconds: song.durationSeconds
+                                        )
+                                        busySongID = nil
+                                    }
+                                },
+                                onGoToArtist: song.artistName.isEmpty ? nil : {
+                                    navigateToArtistName = song.artistName
+                                },
+                                onSaveOffline: {
+                                    Task {
+                                        busySongID = song.id
+                                        mediaManager.statusMessage = "Saving Offline: \(song.title)"
+                                        _ = await trendingService.downloadArtistTrackOffline(
+                                            title: song.title,
+                                            artist: song.artistName,
+                                            downloader: downloader
+                                        )
+                                        busySongID = nil
+                                    }
+                                }
+                            )
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
 
                         if idx < results.songs.count - 1 {
                             Divider().padding(.leading, 68)
@@ -1623,67 +1687,99 @@ struct LookupTabView: View {
             VStack(spacing: 0) {
                 ForEach(Array(previewTracks.enumerated()), id: \.element.id) { idx, song in
                     let localMatch = offlineSongMatch(title: song.title)
-                    Button {
-                        AppHaptics.selection()
-                        showPlayerSheet = true
-                        busySongID = song.id
-                        let snapshot = tracks
-                        Task {
-                            _ = await DiscoverQueueService.shared.startGenreRadio(
-                                genre: genre,
-                                tracks: snapshot,
-                                startAt: idx
-                            )
-                            busySongID = nil
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            AsyncImage(url: song.artworkURL) { img in
-                                img.resizable().scaledToFill()
-                            } placeholder: {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.secondary.opacity(0.2))
-                                    .overlay {
-                                        Image(systemName: "music.note")
-                                            .foregroundStyle(.secondary)
-                                    }
+                    HStack(spacing: 8) {
+                        Button {
+                            AppHaptics.selection()
+                            showPlayerSheet = true
+                            busySongID = song.id
+                            let snapshot = tracks
+                            Task {
+                                _ = await DiscoverQueueService.shared.startGenreRadio(
+                                    genre: genre,
+                                    tracks: snapshot,
+                                    startAt: idx
+                                )
+                                busySongID = nil
                             }
-                            .frame(width: 44, height: 44)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 5) {
-                                    Text(song.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    if localMatch != nil {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.caption2)
-                                            .foregroundStyle(.green)
-                                    }
+                        } label: {
+                            HStack(spacing: 12) {
+                                AsyncImage(url: song.artworkURL) { img in
+                                    img.resizable().scaledToFill()
+                                } placeholder: {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.secondary.opacity(0.2))
+                                        .overlay {
+                                            Image(systemName: "music.note")
+                                                .foregroundStyle(.secondary)
+                                        }
                                 }
-                                let durText = song.durationSeconds.map { MediaTimeFormatter.format($0) }
-                                let sub = [song.artistName, durText].compactMap { $0 }.joined(separator: " • ")
-                                Text(sub)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                                .frame(width: 44, height: 44)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 5) {
+                                        Text(song.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if localMatch != nil {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.caption2)
+                                                .foregroundStyle(.green)
+                                        }
+                                    }
+                                    let durText = song.durationSeconds.map { MediaTimeFormatter.format($0) }
+                                    let sub = [song.artistName, durText].compactMap { $0 }.joined(separator: " • ")
+                                    Text(sub)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 4)
                             }
-                            Spacer()
-                            if busySongID == song.id {
-                                ProgressView().scaleEffect(0.8)
-                            } else {
-                                Image(systemName: "play.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(genreAccentColor(genre.accentName))
-                            }
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+
+                        CatalogSongMenuButton(
+                            title: song.title,
+                            artist: song.artistName,
+                            artworkURL: song.artworkURL,
+                            durationSeconds: song.durationSeconds,
+                            localMatch: localMatch,
+                            isBusy: busySongID == song.id,
+                            onStartRadio: {
+                                showPlayerSheet = true
+                                busySongID = song.id
+                                Task {
+                                    _ = await trendingService.startRadioFromCatalogTrack(
+                                        title: song.title,
+                                        artist: song.artistName,
+                                        artworkURL: song.artworkURL,
+                                        durationSeconds: song.durationSeconds
+                                    )
+                                    busySongID = nil
+                                }
+                            },
+                            onGoToArtist: song.artistName.isEmpty ? nil : {
+                                navigateToArtistName = song.artistName
+                            },
+                            onSaveOffline: {
+                                Task {
+                                    busySongID = song.id
+                                    mediaManager.statusMessage = "Saving Offline: \(song.title)"
+                                    _ = await trendingService.downloadArtistTrackOffline(
+                                        title: song.title,
+                                        artist: song.artistName,
+                                        downloader: downloader
+                                    )
+                                    busySongID = nil
+                                }
+                            }
+                        )
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
 
                     if idx < previewTracks.count - 1 {
                         Divider().padding(.leading, 68)
@@ -1740,6 +1836,131 @@ struct LookupTabView: View {
             results = found
             displayedGenreTracks = found.genreTracks
             isSearching = false
+            // Speculatively pre-warm the top 2 visible Lookup / Genre songs so tapping them is nearly instant on 5G.
+            let warmSource = !found.genreTracks.isEmpty ? found.genreTracks : found.songs
+            let toWarm = warmSource.prefix(2).map { ($0.title, $0.artistName, $0.durationSeconds) }
+            trendingService.prewarmTopTracks(toWarm)
+        }
+    }
+}
+
+/// Reusable Apple Music-style 3-dot (`...`) menu for online catalog songs in Lookup, Genre Radio,
+/// Artist Profile Top Songs, and Album Tracklists.
+struct CatalogSongMenuButton: View {
+    @Environment(MediaManager.self) private var mediaManager
+    @Environment(TrendingArtistsService.self) private var trendingService
+    @Environment(WebMediaDownloader.self) private var downloader
+
+    let title: String
+    let artist: String
+    let artworkURL: URL?
+    let durationSeconds: Double?
+    let localMatch: MediaItem?
+    let isBusy: Bool
+    let onStartRadio: () -> Void
+    let onGoToArtist: (() -> Void)?
+    let onSaveOffline: () -> Void
+
+    var body: some View {
+        if isBusy {
+            ProgressView()
+                .scaleEffect(0.8)
+                .frame(width: 34, height: 34)
+        } else {
+            Menu {
+                Button {
+                    AppHaptics.selection()
+                    trendingService.queueCatalogTrack(
+                        title: title,
+                        artist: artist,
+                        playNext: true,
+                        downloader: downloader
+                    )
+                } label: {
+                    Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
+                }
+
+                Button {
+                    AppHaptics.selection()
+                    trendingService.queueCatalogTrack(
+                        title: title,
+                        artist: artist,
+                        playNext: false,
+                        downloader: downloader
+                    )
+                } label: {
+                    Label("Add to Queue", systemImage: "text.append")
+                }
+
+                Button {
+                    AppHaptics.selection()
+                    onStartRadio()
+                } label: {
+                    Label("Start Radio", systemImage: "dot.radiowaves.left.and.right")
+                }
+
+                Divider()
+
+                if localMatch != nil {
+                    Label("Saved Offline", systemImage: "checkmark.circle.fill")
+                } else {
+                    Button {
+                        AppHaptics.selection()
+                        onSaveOffline()
+                    } label: {
+                        Label("Save Offline", systemImage: "arrow.down.circle")
+                    }
+                }
+
+                if !mediaManager.playlists.isEmpty {
+                    Menu {
+                        ForEach(mediaManager.playlists) { playlist in
+                            let alreadyIn = localMatch.map { mediaManager.playlistContains($0, in: playlist) } ?? false
+                            Button {
+                                if let localMatch {
+                                    if alreadyIn {
+                                        mediaManager.remove(localMatch, from: playlist)
+                                    } else {
+                                        mediaManager.add(localMatch, to: playlist)
+                                    }
+                                } else {
+                                    mediaManager.statusMessage = "Adding to \"\(playlist.name)\": \(title)"
+                                    Task {
+                                        _ = await trendingService.downloadArtistTrackOffline(
+                                            title: title,
+                                            artist: artist,
+                                            downloader: downloader,
+                                            targetPlaylistID: playlist.id
+                                        )
+                                    }
+                                }
+                            } label: {
+                                Label(playlist.name, systemImage: alreadyIn ? "checkmark" : "plus")
+                            }
+                        }
+                    } label: {
+                        Label("Add to Playlist", systemImage: "text.badge.plus")
+                    }
+                }
+
+                if let onGoToArtist {
+                    Divider()
+                    Button {
+                        AppHaptics.selection()
+                        onGoToArtist()
+                    } label: {
+                        Label("Go to Artist", systemImage: "person.crop.circle")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("More options for \(title)")
         }
     }
 }

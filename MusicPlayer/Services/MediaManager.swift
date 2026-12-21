@@ -2022,9 +2022,9 @@ final class MediaManager {
                 : nil
             let asset = AVURLAsset(url: playURL, options: assetOptions)
             let playerItem = AVPlayerItem(asset: asset)
-            // Keep initial buffer threshold tight (1.5s) so 5G/cellular streams begin playing immediately
+            // Keep initial buffer threshold tight (1.0s) so 5G/cellular streams begin playing immediately
             // without waiting for iOS's default 5-10s buffer fill.
-            playerItem.preferredForwardBufferDuration = 1.5
+            playerItem.preferredForwardBufferDuration = 1.0
             playerItem.canUseNetworkResourcesForLiveStreamingWhilePaused = true
             let newPlayer = AVPlayer(playerItem: playerItem)
             newPlayer.actionAtItemEnd = .pause
@@ -2061,10 +2061,27 @@ final class MediaManager {
             holdLockScreenTransitionAssertion()
             remoteLoadWatchdogTask?.cancel()
             remoteLoadWatchdogTask = Task { @MainActor [weak self, weak playerItem] in
-                try? await Task.sleep(nanoseconds: 6_500_000_000)
+                // Fast zero-byte failover: if 0 bytes arrived after 3.2s and we have backup stream candidates,
+                // immediately jump to the next candidate (e.g. VISIONOS HLS) instead of stalling 6.5s on a throttled stream.
+                try? await Task.sleep(nanoseconds: 3_200_000_000)
                 guard !Task.isCancelled,
                       let self,
                       let playerItem,
+                      self.isPlaying,
+                      self.remoteAttemptToken == token,
+                      self.player?.currentItem === playerItem,
+                      self.currentTime <= 0.15 else {
+                    return
+                }
+                let earlyLoaded = playerItem.loadedTimeRanges.compactMap { $0.timeRangeValue.duration.seconds }.filter(\.isFinite).max() ?? 0
+                if earlyLoaded <= 0.05 && (!self.remotePlaybackFallbackQueue.isEmpty || self.remoteFallbackRetryHandler != nil) {
+                    DebugLogBuffer.shared.append("MJRM remote AVPlayer had 0 bytes after 3.2s; fast-switching to fallback candidate")
+                    self.handleRemotePlaybackFailure(forToken: token, errorDescription: "Timed out loading remote stream.")
+                    return
+                }
+
+                try? await Task.sleep(nanoseconds: 3_300_000_000)
+                guard !Task.isCancelled,
                       self.isPlaying,
                       self.remoteAttemptToken == token,
                       self.player?.currentItem === playerItem,
