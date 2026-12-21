@@ -646,9 +646,9 @@ final class MediaManager {
         optionsRaw: UInt,
         userDidPause: Bool = false
     ) -> Bool {
-        guard !userDidPause else { return false }
+        guard wasPlayingBeforeInterruption, !userDidPause else { return false }
         let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
-        return options.contains(.shouldResume) || wasPlayingBeforeInterruption
+        return options.contains(.shouldResume)
     }
 
     private func setupAudioNotifications() {
@@ -664,9 +664,8 @@ final class MediaManager {
 
             switch type {
             case .began:
-                let wasActive = self.isPlaying
-                    || self.shouldResumeAfterInterruption
-                    || (self.playerIsRunning == true)
+                let wasActive = !self.userDidPause
+                    && (self.isPlaying || (self.playerIsRunning == true))
                 self.isAudioInterrupted = true
                 self.shouldResumeAfterInterruption = wasActive
                 self.interruptionResumeTask?.cancel()
@@ -676,17 +675,17 @@ final class MediaManager {
                 }
             case .ended:
                 self.isAudioInterrupted = false
+                let wasPlayingBefore = self.shouldResumeAfterInterruption
+                self.shouldResumeAfterInterruption = false
                 let optionsValue = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                 let shouldResume = Self.shouldAttemptResumeAfterInterruption(
-                    wasPlayingBeforeInterruption: self.shouldResumeAfterInterruption,
+                    wasPlayingBeforeInterruption: wasPlayingBefore,
                     optionsRaw: optionsValue,
                     userDidPause: self.userDidPause
                 )
                 if shouldResume && self.currentItem != nil {
                     self.userDidPause = false
                     self.resumeAfterInterruptionWithRetries()
-                } else {
-                    self.shouldResumeAfterInterruption = false
                 }
             @unknown default:
                 break

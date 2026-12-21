@@ -870,9 +870,10 @@ struct NowPlayingView: View {
     private func drivingModeView(item: MediaItem) -> some View {
         let isFavorite = mediaManager.isFavorite(item)
         return ZStack {
-            AppleMusicBackdropView(
+            AppleMusicLivingBackground(
                 artwork: mediaManager.thumbnails[item.relativePath],
-                artworkKey: item.relativePath
+                artworkKey: item.relativePath,
+                isPlaying: mediaManager.isPlaying
             )
             Color.black.opacity(0.42).ignoresSafeArea()
 

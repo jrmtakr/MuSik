@@ -620,7 +620,8 @@ struct PlaylistsView: View {
         let veryRecentSet = Set(mediaManager.recentItems.prefix(12).map(\.relativePath))
         var forgotten = mediaManager.favoriteItems.filter { !veryRecentSet.contains($0.relativePath) }
         if forgotten.count < 5 {
-            let extra = audioPool.filter { !veryRecentSet.contains($0.relativePath) && !forgotten.contains(where: { f in f.relativePath == $0.relativePath }) }
+            let forgottenPaths = Set(forgotten.map(\.relativePath))
+            let extra = audioPool.filter { !veryRecentSet.contains($0.relativePath) && !forgottenPaths.contains($0.relativePath) }
             forgotten.append(contentsOf: extra.prefix(max(0, 20 - forgotten.count)))
         }
         if forgotten.count >= 3 {

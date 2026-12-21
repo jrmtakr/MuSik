@@ -3725,16 +3725,26 @@ final class MuseJRMTests: XCTestCase {
 
     @MainActor
     func testCallInterruptionResumeAndEqualizerEngineState() {
-        XCTAssertTrue(
+        // Another media app (Instagram/TikTok/YouTube) ends without .shouldResume -> stay paused.
+        XCTAssertFalse(
             MediaManager.shouldAttemptResumeAfterInterruption(
                 wasPlayingBeforeInterruption: true,
                 optionsRaw: 0
             )
         )
-        XCTAssertTrue(
+        // Not playing before mic/dictation/interruption -> never start playing when interruption ends.
+        XCTAssertFalse(
             MediaManager.shouldAttemptResumeAfterInterruption(
                 wasPlayingBeforeInterruption: false,
                 optionsRaw: AVAudioSession.InterruptionOptions.shouldResume.rawValue
+            )
+        )
+        // Actively playing before a system interruption (call/Siri) that sets .shouldResume -> resume.
+        XCTAssertTrue(
+            MediaManager.shouldAttemptResumeAfterInterruption(
+                wasPlayingBeforeInterruption: true,
+                optionsRaw: AVAudioSession.InterruptionOptions.shouldResume.rawValue,
+                userDidPause: false
             )
         )
         XCTAssertFalse(
