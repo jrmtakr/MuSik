@@ -417,6 +417,13 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(LyricHint.trimmed(Array(0..<200)), Array(80..<200), "The end of the hint is kept, not the start")
     }
 
+    func testModelKeyOnlyGoesToOwnRepository() {
+        XCTAssertTrue(ModelCatalog.needsKey(URL(string: "https://huggingface.co/\(ModelCatalog.repoID)/resolve/main/current.json")!))
+        XCTAssertTrue(ModelCatalog.needsKey(URL(string: "https://huggingface.co/api/models/\(ModelCatalog.repoID)/tree/main/x")!))
+        XCTAssertFalse(ModelCatalog.needsKey(URL(string: "https://huggingface.co/argmaxinc/whisperkit-coreml/resolve/main/a/b")!))
+        XCTAssertFalse(ModelCatalog.needsKey(URL(string: "https://example.com/\(ModelCatalog.repoID)/resolve/main/current.json")!))
+    }
+
     func testModelCatalogParsing() {
         let good = #"{"lyrics":{"variant":"musejrm-lyrics-v59","hints":true},"aligner":{"version":"musejrm-aligner-v56","package":"musejrm-aligner-v56/a.mlpackage","files":[{"path":"Data/com.apple.CoreML/weights/weight.bin","bytes":10}]}}"#
         XCTAssertEqual(ModelCatalog.parse(Data(good.utf8))?.lyrics?.variant, "musejrm-lyrics-v59")

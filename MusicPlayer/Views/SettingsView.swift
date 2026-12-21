@@ -869,6 +869,8 @@ private struct SpeechModelSettingsRow: View {
                 }
             }
 
+            OwnModelsKeyRow()
+
             keepModelsSection
         }
         .padding(.vertical, 2)
@@ -1056,6 +1058,65 @@ private struct SpeechModelSettingsRow: View {
         case .downloaded: return "Downloaded"
         case .ready: return "Ready"
         case .failed: return "Failed"
+        }
+    }
+}
+
+/// Where the read-only Hugging Face key for the user's own trained models is pasted, once.
+private struct OwnModelsKeyRow: View {
+    @State private var key = ""
+    @State private var saved = ModelCatalog.hasAccessKey
+    @State private var checking = false
+    @State private var message: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("My Trained Models", systemImage: "key")
+            if saved {
+                HStack {
+                    Text(ModelCatalog.current?.lyrics?.variant ?? "Key saved")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Remove Key", role: .destructive) {
+                        ModelCatalog.setAccessKey("")
+                        saved = false
+                        message = nil
+                    }
+                    .buttonStyle(.borderless)
+                }
+            } else {
+                HStack {
+                    SecureField("Hugging Face read key", text: $key)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Save") { save() }
+                        .buttonStyle(.borderless)
+                        .disabled(checking || key.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            if checking { ProgressView() }
+            if let message {
+                Text(message).font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
+    }
+
+    private func save() {
+        checking = true
+        message = nil
+        ModelCatalog.setAccessKey(key)
+        Task {
+            let works = await WhisperTranscriptionEngine.shared.useOwnModels()
+            checking = false
+            saved = works
+            if works {
+                key = ""
+                message = "Key works. Your models are downloading; the current ones are used until they're ready."
+            } else {
+                ModelCatalog.setAccessKey("")
+                message = "That key couldn't open your models. Check the key and your connection, then try again."
+            }
         }
     }
 }

@@ -77,17 +77,56 @@ struct ModelCatalog: Codable, Equatable, Sendable {
         return !parts.isEmpty && parts.allSatisfy(isSafeName)
     }
 
-    /// Reads the newest catalog. Keeps the last one when offline.
-    static func refresh() async {
-        guard let url = URL(string: "https://huggingface.co/\(repoID)/resolve/main/current.json") else { return }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        request.httpMethod = "GET"
+    // MARK: Access key
+    //
+    // The model repository is private. The user pastes a read-only Hugging Face key into Settings once; it's kept in
+    // the keychain and only ever sent to that repository.
+
+    private static let accessKeyName = "huggingFaceReadKey"
+
+    static var hasAccessKey: Bool { KeychainStore.data(accessKeyName) != nil }
+
+    static var accessKey: String? {
+        KeychainStore.data(accessKeyName).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    static func setAccessKey(_ key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            KeychainStore.remove(accessKeyName)
+        } else {
+            KeychainStore.set(Data(trimmed.utf8), for: accessKeyName)
+        }
+    }
+
+    /// True only for addresses inside the user's own model repository, so the key can't go anywhere else.
+    static func needsKey(_ url: URL) -> Bool {
+        guard url.scheme == "https", url.host == "huggingface.co" else { return false }
+        return url.path.hasPrefix("/\(repoID)/") || url.path.hasPrefix("/api/models/\(repoID)/")
+    }
+
+    static func request(for url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        if needsKey(url), let accessKey {
+            request.setValue("Bearer \(accessKey)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    /// Reads the newest catalog. Keeps the last one when offline. Returns whether it could be read.
+    @discardableResult
+    static func refresh() async -> Bool {
+        guard hasAccessKey, let url = URL(string: "https://huggingface.co/\(repoID)/resolve/main/current.json") else { return false }
+        var request = Self.request(for: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 10
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
-              let catalog = parse(data) else { return }
-        guard catalog != current else { return }
+              let catalog = parse(data) else { return false }
+        guard catalog != current else { return true }
         store.set(catalog, data: data)
         DebugLogBuffer.shared.append("MJRM modelCatalog lyrics=\(catalog.lyrics?.variant ?? "stock") aligner=\(catalog.aligner?.version ?? "stock")")
+        return true
     }
 }
 

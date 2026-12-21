@@ -114,7 +114,7 @@ final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegat
     /// file failed (the caller then falls back to WhisperKit's own download).
     func download(variant: String, base: URL, progress: @escaping @Sendable (Double) -> Void) async -> URL? {
         guard let listURL = URL(string: "https://huggingface.co/api/models/\(Self.repoID(forVariant: variant))/tree/main/\(variant)?recursive=true"),
-              let fetched = try? await URLSession.shared.data(from: listURL),
+              let fetched = try? await URLSession.shared.data(for: ModelCatalog.request(for: listURL)),
               (fetched.1 as? HTTPURLResponse)?.statusCode == 200,
               let listing = try? JSONDecoder().decode([RemoteFile].self, from: fetched.0) else {
             Self.logger.notice("MJRM speechModel background listing failed")
@@ -160,7 +160,7 @@ final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegat
                 return
             }
             for url in toStart {
-                session.downloadTask(with: url).resume()
+                session.downloadTask(with: ModelCatalog.request(for: url)).resume()
             }
         }
         return ok ? folder : nil

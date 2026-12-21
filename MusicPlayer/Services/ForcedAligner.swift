@@ -298,7 +298,7 @@ actor ForcedAligner {
             let bytes = Double(file.bytes)
             let reporter = DownloadProgressReporter(onProgress: { ForcedAligner.publishProgress((before + bytes * $0) / total) })
             guard let url = URL(string: source.baseURL + file.path),
-                  let fetched = try? await URLSession.shared.download(from: url, delegate: reporter),
+                  let fetched = try? await URLSession.shared.download(for: ModelCatalog.request(for: url), delegate: reporter),
                   (fetched.1 as? HTTPURLResponse)?.statusCode == 200 else {
                 return false
             }

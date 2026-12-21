@@ -200,6 +200,18 @@ actor WhisperTranscriptionEngine {
         return loaded
     }
 
+    /// After the key for the user's own models was entered: fetches them and switches over. Returns false when the
+    /// key doesn't open the repository.
+    func useOwnModels() async -> Bool {
+        guard await ModelCatalog.refresh() else { return false }
+        await ForcedAligner.shared.releaseModelKeepingReadyStatus()
+        Task {
+            await self.downloadNow()
+            await self.upgradeIfNeeded()
+        }
+        return true
+    }
+
     /// Re-publishes the current state for the Settings screen without starting any download.
     func refreshStatus() {
         if whisperKit != nil || (hasVerifiedReady && isModelCachedLocally) {
@@ -1111,6 +1123,7 @@ actor WhisperTranscriptionEngine {
             variant: variant,
             downloadBase: modelsBaseURL,
             from: SpeechModelBackgroundDownloader.repoID(forVariant: variant),
+            token: variant.hasPrefix("musejrm-") ? ModelCatalog.accessKey : nil,
             progressCallback: { progress in publish(.downloading, fraction: progress.fractionCompleted) }
         )
     }
