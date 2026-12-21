@@ -4991,6 +4991,39 @@ final class MuseJRMTests: XCTestCase {
         let withLive = TrendingArtistsService.filterOfficialSongs(candidates, query: "Owner of a lonely heart live")
         XCTAssertTrue(withLive.contains(where: { $0.id == "4" }))
         XCTAssertFalse(withLive.contains(where: { $0.id == "9" }))
+
+        // Edge case 1: Legitimate song titles containing "live" or "video" MUST pass even when searching only the artist!
+        let legitWordTitles: [LookupSongMatch] = [
+            LookupSongMatch(id: "oasis1", title: "Live Forever", artistName: "Oasis", albumName: "Definitely Maybe", durationSeconds: 276, artworkURL: nil),
+            LookupSongMatch(id: "oasis2", title: "Live Forever (Live at Knebworth)", artistName: "Oasis", albumName: "Knebworth 1996 (Live)", durationSeconds: 310, artworkURL: nil),
+            LookupSongMatch(id: "ldr1", title: "Video Games", artistName: "Lana Del Rey", albumName: "Born to Die", durationSeconds: 282, artworkURL: nil),
+        ]
+        let oasisFiltered = TrendingArtistsService.filterOfficialSongs(legitWordTitles, query: "Oasis")
+        XCTAssertTrue(oasisFiltered.contains(where: { $0.id == "oasis1" }))
+        XCTAssertFalse(oasisFiltered.contains(where: { $0.id == "oasis2" }))
+        let ldrFiltered = TrendingArtistsService.filterOfficialSongs(legitWordTitles, query: "Lana Del Rey")
+        XCTAssertTrue(ldrFiltered.contains(where: { $0.id == "ldr1" }))
+
+        // Edge case 2: Unmarked obscure cover artist is suppressed via Deezer licensed popularity rank,
+        // while two genuinely famous songs sharing a title ("Hello" by Adele & Lionel Richie) BOTH survive!
+        let coverCheck: [LookupSongMatch] = [
+            LookupSongMatch(id: "yes", title: "Owner of a Lonely Heart", artistName: "Yes", albumName: "90125", durationSeconds: 267, artworkURL: nil),
+            LookupSongMatch(id: "indie", title: "Owner of a Lonely Heart", artistName: "Alex Rivera", albumName: "80s Sessions", durationSeconds: 250, artworkURL: nil),
+            LookupSongMatch(id: "adele", title: "Hello", artistName: "Adele", albumName: "25", durationSeconds: 295, artworkURL: nil),
+            LookupSongMatch(id: "lionel", title: "Hello", artistName: "Lionel Richie", albumName: "Can't Slow Down", durationSeconds: 251, artworkURL: nil),
+        ]
+        let ranks: [String: Int] = [
+            "ownerofalonelyheart|yes": 880_000,
+            "ownerofalonelyheart|alexrivera": 4_200,
+            "hello|adele": 940_000,
+            "hello|lionelrichie": 760_000,
+        ]
+        let officialOnly = TrendingArtistsService.filterOfficialSongs(coverCheck, query: "Owner of a lonely heart", popularityRanks: ranks)
+        XCTAssertTrue(officialOnly.contains(where: { $0.id == "yes" }))
+        XCTAssertFalse(officialOnly.contains(where: { $0.id == "indie" }))
+        let helloOfficial = TrendingArtistsService.filterOfficialSongs(coverCheck, query: "Hello", popularityRanks: ranks)
+        XCTAssertTrue(helloOfficial.contains(where: { $0.id == "adele" }))
+        XCTAssertTrue(helloOfficial.contains(where: { $0.id == "lionel" }))
     }
 
     @MainActor

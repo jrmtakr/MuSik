@@ -2428,6 +2428,12 @@ final class TrendingArtistsService {
 
         func appendIfNew(_ item: TrendingSongItem) {
             if let vid = item.videoID, !seenVID.insert(vid).inserted { return }
+            if Self.isUnofficialCoverOrTribute(title: item.title, artist: item.artist) {
+                return
+            }
+            if Self.hasDisallowedAlternateVersion(title: item.title, artist: item.artist, album: nil, query: "") {
+                return
+            }
             let k = songKey(item)
             guard !k.isEmpty, seen.insert(k).inserted else { return }
             if item.platform == .youtube && ttKeys.contains(k) {
@@ -2445,17 +2451,17 @@ final class TrendingArtistsService {
             }
         }
 
-        // Interleave YouTube Trending and TikTok Viral evenly down a long 80-item Discovery scroll.
+        // Prioritize official licensed Apple Music + Deezer chart songs first, interleaved with verified YouTube releases.
         var yi = 0
         var ti = 0
         while out.count < 85 && (yi < ytPool.count || ti < ttPool.count) {
-            for _ in 0..<2 where yi < ytPool.count && out.count < 85 {
-                appendIfNew(ytPool[yi])
-                yi += 1
-            }
             for _ in 0..<2 where ti < ttPool.count && out.count < 85 {
                 appendIfNew(ttPool[ti])
                 ti += 1
+            }
+            for _ in 0..<2 where yi < ytPool.count && out.count < 85 {
+                appendIfNew(ytPool[yi])
+                yi += 1
             }
         }
         return out
@@ -2565,14 +2571,15 @@ final class TrendingArtistsService {
 
         async let artistsTask = Self.searchITunesArtists(encoded: encoded)
         async let albumsTask = Self.searchITunesAlbums(encoded: encoded)
-        async let songsTask = Self.searchITunesSongs(encoded: encoded)
+        async let songsTask = Self.searchITunesSongs(encoded: encoded, limit: 25)
+        async let deezerRanksTask = Self.searchDeezerTrackPopularity(encoded: encoded)
         async let genreTracksTask: [LookupSongMatch] = {
             if let matchedGenre {
                 return await Self.fetchGenrePopularTracks(for: matchedGenre)
             }
             return []
         }()
-        let (remoteArtists, albums, songs, genreTracks) = await (artistsTask, albumsTask, songsTask, genreTracksTask)
+        let (remoteArtists, albums, songs, deezerRanks, genreTracks) = await (artistsTask, albumsTask, songsTask, deezerRanksTask, genreTracksTask)
 
         // Enrich artist matches with cached artist artwork or matching album/song artwork.
         var artByArtistKey: [String: URL] = [:]
@@ -2621,8 +2628,8 @@ final class TrendingArtistsService {
         let filteredAlbums = albums.filter {
             !Self.isUnofficialCoverOrTribute(title: $0.title, artist: $0.artistName, queryAllowsCover: allowCovers)
         }
-        let filteredSongs = Self.filterOfficialSongs(songs, query: trimmed)
-        let rankedSongs = Self.rankLookupSongs(filteredSongs, query: trimmed)
+        let filteredSongs = Self.filterOfficialSongs(songs, query: trimmed, popularityRanks: deezerRanks)
+        let rankedSongs = Self.rankLookupSongs(filteredSongs, query: trimmed, popularityRanks: deezerRanks)
         let rankedAlbums = Self.rankLookupAlbums(filteredAlbums, query: trimmed)
 
         return LookupCatalogResults(
@@ -2634,74 +2641,170 @@ final class TrendingArtistsService {
         )
     }
 
-    /// Searches official catalog releases (Apple iTunes) and filters out unofficial uploads,
-    /// karaoke/covers, live bootlegs, remixes, and duplicate compilation copies unless explicitly
-    /// requested in the user's query. Official remasters are always kept.
+    /// Searches official catalog releases (Apple iTunes cross-checked with Deezer licensed popularity)
+    /// and filters out unofficial uploads, karaoke/covers, live bootlegs, remixes, obscure unmarked covers,
+    /// and duplicate compilation copies unless explicitly requested in the user's query. Official remasters are always kept.
     func searchOfficialSongs(query: String, limit: Int = 15) async -> [LookupSongMatch] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2,
               let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
             return []
         }
-        let raw = await Self.searchITunesSongs(encoded: encoded, limit: max(25, limit * 2))
-        let filtered = Self.filterOfficialSongs(raw, query: trimmed)
-        let ranked = Self.rankLookupSongs(filtered, query: trimmed)
+        async let rawTask = Self.searchITunesSongs(encoded: encoded, limit: max(25, limit * 2))
+        async let ranksTask = Self.searchDeezerTrackPopularity(encoded: encoded)
+        let (raw, ranks) = await (rawTask, ranksTask)
+        let filtered = Self.filterOfficialSongs(raw, query: trimmed, popularityRanks: ranks)
+        let ranked = Self.rankLookupSongs(filtered, query: trimmed, popularityRanks: ranks)
         return Array(ranked.prefix(limit))
+    }
+
+    /// Splits a track title into its core song name and any version/edition suffix
+    /// (parentheticals, brackets, `- Suffix`, `| Suffix`, or trailing `1983 Video` / `Official Video`).
+    /// This keeps legitimate titles like "Live Forever" (Oasis) or "Video Games" (Lana Del Rey) safe
+    /// while still catching "(Live at the Apollo)", "| 2017 Induction", "(Early Rough Mix)", etc.
+    nonisolated static func splitCoreTitleAndSuffix(_ title: String) -> (core: String, suffix: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var suffixParts: [String] = []
+        var working = trimmed
+
+        // 1. Extract all (...) and [...] segments as suffix metadata
+        if let regex = try? NSRegularExpression(pattern: "\\s*[\\(\\[]([^\\)\\]]+)[\\)\\]]") {
+            let ns = working as NSString
+            let matches = regex.matches(in: working, range: NSRange(location: 0, length: ns.length))
+            for m in matches {
+                suffixParts.append(ns.substring(with: m.range))
+            }
+            working = regex.stringByReplacingMatches(in: working, range: NSRange(location: 0, length: ns.length), withTemplate: " ")
+        }
+
+        // 2. Extract "| ..." pipe suffix (e.g. `"Owner of a Lonely Heart" | 2017 Induction`)
+        if let pipeIdx = working.firstIndex(of: "|") {
+            suffixParts.append(String(working[pipeIdx...]))
+            working = String(working[..<pipeIdx])
+        }
+
+        // 3. Extract " - ..." dash suffix (e.g. `Song - Live`, `Song - 2009 Remaster`, `Song - Radio Edit`)
+        if let dashRange = working.range(of: " - ") {
+            suffixParts.append(String(working[dashRange.lowerBound...]))
+            working = String(working[..<dashRange.lowerBound])
+        }
+
+        // 4. Extract trailing video/live tag without parens (e.g. `Owner Of A Lonely Heart 1983 Video`)
+        if let videoRegex = try? NSRegularExpression(
+            pattern: "\\s+(?:\\d{4}\\s+)?(?:official\\s+|music\\s+)?video\\s*$",
+            options: [.caseInsensitive]
+        ) {
+            let ns = working as NSString
+            let range = NSRange(location: 0, length: ns.length)
+            if let m = videoRegex.firstMatch(in: working, range: range) {
+                suffixParts.append(ns.substring(with: m.range))
+                working = videoRegex.stringByReplacingMatches(in: working, range: range, withTemplate: "")
+            }
+        }
+
+        let cleanCore = working
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'")))
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        let combinedSuffix = suffixParts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleanCore.isEmpty ? trimmed : cleanCore, combinedSuffix)
+    }
+
+    /// Returns true if a song is a non-studio alternate version (live, remix, rough mix, video,
+    /// instrumental, acoustic, induction, vs. mashup, etc.) that wasn't explicitly asked for in `query`.
+    /// Checks ONLY the version suffix, album name, and artist collaboration credit — NEVER penalizing
+    /// genuine song titles like "Live Forever" or "Video Games". Official remasters always pass.
+    nonisolated static func hasDisallowedAlternateVersion(
+        title: String,
+        artist: String,
+        album: String?,
+        query: String
+    ) -> Bool {
+        let qLower = query.lowercased()
+        let qWords = Set(qLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        let (_, suffix) = splitCoreTitleAndSuffix(title)
+        let suffixLower = suffix.lowercased()
+        let artistLower = artist.lowercased()
+        let albumLower = (album ?? "").lowercased()
+
+        let suffixWords = Set(suffixLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        let albumWords = Set(albumLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        let artistWords = Set(artistLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+
+        // Reject DJ mashups / vs. credits in artist name (e.g. "Max Graham Vs Yes") unless asked for.
+        if (artistWords.contains("vs") || artistWords.contains("versus")) &&
+            !(qWords.contains("vs") || qWords.contains("versus") || qWords.contains("remix")) {
+            return true
+        }
+
+        let conditionalMarkers: [(marker: String, queryTokens: [String], checkAlbum: Bool)] = [
+            ("live", ["live", "concert", "tour", "unplugged", "apollo", "mtv"], true),
+            ("concert", ["live", "concert"], true),
+            ("unplugged", ["unplugged", "acoustic", "live"], true),
+            ("induction", ["induction", "live", "hall"], true),
+            ("hall of fame", ["induction", "live", "hall"], true),
+            ("prince's trust", ["trust", "live"], true),
+            ("at the apollo", ["apollo", "live"], true),
+            ("at the rainbow", ["rainbow", "live"], true),
+            ("remix", ["remix", "mix", "club", "dj", "dub"], false),
+            ("club mix", ["remix", "mix", "club"], true),
+            ("extended", ["extended", "mix", "remix"], false),
+            ("dub", ["dub", "remix", "mix"], false),
+            ("radio edit", ["radio", "edit"], false),
+            ("acoustic", ["acoustic", "unplugged"], true),
+            ("instrumental", ["instrumental", "karaoke", "backing"], true),
+            ("backing track", ["backing", "instrumental", "karaoke"], true),
+            ("demo", ["demo", "rough", "early"], false),
+            ("rough mix", ["rough", "demo", "early"], false),
+            ("early mix", ["early", "demo", "rough"], false),
+            ("alternate", ["alternate", "alt", "version"], false),
+            ("sped up", ["sped", "nightcore", "fast"], true),
+            ("slowed", ["slowed", "reverb", "chopped"], true),
+            ("nightcore", ["nightcore", "sped"], true),
+            ("8d", ["8d"], true),
+            ("mashup", ["mashup", "medley"], true),
+            ("medley", ["medley", "mashup"], false),
+            ("commentary", ["commentary", "interview"], true),
+            ("interview", ["interview", "commentary"], true),
+            ("re-recorded", ["rerecorded", "recorded"], false),
+            ("video", ["video"], false),
+            ("orchestral", ["orchestral", "symphonic", "orchestra"], false),
+            ("symphonic", ["symphonic", "orchestral"], false),
+            ("lullaby", ["lullaby"], true),
+            ("8-bit", ["8bit", "chiptune"], true),
+            ("ringtone", ["ringtone"], true),
+            ("acapella", ["acapella", "cappella"], true),
+            ("a cappella", ["acapella", "cappella"], true)
+        ]
+
+        for rule in conditionalMarkers {
+            let userRequested = rule.queryTokens.contains { qWords.contains($0) || qLower.contains($0) }
+            if userRequested { continue }
+
+            if rule.marker.contains(" ") {
+                if suffixLower.contains(rule.marker) { return true }
+                if rule.checkAlbum && albumLower.contains(rule.marker) { return true }
+            } else {
+                if suffixWords.contains(rule.marker) { return true }
+                if rule.checkAlbum && albumWords.contains(rule.marker) { return true }
+            }
+        }
+        return false
     }
 
     /// Keeps only official studio songs & official remasters unless the user explicitly searched
     /// for an alternate version (e.g. "live", "remix", "acoustic", "instrumental", "cover").
-    /// Also collapses duplicate identical releases from greatest-hits compilations.
-    nonisolated static func filterOfficialSongs(_ songs: [LookupSongMatch], query: String) -> [LookupSongMatch] {
+    /// Uses suffix-aware checks (so "Live Forever" passes!), collapses duplicate compilation copies,
+    /// and suppresses obscure unmarked indie covers when a dominant official artist owns that song title.
+    nonisolated static func filterOfficialSongs(
+        _ songs: [LookupSongMatch],
+        query: String,
+        popularityRanks: [String: Int] = [:]
+    ) -> [LookupSongMatch] {
         let qLower = query.lowercased()
         let qWords = Set(qLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
         let allowCovers = qWords.contains("cover") || qWords.contains("covers") || qWords.contains("karaoke") || qWords.contains("tribute")
 
-        // Version tags that should be excluded unless the user specifically typed them.
-        let conditionalVersionMarkers: [(marker: String, queryTokens: [String])] = [
-            ("live", ["live", "concert", "tour", "unplugged", "apollo", "mtv"]),
-            ("concert", ["live", "concert"]),
-            ("unplugged", ["unplugged", "acoustic", "live"]),
-            ("induction", ["induction", "live", "hall"]),
-            ("prince's trust", ["trust", "live"]),
-            ("at the apollo", ["apollo", "live"]),
-            ("at the rainbow", ["rainbow", "live"]),
-            ("remix", ["remix", "mix", "club", "dj", "dub"]),
-            ("club mix", ["remix", "mix", "club"]),
-            ("extended", ["extended", "mix", "remix"]),
-            ("dub mix", ["dub", "remix", "mix"]),
-            ("radio edit", ["radio", "edit"]),
-            ("acoustic", ["acoustic", "unplugged"]),
-            ("instrumental", ["instrumental", "karaoke", "backing"]),
-            ("backing track", ["backing", "instrumental", "karaoke"]),
-            ("demo", ["demo", "rough", "early"]),
-            ("rough mix", ["rough", "demo", "early"]),
-            ("early mix", ["early", "demo", "rough"]),
-            ("alternate", ["alternate", "alt", "version"]),
-            ("sped up", ["sped", "nightcore", "fast"]),
-            ("slowed", ["slowed", "reverb", "chopped"]),
-            ("nightcore", ["nightcore", "sped"]),
-            ("8d audio", ["8d"]),
-            ("mashup", ["mashup", "medley"]),
-            ("medley", ["medley", "mashup"]),
-            ("commentary", ["commentary", "interview"]),
-            ("interview", ["interview", "commentary"]),
-            ("re-recorded", ["rerecorded", "recorded"]),
-            ("music video", ["video"]),
-            ("1983 video", ["video", "1983"]),
-            (" vs ", ["vs", "versus", "remix"]),
-            (" vs. ", ["vs", "versus", "remix"]),
-            (" versus ", ["vs", "versus", "remix"]),
-            ("orchestral", ["orchestral", "symphonic", "orchestra"]),
-            ("symphonic", ["symphonic", "orchestral"]),
-            ("lullaby", ["lullaby"]),
-            ("8-bit", ["8bit", "8", "chiptune"]),
-            ("ringtone", ["ringtone"]),
-            ("acapella", ["acapella", "cappella"]),
-            ("a cappella", ["acapella", "cappella"])
-        ]
-
-        var kept: [LookupSongMatch] = []
+        var stage1: [(song: LookupSongMatch, normCore: String, normArtist: String)] = []
         var seenOfficialKey = Set<String>()
 
         for song in songs {
@@ -2714,70 +2817,95 @@ final class TrendingArtistsService {
                 continue
             }
 
-            let titleLower = song.title.lowercased()
-            let artistLower = song.artistName.lowercased()
-            let albumLower = (song.albumName ?? "").lowercased()
-            let titleAndAlbum = " \(titleLower) \(albumLower) "
-            let titleWords = Set(titleLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
-
-            // Reject non-studio alternate versions unless user explicitly asked for that version.
-            var rejectedAlternate = false
-            for rule in conditionalVersionMarkers {
-                let userRequested = rule.queryTokens.contains { qWords.contains($0) || qLower.contains($0) }
-                if userRequested { continue }
-
-                if rule.marker.contains(" ") {
-                    if titleAndAlbum.contains(rule.marker) || " \(artistLower) ".contains(rule.marker) {
-                        rejectedAlternate = true
-                        break
-                    }
-                } else {
-                    // For single-word markers, check word boundaries in title (or live/karaoke/tribute in album).
-                    if titleWords.contains(rule.marker) {
-                        rejectedAlternate = true
-                        break
-                    }
-                    if (rule.marker == "live" || rule.marker == "concert" || rule.marker == "unplugged" || rule.marker == "instrumental" || rule.marker == "acoustic") {
-                        let albumWords = Set(albumLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
-                        if albumWords.contains(rule.marker) {
-                            rejectedAlternate = true
-                            break
-                        }
-                    }
-                }
+            if hasDisallowedAlternateVersion(
+                title: song.title,
+                artist: song.artistName,
+                album: song.albumName,
+                query: query
+            ) {
+                continue
             }
-            if rejectedAlternate { continue }
 
-            // Allow official studio version AND official remaster, but collapse duplicate compilation copies.
+            let titleLower = song.title.lowercased()
             let isRemaster = titleLower.contains("remaster")
-            let baseTitle = stripEditionSuffixes(song.title)
-            let normBase = ArtistDatabase.normalizeLookupKey(baseTitle)
+            let (coreTitle, _) = splitCoreTitleAndSuffix(song.title)
+            let normCore = ArtistDatabase.normalizeLookupKey(coreTitle)
             let normArtist = ArtistDatabase.normalizeLookupKey(song.artistName)
             let versionBucket = isRemaster ? "remaster" : "studio"
-            let dedupeKey = "\(normBase)|\(normArtist)|\(versionBucket)"
-            guard !normBase.isEmpty, seenOfficialKey.insert(dedupeKey).inserted else { continue }
+            let dedupeKey = "\(normCore)|\(normArtist)|\(versionBucket)"
+            guard !normCore.isEmpty, seenOfficialKey.insert(dedupeKey).inserted else { continue }
 
-            kept.append(song)
+            stage1.append((song, normCore, normArtist))
         }
 
-        return kept
+        // Stage 2: Dominant-artist unmarked cover suppression (using licensed Deezer popularity ranks).
+        // When multiple artists share the exact same song title (e.g., "Owner of a Lonely Heart" by Yes
+        // vs an unmarked indie cover), drop low/unranked covers unless the user searched for that artist
+        // or the second artist ALSO has genuinely high official popularity (e.g., Adele "Hello" + Lionel Richie "Hello").
+        guard !allowCovers, !popularityRanks.isEmpty, stage1.count > 1 else {
+            return stage1.map(\.song)
+        }
+
+        var topRankByCoreTitle: [String: Int] = [:]
+        for item in stage1 {
+            let key = "\(item.normCore)|\(item.normArtist)"
+            let rank = popularityRanks[key] ?? 0
+            if rank > (topRankByCoreTitle[item.normCore] ?? 0) {
+                topRankByCoreTitle[item.normCore] = rank
+            }
+        }
+
+        return stage1.compactMap { item in
+            let dominantRank = topRankByCoreTitle[item.normCore] ?? 0
+            guard dominantRank >= 120_000 else { return item.song }
+
+            let key = "\(item.normCore)|\(item.normArtist)"
+            let rank = popularityRanks[key] ?? 0
+
+            // Always keep if this artist was explicitly typed in the query.
+            let artistTokens = Set(item.song.artistName.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+            if !artistTokens.isEmpty && !artistTokens.intersection(qWords).isEmpty {
+                return item.song
+            }
+
+            // Always keep genuinely popular independent songs with the same title (e.g. Adele & Lionel Richie "Hello").
+            if rank >= 250_000 {
+                return item.song
+            }
+
+            // Keep if this artist is at least 25% as popular as the dominant official release.
+            let threshold = max(80_000, dominantRank / 4)
+            return rank >= threshold ? item.song : nil
+        }
     }
 
-    private nonisolated static func stripEditionSuffixes(_ title: String) -> String {
-        var cleaned = title
-        let patterns = [
-            "\\s*[\\(\\[][^\\)\\]]*(?:remaster(?:ed)?|deluxe|anniversary|mono|stereo|single\\s+version|album\\s+version|bonus\\s+track|explicit|clean|\\d{4})[^\\)\\]]*[\\)\\]]",
-            "\\s*-\\s*(?:\\d{4}\\s+)?remaster(?:ed)?\\b.*$",
-            "\\s*-\\s*(?:single|album)\\s+version\\b.*$"
-        ]
-        for pattern in patterns {
-            cleaned = cleaned.replacingOccurrences(
-                of: pattern,
-                with: "",
-                options: [.regularExpression, .caseInsensitive]
-            )
+    /// Queries Deezer's official licensed track catalog in parallel to obtain exact popularity ranks
+    /// (`"normCoreTitle|normArtist" -> rank`) used to suppress obscure unmarked covers and rank official hits #1.
+    nonisolated private static func searchDeezerTrackPopularity(encoded: String) async -> [String: Int] {
+        guard let url = URL(string: "https://api.deezer.com/search/track?q=\(encoded)&limit=25") else {
+            return [:]
         }
-        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4.5
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = root["data"] as? [[String: Any]] else {
+            return [:]
+        }
+        var ranks: [String: Int] = [:]
+        for row in rows {
+            guard let title = row["title"] as? String, !title.isEmpty,
+                  let artist = (row["artist"] as? [String: Any])?["name"] as? String, !artist.isEmpty,
+                  let rank = (row["rank"] as? NSNumber)?.intValue, rank > 0 else { continue }
+            let (core, _) = splitCoreTitleAndSuffix(title)
+            let key = "\(ArtistDatabase.normalizeLookupKey(core))|\(ArtistDatabase.normalizeLookupKey(artist))"
+            if rank > (ranks[key] ?? 0) {
+                ranks[key] = rank
+            }
+        }
+        return ranks
     }
 
     /// Fetches a large randomized pool (40–80 tracks) of real popular songs in the matched genre
@@ -2805,18 +2933,7 @@ final class TrendingArtistsService {
 
         let (rss, dz, fb) = await (itunesRSS, deezerChart, searchFallback)
         let pool = rss + dz + fb
-
-        var seen = Set<String>()
-        var deduped: [LookupSongMatch] = []
-        deduped.reserveCapacity(pool.count)
-        for song in pool {
-            if Self.isUnofficialCoverOrTribute(title: song.title, artist: song.artistName, album: song.albumName) {
-                continue
-            }
-            let key = "\(ArtistDatabase.normalizeLookupKey(song.title))|\(ArtistDatabase.normalizeLookupKey(song.artistName))"
-            guard !key.isEmpty, seen.insert(key).inserted else { continue }
-            deduped.append(song)
-        }
+        var deduped = Self.filterOfficialSongs(pool, query: genre.displayName)
         deduped.shuffle()
         return Array(deduped.prefix(65))
     }
@@ -2908,7 +3025,11 @@ final class TrendingArtistsService {
 
     /// Ranks Lookup song matches so queries like "Last Call Kanye West" always put Kanye West's
     /// "Last Call" above unrelated artists who happen to share the song title (e.g. "Fancy Feast").
-    nonisolated static func rankLookupSongs(_ songs: [LookupSongMatch], query: String) -> [LookupSongMatch] {
+    nonisolated static func rankLookupSongs(
+        _ songs: [LookupSongMatch],
+        query: String,
+        popularityRanks: [String: Int] = [:]
+    ) -> [LookupSongMatch] {
         let queryTokens = Set(
             query.lowercased()
                 .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
@@ -2918,8 +3039,12 @@ final class TrendingArtistsService {
         guard !queryTokens.isEmpty, songs.count > 1 else { return songs }
 
         return songs.enumerated().sorted { lhs, rhs in
-            let lScore = lookupItemScore(title: lhs.element.title, artist: lhs.element.artistName, queryTokens: queryTokens, originalIndex: lhs.offset)
-            let rScore = lookupItemScore(title: rhs.element.title, artist: rhs.element.artistName, queryTokens: queryTokens, originalIndex: rhs.offset)
+            let lCore = splitCoreTitleAndSuffix(lhs.element.title).core
+            let rCore = splitCoreTitleAndSuffix(rhs.element.title).core
+            let lPop = popularityRanks["\(ArtistDatabase.normalizeLookupKey(lCore))|\(ArtistDatabase.normalizeLookupKey(lhs.element.artistName))"] ?? 0
+            let rPop = popularityRanks["\(ArtistDatabase.normalizeLookupKey(rCore))|\(ArtistDatabase.normalizeLookupKey(rhs.element.artistName))"] ?? 0
+            let lScore = lookupItemScore(title: lhs.element.title, artist: lhs.element.artistName, queryTokens: queryTokens, originalIndex: lhs.offset) + min(120, lPop / 8_000)
+            let rScore = lookupItemScore(title: rhs.element.title, artist: rhs.element.artistName, queryTokens: queryTokens, originalIndex: rhs.offset) + min(120, rPop / 8_000)
             return lScore > rScore
         }.map(\.element)
     }

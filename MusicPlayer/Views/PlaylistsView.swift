@@ -221,22 +221,6 @@ struct PlaylistsView: View {
                 }
 
                 if trimmedSearch.isEmpty {
-                    let mixes = personalMixes
-                    if !mixes.isEmpty {
-                        Section("Made For You") {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 12) {
-                                    ForEach(mixes) { mix in
-                                        personalMixCard(mix)
-                                    }
-                                }
-                                .padding(.vertical, 4)
-                            }
-                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                            .listRowBackground(Color.clear)
-                        }
-                    }
-
                     Section("Library Collections") {
                         smartPlaylistRow(.lastPlayed, count: mediaManager.recentItems.count)
                         smartPlaylistRow(.liked, count: mediaManager.favoriteItems.count)
@@ -368,7 +352,7 @@ struct PlaylistsView: View {
                         }
                     }
 
-                    Section("Spotify-Style Jam (Live Sync)") {
+                    Section("Jam") {
                         HStack(spacing: 10) {
                             Button {
                                 showCreatePartySheet = true
@@ -427,6 +411,22 @@ struct PlaylistsView: View {
                                     .padding(.vertical, 2)
                                 }
                             }
+                        }
+                    }
+
+                    let mixes = personalMixes
+                    if !mixes.isEmpty {
+                        Section("Made For You") {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(mixes) { mix in
+                                        personalMixCard(mix)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                            .listRowBackground(Color.clear)
                         }
                     }
                 }
