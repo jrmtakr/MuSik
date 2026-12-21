@@ -9,7 +9,7 @@ from pathlib import Path
 
 from huggingface_hub import HfApi, get_token, login
 
-SOURCE = "phantomthief3/musejrm-models-src"
+SOURCE = "Phantomthief3/musejrm-models-src"
 WORKFLOW = "https://github.com/jrmtakr/MuSik/actions/workflows/convert-models.yml"
 NEW_KEY = "https://huggingface.co/settings/tokens/new?tokenType=write"
 GITHUB_KEYS = "https://github.com/jrmtakr/MuSik/settings/secrets/actions"

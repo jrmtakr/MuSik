@@ -27,7 +27,7 @@ struct ModelCatalog: Codable, Equatable, Sendable {
     var lyrics: Lyrics?
     var aligner: Aligner?
 
-    static let repoID = "phantomthief3/musejrm-coreml"
+    static let repoID = "Phantomthief3/musejrm-coreml"
     private static let defaultsKey = "musejrm.modelCatalog.v1"
     private static let store = Store()
 

@@ -12,8 +12,8 @@ from pathlib import Path
 
 from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 
-SOURCE = "phantomthief3/musejrm-models-src"
-PHONE = "phantomthief3/musejrm-coreml"
+SOURCE = "Phantomthief3/musejrm-models-src"
+PHONE = "Phantomthief3/musejrm-coreml"
 api = HfApi(token=os.environ["HF_TOKEN"])
 
 
