@@ -1,0 +1,19 @@
+name: Check key
+on:
+  push:
+    branches: [ check-key ]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Does the Hugging Face key work?
+        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
+        run: |
+          [ -n "$HF_TOKEN" ] || { echo "RESULT: no secret called HF_TOKEN"; exit 1; }
+          curl -s -H "Authorization: Bearer $HF_TOKEN" https://huggingface.co/api/whoami-v2 | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)
+          if 'name' not in d: sys.exit('RESULT: key rejected')
+          print('RESULT: account', d['name'], '| access', d.get('auth',{}).get('accessToken',{}).get('role'))"
