@@ -1827,6 +1827,25 @@ final class MediaManager {
         return virtualItem
     }
 
+    /// Strips YouTube noise tags like "(Official HD Audio)", "[Official Audio]", "(Official Music Video)",
+    /// "(Lyrics)", "(HD)", "(4K)", "(Visualizer)" from displayed track titles while keeping real info like "(feat. ...)" or "(Remix)".
+    nonisolated static func stripYouTubeTagNoise(from rawTitle: String) -> String {
+        var cleaned = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return cleaned }
+        let patterns = [
+            #"\s*[\(\[\{]\s*(?:official\s+)?(?:hd\s+|hq\s+|4k\s+|8k\s+)?(?:music\s+|lyric\s+|lyrics\s+)?(?:audio|video|mv|visualizer|visualiser|hd|hq|4k|lyrics|lyric\s+video|explicit\s+audio|clean\s+audio|hd\s+audio|hq\s+audio|official\s+audio|official\s+hd\s+audio|official\s+hq\s+audio|official\s+music\s+video|official\s+video|official\s+lyric\s+video|official\s+visualizer)(?:\s+(?:hd|hq|4k|audio|video))?\s*[\)\]\}]"#,
+            #"\s*[\|\-–—]\s*(?:official\s+)?(?:hd\s+|hq\s+)?(?:music\s+|lyric\s+)?(?:audio|video|visualizer|lyrics|hd\s+audio)\s*$"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+                cleaned = regex.stringByReplacingMatches(in: cleaned, range: range, withTemplate: "")
+            }
+        }
+        cleaned = cleaned.replacingOccurrences(of: "  ", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? rawTitle : cleaned
+    }
+
     /// Immediately stages a pending remote track (title, artist, duration, and 600px artwork) so tapping a song
     /// in Lookup / Artist Profile / Album Tracklist opens the player in 0ms while the audio stream resolves.
     @MainActor
@@ -1836,6 +1855,7 @@ final class MediaManager {
         artworkURL: URL?,
         durationSeconds: Double?
     ) {
+        let title = Self.stripYouTubeTagNoise(from: title)
         stopCurrentEngines()
         let placeholderURL = URL(string: "https://music.youtube.com/pending/\(UUID().uuidString)")!
         let candidate = RemoteStreamCandidate(url: placeholderURL, headers: nil, isVideo: false)
@@ -1912,6 +1932,7 @@ final class MediaManager {
             Task { @MainActor in LocalMediaCacheProxy.shared.start() }
         }
 
+        let title = Self.stripYouTubeTagNoise(from: title)
         let primary = RemoteStreamCandidate(url: url, headers: headers, isVideo: isVideo)
         remotePlaybackFallbackQueue = fallbackCandidates.filter { $0.url != url || $0.isVideo != isVideo }
         remoteFallbackRetryHandler = onRetryResolve
@@ -2633,8 +2654,13 @@ final class MediaManager {
         }
 
         if !isUsingFFmpegBackend && !isUsingEqualizerBackend {
-            let remoteIsDead = currentItem.relativePath.hasPrefix("__remote__/")
-                && (player == nil || player?.currentItem == nil || player?.currentItem?.status == .failed)
+            let isRemote = currentItem.relativePath.hasPrefix("__remote__/")
+            let itemStatus = player?.currentItem?.status
+            let remoteIsDead = isRemote
+                && (player == nil
+                    || player?.currentItem == nil
+                    || itemStatus == .failed
+                    || (currentTime <= 0.15 && itemStatus == .unknown))
             if remoteIsDead {
                 if triggerRecoveryIfInactive {
                     recoverFailedRemoteTrackPlayback(for: currentItem)
@@ -2644,6 +2670,7 @@ final class MediaManager {
         }
 
         guard let player else { return false }
+        let beforeTime = currentTime
         let rate = Self.effectivePlaybackRate(playbackRate)
         player.defaultRate = rate
         player.playImmediately(atRate: rate)
@@ -2652,6 +2679,23 @@ final class MediaManager {
         updateNowPlayingInfo(for: currentItem)
         if isPlaying {
             syncWrappedSessionStart(for: currentItem)
+        }
+        // If user explicitly tapped Play on a remote track whose HTTP socket quietly died while paused,
+        // verify 1.6s later that playback actually advanced — otherwise re-resolve and recover automatically.
+        if triggerRecoveryIfInactive && currentItem.relativePath.hasPrefix("__remote__/") {
+            let capturedPath = currentItem.relativePath
+            let capturedItem = currentItem
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_600_000_000)
+                guard let self,
+                      !self.userDidPause,
+                      self.currentItem?.relativePath == capturedPath else { return }
+                let moved = abs(self.currentTime - beforeTime) > 0.12
+                let actuallyPlaying = self.player?.timeControlStatus == .playing
+                if !moved && !actuallyPlaying {
+                    self.recoverFailedRemoteTrackPlayback(for: capturedItem)
+                }
+            }
         }
         if !running && triggerRecoveryIfInactive {
             resumeAfterInterruptionWithRetries()

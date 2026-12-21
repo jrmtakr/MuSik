@@ -1135,4 +1135,14 @@ final class UserJourneySimulatorTests: XCTestCase {
             "Official collaborations featuring Bruno Mars must pass cleanly"
         )
     }
+
+    // MARK: - 22. Strip "(Official HD Audio)" / YouTube Tag Noise from Displayed Song Titles
+
+    func testStripYouTubeTagNoiseKeepsCleanSongTitle() {
+        XCTAssertEqual(MediaManager.stripYouTubeTagNoise(from: "Stronger (Official HD Audio)"), "Stronger")
+        XCTAssertEqual(MediaManager.stripYouTubeTagNoise(from: "All Caps [Official Audio]"), "All Caps")
+        XCTAssertEqual(MediaManager.stripYouTubeTagNoise(from: "Locked Out of Heaven (Official Music Video)"), "Locked Out of Heaven")
+        XCTAssertEqual(MediaManager.stripYouTubeTagNoise(from: "Flashing Lights (feat. Dwele) (Official Audio)"), "Flashing Lights (feat. Dwele)")
+        XCTAssertEqual(MediaManager.stripYouTubeTagNoise(from: "Time To Make History | Official Audio"), "Time To Make History")
+    }
 }

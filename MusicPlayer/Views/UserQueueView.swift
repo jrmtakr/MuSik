@@ -194,20 +194,15 @@ struct UserQueueContentView: View {
                 .listRowBackground(isEmbeddedDarkGlass ? Color.white.opacity(0.08) : Color.secondary.opacity(0.08))
             }
 
-            HStack(spacing: 8) {
-                queueTabPill(.upNext, title: "Playing Next (\(queuedRows.count))", systemImage: "list.bullet")
-                queueTabPill(.discover, title: "Discover Queue (\(discoverQueue.visibleItems.count))", systemImage: "sparkles")
-            }
-            .listRowBackground(Color.clear)
-            .listRowSeparator(.hidden)
-
-            playbackSourceToggleRow
+            unifiedQueueModeSwitcher
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
         }
     }
 
-    private var playbackSourceToggleRow: some View {
+    /// Single unified 1-tap switcher: tapping Personal Queue or Discover Queue both shows that list
+    /// AND switches what plays next, eliminating the old confusing two-row switcher.
+    private var unifiedQueueModeSwitcher: some View {
         let isDiscoverActive = discoverQueue.isPlayingFromDiscoverQueue
         let personalLabel: String = {
             if let savedID = discoverQueue.savedPlaylistIDBeforeDiscover,
@@ -221,71 +216,58 @@ struct UserQueueContentView: View {
             if let scope = mediaManager.activeOfflineScope {
                 return scope.displayTitle
             }
-            return "Personal Queue (\(queuedRows.count))"
+            return "My Queue (\(queuedRows.count))"
         }()
 
-        return HStack(spacing: 8) {
-            Text("Playing From:")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.65) : .secondary)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    AppHaptics.selection()
+                    discoverQueue.switchToPersonalQueue(playNextNow: false)
+                    selectedTab = .upNext
+                } label: {
+                    Label(personalLabel, systemImage: "music.note.list")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(!isDiscoverActive ? Color.accentColor : (isEmbeddedDarkGlass ? Color.white.opacity(0.14) : Color.secondary.opacity(0.22)))
+                .foregroundStyle(!isDiscoverActive ? .white : (isEmbeddedDarkGlass ? .white.opacity(0.85) : .primary))
 
-            Button {
-                AppHaptics.selection()
-                discoverQueue.switchToPersonalQueue(playNextNow: false)
-                selectedTab = .upNext
-            } label: {
-                Label(personalLabel, systemImage: "music.note.list")
-                    .font(.caption2.weight(.semibold))
+                Button {
+                    AppHaptics.selection()
+                    discoverQueue.switchToDiscoverQueue(playNextNow: false)
+                    selectedTab = .discover
+                    if let current = mediaManager.currentItem {
+                        discoverQueue.refreshIfNeeded(for: current, force: discoverQueue.items.isEmpty)
+                    }
+                } label: {
+                    Label("Discover (\(discoverQueue.visibleItems.count))", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(isDiscoverActive ? Color.purple : (isEmbeddedDarkGlass ? Color.white.opacity(0.14) : Color.secondary.opacity(0.22)))
+                .foregroundStyle(isDiscoverActive ? .white : (isEmbeddedDarkGlass ? .white.opacity(0.85) : .primary))
+            }
+
+            HStack(spacing: 5) {
+                Image(systemName: isDiscoverActive ? "sparkles" : "music.note.list")
+                    .font(.caption2)
+                    .foregroundStyle(isDiscoverActive ? .purple : Color.accentColor)
+                Text(isDiscoverActive ? "Playing next from Discover Queue" : "Playing next from \(personalLabel)")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.68) : .secondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
-            .tint(!isDiscoverActive ? Color.accentColor : (isEmbeddedDarkGlass ? Color.white.opacity(0.14) : Color.secondary.opacity(0.22)))
-            .foregroundStyle(!isDiscoverActive ? .white : (isEmbeddedDarkGlass ? .white.opacity(0.8) : .primary))
-
-            Button {
-                AppHaptics.selection()
-                discoverQueue.switchToDiscoverQueue(playNextNow: false)
-                selectedTab = .discover
-            } label: {
-                Label("Discover Queue", systemImage: "sparkles")
-                    .font(.caption2.weight(.semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
-            .tint(isDiscoverActive ? Color.purple : (isEmbeddedDarkGlass ? Color.white.opacity(0.14) : Color.secondary.opacity(0.22)))
-            .foregroundStyle(isDiscoverActive ? .white : (isEmbeddedDarkGlass ? .white.opacity(0.8) : .primary))
-
-            Spacer(minLength: 0)
+            .padding(.horizontal, 2)
         }
-    }
-
-    private func queueTabPill(_ tab: QueuePanelTab, title: String, systemImage: String) -> some View {
-        let isSelected = selectedTab == tab
-        return Button {
-            AppHaptics.selection()
-            selectedTab = tab
-            if tab == .discover, let current = mediaManager.currentItem {
-                discoverQueue.refreshIfNeeded(for: current, force: discoverQueue.items.isEmpty)
-            }
-        } label: {
-            Label(title, systemImage: systemImage)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 7)
-        }
-        .buttonStyle(.borderedProminent)
-        .tint(
-            isSelected
-            ? (tab == .discover ? Color.purple : Color.accentColor)
-            : (isEmbeddedDarkGlass ? Color.white.opacity(0.14) : Color.secondary.opacity(0.22))
-        )
-        .foregroundStyle(isSelected ? .white : (isEmbeddedDarkGlass ? .white.opacity(0.85) : .primary))
     }
 
     private var userQueueSection: some View {
