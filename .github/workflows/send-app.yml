@@ -1,0 +1,38 @@
+name: Send app to PC
+
+# Copies the newest app file to the private storage, where "Get New App.cmd" on the PC fetches it.
+on:
+  workflow_run:
+    workflows: [ Build MuseJRM IPA ]
+    types: [ completed ]
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Number of a green build'
+        required: true
+
+permissions:
+  actions: read
+
+jobs:
+  send:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: MuseJRM-ipa
+          run-id: ${{ inputs.run_id || github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - run: pip install -q huggingface-hub
+      - env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
+        run: |
+          unzip -tq MuseJRM.ipa
+          python3 -c "
+          import os
+          from huggingface_hub import HfApi
+          api = HfApi(token=os.environ['HF_TOKEN'])
+          repo = 'Phantomthief3/musejrm-coreml'
+          assert api.repo_info(repo).private
+          api.upload_file(repo_id=repo, path_or_fileobj='MuseJRM.ipa', path_in_repo='app/MuseJRM.ipa')"
