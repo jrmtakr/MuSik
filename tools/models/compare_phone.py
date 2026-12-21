@@ -4,7 +4,6 @@ The phone transcribes 3 English songs and sends what its model was given and wha
 does the same here. Only reads the training folder; songs stay on the home network and are deleted afterwards.
 Started by "Compare Phone And PC.cmd"."""
 import io
-import json
 import re
 import sys
 import time

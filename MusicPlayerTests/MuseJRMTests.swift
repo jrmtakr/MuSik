@@ -424,6 +424,19 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(ModelCatalog.needsKey(URL(string: "https://example.com/\(ModelCatalog.repoID)/resolve/main/current.json")!))
     }
 
+    func testAdLibsAreSplitFromTheMainLine() {
+        let line = "Money on my mind (money) every single day"
+        XCTAssertEqual(AdLibs.pieces(line).map(\.isAdLib), [false, true, false])
+        XCTAssertEqual(AdLibs.pieces(line).map(\.text).joined(), line)
+        XCTAssertEqual(AdLibs.pieces("(Yeah, yeah)").map(\.isAdLib), [true])
+        XCTAssertEqual(AdLibs.pieces("an open ( bracket").map(\.isAdLib), [false])
+        XCTAssertEqual(AdLibs.pieces("no ad-libs").map(\.text), ["no ad-libs"])
+        let words = ["Mine", "(let's", "go)", "now"].map {
+            LyricWordTiming(text: $0, startTime: 0, endTime: 1, hasTrailingSpace: true)
+        }
+        XCTAssertEqual(AdLibs.flags(words), [false, true, true, false])
+    }
+
     func testModelCheckAudioFormat() {
         let wav = ModelCheck.wav([0, 1, -1])
         XCTAssertEqual(wav.count, 50)

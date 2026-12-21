@@ -573,6 +573,8 @@ struct AppleMusicLyricsView: View {
         }()
 
         let scale: CGFloat = (!lyrics.isTimeSynced || isActive) ? 1.0 : 0.94
+        let fontSize: CGFloat = line.isSpokenDialogue ? (lyrics.isTimeSynced ? 22 : 19) : (lyrics.isTimeSynced ? 29 : 23)
+        let adLibFont = Font.system(size: fontSize * AdLibs.sizeScale, weight: .semibold)
 
         Button {
             if lyrics.isTimeSynced {
@@ -588,14 +590,17 @@ struct AppleMusicLyricsView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Group {
                     if lyrics.isTimeSynced && isActive && !line.words.isEmpty {
-                        wordHighlightedText(words: line.words, effectiveTime: effectiveTime)
+                        wordHighlightedText(words: line.words, effectiveTime: effectiveTime, adLibFont: adLibFont)
                     } else {
-                        Text(line.text)
-                            .foregroundColor(.white.opacity(baseOpacity))
+                        AdLibs.pieces(line.text).reduce(Text("")) { partial, piece in
+                            let text = Text(piece.text)
+                                .foregroundColor(.white.opacity(piece.isAdLib ? baseOpacity * AdLibs.opacityScale : baseOpacity))
+                            return partial + (piece.isAdLib ? text.font(adLibFont) : text)
+                        }
                     }
                 }
                 .font(.system(
-                    size: line.isSpokenDialogue ? (lyrics.isTimeSynced ? 22 : 19) : (lyrics.isTimeSynced ? 29 : 23),
+                    size: fontSize,
                     weight: line.isSpokenDialogue ? .semibold : .bold,
                     design: .default
                 ))
@@ -681,7 +686,8 @@ struct AppleMusicLyricsView: View {
         }
     }
 
-    private func wordHighlightedText(words: [LyricWordTiming], effectiveTime: Double) -> Text {
+    private func wordHighlightedText(words: [LyricWordTiming], effectiveTime: Double, adLibFont: Font) -> Text {
+        let adLib = AdLibs.flags(words)
         let visualTime = mediaManager.isPlaying ? (effectiveTime + 0.04) : effectiveTime
         return words.enumerated().reduce(Text("")) { partial, pair in
             let (idx, word) = pair
@@ -697,8 +703,9 @@ struct AppleMusicLyricsView: View {
                 progress = 1.0 - pow(1.0 - norm, 2.5)
             }
             let wordOpacity = 0.36 + 0.64 * progress
-            return partial + Text(prefixSpace + word.text)
-                .foregroundColor(.white.opacity(wordOpacity))
+            let text = Text(prefixSpace + word.text)
+                .foregroundColor(.white.opacity(adLib[idx] ? wordOpacity * AdLibs.opacityScale : wordOpacity))
+            return partial + (adLib[idx] ? text.font(adLibFont) : text)
         }
     }
 
