@@ -1545,7 +1545,7 @@ struct LookupTabView: View {
             HStack(spacing: 10) {
                 Button {
                     guard !isStartingRadio else { return }
-                    AppHaptics.medium()
+                    AppHaptics.light()
                     isStartingRadio = true
                     showPlayerSheet = true
                     let snapshot = tracks
