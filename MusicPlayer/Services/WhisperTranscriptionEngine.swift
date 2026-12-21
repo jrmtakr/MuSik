@@ -200,6 +200,12 @@ actor WhisperTranscriptionEngine {
         return loaded
     }
 
+    /// True when the user's own model is the one that would transcribe right now.
+    func isOwnModelLoaded() async -> Bool {
+        guard let own = ModelCatalog.current?.lyrics?.variant, let kit = await ensureLoaded(allowDownload: false) else { return false }
+        return kit.modelFolder?.lastPathComponent == own
+    }
+
     /// After the key for the user's own models was entered: fetches them and switches over. Returns false when the
     /// key doesn't open the repository.
     func useOwnModels() async -> Bool {
@@ -364,7 +370,9 @@ actor WhisperTranscriptionEngine {
         // The same song is often listened to twice in a row (identifying it, then checking lyric timing while it
         // plays). Reuse the recent result instead of running separation and the speech model again.
         // Listening again with downloaded lines as hints is a different listen, so it isn't answered from the first one.
-        let cacheKey = Self.transcriptCacheKey(for: fileURL).map { hintLines.isEmpty ? $0 : $0 + "|hinted" }
+        // A model check always listens again.
+        let cacheKey = ModelCheck.isRecording(fileURL) ? nil
+            : Self.transcriptCacheKey(for: fileURL).map { hintLines.isEmpty ? $0 : $0 + "|hinted" }
         // Reusable when it already covered the whole song, or at least as much as is asked for now.
         if let cacheKey, let cached = recentTranscripts[cacheKey],
            cached.wholeSong || cached.coveredSeconds >= maxSeconds - 0.5 {
@@ -529,6 +537,7 @@ actor WhisperTranscriptionEngine {
         let slices = Self.transcriptionSlices(totalSamples: pcm.samples.count, sampleRate: sampleRate)
         var sliceResultSets: [(results: [TranscriptionResult], offset: Double, keep: Range<Double>)] = []
         var lockedLanguage: String?
+        var checkedWindows: [ModelCheck.Window] = []
         if slices.count <= 1 {
             guard let results = try? await kit.transcribe(
                 audioArray: pcm.samples,
@@ -562,7 +571,11 @@ actor WhisperTranscriptionEngine {
             // Cap parallel slice workers to 2 so Neural Engine overlaps CPU prep without doubling/tripling
             // CoreML decoder memory (which caused iOS Jetsam 298 terminations on 8 GB iPhones too).
             sliceOptions.concurrentWorkerCount = 2
-            func store(_ results: [TranscriptionResult], slice: TranscriptionSlice) {
+            func store(_ results: [TranscriptionResult], slice: TranscriptionSlice, hint: [Int]?) {
+                checkedWindows.append(ModelCheck.Window(
+                    start: Double(slice.start) / Double(sampleRate), end: Double(slice.end) / Double(sampleRate),
+                    hintTokens: hint ?? [], text: results.map(\.text).joined(separator: " ")
+                ))
                 sliceResultSets.append((results, Double(slice.start) / Double(sampleRate), slice.keepStart..<slice.keepEnd))
             }
             if hintHeader != nil, hintLines.isEmpty {
@@ -579,7 +592,7 @@ actor WhisperTranscriptionEngine {
                         decodeOptions: windowOptions,
                         callback: { _ in !Task.isCancelled }
                     ) {
-                        store(results, slice: slice)
+                        store(results, slice: slice, hint: windowOptions.promptTokens)
                         previous = Self.hintableLines(from: results)
                     }
                     onProgress?(min(totalChunks, index + 1), totalChunks, totalSec)
@@ -604,12 +617,15 @@ actor WhisperTranscriptionEngine {
                 )
                 arrays.removeAll(keepingCapacity: false)
                 for (index, outcome) in outcomes.enumerated() where index < slices.count {
-                    if case .success(let results) = outcome { store(results, slice: slices[index]) }
+                    if case .success(let results) = outcome { store(results, slice: slices[index], hint: windowOptions[index]?.promptTokens) }
                 }
             }
             guard !sliceResultSets.isEmpty else { return nil }
         }
         let elapsed = Date().timeIntervalSince(transcribeStarted)
+        if ModelCheck.isRecording(fileURL) {
+            ModelCheck.record(samples: pcm.samples, windows: checkedWindows, seconds: elapsed)
+        }
         let timingLine = "MJRM transcribe seconds=\(String(format: "%.1f", elapsed)) audio=\(String(format: "%.1f", totalSec)) slices=\(slices.count) lang=\(lockedLanguage ?? languageHint ?? "auto")"
         Self.transcribeLogger.notice("\(timingLine, privacy: .public)")
         DebugLogBuffer.shared.append(timingLine)

@@ -401,6 +401,28 @@ private final class HTTPConnectionSession {
             return
         }
 
+        if path == "/debug/modelcheck/start" || path == "/debug/modelcheck.json" {
+            Task {
+                if path == "/debug/modelcheck/start" { await ModelCheck.shared.start() }
+                let body = await ModelCheck.shared.reportJSON
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.sendResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: body)
+                }
+            }
+            return
+        }
+
+        if path == "/debug/modelcheck/audio" {
+            let index = Int(queryParam("song") ?? "") ?? -1
+            let url = ModelCheck.audioURL(index)
+            if (0..<ModelCheck.songCount).contains(index), FileManager.default.fileExists(atPath: url.path) {
+                streamFileDownload(at: url, fileName: url.lastPathComponent)
+            } else {
+                sendResponse(status: "404 Not Found", contentType: "text/plain", body: Data("No such song".utf8))
+            }
+            return
+        }
+
         if path == "/debug/diagnostics.json" {
             if let url = SyncDiagnosticsService.shared.exportDiagnosticsFileURL(),
                let data = try? Data(contentsOf: url) {

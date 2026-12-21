@@ -424,6 +424,14 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(ModelCatalog.needsKey(URL(string: "https://example.com/\(ModelCatalog.repoID)/resolve/main/current.json")!))
     }
 
+    func testModelCheckAudioFormat() {
+        let wav = ModelCheck.wav([0, 1, -1])
+        XCTAssertEqual(wav.count, 50)
+        XCTAssertEqual(Array(wav.suffix(6)), [0, 0, 0xFF, 0x7F, 0x01, 0x80])
+        XCTAssertTrue(ModelCheck.isEnglish("I was walking down the road and thinking about you all night long"))
+        XCTAssertFalse(ModelCheck.isEnglish("Estoy caminando por la calle y pensando en ti toda la noche"))
+    }
+
     func testModelCatalogParsing() {
         let good = #"{"lyrics":{"variant":"musejrm-lyrics-v59","hints":true},"aligner":{"version":"musejrm-aligner-v56","package":"musejrm-aligner-v56/a.mlpackage","files":[{"path":"Data/com.apple.CoreML/weights/weight.bin","bytes":10}]}}"#
         XCTAssertEqual(ModelCatalog.parse(Data(good.utf8))?.lyrics?.variant, "musejrm-lyrics-v59")
