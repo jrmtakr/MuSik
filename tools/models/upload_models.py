@@ -44,8 +44,9 @@ def sign_in():
             problem = "That isn't a key: keys start with hf_. Use the Copy button on the page.\n\n"
             continue
         try:
-            if HfApi(token=key).whoami()["name"] != SOURCE.split("/")[0]:
-                problem = "That key belongs to a different Hugging Face account.\n\n"
+            name = HfApi(token=key).whoami()["name"]
+            if name.lower() != SOURCE.split("/")[0].lower():
+                problem = f"The key works, but it's for the account '{name}'. Tell Claude that name.\n\n"
                 continue
         except Exception as error:
             status = getattr(getattr(error, "response", None), "status_code", None)
