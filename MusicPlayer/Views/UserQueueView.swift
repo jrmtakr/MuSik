@@ -8,6 +8,7 @@ struct UserQueueSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var showAddSongsSheet = false
+    @State private var showHistorySheet = false
 
     var body: some View {
         NavigationStack {
@@ -19,8 +20,17 @@ struct UserQueueSheetView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if !mediaManager.upNextItems.isEmpty {
-                        EditButton()
+                    HStack(spacing: 12) {
+                        if !mediaManager.upNextItems.isEmpty {
+                            EditButton()
+                        }
+                        Button {
+                            AppHaptics.selection()
+                            showHistorySheet = true
+                        } label: {
+                            Image(systemName: "clock.arrow.circlepath")
+                        }
+                        .accessibilityLabel("Recently Played History")
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -39,6 +49,9 @@ struct UserQueueSheetView: View {
             }
             .sheet(isPresented: $showAddSongsSheet) {
                 QueueSongPickerSheet()
+            }
+            .sheet(isPresented: $showHistorySheet) {
+                ListeningHistorySheetView()
             }
             .alert(
                 "Notice",
@@ -934,5 +947,180 @@ struct QueueSongPickerSheet: View {
                 }
             }
         }
+    }
+}
+
+/// 35-song Recently Played History drawer covering both offline library songs and streamed Discover / Genre Radio tracks.
+struct ListeningHistorySheetView: View {
+    @Environment(MediaManager.self) private var mediaManager
+    @Environment(TrendingArtistsService.self) private var trendingService
+    @Environment(WebMediaDownloader.self) private var downloader
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var busyEntryID: UUID?
+
+    private func localMatch(for entry: ListeningHistoryEntry) -> MediaItem? {
+        if let rel = entry.relativePath,
+           let direct = mediaManager.items.first(where: { $0.relativePath == rel }) {
+            return direct
+        }
+        let targetTitle = ArtistDatabase.normalizeLookupKey(entry.title)
+        guard !targetTitle.isEmpty else { return nil }
+        return mediaManager.items.first { item in
+            !item.relativePath.hasPrefix("__remote__/")
+                && ArtistDatabase.normalizeLookupKey(item.displayTitle) == targetTitle
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if mediaManager.listeningHistory.isEmpty {
+                    ContentUnavailableView(
+                        "No Listening History Yet",
+                        systemImage: "clock.arrow.circlepath",
+                        description: Text("Songs you play — including Discover Queue and Genre Radio tracks — will show up here.")
+                    )
+                } else {
+                    List {
+                        ForEach(mediaManager.listeningHistory) { entry in
+                            let local = localMatch(for: entry)
+                            HStack(spacing: 12) {
+                                Button {
+                                    if let local {
+                                        _ = mediaManager.play(local)
+                                        dismiss()
+                                    } else {
+                                        busyEntryID = entry.id
+                                        let artURL = entry.artworkURLString.flatMap(URL.init(string:))
+                                        mediaManager.preparePendingRemoteTrack(
+                                            title: entry.title,
+                                            artist: entry.artist.isEmpty ? nil : entry.artist,
+                                            artworkURL: artURL,
+                                            durationSeconds: entry.durationSeconds
+                                        )
+                                        Task {
+                                            _ = await trendingService.playArtistTrackAdFree(
+                                                title: entry.title,
+                                                artist: entry.artist,
+                                                artworkURL: artURL,
+                                                expectedDurationSeconds: entry.durationSeconds
+                                            )
+                                            busyEntryID = nil
+                                        }
+                                        dismiss()
+                                    }
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        if let local {
+                                            MediaArtworkView(
+                                                item: local,
+                                                image: mediaManager.thumbnails[local.relativePath],
+                                                cornerRadius: 8,
+                                                iconSize: 14
+                                            )
+                                            .frame(width: 44, height: 44)
+                                        } else {
+                                            AsyncImage(url: entry.artworkURLString.flatMap(URL.init(string:))) { img in
+                                                img.resizable().scaledToFill()
+                                            } placeholder: {
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .fill(Color.secondary.opacity(0.2))
+                                                    .overlay {
+                                                        Image(systemName: "music.note")
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                            }
+                                            .frame(width: 44, height: 44)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        }
+
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            HStack(spacing: 5) {
+                                                Text(entry.title)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                if local != nil {
+                                                    Image(systemName: "checkmark.circle.fill")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.green)
+                                                }
+                                            }
+                                            HStack(spacing: 4) {
+                                                if !entry.artist.isEmpty {
+                                                    Text(entry.artist)
+                                                        .lineLimit(1)
+                                                    Text("•")
+                                                }
+                                                Text(entry.playedAt, style: .relative)
+                                                Text("ago")
+                                            }
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        }
+                                        Spacer(minLength: 4)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                CatalogSongMenuButton(
+                                    title: entry.title,
+                                    artist: entry.artist,
+                                    artworkURL: entry.artworkURLString.flatMap(URL.init(string:)),
+                                    durationSeconds: entry.durationSeconds,
+                                    localMatch: local,
+                                    isBusy: busyEntryID == entry.id,
+                                    onStartRadio: {
+                                        busyEntryID = entry.id
+                                        Task {
+                                            _ = await trendingService.startRadioFromCatalogTrack(
+                                                title: entry.title,
+                                                artist: entry.artist,
+                                                artworkURL: entry.artworkURLString.flatMap(URL.init(string:)),
+                                                durationSeconds: entry.durationSeconds
+                                            )
+                                            busyEntryID = nil
+                                        }
+                                        dismiss()
+                                    },
+                                    onGoToArtist: nil,
+                                    onSaveOffline: {
+                                        busyEntryID = entry.id
+                                        mediaManager.statusMessage = "Saving Offline: \(entry.title)"
+                                        Task {
+                                            _ = await trendingService.downloadArtistTrackOffline(
+                                                title: entry.title,
+                                                artist: entry.artist,
+                                                downloader: downloader
+                                            )
+                                            busyEntryID = nil
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .navigationTitle("Recently Played")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !mediaManager.listeningHistory.isEmpty {
+                        Button("Clear", role: .destructive) {
+                            mediaManager.clearListeningHistory()
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .actionFeedbackHUD()
     }
 }

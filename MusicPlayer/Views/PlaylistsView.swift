@@ -221,6 +221,22 @@ struct PlaylistsView: View {
                 }
 
                 if trimmedSearch.isEmpty {
+                    let mixes = personalMixes
+                    if !mixes.isEmpty {
+                        Section("Made For You") {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(mixes) { mix in
+                                        personalMixCard(mix)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                            .listRowBackground(Color.clear)
+                        }
+                    }
+
                     Section("Library Collections") {
                         smartPlaylistRow(.offline, count: mediaManager.audioItems.count)
                         smartPlaylistRow(.liked, count: mediaManager.favoriteItems.count)
@@ -564,6 +580,140 @@ struct PlaylistsView: View {
         if job.isPaused { return "Paused • \(job.remainingCount) remaining" }
         if job.isDiscoveringPages { return "Discovering pages (\(job.totalCount)+) & caching..." }
         return "Finding & caching via browser in background..."
+    }
+
+    private struct PersonalMix: Identifiable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let systemImage: String
+        let colors: [Color]
+        let tracks: [MediaItem]
+    }
+
+    private var personalMixes: [PersonalMix] {
+        var mixes: [PersonalMix] = []
+        let audioPool = mediaManager.audioItems.isEmpty ? mediaManager.items : mediaManager.audioItems
+        guard !audioPool.isEmpty else { return [] }
+
+        // 1. On Repeat: most recently replayed / liked audio tracks
+        var onRepeat: [MediaItem] = []
+        var seenRepeat = Set<String>()
+        for item in mediaManager.recentItems where !item.isVideo {
+            if seenRepeat.insert(item.relativePath).inserted {
+                onRepeat.append(item)
+            }
+            if onRepeat.count >= 25 { break }
+        }
+        if onRepeat.count >= 3 {
+            mixes.append(PersonalMix(
+                id: "on-repeat",
+                title: "On Repeat",
+                subtitle: "\(onRepeat.count) tracks you're loving",
+                systemImage: "flame.fill",
+                colors: [.orange, .red],
+                tracks: onRepeat
+            ))
+        }
+
+        // 2. Forgotten Favorites: liked or older library tracks not in the last 12 played
+        let veryRecentSet = Set(mediaManager.recentItems.prefix(12).map(\.relativePath))
+        var forgotten = mediaManager.favoriteItems.filter { !veryRecentSet.contains($0.relativePath) }
+        if forgotten.count < 5 {
+            let extra = audioPool.filter { !veryRecentSet.contains($0.relativePath) && !forgotten.contains(where: { f in f.relativePath == $0.relativePath }) }
+            forgotten.append(contentsOf: extra.prefix(max(0, 20 - forgotten.count)))
+        }
+        if forgotten.count >= 3 {
+            mixes.append(PersonalMix(
+                id: "forgotten-favorites",
+                title: "Forgotten Gems",
+                subtitle: "\(min(forgotten.count, 25)) tracks to revisit",
+                systemImage: "sparkles",
+                colors: [.indigo, .purple],
+                tracks: Array(forgotten.prefix(25))
+            ))
+        }
+
+        // 3. Top Artist Mix: artist with the most tracks in your offline library
+        var byArtist: [String: (display: String, items: [MediaItem])] = [:]
+        for item in audioPool {
+            let raw = (item.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = ArtistDatabase.normalizeLookupKey(raw)
+            guard !key.isEmpty, key != "unknown artist", key != "unknown" else { continue }
+            if var existing = byArtist[key] {
+                existing.items.append(item)
+                byArtist[key] = existing
+            } else {
+                byArtist[key] = (raw, [item])
+            }
+        }
+        if let top = byArtist.values.max(by: { $0.items.count < $1.items.count }), top.items.count >= 3 {
+            mixes.append(PersonalMix(
+                id: "top-artist-mix",
+                title: "\(top.display) Mix",
+                subtitle: "\(top.items.count) tracks in your library",
+                systemImage: "star.fill",
+                colors: [.teal, .blue],
+                tracks: top.items
+            ))
+        }
+
+        return mixes
+    }
+
+    private func personalMixCard(_ mix: PersonalMix) -> some View {
+        Button {
+            AppHaptics.light()
+            let shuffled = mix.tracks.shuffled()
+            guard let first = shuffled.first else { return }
+            let paths = shuffled.map(\.relativePath)
+            _ = mediaManager.play(
+                first,
+                inPlaylist: nil,
+                offlineScope: .customPaths(title: mix.title, paths: paths)
+            )
+            mediaManager.statusMessage = "Playing \(mix.title)"
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Image(systemName: mix.systemImage)
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(.white.opacity(0.22), in: Circle())
+                    Spacer()
+                    Image(systemName: "play.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(mix.colors.first ?? .blue)
+                        .frame(width: 28, height: 28)
+                        .background(.white, in: Circle())
+                }
+
+                Spacer(minLength: 4)
+
+                Text(mix.title)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+
+                Text(mix.subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.86))
+                    .lineLimit(1)
+            }
+            .padding(14)
+            .frame(width: 172, height: 124, alignment: .leading)
+            .background(
+                LinearGradient(
+                    colors: mix.colors + [Color.black.opacity(0.45)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .shadow(color: (mix.colors.first ?? .blue).opacity(0.22), radius: 8, y: 3)
+        }
+        .buttonStyle(.plain)
     }
 
     private func smartPlaylistRow(_ kind: SmartPlaylistKind, count: Int) -> some View {

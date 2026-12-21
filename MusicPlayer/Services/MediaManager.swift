@@ -12,6 +12,37 @@ struct RemoteStreamCandidate: Sendable, Equatable {
 }
 
 @Observable
+struct ListeningHistoryEntry: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    let title: String
+    let artist: String
+    let relativePath: String?
+    let sourceVideoID: String?
+    let artworkURLString: String?
+    let durationSeconds: Double?
+    let playedAt: Date
+
+    init(
+        id: UUID = UUID(),
+        title: String,
+        artist: String,
+        relativePath: String? = nil,
+        sourceVideoID: String? = nil,
+        artworkURLString: String? = nil,
+        durationSeconds: Double? = nil,
+        playedAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.relativePath = relativePath
+        self.sourceVideoID = sourceVideoID
+        self.artworkURLString = artworkURLString
+        self.durationSeconds = durationSeconds
+        self.playedAt = playedAt
+    }
+}
+
 final class MediaManager {
     static let shared = MediaManager()
 
@@ -45,6 +76,9 @@ final class MediaManager {
         var customMetadataByPath: [String: CustomTrackMetadata] = [:]
         var lastPlaylistID: UUID?
         var repeatMode: RepeatMode = .off
+        var lastPlayedRelativePath: String? = nil
+        var lastPlayedTimestamp: Double? = nil
+        var listeningHistory: [ListeningHistoryEntry]? = nil
     }
 
     enum OfflinePlaybackScope: Equatable, Sendable {
@@ -213,7 +247,11 @@ final class MediaManager {
     }
     var conversionProgress: Double = 0
     var conversionLabel: String = "Converting to MP4..."
+    var listeningHistory: [ListeningHistoryEntry] = []
     @ObservationIgnored private var pendingRekeyedCurrentPath: String?
+    @ObservationIgnored private var pendingRestoreRelativePath: String?
+    @ObservationIgnored private var pendingRestoreTimestamp: Double = 0
+    @ObservationIgnored private var didRestoreLastSession = false
     var statusMessage: String? {
         didSet {
             if statusMessage != nil {
@@ -1087,6 +1125,22 @@ final class MediaManager {
             }
         } else {
             pendingRekeyedCurrentPath = nil
+            // Restore exact last song & timestamp once on cold launch (paused, ready to tap Play).
+            if !didRestoreLastSession,
+               let restorePath = pendingRestoreRelativePath,
+               let restored = loadedItems.first(where: { $0.relativePath == restorePath }) {
+                didRestoreLastSession = true
+                pendingRestoreRelativePath = nil
+                currentItem = restored
+                let restoredDur = restored.durationSeconds ?? durationsByPath[restored.relativePath] ?? 0
+                duration = restoredDur
+                let clampedTime = restoredDur > 2 ? min(max(pendingRestoreTimestamp, 0), restoredDur - 1) : max(pendingRestoreTimestamp, 0)
+                currentTime = clampedTime
+                isPlaying = false
+                if let lastID = lastPlaylistID, playlists.contains(where: { $0.id == lastID }) {
+                    activePlaylistID = lastID
+                }
+            }
         }
 
         metadataLoadTask?.cancel()
@@ -1969,6 +2023,14 @@ final class MediaManager {
         remoteTrackArtist = artist
         remoteTrackSourceVideoID = sourceVideoID
         remoteTrackDurationSeconds = durationSeconds
+        recordListeningHistory(
+            title: title,
+            artist: artist,
+            relativePath: nil,
+            sourceVideoID: sourceVideoID,
+            artworkURL: artworkURL,
+            durationSeconds: durationSeconds
+        )
 
         let token = UUID()
         remoteAttemptToken = token
@@ -2757,6 +2819,16 @@ final class MediaManager {
                 }
                 return false
             }
+        }
+
+        if player == nil && !currentItem.relativePath.hasPrefix("__remote__/") {
+            // Cold-launch restored session: start the local track and jump straight to the saved timestamp.
+            let savedTimestamp = currentTime
+            let started = play(currentItem, inPlaylist: activePlaylistID, offlineScope: activeOfflineScope)
+            if started && savedTimestamp > 1.0 {
+                seek(to: savedTimestamp)
+            }
+            return started
         }
 
         guard let player else { return false }
@@ -5905,6 +5977,9 @@ final class MediaManager {
         customMetadataByPath = state.customMetadataByPath
         lastPlaylistID = state.lastPlaylistID
         repeatMode = state.repeatMode
+        pendingRestoreRelativePath = state.lastPlayedRelativePath
+        pendingRestoreTimestamp = state.lastPlayedTimestamp ?? 0
+        listeningHistory = state.listeningHistory ?? []
         videoIDIndexValid = false
         capturedImportPlaylistBaselines.removeAll()
     }
@@ -5963,14 +6038,22 @@ final class MediaManager {
     }
 
     private func snapshotLibraryState() -> LibraryPersistedState {
-        LibraryPersistedState(
+        let savedRelPath: String? = {
+            guard let path = currentItem?.relativePath, !path.hasPrefix("__remote__/") else { return nil }
+            return path
+        }()
+        let savedTime: Double? = savedRelPath != nil ? currentTime : nil
+        return LibraryPersistedState(
             likedPaths: Array(likedPaths),
             recentPaths: recentPaths,
             upNextPaths: upNextPaths,
             manualQueuePaths: manualQueuePaths,
             customMetadataByPath: customMetadataByPath,
             lastPlaylistID: lastPlaylistID,
-            repeatMode: repeatMode
+            repeatMode: repeatMode,
+            lastPlayedRelativePath: savedRelPath,
+            lastPlayedTimestamp: savedTime,
+            listeningHistory: Array(listeningHistory.prefix(35))
         )
     }
 
@@ -5993,11 +6076,59 @@ final class MediaManager {
         }
     }
 
+    func recordListeningHistory(
+        title: String,
+        artist: String?,
+        relativePath: String? = nil,
+        sourceVideoID: String? = nil,
+        artworkURL: URL? = nil,
+        durationSeconds: Double? = nil
+    ) {
+        let cleanTitle = Self.stripYouTubeTagNoise(from: title).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return }
+        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = listeningHistory.first,
+           ArtistDatabase.normalizeLookupKey(first.title) == ArtistDatabase.normalizeLookupKey(cleanTitle),
+           ArtistDatabase.normalizeLookupKey(first.artist) == ArtistDatabase.normalizeLookupKey(cleanArtist) {
+            return
+        }
+        let entry = ListeningHistoryEntry(
+            title: cleanTitle,
+            artist: cleanArtist,
+            relativePath: relativePath?.hasPrefix("__remote__/") == true ? nil : relativePath,
+            sourceVideoID: sourceVideoID,
+            artworkURLString: artworkURL?.absoluteString,
+            durationSeconds: durationSeconds,
+            playedAt: Date()
+        )
+        listeningHistory.insert(entry, at: 0)
+        if listeningHistory.count > 35 {
+            listeningHistory = Array(listeningHistory.prefix(35))
+        }
+        saveLibraryState()
+    }
+
+    func clearListeningHistory() {
+        listeningHistory.removeAll()
+        saveLibraryState()
+        statusMessage = "Cleared Listening History"
+    }
+
     private func recordRecent(_ relativePath: String) {
         recentPaths.removeAll { $0 == relativePath }
         recentPaths.insert(relativePath, at: 0)
         if recentPaths.count > 2000 {
             recentPaths = Array(recentPaths.prefix(2000))
+        }
+        if let item = items.first(where: { $0.relativePath == relativePath }) {
+            recordListeningHistory(
+                title: item.displayTitle,
+                artist: item.artist,
+                relativePath: item.relativePath,
+                sourceVideoID: customMetadataByPath[item.relativePath]?.sourceVideoID,
+                artworkURL: nil,
+                durationSeconds: item.durationSeconds ?? durationsByPath[item.relativePath]
+            )
         }
         saveLibraryState()
     }

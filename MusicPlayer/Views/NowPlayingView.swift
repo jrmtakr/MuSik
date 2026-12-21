@@ -10,6 +10,7 @@ private enum NowPlayingDisplayMode {
     case lyrics
     case messages
     case queue
+    case driving
 }
 
 struct NowPlayingView: View {
@@ -80,6 +81,8 @@ struct NowPlayingView: View {
                             .padding(.vertical, 16)
                         }
                         .applyAppTheme()
+                    } else if displayMode == .driving {
+                        drivingModeView(item: item)
                     } else {
                         appleMusicFocusedModeView(item: item)
                     }
@@ -181,6 +184,17 @@ struct NowPlayingView: View {
                                 .foregroundStyle(mediaManager.upNextItems.isEmpty ? .primary : Color.accentColor)
                         }
                         .accessibilityLabel("Playing Next Queue")
+
+                        Button {
+                            AppHaptics.selection()
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                displayMode = .driving
+                            }
+                        } label: {
+                            Image(systemName: "car.fill")
+                                .foregroundStyle(.primary)
+                        }
+                        .accessibilityLabel("Driving & Gym Mode")
                     }
 
                     Button {
@@ -853,6 +867,142 @@ struct NowPlayingView: View {
     // MARK: - 1:1 Apple Music Focused Lyrics, Collab Messages & Playing Next Surface
 
     @ViewBuilder
+    private func drivingModeView(item: MediaItem) -> some View {
+        let isFavorite = mediaManager.isFavorite(item)
+        return ZStack {
+            AppleMusicBackdropView(
+                artwork: mediaManager.thumbnails[item.relativePath],
+                artworkKey: item.relativePath
+            )
+            Color.black.opacity(0.42).ignoresSafeArea()
+
+            VStack(spacing: 24) {
+                HStack {
+                    Label("Driving & Gym Mode", systemImage: "car.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+
+                    Spacer()
+
+                    Button {
+                        AppHaptics.selection()
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            displayMode = .player
+                        }
+                    } label: {
+                        Label("Exit", systemImage: "xmark")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(.white.opacity(0.22), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer(minLength: 8)
+
+                VStack(spacing: 10) {
+                    Text(item.displayTitle)
+                        .font(.system(size: 32, weight: .heavy))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+
+                    if let artist = item.artist, !artist.isEmpty {
+                        Text(artist)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.78))
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 12)
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 26) {
+                    Button {
+                        AppHaptics.light()
+                        mediaManager.playPrevious()
+                    } label: {
+                        Image(systemName: "backward.fill")
+                            .font(.system(size: 36, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 86, height: 86)
+                            .background(.white.opacity(0.18), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Previous Track")
+
+                    Button {
+                        AppHaptics.light()
+                        mediaManager.togglePlayPause()
+                    } label: {
+                        Image(systemName: mediaManager.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 48, weight: .bold))
+                            .foregroundStyle(.black)
+                            .frame(width: 116, height: 116)
+                            .background(.white, in: Circle())
+                            .shadow(color: .black.opacity(0.28), radius: 14, y: 4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(mediaManager.isPlaying ? "Pause" : "Play")
+
+                    Button {
+                        AppHaptics.light()
+                        mediaManager.playNext()
+                    } label: {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: 36, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 86, height: 86)
+                            .background(.white.opacity(0.18), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Next Track")
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 14) {
+                    Button {
+                        AppHaptics.light()
+                        mediaManager.toggleFavorite(item)
+                    } label: {
+                        Label(isFavorite ? "Liked" : "Like", systemImage: isFavorite ? "heart.fill" : "heart")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(isFavorite ? .pink : .white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 18)
+                            .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        AppHaptics.selection()
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            displayMode = .queue
+                        }
+                    } label: {
+                        Label("Queue", systemImage: "list.bullet")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 18)
+                            .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 16)
+            .padding(.bottom, 26)
+        }
+    }
+
     private func appleMusicFocusedModeView(item: MediaItem) -> some View {
         ZStack {
             AppleMusicLivingBackground(
@@ -896,7 +1046,7 @@ struct NowPlayingView: View {
                     )
                     .environment(\.editMode, .constant(isEditingQueueOrder ? .active : .inactive))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                case .player:
+                case .player, .driving:
                     EmptyView()
                 }
 

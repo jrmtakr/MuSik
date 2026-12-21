@@ -1,5 +1,8 @@
 import AVFoundation
 import SwiftUI
+#if canImport(Translation)
+import Translation
+#endif
 import UIKit
 
 // MARK: - Artwork Dominant Palette Extractor & Apple Music Living Backdrop
@@ -161,9 +164,12 @@ struct AppleMusicLyricsView: View {
     @State private var copiedBannerText: String?
     @State private var randomGifURL: URL?
     @AppStorage("showLyricsPronunciation") private var showPronunciation = true
+    @AppStorage("showLyricsTranslation") private var showTranslation = false
     @State private var songForeignScript: LyricsPronunciationHelper.ScriptKind?
     @State private var pronunciationByLineID: [UUID: String] = [:]
     @State private var pronunciationCacheToken: String = ""
+    @State private var translationByLineID: [UUID: String] = [:]
+    @State private var isTranslatingLyrics = false
 
     var body: some View {
         let expectedKey = lyricsService.cacheKey(for: item)
@@ -263,6 +269,41 @@ struct AppleMusicLyricsView: View {
                             .buttonStyle(.plain)
                         }
 
+                        if #available(iOS 18.0, *),
+                           lyricsService.finalizingKey != expectedKey,
+                           lyricsService.currentLyrics?.cacheKey == expectedKey,
+                           !(lyricsService.currentLyrics?.lines.isEmpty ?? true) {
+                            Button {
+                                AppHaptics.selection()
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    showTranslation.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if isTranslatingLyrics {
+                                        ProgressView()
+                                            .tint(.white)
+                                            .scaleEffect(0.65)
+                                    } else {
+                                        Image(systemName: showTranslation ? "globe.americas.fill" : "globe")
+                                    }
+                                    Text(showTranslation ? "English On" : "Translate")
+                                }
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(showTranslation ? 0.96 : 0.72))
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 8)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        .white.opacity(showTranslation ? 0.32 : 0.16),
+                                        lineWidth: 0.8
+                                    )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
                         if isUserScrolling, lyricsService.currentLyrics?.isTimeSynced == true {
                             Button {
                                 AppHaptics.selection()
@@ -301,8 +342,17 @@ struct AppleMusicLyricsView: View {
                 songForeignScript = computed.script
                 pronunciationByLineID = computed.byLineID
                 pronunciationCacheToken = token
+                translationByLineID = [:]
             }
         }
+        .modifier(
+            LyricsTranslationBridgeModifier(
+                isEnabled: showTranslation,
+                lyrics: lyricsService.currentLyrics?.cacheKey == expectedKey ? lyricsService.currentLyrics : nil,
+                translations: $translationByLineID,
+                isTranslating: $isTranslatingLyrics
+            )
+        )
         .onAppear {
             syncClockSnapshot()
             recordPlaybackDiagnostics()
@@ -562,6 +612,20 @@ struct AppleMusicLyricsView: View {
                             design: .default
                         ))
                         .foregroundColor(.white.opacity(isActive ? 0.78 : max(0.22, baseOpacity * 0.72)))
+                        .lineSpacing(2)
+                        .multilineTextAlignment(.leading)
+                        .padding(.top, 1)
+                }
+
+                if showTranslation, let translated = translationByLineID[line.id], !translated.isEmpty {
+                    Text(translated)
+                        .font(.system(
+                            size: lyrics.isTimeSynced ? 15 : 13.5,
+                            weight: isActive ? .semibold : .regular,
+                            design: .default
+                        ))
+                        .italic()
+                        .foregroundColor(.white.opacity(isActive ? 0.88 : max(0.24, baseOpacity * 0.74)))
                         .lineSpacing(2)
                         .multilineTextAlignment(.leading)
                         .padding(.top, 1)
@@ -943,3 +1007,102 @@ enum LyricsClock {
         sinceLast >= 0.2 || abs(reported - predicted) >= snapThresholdSeconds
     }
 }
+
+/// Bridges Apple's built-in on-device iOS 18 Translation framework safely so older iOS versions stay untouched.
+private struct LyricsTranslationBridgeModifier: ViewModifier {
+    let isEnabled: Bool
+    let lyrics: ResolvedTrackLyrics?
+    @Binding var translations: [UUID: String]
+    @Binding var isTranslating: Bool
+
+    func body(content: Content) -> some View {
+        #if canImport(Translation)
+        if #available(iOS 18.0, *) {
+            content.modifier(
+                IOS18LyricsTranslationModifier(
+                    isEnabled: isEnabled,
+                    lyrics: lyrics,
+                    translations: $translations,
+                    isTranslating: $isTranslating
+                )
+            )
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+#if canImport(Translation)
+@available(iOS 18.0, *)
+private struct IOS18LyricsTranslationModifier: ViewModifier {
+    let isEnabled: Bool
+    let lyrics: ResolvedTrackLyrics?
+    @Binding var translations: [UUID: String]
+    @Binding var isTranslating: Bool
+
+    @State private var config: TranslationSession.Configuration?
+
+    private var triggerKey: String {
+        guard isEnabled, let lyrics else { return "off" }
+        return "on|\(lyrics.cacheKey)|\(lyrics.lines.count)|\(lyrics.lines.first?.id.uuidString ?? "")"
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: triggerKey, initial: true) { _, newValue in
+                guard isEnabled, let lyrics, !lyrics.lines.isEmpty else {
+                    config = nil
+                    isTranslating = false
+                    return
+                }
+                if !translations.isEmpty && newValue.contains(lyrics.cacheKey) {
+                    return
+                }
+                if config == nil {
+                    config = TranslationSession.Configuration(
+                        source: nil,
+                        target: Locale.Language(identifier: "en")
+                    )
+                } else {
+                    config?.invalidate()
+                }
+            }
+            .translationTask(config) { session in
+                guard isEnabled, let lyrics else { return }
+                let requests: [TranslationSession.Request] = lyrics.lines.compactMap { line in
+                    guard !line.isInstrumentalBreak else { return nil }
+                    let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return nil }
+                    return TranslationSession.Request(sourceText: text, clientIdentifier: line.id.uuidString)
+                }
+                guard !requests.isEmpty else { return }
+                await MainActor.run { isTranslating = true }
+                defer {
+                    Task { @MainActor in isTranslating = false }
+                }
+                do {
+                    let responses = try await session.translations(from: requests)
+                    var mapped: [UUID: String] = [:]
+                    mapped.reserveCapacity(responses.count)
+                    for resp in responses {
+                        if let idStr = resp.clientIdentifier,
+                           let uuid = UUID(uuidString: idStr) {
+                            let target = resp.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !target.isEmpty && target.lowercased() != resp.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                                mapped[uuid] = target
+                            }
+                        }
+                    }
+                    await MainActor.run {
+                        translations = mapped
+                    }
+                } catch {
+                    // User cancelled language download or language pack unavailable; leave original lyrics cleanly visible.
+                }
+            }
+    }
+}
+#endif
