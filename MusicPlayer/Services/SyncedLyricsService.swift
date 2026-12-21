@@ -4845,3 +4845,177 @@ final class SyncedLyricsService {
         }
     }
 }
+
+// MARK: - Offline Sing-Along Pronunciation (Pinyin / Romaji / Romanization)
+
+enum LyricsPronunciationHelper {
+    enum ScriptKind: String, Sendable, Equatable {
+        case chinese
+        case japanese
+        case korean
+        case otherNonLatin
+
+        var toggleLabel: String {
+            switch self {
+            case .chinese: return "Pinyin"
+            case .japanese: return "Romaji"
+            case .korean: return "Romanized"
+            case .otherNonLatin: return "Pronunciation"
+            }
+        }
+    }
+
+    nonisolated static func detectSongScript(in lines: [SyncedLyricLine]) -> ScriptKind? {
+        var hasKana = false
+        var hasHangul = false
+        var hasCJK = false
+        var hasOtherNonLatin = false
+
+        for line in lines where !line.isInstrumentalBreak {
+            for scalar in line.text.unicodeScalars {
+                let v = scalar.value
+                if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) || (0x31F0...0x31FF).contains(v) {
+                    hasKana = true
+                } else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) || (0x3130...0x318F).contains(v) {
+                    hasHangul = true
+                } else if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0xF900...0xFAFF).contains(v) {
+                    hasCJK = true
+                } else if isOtherNonLatinScalar(v) {
+                    hasOtherNonLatin = true
+                }
+            }
+        }
+
+        if hasKana { return .japanese }
+        if hasHangul { return .korean }
+        if hasCJK { return .chinese }
+        if hasOtherNonLatin { return .otherNonLatin }
+        return nil
+    }
+
+    nonisolated static func detectLineScript(_ text: String, songScript: ScriptKind?) -> ScriptKind? {
+        var hasKana = false
+        var hasHangul = false
+        var hasCJK = false
+        var hasOtherNonLatin = false
+
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) || (0x31F0...0x31FF).contains(v) {
+                hasKana = true
+            } else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) || (0x3130...0x318F).contains(v) {
+                hasHangul = true
+            } else if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) || (0xF900...0xFAFF).contains(v) {
+                hasCJK = true
+            } else if isOtherNonLatinScalar(v) {
+                hasOtherNonLatin = true
+            }
+        }
+
+        if hasKana { return .japanese }
+        if hasHangul { return .korean }
+        if hasCJK {
+            // Kanji-only line inside a Japanese song should use Japanese Romaji, not Mandarin Pinyin.
+            return songScript == .japanese ? .japanese : .chinese
+        }
+        if hasOtherNonLatin { return .otherNonLatin }
+        return nil
+    }
+
+    nonisolated private static func isOtherNonLatinScalar(_ v: UInt32) -> Bool {
+        // Cyrillic, Greek, Hebrew, Arabic, Devanagari, Bengali, Gurmukhi, Gujarati, Tamil, Telugu, Thai, Lao, Georgian, Armenian
+        (0x0370...0x03FF).contains(v) ||
+        (0x0400...0x052F).contains(v) ||
+        (0x0530...0x058F).contains(v) ||
+        (0x0590...0x05FF).contains(v) ||
+        (0x0600...0x06FF).contains(v) ||
+        (0x0900...0x0DFF).contains(v) ||
+        (0x0E00...0x0EFF).contains(v) ||
+        (0x10A0...0x10FF).contains(v)
+    }
+
+    nonisolated static func pronunciation(for text: String, songScript: ScriptKind? = nil) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let lineScript = detectLineScript(trimmed, songScript: songScript) else {
+            return nil
+        }
+
+        let raw: String?
+        switch lineScript {
+        case .japanese:
+            raw = japaneseToRomaji(trimmed)
+        case .chinese:
+            raw = trimmed.applyingTransform(.mandarinToLatin, reverse: false)
+        case .korean, .otherNonLatin:
+            raw = trimmed.applyingTransform(.toLatin, reverse: false)
+        }
+
+        guard let raw else { return nil }
+        let cleaned = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+([,.;:!?])"#, with: "$1", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !cleaned.isEmpty, cleaned.lowercased() != trimmed.lowercased() else {
+            return nil
+        }
+        return cleaned
+    }
+
+    nonisolated private static func japaneseToRomaji(_ text: String) -> String {
+        let cfText = text as CFString
+        let range = CFRangeMake(0, CFStringGetLength(cfText))
+        let locale = Locale(identifier: "ja_JP") as CFLocale
+        guard let tokenizer = CFStringTokenizerCreate(
+            kCFAllocatorDefault,
+            cfText,
+            range,
+            kCFStringTokenizerUnitWord,
+            locale
+        ) else {
+            return text.applyingTransform(.toLatin, reverse: false) ?? text
+        }
+
+        var tokens: [String] = []
+        var tokenType = CFStringTokenizerAdvanceToNextToken(tokenizer)
+        while !tokenType.isEmpty {
+            if let latin = CFStringTokenizerCopyCurrentTokenAttribute(
+                tokenizer,
+                kCFStringTokenizerAttributeLatinTranscription
+            ) as? String, !latin.isEmpty {
+                tokens.append(latin)
+            } else {
+                let tokenRange = CFStringTokenizerGetCurrentTokenRange(tokenizer)
+                if tokenRange.location != kCFNotFound, tokenRange.length > 0,
+                   let sub = CFStringCreateWithSubstring(kCFAllocatorDefault, cfText, tokenRange) as String? {
+                    let piece = sub.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !piece.isEmpty {
+                        tokens.append(piece.applyingTransform(.toLatin, reverse: false) ?? piece)
+                    }
+                }
+            }
+            tokenType = CFStringTokenizerAdvanceToNextToken(tokenizer)
+        }
+
+        if tokens.isEmpty {
+            return text.applyingTransform(.toLatin, reverse: false) ?? text
+        }
+        return tokens.joined(separator: " ")
+    }
+
+    nonisolated static func buildPronunciationMap(
+        for lyrics: ResolvedTrackLyrics
+    ) -> (script: ScriptKind?, byLineID: [UUID: String]) {
+        let script = detectSongScript(in: lyrics.lines)
+        guard let script else { return (nil, [:]) }
+        var map: [UUID: String] = [:]
+        map.reserveCapacity(lyrics.lines.count)
+        for line in lyrics.lines where !line.isInstrumentalBreak {
+            if let phonetic = pronunciation(for: line.text, songScript: script) {
+                map[line.id] = phonetic
+            }
+        }
+        return (map.isEmpty ? nil : script, map)
+    }
+}

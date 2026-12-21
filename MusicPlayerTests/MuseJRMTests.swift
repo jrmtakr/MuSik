@@ -4834,4 +4834,27 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(mgr.player?.currentItem?.status, .readyToPlay)
         XCTAssertNil(mgr.errorMessage)
     }
+
+    func testForeignLyricsPronunciationHelper() {
+        // Chinese -> Mandarin Pinyin with tone marks
+        let zh = LyricsPronunciationHelper.pronunciation(for: "我爱你", songScript: .chinese)
+        XCTAssertNotNil(zh)
+        XCTAssertTrue(zh?.contains("wǒ") == true || zh?.contains("ài") == true, "Expected tone-marked Pinyin, got: \(zh ?? "nil")")
+
+        // Japanese -> Romaji (and Kanji-only line inside Japanese song stays Romaji, not Mandarin Pinyin)
+        let ja = LyricsPronunciationHelper.pronunciation(for: "夢ならばどれほどよかったでしょう", songScript: .japanese)
+        XCTAssertNotNil(ja)
+        XCTAssertTrue(ja?.lowercased().contains("yume") == true, "Expected Japanese Romaji, got: \(ja ?? "nil")")
+
+        let jaKanjiOnly = LyricsPronunciationHelper.detectLineScript("夢", songScript: .japanese)
+        XCTAssertEqual(jaKanjiOnly, .japanese)
+
+        // Korean -> Romanization
+        let ko = LyricsPronunciationHelper.pronunciation(for: "사랑해", songScript: .korean)
+        XCTAssertNotNil(ko)
+        XCTAssertFalse(ko?.isEmpty ?? true)
+
+        // English / Latin-script lyrics must return nil (no redundant subtitle)
+        XCTAssertNil(LyricsPronunciationHelper.pronunciation(for: "Flashing lights, lights, lights"))
+    }
 }

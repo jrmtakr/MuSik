@@ -25,13 +25,44 @@ struct MovieTransferable: Transferable, Sendable {
     }
 }
 
+/// Subclass of AVPlayerViewController that detaches its AVPlayer right before disappearing
+/// (e.g. when swiping down the Now Playing sheet) so UIKit never auto-pauses active playback.
+final class NonPausingPlayerViewController: AVPlayerViewController {
+    weak var detacher: BackgroundVideoDetacher?
+    weak var targetPlayer: AVPlayer?
+
+    override func viewWillDisappear(_ animated: Bool) {
+        let shouldDetach = detacher?.pictureInPictureActive != true
+        let activePlayer = self.player ?? targetPlayer
+        if shouldDetach {
+            self.player = nil
+        }
+        super.viewWillDisappear(animated)
+        if shouldDetach, let coordinator = transitionCoordinator {
+            coordinator.animate(alongsideTransition: nil) { [weak self, weak activePlayer] context in
+                guard let self, context.isCancelled, self.detacher?.isDetached != true else { return }
+                self.player = activePlayer ?? self.targetPlayer
+            }
+        }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if self.player == nil, detacher?.isDetached != true, let targetPlayer {
+            self.player = targetPlayer
+        }
+    }
+}
+
 struct PiPVideoPlayer: UIViewControllerRepresentable {
     let player: AVPlayer
 
     func makeCoordinator() -> BackgroundVideoDetacher { BackgroundVideoDetacher() }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
+        let controller = NonPausingPlayerViewController()
+        controller.detacher = context.coordinator
+        controller.targetPlayer = player
         if !context.coordinator.isDetached {
             controller.player = player
             if MediaManager.shared.shouldAutoPlayAttachedPlayer, player.timeControlStatus == .paused {
@@ -54,6 +85,10 @@ struct PiPVideoPlayer: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+        if let nonPausing = uiViewController as? NonPausingPlayerViewController {
+            nonPausing.detacher = context.coordinator
+            nonPausing.targetPlayer = player
+        }
         context.coordinator.attach(
             detach: { [weak uiViewController] in uiViewController?.player = nil },
             reattach: { [weak uiViewController] in uiViewController?.player = player }
@@ -62,6 +97,22 @@ struct PiPVideoPlayer: UIViewControllerRepresentable {
             uiViewController.player = player
             if MediaManager.shared.shouldAutoPlayAttachedPlayer, player.timeControlStatus == .paused {
                 player.playImmediately(atRate: MediaManager.effectivePlaybackRate(MediaManager.shared.playbackRate))
+            }
+        }
+    }
+
+    static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: BackgroundVideoDetacher) {
+        let activePlayer = uiViewController.player ?? (uiViewController as? NonPausingPlayerViewController)?.targetPlayer
+        if !coordinator.pictureInPictureActive {
+            uiViewController.player = nil
+        }
+        if MediaManager.shared.shouldAutoPlayAttachedPlayer, let activePlayer {
+            DispatchQueue.main.async {
+                if MediaManager.shared.shouldAutoPlayAttachedPlayer,
+                   MediaManager.shared.player === activePlayer,
+                   activePlayer.timeControlStatus == .paused {
+                    activePlayer.playImmediately(atRate: MediaManager.effectivePlaybackRate(MediaManager.shared.playbackRate))
+                }
             }
         }
     }
@@ -74,7 +125,7 @@ final class BackgroundVideoDetacher: NSObject, AVPlayerViewControllerDelegate {
     private var detach: (() -> Void)?
     private var reattach: (() -> Void)?
     private var observers: [NSObjectProtocol] = []
-    private var pictureInPictureActive = false
+    private(set) var pictureInPictureActive = false
     private(set) var isDetached = false
     /// Runs just before the app leaves the screen (the video window setting is applied then, so a change in
     /// Settings counts right away).

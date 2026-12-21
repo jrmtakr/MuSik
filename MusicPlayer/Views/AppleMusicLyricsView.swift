@@ -160,6 +160,10 @@ struct AppleMusicLyricsView: View {
     @State private var resumeAutoScrollTask: Task<Void, Never>?
     @State private var copiedBannerText: String?
     @State private var randomGifURL: URL?
+    @AppStorage("showLyricsPronunciation") private var showPronunciation = true
+    @State private var songForeignScript: LyricsPronunciationHelper.ScriptKind?
+    @State private var pronunciationByLineID: [UUID: String] = [:]
+    @State private var pronunciationCacheToken: String = ""
 
     var body: some View {
         let expectedKey = lyricsService.cacheKey(for: item)
@@ -232,25 +236,71 @@ struct AppleMusicLyricsView: View {
                             .transition(.opacity)
                     }
 
-                    if isUserScrolling, lyricsService.currentLyrics?.isTimeSynced == true {
-                        Button {
-                            AppHaptics.selection()
-                            isUserScrolling = false
-                            resumeAutoScrollTask?.cancel()
-                        } label: {
-                            Label("Back to Current Line", systemImage: "arrow.up.and.down.text.horizontal")
+                    HStack(spacing: 8) {
+                        if let script = songForeignScript {
+                            Button {
+                                AppHaptics.selection()
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    showPronunciation.toggle()
+                                }
+                            } label: {
+                                Label(
+                                    showPronunciation ? "\(script.toggleLabel) On" : "\(script.toggleLabel) Off",
+                                    systemImage: showPronunciation ? "character.book.closed.fill" : "character.book.closed"
+                                )
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 14)
+                                .foregroundStyle(.white.opacity(showPronunciation ? 0.96 : 0.72))
+                                .padding(.horizontal, 13)
                                 .padding(.vertical, 8)
                                 .background(.ultraThinMaterial, in: Capsule())
-                                .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.8))
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        .white.opacity(showPronunciation ? 0.32 : 0.16),
+                                        lineWidth: 0.8
+                                    )
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+
+                        if isUserScrolling, lyricsService.currentLyrics?.isTimeSynced == true {
+                            Button {
+                                AppHaptics.selection()
+                                isUserScrolling = false
+                                resumeAutoScrollTask?.cancel()
+                            } label: {
+                                Label("Back to Current Line", systemImage: "arrow.up.and.down.text.horizontal")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.8))
+                            }
+                            .buttonStyle(.plain)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
                 }
                 .padding(.bottom, 12)
+            }
+        }
+        .task(id: "\(lyricsService.currentLyrics?.cacheKey ?? "")|\(lyricsService.currentLyrics?.lines.count ?? 0)") {
+            guard let lyrics = lyricsService.currentLyrics, lyrics.cacheKey == expectedKey else {
+                songForeignScript = nil
+                pronunciationByLineID = [:]
+                pronunciationCacheToken = ""
+                return
+            }
+            let token = "\(lyrics.cacheKey)|\(lyrics.lines.count)"
+            guard token != pronunciationCacheToken else { return }
+            let computed = await Task.detached(priority: .userInitiated) {
+                LyricsPronunciationHelper.buildPronunciationMap(for: lyrics)
+            }.value
+            if !Task.isCancelled {
+                songForeignScript = computed.script
+                pronunciationByLineID = computed.byLineID
+                pronunciationCacheToken = token
             }
         }
         .onAppear {
@@ -485,23 +535,38 @@ struct AppleMusicLyricsView: View {
                 )
             }
         } label: {
-            Group {
-                if lyrics.isTimeSynced && isActive && !line.words.isEmpty {
-                    wordHighlightedText(words: line.words, effectiveTime: effectiveTime)
-                } else {
-                    Text(line.text)
-                        .foregroundColor(.white.opacity(baseOpacity))
+            VStack(alignment: .leading, spacing: 3) {
+                Group {
+                    if lyrics.isTimeSynced && isActive && !line.words.isEmpty {
+                        wordHighlightedText(words: line.words, effectiveTime: effectiveTime)
+                    } else {
+                        Text(line.text)
+                            .foregroundColor(.white.opacity(baseOpacity))
+                    }
+                }
+                .font(.system(
+                    size: line.isSpokenDialogue ? (lyrics.isTimeSynced ? 22 : 19) : (lyrics.isTimeSynced ? 29 : 23),
+                    weight: line.isSpokenDialogue ? .semibold : .bold,
+                    design: .default
+                ))
+                .italic(line.isSpokenDialogue)
+                .lineSpacing(4)
+                .multilineTextAlignment(.leading)
+                .shadow(color: isActive ? .white.opacity(0.24) : .clear, radius: isActive ? 10 : 0)
+
+                if showPronunciation, let phonetic = pronunciationByLineID[line.id], !phonetic.isEmpty {
+                    Text(phonetic)
+                        .font(.system(
+                            size: lyrics.isTimeSynced ? 15 : 13.5,
+                            weight: isActive ? .medium : .regular,
+                            design: .default
+                        ))
+                        .foregroundColor(.white.opacity(isActive ? 0.78 : max(0.22, baseOpacity * 0.72)))
+                        .lineSpacing(2)
+                        .multilineTextAlignment(.leading)
+                        .padding(.top, 1)
                 }
             }
-            .font(.system(
-                size: line.isSpokenDialogue ? (lyrics.isTimeSynced ? 22 : 19) : (lyrics.isTimeSynced ? 29 : 23),
-                weight: line.isSpokenDialogue ? .semibold : .bold,
-                design: .default
-            ))
-            .italic(line.isSpokenDialogue)
-            .lineSpacing(4)
-            .multilineTextAlignment(.leading)
-            .shadow(color: isActive ? .white.opacity(0.24) : .clear, radius: isActive ? 10 : 0)
             .scaleEffect(scale, anchor: .leading)
             .blur(radius: blurRadius)
             .padding(.vertical, 6)
