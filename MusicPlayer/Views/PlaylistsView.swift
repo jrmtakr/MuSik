@@ -245,7 +245,68 @@ struct PlaylistsView: View {
                             smartPlaylistRow(.offlineVideos, count: mediaManager.videoItems.count)
                         }
                     }
+                }
 
+                Section("My Playlists") {
+                    if trimmedSearch.isEmpty {
+                        Button {
+                            newPlaylistName = ""
+                            showCreateAlert = true
+                        } label: {
+                            HStack(spacing: 14) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.accentColor.opacity(0.14))
+                                        .frame(width: 50, height: 50)
+                                    Image(systemName: "plus")
+                                        .font(.title3.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                                Text("New Playlist")
+                                    .font(.body.weight(.semibold))
+                            }
+                        }
+
+                        Button {
+                            showImportURLSheet = true
+                        } label: {
+                            HStack(spacing: 14) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.purple.opacity(0.15))
+                                        .frame(width: 50, height: 50)
+                                    Image(systemName: "link.badge.plus")
+                                        .font(.title3.weight(.semibold))
+                                        .foregroundStyle(.purple)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Import Playlist URL")
+                                        .font(.body.weight(.semibold))
+                                    Text("Spotify, Apple Music, YouTube & YT Music")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+
+                    if sortedPlaylists.isEmpty && !trimmedSearch.isEmpty {
+                        Text("No playlists matching \"\(searchText)\"")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(sortedPlaylists) { playlist in
+                            customPlaylistRow(playlist)
+                        }
+                        .onDelete { offsets in
+                            let victims = offsets.compactMap { sortedPlaylists.indices.contains($0) ? sortedPlaylists[$0] : nil }
+                            for playlist in victims {
+                                mediaManager.deletePlaylist(playlist)
+                            }
+                        }
+                    }
+                }
+
+                if trimmedSearch.isEmpty {
                     Section("Group Playlists (Live)") {
                         HStack(spacing: 10) {
                             Button {
@@ -365,65 +426,6 @@ struct PlaylistsView: View {
                                     }
                                     .padding(.vertical, 2)
                                 }
-                            }
-                        }
-                    }
-                }
-
-                Section("My Playlists") {
-                    if trimmedSearch.isEmpty {
-                        Button {
-                            newPlaylistName = ""
-                            showCreateAlert = true
-                        } label: {
-                            HStack(spacing: 14) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(Color.accentColor.opacity(0.14))
-                                        .frame(width: 50, height: 50)
-                                    Image(systemName: "plus")
-                                        .font(.title3.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                                Text("New Playlist")
-                                    .font(.body.weight(.semibold))
-                            }
-                        }
-
-                        Button {
-                            showImportURLSheet = true
-                        } label: {
-                            HStack(spacing: 14) {
-                                ZStack {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(Color.purple.opacity(0.15))
-                                        .frame(width: 50, height: 50)
-                                    Image(systemName: "link.badge.plus")
-                                        .font(.title3.weight(.semibold))
-                                        .foregroundStyle(.purple)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Import Playlist URL")
-                                        .font(.body.weight(.semibold))
-                                    Text("Spotify, Apple Music, YouTube & YT Music")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
-
-                    if sortedPlaylists.isEmpty && !trimmedSearch.isEmpty {
-                        Text("No playlists matching \"\(searchText)\"")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(sortedPlaylists) { playlist in
-                            customPlaylistRow(playlist)
-                        }
-                        .onDelete { offsets in
-                            let victims = offsets.compactMap { sortedPlaylists.indices.contains($0) ? sortedPlaylists[$0] : nil }
-                            for playlist in victims {
-                                mediaManager.deletePlaylist(playlist)
                             }
                         }
                     }
