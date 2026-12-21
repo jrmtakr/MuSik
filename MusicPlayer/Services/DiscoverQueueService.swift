@@ -1056,6 +1056,7 @@ final class DiscoverQueueService {
             insertPlayNextPreservingTapOrder(local, sequence: nextPlayNextSequence())
             return
         }
+        mm.statusMessage = "Playing Next: \(discoverItem.title)"
         cacheOffline(discoverItem, downloader: downloader, playNextWhenSaved: true)
     }
 
@@ -1065,6 +1066,7 @@ final class DiscoverQueueService {
             mm.addToQueue(local)
             return
         }
+        mm.statusMessage = "Added to Queue: \(discoverItem.title)"
         cacheOffline(discoverItem, downloader: downloader, addToQueueWhenSaved: true)
     }
 

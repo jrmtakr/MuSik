@@ -272,6 +272,7 @@ struct NowPlayingView: View {
                 Text("Pause playback automatically after how many minutes?")
             }
         }
+        .actionFeedbackHUD()
     }
 
     private var sleepTimerMenu: some View {

@@ -448,6 +448,102 @@ struct AppThemeContainerModifier: ViewModifier {
     }
 }
 
+struct ActionFeedbackHUDView: View {
+    let message: String
+
+    private var parsed: (icon: String, title: String, subtitle: String?) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+
+        let icon: String
+        if lower.hasPrefix("playing next") || lower.contains("to play next") {
+            icon = "text.line.first.and.arrowtriangle.forward"
+        } else if lower.hasPrefix("added to queue") || lower.contains("to queue") || lower.hasPrefix("queued") {
+            icon = "text.append"
+        } else if lower.contains("removed from favorites") {
+            icon = "heart.slash.fill"
+        } else if lower.contains("favorite") {
+            icon = "heart.fill"
+        } else if lower.hasPrefix("added to \"") || lower.hasPrefix("already in \"") {
+            icon = "text.badge.checkmark"
+        } else if lower.hasPrefix("removed from \"") {
+            icon = "minus.circle.fill"
+        } else if lower.hasPrefix("saving offline") || lower.hasPrefix("saved offline") || lower.hasPrefix("saved ") {
+            icon = "arrow.down.circle.fill"
+        } else if lower.hasPrefix("deleted") || lower.hasPrefix("removed ") {
+            icon = "trash.fill"
+        } else if lower.hasPrefix("sent ") {
+            icon = "paperplane.fill"
+        } else if lower.contains("sleep timer") {
+            icon = "moon.zzz.fill"
+        } else if lower.contains("repeat") {
+            icon = "repeat"
+        } else {
+            icon = "checkmark.circle.fill"
+        }
+
+        if let colonRange = trimmed.range(of: ": ") {
+            let head = String(trimmed[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let tail = String(trimmed[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !head.isEmpty, !tail.isEmpty {
+                return (icon, head, tail)
+            }
+        }
+        return (icon, trimmed, nil)
+    }
+
+    var body: some View {
+        let info = parsed
+        VStack(spacing: 8) {
+            Image(systemName: info.icon)
+                .font(.system(size: 28, weight: .semibold))
+                .foregroundStyle(.primary)
+                .symbolRenderingMode(.hierarchical)
+
+            Text(info.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+
+            if let subtitle = info.subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 18)
+        .frame(minWidth: 156, maxWidth: 250)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(0.18), radius: 18, y: 6)
+    }
+}
+
+struct ActionFeedbackHUDModifier: ViewModifier {
+    @Environment(MediaManager.self) private var mediaManager
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if let status = mediaManager.statusMessage, !status.isEmpty {
+                    ActionFeedbackHUDView(message: status)
+                        .id(mediaManager.statusMessageNonce)
+                        .transition(.scale(scale: 0.9).combined(with: .opacity))
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(.spring(response: 0.28, dampingFraction: 0.82), value: mediaManager.statusMessage)
+            .animation(.spring(response: 0.28, dampingFraction: 0.82), value: mediaManager.statusMessageNonce)
+    }
+}
+
 struct MiniPlayerInsetModifier: ViewModifier {
     @Environment(MediaManager.self) private var mediaManager
     @Binding var showPlayerSheet: Bool
@@ -457,29 +553,16 @@ struct MiniPlayerInsetModifier: ViewModifier {
         content
             .modifier(AppThemeContainerModifier())
             .safeAreaInset(edge: .bottom) {
-                VStack(spacing: 6) {
-                    if let status = mediaManager.statusMessage {
-                        Text(status)
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(.ultraThickMaterial, in: Capsule())
-                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-                            .shadow(color: .black.opacity(0.12), radius: 8, y: 2)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                MiniPlayerBar(
+                    onExpand: {
+                        UIApplication.shared.dismissKeyboard()
+                        showPlayerSheet = true
+                    },
+                    onQueueTap: {
+                        UIApplication.shared.dismissKeyboard()
+                        showQueueSheet = true
                     }
-
-                    MiniPlayerBar(
-                        onExpand: {
-                            UIApplication.shared.dismissKeyboard()
-                            showPlayerSheet = true
-                        },
-                        onQueueTap: {
-                            UIApplication.shared.dismissKeyboard()
-                            showQueueSheet = true
-                        }
-                    )
-                }
+                )
             }
             .sheet(isPresented: $showQueueSheet) {
                 UserQueueSheetView()
@@ -488,6 +571,10 @@ struct MiniPlayerInsetModifier: ViewModifier {
 }
 
 extension View {
+    func actionFeedbackHUD() -> some View {
+        modifier(ActionFeedbackHUDModifier())
+    }
+
     func miniPlayerInset(showPlayerSheet: Binding<Bool>) -> some View {
         modifier(MiniPlayerInsetModifier(showPlayerSheet: showPlayerSheet))
     }

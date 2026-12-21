@@ -41,6 +41,7 @@ struct UserQueueSheetView: View {
                 QueueSongPickerSheet()
             }
         }
+        .actionFeedbackHUD()
     }
 }
 
@@ -78,20 +79,22 @@ struct UserQueueContentView: View {
     }
 
     var body: some View {
-        List {
-            controlsAndNowPlayingSection
-            if selectedTab == .upNext {
-                userQueueSection
-                let upcoming = continueItems
-                if !upcoming.isEmpty {
-                    continuePlayingSection(upcoming)
+        ScrollViewReader { scrollProxy in
+            List {
+                controlsAndNowPlayingSection
+                if selectedTab == .upNext {
+                    userQueueSection
+                    let upcoming = continueItems
+                    if !upcoming.isEmpty {
+                        continuePlayingSection(upcoming)
+                    }
+                } else {
+                    discoverQueueSection(scrollProxy: scrollProxy)
                 }
-            } else {
-                discoverQueueSection
             }
+            .listStyle(.plain)
+            .scrollContentBackground(isEmbeddedDarkGlass ? .hidden : .automatic)
         }
-        .listStyle(.plain)
-        .scrollContentBackground(isEmbeddedDarkGlass ? .hidden : .automatic)
         .sheet(isPresented: $showAddSongsInline) {
             QueueSongPickerSheet()
         }
@@ -480,7 +483,20 @@ struct UserQueueContentView: View {
         }
     }
 
-    private var discoverQueueSection: some View {
+    private func triggerDiscoverMore(scrollProxy: ScrollViewProxy) {
+        AppHaptics.selection()
+        Task {
+            await discoverQueue.discoverMore()
+            await Task.yield()
+            if let firstID = discoverQueue.visibleItems.first?.id {
+                withAnimation(.easeOut(duration: 0.28)) {
+                    scrollProxy.scrollTo(firstID, anchor: .top)
+                }
+            }
+        }
+    }
+
+    private func discoverQueueSection(scrollProxy: ScrollViewProxy) -> some View {
         let visibleItems = discoverQueue.visibleItems
         // One pass over the library for the rows that are downloaded songs, instead of one search per row.
         let localPaths = Set(visibleItems.compactMap(\.localRelativePath))
@@ -526,7 +542,7 @@ struct UserQueueContentView: View {
                         .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.65) : .secondary)
                         .multilineTextAlignment(.center)
                     Button {
-                        Task { await discoverQueue.discoverMore() }
+                        triggerDiscoverMore(scrollProxy: scrollProxy)
                     } label: {
                         Label("Discover More", systemImage: "sparkles")
                             .font(.caption.weight(.semibold))
@@ -541,12 +557,13 @@ struct UserQueueContentView: View {
             } else {
                 ForEach(visibleItems) { item in
                     discoverQueueRow(item, localMatch: item.localRelativePath.flatMap { localLookup[$0] })
+                        .id(item.id)
                 }
 
                 HStack {
                     Spacer()
                     Button {
-                        Task { await discoverQueue.discoverMore() }
+                        triggerDiscoverMore(scrollProxy: scrollProxy)
                     } label: {
                         if discoverQueue.isLoading {
                             HStack(spacing: 6) {
@@ -617,7 +634,7 @@ struct UserQueueContentView: View {
                     .tint(discoverQueue.isAutoPlayEnabled ? .purple : .secondary)
 
                     Button {
-                        Task { await discoverQueue.discoverMore() }
+                        triggerDiscoverMore(scrollProxy: scrollProxy)
                     } label: {
                         Label("Discover More", systemImage: "arrow.clockwise")
                             .font(.caption2.weight(.semibold))

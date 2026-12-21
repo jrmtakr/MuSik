@@ -314,7 +314,7 @@ final class EqualizerAudioPlayer {
         startProgressTimer()
 
         let startDate = Date()
-        crossfadeTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self, weak fadingOutNode, weak fadingInNode] timer in
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self, weak fadingOutNode, weak fadingInNode] timer in
             guard let self else {
                 timer.invalidate()
                 return
@@ -334,12 +334,14 @@ final class EqualizerAudioPlayer {
                 fadingInNode?.volume = 1.0
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        crossfadeTimer = timer
     }
 
     private func startLinearVolumeFade(node: AVAudioPlayerNode, duration: Double) {
         crossfadeTimer?.invalidate()
         let startDate = Date()
-        crossfadeTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self, weak node] timer in
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self, weak node] timer in
             let elapsed = Date().timeIntervalSince(startDate)
             let t = min(1.0, max(0.0, elapsed / max(0.1, duration)))
             node?.volume = Float(sin(t * .pi / 2.0))
@@ -349,6 +351,8 @@ final class EqualizerAudioPlayer {
                 self?.crossfadeTimer = nil
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        crossfadeTimer = timer
     }
 
     func pause() {
@@ -520,9 +524,11 @@ final class EqualizerAudioPlayer {
 
     private func startProgressTimer() {
         stopProgressTimer()
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             self?.updateElapsedTime()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        progressTimer = timer
     }
 
     private func stopProgressTimer() {

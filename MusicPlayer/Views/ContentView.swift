@@ -29,6 +29,7 @@ struct ContentView: View {
 
     var body: some View {
         mainTabView
+            .actionFeedbackHUD()
             .onChange(of: selectedTab) { _, newTab in
                 if newTab == .browser {
                     showBrowserSheet = true
@@ -274,11 +275,13 @@ private struct ContentSheetsAndAlertsModifier: ViewModifier {
             } message: {
                 Text("Enter a name for your new offline playlist.")
             }
-            .task(id: mediaManager.statusMessage) {
+            .task(id: mediaManager.statusMessageNonce) {
                 guard mediaManager.statusMessage != nil else { return }
-                try? await Task.sleep(for: .seconds(2.5))
+                try? await Task.sleep(for: .seconds(1.8))
                 if !Task.isCancelled {
-                    mediaManager.statusMessage = nil
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        mediaManager.statusMessage = nil
+                    }
                 }
             }
     }

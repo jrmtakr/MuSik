@@ -212,7 +212,14 @@ final class MediaManager {
         }
     }
     var conversionProgress: Double = 0
-    var statusMessage: String?
+    var statusMessage: String? {
+        didSet {
+            if statusMessage != nil {
+                statusMessageNonce &+= 1
+            }
+        }
+    }
+    var statusMessageNonce: Int = 0
     var errorMessage: String?
     var newPlaylistTargetItem: MediaItem?
     var thumbnails: [String: UIImage] = [:]
@@ -2374,7 +2381,7 @@ final class MediaManager {
 
     private func startFFmpegTimer() {
         ffmpegTimeTimer?.invalidate()
-        ffmpegTimeTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self, self.isUsingFFmpegBackend, let ks = self.ffmpegPlayer else { return }
             if !self.isScrubbing {
                 let elapsed = ks.currentPlaybackTime
@@ -2408,6 +2415,8 @@ final class MediaManager {
             }
             self.syncWrappedHeartbeat()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        ffmpegTimeTimer = timer
     }
 
     fileprivate func handleFFmpegReady(player: any MediaPlayerProtocol) {
@@ -3230,6 +3239,9 @@ final class MediaManager {
         manualQueuePaths.removeAll { $0 == path }
         manualQueuePaths.insert(path, at: 0)
         saveLibraryState()
+        if let moved = items.first(where: { $0.relativePath == path }) {
+            statusMessage = "Playing Next: \(moved.displayTitle)"
+        }
     }
 
     func removeFromUpNext(at offsets: IndexSet) {
