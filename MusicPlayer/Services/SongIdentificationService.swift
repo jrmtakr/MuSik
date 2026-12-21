@@ -1288,12 +1288,28 @@ final class SongIdentificationService {
             // Even when a song isn't in any database, preserve/apply on-file song name & artist,
             // classify album vs Unknown Single cleanly, extract local artwork/frame, and sync/transcribe lyrics.
             updateTrackStep(path: request.relativePath, progress: 0.88, label: "Saving file metadata & syncing lyrics...")
-            let fallbackTitle = bestSeedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            var fallbackTitle = bestSeedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? (request.fileURL.deletingPathExtension().lastPathComponent)
                 : bestSeedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-            let fallbackArtist = bestSeedArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            var fallbackArtist = bestSeedArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Unknown artist"
                 : bestSeedArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Online artist-existence tie-breaker for untagged local "A - B" imports when neither side was in
+            // the offline artist database and the specific track wasn't in catalogs: if `fallbackTitle` is a
+            // registered artist on Apple Music / Deezer and `fallbackArtist` is NOT, flip them cleanly!
+            if isLocalFileImport,
+               !hasRealEmbeddedTags,
+               !ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist),
+               ArtistDatabase.lookup(fallbackArtist) == nil,
+               ArtistDatabase.lookup(fallbackTitle) == nil,
+               let resolved = await Self.resolveAmbiguousLocalArtistOrientation(
+                   candidateTitle: fallbackTitle,
+                   candidateArtist: fallbackArtist
+               ) {
+                fallbackTitle = resolved.title
+                fallbackArtist = resolved.artist
+            }
             let fallbackAlbum: String = {
                 if let explicitProj = fileAlbumOrProject, !explicitProj.isEmpty {
                     return explicitProj
@@ -1919,18 +1935,13 @@ final class SongIdentificationService {
         ignoredChannels: Set<String> = []
     ) -> Bool {
         // The file's own name or tags credit an artist ("frank ocean - american wedding", "C418 - Warmth").
-        // Unauthoritative catalog/LRCLIB/acoustic hits credited to another artist must never hijack it.
+        // Unauthoritative catalog/LRCLIB/acoustic hits credited to another artist must never hijack it —
+        // EXCEPT when a catalog (iTunes / Deezer / MusicBrainz / LRCLIB / Shazam) explicitly confirms the
+        // exact swapped orientation of an untagged "Song - Artist" file (e.g. "if only you knew - Datfootdive").
         let lowerAcceptSrc = candidateSource.lowercased()
         let isAuthoritativeYTOrPlaylist = Self.isAuthoritativeSource(candidateSource)
             || lowerAcceptSrc.contains("youtube music")
             || lowerAcceptSrc.contains("topic description")
-        let fileNamedArtist = Self.effectiveFileNamedArtist(
-            bareFileName: bareFileTitle,
-            ignoredChannels: ignoredChannels
-        )
-        if !isAuthoritativeYTOrPlaylist && Self.contradictsFileNamedArtist(fileNamedArtist: fileNamedArtist, candidateArtist: candidateArtist, source: candidateSource) {
-            return false
-        }
         let cleanCand = Self.stripVersionNoise(candidateTitle, keepVersionTags: false)
         let candTitleNorm = Self.normalize(cleanCand)
         let candArtistNorm = Self.normalize(candidateArtist)
@@ -1939,6 +1950,26 @@ final class SongIdentificationService {
         let cleanSeed = Self.stripVersionNoise(seedTitle, keepVersionTags: false)
         let seedTitleNorm = Self.normalize(cleanSeed)
         let seedArtistNorm = Self.normalize(seedArtist)
+
+        let hasCatalogOrAudioConfirmation = isAuthoritativeYTOrPlaylist
+            || lowerAcceptSrc.contains("itunes")
+            || lowerAcceptSrc.contains("deezer")
+            || lowerAcceptSrc.contains("musicbrainz")
+            || lowerAcceptSrc.contains("lrclib")
+            || lowerAcceptSrc.contains("shazam")
+        let isVerifiedSwappedOrientation = hasCatalogOrAudioConfirmation
+            && !cleanSeed.isEmpty
+            && !seedArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && Self.similarity(seedArtist, cleanCand) >= 0.72
+            && Self.similarity(cleanSeed, candidateArtist) >= 0.72
+
+        let fileNamedArtist = Self.effectiveFileNamedArtist(
+            bareFileName: bareFileTitle,
+            ignoredChannels: ignoredChannels
+        )
+        if !isAuthoritativeYTOrPlaylist && !isVerifiedSwappedOrientation && Self.contradictsFileNamedArtist(fileNamedArtist: fileNamedArtist, candidateArtist: candidateArtist, source: candidateSource) {
+            return false
+        }
 
         // Never accept a song whose title is identical to its own artist unless the source file literally said that.
         if candTitleNorm == candArtistNorm, seedTitleNorm != seedArtistNorm {
@@ -1958,7 +1989,7 @@ final class SongIdentificationService {
         }
 
         let seedLooksReal = !cleanSeed.isEmpty && !Self.isGenericTitleHint(cleanSeed) && !Self.isGenericTitleHint(bareFileTitle)
-        if seedLooksReal {
+        if seedLooksReal && !isVerifiedSwappedOrientation {
             let titleMatch = Self.similarity(cleanSeed, cleanCand)
             // Never allow the artist name from "Song - Artist" to replace the actual song title.
             if !seedArtist.isEmpty, Self.similarity(seedArtist, cleanCand) >= 0.85, titleMatch < 0.35 {
@@ -1997,6 +2028,79 @@ final class SongIdentificationService {
         return true
     }
 
+    /// Checks Apple iTunes + Deezer artist directories for both sides of an untagged local `"A - B"` file.
+    /// If `candidateTitle` is a verified artist and `candidateArtist` is not, returns the corrected `(title, artist)`.
+    nonisolated private static func resolveAmbiguousLocalArtistOrientation(
+        candidateTitle: String,
+        candidateArtist: String
+    ) async -> (title: String, artist: String)? {
+        async let titleAsArtistScore = catalogArtistMatchScore(for: candidateTitle)
+        async let artistAsArtistScore = catalogArtistMatchScore(for: candidateArtist)
+        let (tScore, aScore) = await (titleAsArtistScore, artistAsArtistScore)
+        if tScore >= 2 && aScore == 0 {
+            return (title: candidateArtist, artist: candidateTitle)
+        }
+        if tScore > aScore + 2 && aScore <= 1 {
+            return (title: candidateArtist, artist: candidateTitle)
+        }
+        return nil
+    }
+
+    nonisolated private static func catalogArtistMatchScore(for rawName: String) async -> Int {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetKey = ArtistDatabase.normalizeLookupKey(trimmed)
+        guard targetKey.count >= 2,
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            return 0
+        }
+
+        async let itunesHit: Int = {
+            guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=musicArtist&limit=6") else {
+                return 0
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4.0
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rows = root["results"] as? [[String: Any]] else {
+                return 0
+            }
+            for row in rows {
+                if let name = row["artistName"] as? String,
+                   ArtistDatabase.normalizeLookupKey(name) == targetKey {
+                    return 2
+                }
+            }
+            return 0
+        }()
+
+        async let deezerHit: Int = {
+            guard let url = URL(string: "https://api.deezer.com/search/artist?q=\(encoded)&limit=6") else {
+                return 0
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 4.0
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rows = root["data"] as? [[String: Any]] else {
+                return 0
+            }
+            for row in rows {
+                if let name = row["name"] as? String,
+                   ArtistDatabase.normalizeLookupKey(name) == targetKey {
+                    let fans = (row["nb_fan"] as? NSNumber)?.intValue ?? 0
+                    return fans >= 50 ? 3 : 2
+                }
+            }
+            return 0
+        }()
+
+        let (i, d) = await (itunesHit, deezerHit)
+        return i + d
+    }
+
     private func acceptCandidateSong(
         _ candidate: IdentifiedSong,
         seedTitle: String,
@@ -2022,7 +2126,10 @@ final class SongIdentificationService {
         let cleanSeed = Self.stripVersionNoise(seedTitle, keepVersionTags: false)
         let seedLooksReal = !cleanSeed.isEmpty && !Self.isGenericTitleHint(cleanSeed) && !Self.isGenericTitleHint(bareFileTitle)
         if seedLooksReal {
-            let titleMatch = Self.similarity(cleanSeed, cleanCand)
+            let titleMatch = max(
+                Self.similarity(cleanSeed, cleanCand),
+                Self.similarity(seedArtist, cleanCand) >= 0.72 && Self.similarity(cleanSeed, candidate.artist) >= 0.72 ? 1.0 : 0.0
+            )
             // Anti-duplicate guard: refuse to copy an existing library track's song title onto a differently-named file.
             for other in MediaManager.shared.items where other.relativePath != relativePath {
                 let custom = MediaManager.shared.customMetadata(forRelativePath: other.relativePath)

@@ -1210,6 +1210,12 @@ enum ArtistDatabase {
                         appendCandidate(title: resolvedTitle, artist: right)
                         appendCandidate(title: right, artist: resolvedTitle)
                         splitTitleOnlyPriority = [resolvedTitle, right]
+                    } else if Self.looksReversedSongBeforeArtist(left: left, right: right) {
+                        resolvedTitle = cleanLeftSong
+                        resolvedArtist = canonRight
+                        appendCandidate(title: resolvedTitle, artist: canonRight)
+                        appendCandidate(title: cleanRightSong, artist: canonLeft)
+                        splitTitleOnlyPriority = [resolvedTitle, cleanRightSong]
                     } else {
                         resolvedTitle = cleanRightSong
                         resolvedArtist = canonLeft
@@ -1733,12 +1739,23 @@ enum ArtistDatabase {
                         alternatePair: nil
                     )
                 } else if trustArtistTag {
-                    // Untagged local files default to "<Artist> - <Title>", with swapped candidate as backup.
-                    resolvedSong = right
-                    resolvedArtist = left.contains("&") || left.contains(",")
-                        ? left
-                        : (leftArtists.first ?? canonicalizeYouTubeArtist(left))
-                    alt = (leftArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: left, artist: right) : nil
+                    // Untagged local files default to "<Artist> - <Title>", EXCEPT when the left side clearly
+                    // looks like a multi-word song phrase and the right side looks like a compact artist handle
+                    // (e.g. "if only you knew - Datfootdive"). Always keep the opposite pair as alternatePair
+                    // so catalog verification can confirm either orientation.
+                    if Self.looksReversedSongBeforeArtist(left: left, right: right) {
+                        resolvedSong = left
+                        resolvedArtist = right.contains("&") || right.contains(",")
+                            ? right
+                            : (rightArtists.first ?? canonicalizeYouTubeArtist(right))
+                        alt = (song: right, artist: left)
+                    } else {
+                        resolvedSong = right
+                        resolvedArtist = left.contains("&") || left.contains(",")
+                            ? left
+                            : (leftArtists.first ?? canonicalizeYouTubeArtist(left))
+                        alt = (leftArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: left, artist: right) : nil
+                    }
                 } else {
                     resolvedSong = left
                     resolvedArtist = right.contains("&") || right.contains(",")
@@ -1746,7 +1763,8 @@ enum ArtistDatabase {
                         : (rightArtists.first ?? canonicalizeYouTubeArtist(right))
                     alt = (rightArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: right, artist: left) : nil
                 }
-                let all = mergeUniqueArtists(trustArtistTag ? leftArtists : rightArtists, featuredFromBrackets)
+                let pickedArtists = (resolvedSong == left) ? rightArtists : leftArtists
+                let all = mergeUniqueArtists(pickedArtists, featuredFromBrackets)
                 return ParsedTrackHints(
                     songTitle: resolvedSong,
                     artistHint: resolvedArtist,
@@ -1803,6 +1821,64 @@ enum ArtistDatabase {
             isExplicitSingle: wholeExplicitSingle,
             alternatePair: nil
         )
+    }
+
+    /// Heuristic tie-breaker for untagged filenames `"Left - Right"` when neither side is in the offline
+    /// artist database: returns `true` when `left` reads like a multi-word song phrase/clause and `right`
+    /// reads like a compact artist name/handle (e.g. `"if only you knew - Datfootdive"`).
+    static func looksReversedSongBeforeArtist(left: String, right: String) -> Bool {
+        let lTrim = left.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rTrim = right.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !lTrim.isEmpty, !rTrim.isEmpty else { return false }
+
+        // Collaboration markers on the left ("A & B - Song", "A, B - Song", "A x B - Song") mean left is Artist.
+        if lTrim.contains("&") || lTrim.contains(",") || lTrim.range(of: #"\b(?:feat\.?|ft\.?|x)\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return false
+        }
+        // Collaboration markers on the right ("Song - A & B") strongly indicate right is Artist.
+        if rTrim.contains("&") || rTrim.contains(",") {
+            return true
+        }
+
+        let lWords = lTrim.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let rWords = rTrim.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !lWords.isEmpty, !rWords.isEmpty else { return false }
+
+        let clauseStarters: Set<String> = [
+            "if", "when", "where", "why", "how", "what", "who",
+            "i", "i'm", "im", "i'll", "i've", "you", "you're", "youre", "we", "they",
+            "don't", "dont", "can't", "cant", "won't", "wont", "never", "always",
+            "all", "wish", "let", "take", "give", "make", "tell", "feel", "keep", "hold", "stay", "come", "go"
+        ]
+        let lFirst = lWords[0].lowercased().trimmingCharacters(in: .punctuationCharacters)
+        let rFirst = rWords[0].lowercased().trimmingCharacters(in: .punctuationCharacters)
+
+        // Never treat right as artist if right itself begins with a lyric clause word.
+        if clauseStarters.contains(rFirst) { return false }
+
+        let lIsAllLower = lTrim == lTrim.lowercased() && lTrim.contains(where: \.isLetter)
+        let rStartsUpper = rTrim.first?.isUppercase == true
+
+        // Pattern 1: Left is a 3+ word phrase and Right is a single artist word/handle (e.g. "if only you knew - Datfootdive").
+        if lWords.count >= 3 && rWords.count == 1 {
+            // Protect band names starting with "The ..." (e.g. "The Smashing Pumpkins - 1979").
+            if lFirst != "the" && !lTrim.lowercased().hasPrefix("the ") {
+                return true
+            }
+        }
+
+        // Pattern 2: Left begins with a lyric/sentence clause starter (e.g. "if only you knew", "don't let me go")
+        // and is longer than a compact 1-2 word Right artist name.
+        if clauseStarters.contains(lFirst) && lWords.count >= 2 && rWords.count <= 2 && lWords.count > rWords.count {
+            return true
+        }
+
+        // Pattern 3: Left is an all-lowercase multi-word phrase while Right is a capitalized single-word artist handle.
+        if lIsAllLower && lWords.count >= 2 && rWords.count == 1 && rStartsUpper {
+            return true
+        }
+
+        return false
     }
 
     /// Separates trailing bracketed project/album tags like `(Bully)`, `(Single)`, or `(Soulja Boy)` while preserving version markers.

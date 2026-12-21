@@ -5050,4 +5050,51 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(store.entries.count, 1)
         XCTAssertFalse(store.entries.contains("Roundabout Yes"))
     }
+
+    func testFilesImportOrientationDoesNotSwapArtistAndSong() {
+        // Both "Song - Artist" and "Artist - Song" for an unknown indie artist must yield Title="if only you knew", Artist="Datfootdive"
+        let songFirst = ArtistDatabase.parseTrackHints(
+            rawTitle: "if only you knew - Datfootdive",
+            rawArtistTag: nil,
+            fileName: "if only you knew - Datfootdive.mp4",
+            trustArtistTag: true
+        )
+        XCTAssertEqual(songFirst.songTitle, "if only you knew")
+        XCTAssertEqual(songFirst.artistHint, "Datfootdive")
+
+        let artistFirst = ArtistDatabase.parseTrackHints(
+            rawTitle: "Datfootdive - if only you knew",
+            rawArtistTag: nil,
+            fileName: "Datfootdive - if only you knew.mp4",
+            trustArtistTag: true
+        )
+        XCTAssertEqual(artistFirst.songTitle, "if only you knew")
+        XCTAssertEqual(artistFirst.artistHint, "Datfootdive")
+
+        // When a catalog confirms the swapped orientation of an untagged local file, shouldAcceptIdentifiedCandidate MUST accept it!
+        XCTAssertTrue(
+            SongIdentificationService.shouldAcceptIdentifiedCandidate(
+                candidateTitle: "if only you knew",
+                candidateArtist: "Datfootdive",
+                candidateSource: "Alternate orientation + iTunes",
+                seedTitle: "Datfootdive",
+                seedArtist: "if only you knew",
+                bareFileTitle: "if only you knew - Datfootdive",
+                isLocalFileImport: true
+            )
+        )
+
+        // Meanwhile an unrelated artist must STILL be rejected for an explicit local file artist.
+        XCTAssertFalse(
+            SongIdentificationService.shouldAcceptIdentifiedCandidate(
+                candidateTitle: "if only you knew",
+                candidateArtist: "Completely Different Singer",
+                candidateSource: "iTunes",
+                seedTitle: "if only you knew",
+                seedArtist: "Datfootdive",
+                bareFileTitle: "Datfootdive - if only you knew",
+                isLocalFileImport: true
+            )
+        )
+    }
 }
