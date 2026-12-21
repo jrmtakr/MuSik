@@ -11,6 +11,8 @@ from huggingface_hub import HfApi, get_token, login
 
 SOURCE = "phantomthief3/musejrm-models-src"
 WORKFLOW = "https://github.com/jrmtakr/MuSik/actions/workflows/convert-models.yml"
+NEW_KEY = "https://huggingface.co/settings/tokens/new?tokenType=write"
+GITHUB_KEYS = "https://github.com/jrmtakr/MuSik/settings/secrets/actions"
 FIRST_VERSION_WITH_HINTS = 57
 
 
@@ -22,16 +24,39 @@ def version_name(path: Path, folder: Path) -> str:
     return f"v{match[1]}-{datetime.fromtimestamp(path.stat().st_mtime):%Y%m%d}"
 
 
-def ask_for_key() -> str:
-    """A pop-up box where Ctrl+V works; the key shows as dots and is never printed."""
+def sign_in():
+    """Asks for the key in a pop-up until Hugging Face accepts it. The key shows as dots and is never printed."""
     import tkinter
     from tkinter import simpledialog
     root = tkinter.Tk()
     root.withdraw()
     root.attributes("-topmost", True)
-    key = simpledialog.askstring("MuseJRM", "Paste your Hugging Face access key (Ctrl+V), then click OK:", show="*", parent=root)
+    print("Opening Hugging Face so you can make a key...")
+    webbrowser.open(NEW_KEY)
+    problem = ""
+    while True:
+        key = simpledialog.askstring("MuseJRM", problem + "In the browser page that opened: type a name, click Create token, "
+                                     "then Copy.\n\nThen press Ctrl+V here and click OK:", show="*", parent=root)
+        if key is None:
+            sys.exit("Cancelled, so nothing was uploaded.")
+        key = key.strip()
+        if not key.startswith("hf_"):
+            problem = "That isn't a key: keys start with hf_. Use the Copy button on the page.\n\n"
+            continue
+        try:
+            if HfApi(token=key).whoami()["name"] != SOURCE.split("/")[0]:
+                problem = "That key belongs to a different Hugging Face account.\n\n"
+                continue
+        except Exception as error:
+            status = getattr(getattr(error, "response", None), "status_code", None)
+            problem = ("Hugging Face didn't accept that key. Make a new one.\n\n" if status == 401
+                       else "Couldn't reach Hugging Face. Check the internet and try again.\n\n")
+            continue
+        break
     root.destroy()
-    return (key or "").strip()
+    login(token=key, add_to_git_credential=False)
+    print("Key accepted. Paste the same key on the GitHub page that opens (name: HF_TOKEN).")
+    webbrowser.open(GITHUB_KEYS)
 
 
 def main():
@@ -44,10 +69,7 @@ def main():
     print(f"Lyrics model: {lyrics.parent.name}\nTiming model: {aligner.parent.name}\n")
 
     if not get_token():
-        key = ask_for_key()
-        if not key:
-            sys.exit("No key was entered, so nothing was uploaded.")
-        login(token=key, add_to_git_credential=False)
+        sign_in()
     api = HfApi()
     api.create_repo(SOURCE, private=True, exist_ok=True)
     if not api.repo_info(SOURCE).private:
