@@ -717,9 +717,11 @@ final class SyncedLyricsService {
                     if self.currentLoadingKey == key {
                         self.currentLoadingKey = nil
                     }
-                    // Nothing left for the models to do (and not a stream waiting for its saved copy).
-                    if self.refiningKey != key, !item.relativePath.hasPrefix("__remote__/"), self.finalizingKey == key {
-                        self.finalizingKey = nil
+                    // Clear finalizing spinner if no refinement is running (and never leave remote tracks stuck spinning when no lyrics were found).
+                    if self.refiningKey != key, self.finalizingKey == key {
+                        if !item.relativePath.hasPrefix("__remote__/") || self.currentLyrics?.cacheKey != key {
+                            self.finalizingKey = nil
+                        }
                     }
                 }
             }

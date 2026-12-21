@@ -14,11 +14,11 @@ struct EqualizerView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
-                    if mediaManager.currentItem?.isVideo == true {
+                    if mediaManager.currentItem != nil && !mediaManager.isUsingEqualizerBackend {
                         HStack(spacing: 10) {
                             Image(systemName: "info.circle.fill")
                                 .foregroundStyle(Color.accentColor)
-                            Text("Equalizer applies to audio tracks. Videos use native AVPlayer for video & PiP.")
+                            Text("Equalizer applies to cached offline audio tracks. Videos, remote streams, and FFmpeg tracks use their native player.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -202,7 +202,7 @@ private struct EqualizerBandFader: View {
                         gain = 0
                     }
             )
-            .gesture(
+            .highPriorityGesture(
                 DragGesture(minimumDistance: 4)
                     .onChanged { value in
                         let clampedY = min(max(value.location.y, 0), height)

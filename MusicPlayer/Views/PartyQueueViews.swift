@@ -1019,10 +1019,12 @@ struct PartyQueueDetailView: View {
                 }
             }
 
-            Button(role: .destructive) {
-                partyService.removeEntry(entry.id, from: party.id)
-            } label: {
-                Label("Remove from Queue", systemImage: "trash")
+            if canControl || entry.queuedBySenderID == partyService.localSenderID {
+                Button(role: .destructive) {
+                    partyService.removeEntry(entry.id, from: party.id)
+                } label: {
+                    Label("Remove from Queue", systemImage: "trash")
+                }
             }
         }
     }

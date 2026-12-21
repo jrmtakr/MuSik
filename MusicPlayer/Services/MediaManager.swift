@@ -167,14 +167,14 @@ final class MediaManager {
     }
 
     /// When the user only has a single song in their active playlist/queue and nothing in Up Next,
-    /// fall through to Discover Queue instead of looping the same single track (unless Repeat One is set).
+    /// fall through to Discover Queue instead of stopping (only when Repeat Off is active, so Loop All & Loop One still loop).
     nonisolated static func shouldFallbackToDiscoverForSingleTrackQueue(
         activeQueueCount: Int,
         hasQueuedUpNext: Bool,
         repeatMode: RepeatMode,
         isVideo: Bool
     ) -> Bool {
-        guard repeatMode != .one, !hasQueuedUpNext, !isVideo else { return false }
+        guard repeatMode == .off, !hasQueuedUpNext, !isVideo else { return false }
         return activeQueueCount <= 1
     }
 
@@ -212,6 +212,8 @@ final class MediaManager {
         }
     }
     var conversionProgress: Double = 0
+    var conversionLabel: String = "Converting to MP4..."
+    @ObservationIgnored private var pendingRekeyedCurrentPath: String?
     var statusMessage: String? {
         didSet {
             if statusMessage != nil {
@@ -603,8 +605,10 @@ final class MediaManager {
 
     nonisolated static func shouldAttemptResumeAfterInterruption(
         wasPlayingBeforeInterruption: Bool,
-        optionsRaw: UInt
+        optionsRaw: UInt,
+        userDidPause: Bool = false
     ) -> Bool {
+        guard !userDidPause else { return false }
         let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
         return options.contains(.shouldResume) || wasPlayingBeforeInterruption
     }
@@ -637,9 +641,11 @@ final class MediaManager {
                 let optionsValue = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                 let shouldResume = Self.shouldAttemptResumeAfterInterruption(
                     wasPlayingBeforeInterruption: self.shouldResumeAfterInterruption,
-                    optionsRaw: optionsValue
+                    optionsRaw: optionsValue,
+                    userDidPause: self.userDidPause
                 )
                 if shouldResume && self.currentItem != nil {
+                    self.userDidPause = false
                     self.resumeAfterInterruptionWithRetries()
                 } else {
                     self.shouldResumeAfterInterruption = false
@@ -1071,11 +1077,16 @@ final class MediaManager {
         }
 
         if let currentItem, !currentItem.relativePath.hasPrefix("__remote__/") {
-            if let refreshed = loadedItems.first(where: { $0.relativePath == currentItem.relativePath }) {
+            let targetPath = pendingRekeyedCurrentPath ?? currentItem.relativePath
+            pendingRekeyedCurrentPath = nil
+            if let refreshed = loadedItems.first(where: { $0.relativePath == targetPath }) {
                 self.currentItem = refreshed
+                updateNowPlayingInfo(for: refreshed)
             } else {
                 stop()
             }
+        } else {
+            pendingRekeyedCurrentPath = nil
         }
 
         metadataLoadTask?.cancel()
@@ -1863,7 +1874,17 @@ final class MediaManager {
         durationSeconds: Double?
     ) {
         let title = Self.stripYouTubeTagNoise(from: title)
+        startupAutoPlayTask?.cancel()
+        startupAutoPlayTask = nil
+        interruptionResumeTask?.cancel()
+        interruptionResumeTask = nil
         stopCurrentEngines()
+        clearRemoteFallbackChain()
+        remoteStreamSourceURL = nil
+        activePlaylistID = nil
+        activeOfflineScope = nil
+        externalQueueNextHandler = nil
+        externalQueuePreviousHandler = nil
         let placeholderURL = URL(string: "https://music.youtube.com/pending/\(UUID().uuidString)")!
         let candidate = RemoteStreamCandidate(url: placeholderURL, headers: nil, isVideo: false)
         let pendingItem = makeRemoteVirtualItem(
@@ -2119,10 +2140,18 @@ final class MediaManager {
             savedSeconds = (try? await AVURLAsset(url: saved.fileURL).load(.duration).seconds) ?? 0
         }
         guard currentItem?.relativePath == activePath else { return }
+        if let activeIsVideo = currentItem?.isVideo, activeIsVideo && !saved.isVideo {
+            DebugLogBuffer.shared.append("MJRM keeping live video stream instead of adopting audio-only saved copy \(saved.fileName)")
+            return
+        }
         if playing > 1, savedSeconds.isFinite, savedSeconds > 1, abs(savedSeconds - playing) > 1.5 {
             DebugLogBuffer.shared.append(String(format: "MJRM saved copy is a different version (%.1fs, playing %.1fs); kept for next time",
                                                 savedSeconds, playing))
             return
+        }
+        if likedPaths.remove(activePath) != nil || likedPaths.remove(remotePath) != nil {
+            likedPaths.insert(saved.relativePath)
+            saveLibraryState()
         }
         DebugLogBuffer.shared.append(String(format: "MJRM saved copy adopted %.1fs file=%@", savedSeconds, saved.fileName))
         if let art = thumbnails[activePath] ?? thumbnails[remotePath] {
@@ -2387,11 +2416,17 @@ final class MediaManager {
                 let elapsed = ks.currentPlaybackTime
                 let settling = Date() < self.seekSettlingUntil
                 if elapsed.isFinite && elapsed >= 0 {
-                    if settling && elapsed < self.seekSettlingTarget - 0.15 {
+                    if settling && abs(elapsed - self.seekSettlingTarget) > 0.15 {
                         // Ignore stale pre-seek ticks until KSPlayer lands on the target timestamp.
                     } else {
                         if settling {
                             self.seekSettlingUntil = .distantPast
+                        }
+                        if elapsed > 0.1 && !self.hasObservedPlaybackAdvance {
+                            self.hasObservedPlaybackAdvance = true
+                            if let currentItem = self.currentItem {
+                                self.updateNowPlayingInfo(for: currentItem)
+                            }
                         }
                         if elapsed > 0.25, self.remoteLoadWatchdogTask != nil {
                             self.remoteLoadWatchdogTask?.cancel()
@@ -2430,12 +2465,19 @@ final class MediaManager {
         if #available(iOS 14.2, *) {
             player.pipController?.canStartPictureInPictureAutomaticallyFromInline = AppSettings.showsVideoWindowWhenLeavingApp
         }
-        player.playbackRate = playbackRate
-        player.play()
-        isPlaying = true
-        if let currentItem {
-            updateNowPlayingInfo(for: currentItem)
-            syncWrappedSessionStart(for: currentItem)
+        player.playbackRate = Self.effectivePlaybackRate(playbackRate)
+        if !userDidPause && !isAudioInterrupted && isPlaying {
+            player.play()
+            isPlaying = true
+            if let currentItem {
+                updateNowPlayingInfo(for: currentItem)
+                syncWrappedSessionStart(for: currentItem)
+            }
+        } else {
+            player.pause()
+            if let currentItem {
+                updateNowPlayingInfo(for: currentItem)
+            }
         }
     }
 
@@ -2443,11 +2485,15 @@ final class MediaManager {
     func saveCurrentRemoteStreamOffline(using downloader: WebMediaDownloader) {
         guard let sourceURL = remoteStreamSourceURL else { return }
         let title = currentItem?.displayTitle ?? "Stream Media"
+        let rawName = currentItem?.fileName ?? "stream.mp4"
+        let safeFileName = rawName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
         if let cachedBin = LocalMediaCacheProxy.cachedDataURL(for: sourceURL) {
             let tempCopy = FileManager.default.temporaryDirectory
-                .appendingPathComponent("\(UUID().uuidString)_\(currentItem?.fileName ?? "stream.mp4")")
+                .appendingPathComponent("\(UUID().uuidString)_\(safeFileName)")
             if (try? FileManager.default.copyItem(at: cachedBin, to: tempCopy)) != nil {
-                _ = importTemporaryFile(from: tempCopy, preferredFileName: currentItem?.fileName)
+                _ = importTemporaryFile(from: tempCopy, preferredFileName: safeFileName)
                 return
             }
         }
@@ -2604,8 +2650,13 @@ final class MediaManager {
                 switch observedPlayer.timeControlStatus {
                 case .playing:
                     let wasWaiting = !self.hasObservedPlaybackAdvance
+                    let wasPausedVideo = !self.isPlaying && (self.currentItem?.isVideo == true)
                     self.hasObservedPlaybackAdvance = true
-                    if wasWaiting, let item = self.currentItem {
+                    if wasPausedVideo {
+                        self.isPlaying = true
+                        self.userDidPause = false
+                    }
+                    if (wasWaiting || wasPausedVideo), let item = self.currentItem {
                         self.updateNowPlayingInfo(for: item)
                     }
                 case .paused:
@@ -2621,6 +2672,19 @@ final class MediaManager {
                         let rate = Self.effectivePlaybackRate(self.playbackRate)
                         observedPlayer.defaultRate = rate
                         observedPlayer.playImmediately(atRate: rate)
+                    } else if self.hasObservedPlaybackAdvance,
+                              self.isPlaying,
+                              !self.isAudioInterrupted,
+                              !self.isScrubbing,
+                              !self.isInBackground,
+                              self.currentItem?.isVideo == true {
+                        // User paused directly via AVPlayerViewController / PiP overlay controls.
+                        self.isPlaying = false
+                        self.userDidPause = true
+                        ListeningWrappedService.shared.pauseSession()
+                        if let item = self.currentItem {
+                            self.updateNowPlayingInfo(for: item)
+                        }
                     }
                 default:
                     break
@@ -2807,6 +2871,10 @@ final class MediaManager {
             shouldResumeAfterInterruption = false
             interruptionResumeTask?.cancel()
             interruptionResumeTask = nil
+            pendingAutoDiscoverTask?.cancel()
+            pendingAutoDiscoverTask = nil
+            bluetoothTakeoverTask?.cancel()
+            bluetoothTakeoverTask = nil
         }
         ListeningWrappedService.shared.pauseSession()
         if isUsingFFmpegBackend, let ks = ffmpegPlayer {
@@ -2831,8 +2899,7 @@ final class MediaManager {
             return
         }
 
-        guard let player else { return }
-        player.pause()
+        player?.pause()
         isPlaying = false
         if let currentItem {
             updateNowPlayingInfo(for: currentItem)
@@ -2849,6 +2916,10 @@ final class MediaManager {
         shouldResumeAfterInterruption = false
         interruptionResumeTask?.cancel()
         interruptionResumeTask = nil
+        pendingAutoDiscoverTask?.cancel()
+        pendingAutoDiscoverTask = nil
+        bluetoothTakeoverTask?.cancel()
+        bluetoothTakeoverTask = nil
         ListeningWrappedService.shared.endSession(didFinishTrack: false)
         stopCurrentEngines()
         clearRemoteFallbackChain()
@@ -2856,6 +2927,15 @@ final class MediaManager {
         remoteStreamSourceURL = nil
         activePlaylistID = nil
         activeOfflineScope = nil
+        resumePlaylistTrackPath = nil
+        externalQueueNextHandler = nil
+        externalQueuePreviousHandler = nil
+        _ = DiscoverQueueService.exitDiscoverModeSync()
+        Task { @MainActor in
+            if DiscoverQueueService.shared.isPlayingFromDiscoverQueue {
+                DiscoverQueueService.shared.switchToPersonalQueue(playNextNow: false, restorePlaylistID: false)
+            }
+        }
         currentItem = nil
         isPlaying = false
         currentTime = 0
@@ -2889,6 +2969,7 @@ final class MediaManager {
             seekSettlingUntil = Date().addingTimeInterval(Self.seekLoadLimit)
             return
         }
+        queuedSeekTarget = nil
         seekStartedAt = Date()
 
         if isUsingFFmpegBackend, let ks = ffmpegPlayer {
@@ -2901,7 +2982,7 @@ final class MediaManager {
                         ks.play()
                     }
                     let actual = ks.currentPlaybackTime
-                    if !actual.isFinite || actual >= clamped - 0.15 {
+                    if !actual.isFinite || abs(actual - clamped) <= 0.15 {
                         self.seekSettlingUntil = .distantPast
                     } else {
                         self.seekSettlingUntil = Date().addingTimeInterval(0.20)
@@ -2936,9 +3017,9 @@ final class MediaManager {
         // waiting to download the exact frame.
         let isStream = currentItem?.relativePath.hasPrefix("__remote__/") == true
         let tolerance = isStream ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
-        player.seek(to: cmTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
+        player.seek(to: cmTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self, weak player] finished in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.player === player else { return }
                 if finished {
                     self.seekSettlingUntil = .distantPast
                 }
@@ -2973,13 +3054,17 @@ final class MediaManager {
     }
 
     func setPlaybackRate(_ rate: Float) {
-        playbackRate = rate
+        let clamped = Self.effectivePlaybackRate(rate)
+        playbackRate = clamped
         if isUsingFFmpegBackend {
-            ffmpegPlayer?.playbackRate = rate
+            ffmpegPlayer?.playbackRate = clamped
         } else if isUsingEqualizerBackend {
-            equalizerPlayer.setPlaybackRate(rate)
-        } else if isPlaying {
-            player?.rate = rate
+            equalizerPlayer.setPlaybackRate(clamped)
+        } else {
+            player?.defaultRate = clamped
+            if isPlaying {
+                player?.rate = clamped
+            }
         }
         if let currentItem {
             updateNowPlayingInfo(for: currentItem)
@@ -3176,10 +3261,10 @@ final class MediaManager {
     func addToQueue(_ item: MediaItem) {
         didUserClearQueueThisSession = false
         upNextPaths.removeAll { $0 == item.relativePath }
+        manualQueuePaths.removeAll { $0 == item.relativePath }
         let insertAt = manualQueuePaths.count
         let safeIdx = min(insertAt, upNextPaths.count)
         upNextPaths.insert(item.relativePath, at: safeIdx)
-        manualQueuePaths.removeAll { $0 == item.relativePath }
         manualQueuePaths.append(item.relativePath)
         saveLibraryState()
         statusMessage = "Added to Queue: \(item.displayTitle)"
@@ -3198,9 +3283,9 @@ final class MediaManager {
             statusMessage = "Added \(paths.count) \(paths.count == 1 ? "song" : "songs") to Play Next"
         } else {
             upNextPaths.removeAll { set.contains($0) }
+            manualQueuePaths.removeAll { set.contains($0) }
             let safeIdx = min(manualQueuePaths.count, upNextPaths.count)
             upNextPaths.insert(contentsOf: paths, at: safeIdx)
-            manualQueuePaths.removeAll { set.contains($0) }
             manualQueuePaths.append(contentsOf: paths)
             statusMessage = "Added \(paths.count) \(paths.count == 1 ? "song" : "songs") to Queue"
         }
@@ -3283,6 +3368,17 @@ final class MediaManager {
     func playNext(fromQueueOnly: Bool = false) {
         holdLockScreenTransitionAssertion()
         AppHaptics.light()
+        // Always honor manually queued "Play Next" / "Add to Queue" tracks first, even while Discover Queue is active.
+        if !manualQueuePaths.isEmpty, let queued = popNextQueuedItem() {
+            play(
+                queued,
+                inPlaylist: activePlaylistID,
+                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
+                resetExhaustedShuffle: false
+            )
+            return
+        }
+
         if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
             let seed = currentItem
             pendingAutoDiscoverTask?.cancel()
@@ -3340,7 +3436,10 @@ final class MediaManager {
     }
 
     private func continueToDiscoverAtEndOfQueue(fromQueueOnly: Bool) {
-        guard !fromQueueOnly, repeatMode != .one, !(currentItem?.isVideo ?? false) else {
+        guard !fromQueueOnly,
+              repeatMode != .one,
+              !(currentItem?.isVideo ?? false),
+              DiscoverQueueService.isAutoPlayEnabledSync else {
             finishPlaybackAtEndOfQueue()
             return
         }
@@ -3820,25 +3919,27 @@ final class MediaManager {
         let parent = folder.parentRelativePath
         let newRelPath = parent.isEmpty ? sanitized : "\(parent)/\(sanitized)"
         let destURL = docsURL.appendingPathComponent(newRelPath, isDirectory: true)
-        guard !FileManager.default.fileExists(atPath: destURL.path) else {
+        let isCaseOnlyRename = folder.name.lowercased() == sanitized.lowercased()
+        if !isCaseOnlyRename, FileManager.default.fileExists(atPath: destURL.path) {
             errorMessage = "A folder named \"\(sanitized)\" already exists."
             return
         }
 
         do {
-            try FileManager.default.moveItem(at: folder.folderURL, to: destURL)
+            if isCaseOnlyRename {
+                let tempURL = folder.folderURL.deletingLastPathComponent().appendingPathComponent(".rename_\(UUID().uuidString)", isDirectory: true)
+                try FileManager.default.moveItem(at: folder.folderURL, to: tempURL)
+                try FileManager.default.moveItem(at: tempURL, to: destURL)
+            } else {
+                try FileManager.default.moveItem(at: folder.folderURL, to: destURL)
+            }
             rekeyTrackedFolder(from: folder.relativePath, to: newRelPath)
             let playingPrefix = "\(folder.relativePath)/"
-            let wasPlayingInside = currentItem?.relativePath.hasPrefix(playingPrefix) == true
-            loadLocalFiles()
-            if wasPlayingInside, let oldRel = currentItem?.relativePath {
+            if let oldRel = currentItem?.relativePath, oldRel.hasPrefix(playingPrefix) {
                 let suffix = String(oldRel.dropFirst(playingPrefix.count))
-                let updatedRel = "\(newRelPath)/\(suffix)"
-                if let refreshed = items.first(where: { $0.relativePath == updatedRel }) {
-                    currentItem = refreshed
-                    updateNowPlayingInfo(for: refreshed)
-                }
+                pendingRekeyedCurrentPath = "\(newRelPath)/\(suffix)"
             }
+            loadLocalFiles()
             statusMessage = "Renamed folder to \"\(sanitized)\""
         } catch {
             errorMessage = "Rename folder failed: \(error.localizedDescription)"
@@ -3869,12 +3970,10 @@ final class MediaManager {
             try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try FileManager.default.moveItem(at: item.fileURL, to: destURL)
             rekeyTrackedPath(from: item.relativePath, to: newRelPath)
-            let wasPlaying = currentItem?.relativePath == item.relativePath
-            loadLocalFiles()
-            if wasPlaying, let refreshed = items.first(where: { $0.relativePath == newRelPath }) {
-                currentItem = refreshed
-                updateNowPlayingInfo(for: refreshed)
+            if currentItem?.relativePath == item.relativePath {
+                pendingRekeyedCurrentPath = newRelPath
             }
+            loadLocalFiles()
             statusMessage = targetFolderPath.isEmpty ? "Moved to Root" : "Moved to \(targetFolderPath)"
         } catch {
             errorMessage = "Move failed: \(error.localizedDescription)"
@@ -5062,13 +5161,18 @@ final class MediaManager {
         ) else { return }
 
         rekeyTrackedPath(from: item.relativePath, to: result.newRelativePath)
-
-        let wasPlayingCurrent = currentItem?.relativePath == item.relativePath
-        loadLocalFiles()
-        if wasPlayingCurrent, let updated = items.first(where: { $0.relativePath == result.newRelativePath }) {
-            currentItem = updated
-            updateNowPlayingInfo(for: updated)
+        // Update stored display title metadata so the renamed song title immediately reflects in UI.
+        titlesByPath[result.newRelativePath] = result.displayName
+        if var custom = customMetadataByPath[result.newRelativePath] {
+            custom.title = result.displayName
+            customMetadataByPath[result.newRelativePath] = custom
+            saveLibraryState()
         }
+
+        if currentItem?.relativePath == item.relativePath {
+            pendingRekeyedCurrentPath = result.newRelativePath
+        }
+        loadLocalFiles()
         statusMessage = "Renamed to \(result.displayName)"
     }
 
@@ -5342,6 +5446,7 @@ final class MediaManager {
         }
 
         convertingItemID = item.id
+        conversionLabel = "Converting to MP4..."
         conversionProgress = 0
         defer {
             convertingItemID = nil
@@ -5394,7 +5499,7 @@ final class MediaManager {
         let progressTask = Task { @MainActor in
             while !Task.isCancelled {
                 self.conversionProgress = Double(session.progress)
-                if session.status != .exporting && session.status != .waiting {
+                if session.status == .completed || session.status == .failed || session.status == .cancelled {
                     break
                 }
                 try? await Task.sleep(for: .milliseconds(100))
@@ -5410,7 +5515,17 @@ final class MediaManager {
             statusMessage = "Exported \(outputURL.lastPathComponent)"
         case .failed:
             try? FileManager.default.removeItem(at: outputURL)
-            errorMessage = session.error?.localizedDescription ?? "MP4 conversion failed."
+            conversionProgress = 0.5
+            let remuxed = await Task.detached(priority: .userInitiated) {
+                FFmpegMediaService.remuxToMP4(inputURL: item.fileURL, outputURL: outputURL)
+            }.value
+            if remuxed {
+                loadLocalFiles()
+                statusMessage = "Exported \(outputURL.lastPathComponent)"
+            } else {
+                try? FileManager.default.removeItem(at: outputURL)
+                errorMessage = session.error?.localizedDescription ?? "MP4 conversion failed."
+            }
         case .cancelled:
             try? FileManager.default.removeItem(at: outputURL)
             statusMessage = "MP4 conversion cancelled."
@@ -5425,12 +5540,17 @@ final class MediaManager {
             errorMessage = "Cannot extract audio directly from an offline HLS (.movpkg) stream."
             return
         }
+        guard !item.relativePath.hasPrefix("__remote__/") else {
+            errorMessage = "Save this stream offline before extracting audio."
+            return
+        }
         guard convertingItemID == nil else {
             errorMessage = "A media conversion is already in progress."
             return
         }
 
         convertingItemID = item.id
+        conversionLabel = "Extracting Audio..."
         conversionProgress = 0
         defer {
             convertingItemID = nil
@@ -5441,7 +5561,15 @@ final class MediaManager {
         let outputURL = uniqueDestinationURL(for: "\(item.name).m4a", inFolder: item.folderRelativePath)
         try? FileManager.default.removeItem(at: outputURL)
 
-        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+        let appleSession: AVAssetExportSession? = {
+            if let s = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A),
+               s.supportedFileTypes.contains(.m4a) {
+                return s
+            }
+            return nil
+        }()
+
+        guard let session = appleSession else {
             conversionProgress = 0.5
             let remuxed = await Task.detached(priority: .userInitiated) {
                 FFmpegMediaService.remuxAudioTrackToM4A(inputURL: item.fileURL, outputURL: outputURL)
@@ -5462,7 +5590,7 @@ final class MediaManager {
         let progressTask = Task { @MainActor in
             while !Task.isCancelled {
                 self.conversionProgress = Double(session.progress)
-                if session.status != .exporting && session.status != .waiting {
+                if session.status == .completed || session.status == .failed || session.status == .cancelled {
                     break
                 }
                 try? await Task.sleep(for: .milliseconds(100))
@@ -5478,7 +5606,17 @@ final class MediaManager {
             statusMessage = "Extracted \(outputURL.lastPathComponent)"
         case .failed:
             try? FileManager.default.removeItem(at: outputURL)
-            errorMessage = session.error?.localizedDescription ?? "Audio extraction failed."
+            conversionProgress = 0.5
+            let remuxed = await Task.detached(priority: .userInitiated) {
+                FFmpegMediaService.remuxAudioTrackToM4A(inputURL: item.fileURL, outputURL: outputURL)
+            }.value
+            if remuxed {
+                loadLocalFiles()
+                statusMessage = "Extracted \(outputURL.lastPathComponent)"
+            } else {
+                try? FileManager.default.removeItem(at: outputURL)
+                errorMessage = session.error?.localizedDescription ?? "Audio extraction failed."
+            }
         case .cancelled:
             try? FileManager.default.removeItem(at: outputURL)
             statusMessage = "Audio extraction cancelled."
@@ -5880,11 +6018,17 @@ final class MediaManager {
         }
         recentPaths = recentPaths.map { $0 == oldPath ? newPath : $0 }
         upNextPaths = upNextPaths.map { $0 == oldPath ? newPath : $0 }
+        manualQueuePaths = manualQueuePaths.map { $0 == oldPath ? newPath : $0 }
+        if resumePlaylistTrackPath == oldPath {
+            resumePlaylistTrackPath = newPath
+        }
 
+        let oldBasename = URL(fileURLWithPath: oldPath).lastPathComponent
         var playlistsChanged = false
         for idx in playlists.indices {
             for itemIdx in playlists[idx].itemFileNames.indices {
-                if playlists[idx].itemFileNames[itemIdx] == oldPath {
+                let entry = playlists[idx].itemFileNames[itemIdx]
+                if entry == oldPath || (!entry.contains("/") && entry == oldBasename) {
                     playlists[idx].itemFileNames[itemIdx] = newPath
                     playlistsChanged = true
                 }
@@ -5920,6 +6064,7 @@ final class MediaManager {
         for key in thumbnails.keys where predicate(key) { thumbnails.removeValue(forKey: key) }
         metadataLoadedPaths = metadataLoadedPaths.filter { !predicate($0) }
 
+        let metadataSnapshotBeforeDelete = customMetadataByPath
         for key in customMetadataByPath.keys where predicate(key) {
             if let cover = customMetadataByPath.removeValue(forKey: key)?.coverFileName {
                 try? FileManager.default.removeItem(at: coversDirectoryURL.appendingPathComponent(cover))
@@ -5933,6 +6078,10 @@ final class MediaManager {
         likedPaths = likedPaths.filter { !predicate($0) }
         recentPaths.removeAll(where: predicate)
         upNextPaths.removeAll(where: predicate)
+        manualQueuePaths.removeAll(where: predicate)
+        if let resumePath = resumePlaylistTrackPath, predicate(resumePath) {
+            resumePlaylistTrackPath = nil
+        }
         if !matchedPaths.isEmpty {
             Task { @MainActor in WholeSongAIService.shared.removePaths(matching: { matchedPaths.contains($0) }) }
         }
@@ -5943,7 +6092,7 @@ final class MediaManager {
                 PlaylistTimeMachineService.shared.ensurePreChangeCaptured(
                     for: playlists[idx],
                     items: items,
-                    metadataByPath: customMetadataByPath
+                    metadataByPath: metadataSnapshotBeforeDelete
                 )
                 playlists[idx].itemFileNames.removeAll(where: predicate)
                 affectedPlaylistIDs.append(playlists[idx].id)
@@ -5968,13 +6117,22 @@ final class MediaManager {
 
     // MARK: - Private Helpers
 
-    private func sanitizeName(_ raw: String) -> String {
+    nonisolated static func sanitizedDisplayName(_ raw: String) -> String {
         let invalidChars = CharacterSet(charactersIn: "/\\:?%*|\"<>")
-        return raw
+        var cleaned = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .components(separatedBy: invalidChars)
             .joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip leading dots so files/folders can never become hidden dotfiles skipped by scanDirectory.
+        while cleaned.hasPrefix(".") {
+            cleaned.removeFirst()
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func sanitizeName(_ raw: String) -> String {
+        Self.sanitizedDisplayName(raw)
     }
 
     private func folderURL(for folderPath: String) -> URL {
@@ -5999,7 +6157,10 @@ final class MediaManager {
         ext: String,
         to rawName: String
     ) -> (newRelativePath: String, displayName: String)? {
-        let sanitized = sanitizeName(rawName)
+        var sanitized = sanitizeName(rawName)
+        if !ext.isEmpty, sanitized.lowercased().hasSuffix(".\(ext.lowercased())") {
+            sanitized = String(sanitized.dropLast(ext.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         guard !sanitized.isEmpty else {
             errorMessage = "Please enter a valid file name."
             return nil
@@ -6010,13 +6171,20 @@ final class MediaManager {
 
         let parentURL = folderURL(for: folderPath)
         let destinationURL = parentURL.appendingPathComponent(newFileName)
-        guard !FileManager.default.fileExists(atPath: destinationURL.path) else {
+        let isCaseOnlyRename = newFileName.lowercased() == currentFileName.lowercased()
+        if !isCaseOnlyRename, FileManager.default.fileExists(atPath: destinationURL.path) {
             errorMessage = "A file named \"\(newFileName)\" already exists."
             return nil
         }
 
         do {
-            try FileManager.default.moveItem(at: sourceURL, to: destinationURL)
+            if isCaseOnlyRename {
+                let tempURL = parentURL.appendingPathComponent(".rename_\(UUID().uuidString).\(ext)")
+                try FileManager.default.moveItem(at: sourceURL, to: tempURL)
+                try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+            } else {
+                try FileManager.default.moveItem(at: sourceURL, to: destinationURL)
+            }
             let newRel = folderPath.isEmpty ? newFileName : "\(folderPath)/\(newFileName)"
             return (newRel, sanitized)
         } catch {
@@ -6125,6 +6293,17 @@ final class MediaManager {
         if repeatMode == .one {
             seek(to: 0)
             resume()
+            return
+        }
+
+        // Always honor manually queued "Play Next" / "Add to Queue" tracks first, even while Discover Queue is active.
+        if !manualQueuePaths.isEmpty, let queued = popNextQueuedItem() {
+            play(
+                queued,
+                inPlaylist: activePlaylistID,
+                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
+                resetExhaustedShuffle: false
+            )
             return
         }
 

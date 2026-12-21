@@ -159,27 +159,29 @@ struct NowPlayingView: View {
                         .accessibilityLabel("Synced Lyrics")
                     }
 
-                    Button {
-                        AppHaptics.selection()
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            displayMode = .messages
+                    if mediaManager.currentItem != nil {
+                        Button {
+                            AppHaptics.selection()
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                displayMode = .messages
+                            }
+                        } label: {
+                            Image(systemName: displayMode == .messages ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
+                                .foregroundStyle(groupService.totalMessagesCount > 0 ? Color.accentColor : .primary)
                         }
-                    } label: {
-                        Image(systemName: displayMode == .messages ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
-                            .foregroundStyle(groupService.totalMessagesCount > 0 ? Color.accentColor : .primary)
-                    }
-                    .accessibilityLabel("Collab Playlist Messages")
+                        .accessibilityLabel("Collab Playlist Messages")
 
-                    Button {
-                        AppHaptics.selection()
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            displayMode = .queue
+                        Button {
+                            AppHaptics.selection()
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                displayMode = .queue
+                            }
+                        } label: {
+                            Image(systemName: "list.bullet")
+                                .foregroundStyle(mediaManager.upNextItems.isEmpty ? .primary : Color.accentColor)
                         }
-                    } label: {
-                        Image(systemName: "list.bullet")
-                            .foregroundStyle(mediaManager.upNextItems.isEmpty ? .primary : Color.accentColor)
+                        .accessibilityLabel("Playing Next Queue")
                     }
-                    .accessibilityLabel("Playing Next Queue")
 
                     Button {
                         AppHaptics.selection()
@@ -202,7 +204,10 @@ struct NowPlayingView: View {
                 EqualizerView()
             }
             .sheet(isPresented: $showJamSheet) {
-                JamSessionSheet(showPlayerSheet: .constant(true))
+                JamSessionSheet(showPlayerSheet: Binding(
+                    get: { false },
+                    set: { if $0 { showJamSheet = false } }
+                ))
             }
             .sheet(isPresented: $showQueueSheet) {
                 UserQueueSheetView()
@@ -222,7 +227,13 @@ struct NowPlayingView: View {
             )) {
                 if let name = selectedArtistProfileName {
                     NavigationStack {
-                        ArtistProfileView(artistName: name, showPlayerSheet: .constant(false))
+                        ArtistProfileView(
+                            artistName: name,
+                            showPlayerSheet: Binding(
+                                get: { false },
+                                set: { if $0 { selectedArtistProfileName = nil } }
+                            )
+                        )
                             .toolbar {
                                 ToolbarItem(placement: .topBarLeading) {
                                     Button("Done") { selectedArtistProfileName = nil }
@@ -270,6 +281,27 @@ struct NowPlayingView: View {
                 }
             } message: {
                 Text("Pause playback automatically after how many minutes?")
+            }
+            .alert(
+                "Notice",
+                isPresented: Binding(
+                    get: { mediaManager.errorMessage != nil },
+                    set: { if !$0 { mediaManager.errorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) {
+                    mediaManager.errorMessage = nil
+                }
+            } message: {
+                Text(mediaManager.errorMessage ?? "")
+            }
+            .onChange(of: mediaManager.currentItem?.relativePath) { _, newPath in
+                if newPath == nil {
+                    displayMode = .player
+                    showFullscreenFFmpegVideo = false
+                } else if !mediaManager.isUsingFFmpegBackend {
+                    showFullscreenFFmpegVideo = false
+                }
             }
         }
         .actionFeedbackHUD()
@@ -494,9 +526,11 @@ struct NowPlayingView: View {
                     .padding(.vertical, 3)
                     .background(Capsule().fill(Color.secondary.opacity(0.15)))
 
-                Text(item.formattedFileSize)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                if !item.relativePath.hasPrefix("__remote__/") && item.fileSize > 0 {
+                    Text(item.formattedFileSize)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
 
                 if mediaManager.duration > 0 {
                     Text("• \(MediaTimeFormatter.format(mediaManager.duration))")
@@ -511,7 +545,7 @@ struct NowPlayingView: View {
     private var conversionBanner: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Label("Converting to MP4...", systemImage: "film.stack")
+                Label(mediaManager.conversionLabel, systemImage: mediaManager.conversionLabel.contains("Audio") ? "music.note" : "film.stack")
                     .font(.subheadline.weight(.medium))
                 Spacer()
                 Text("\(Int(mediaManager.conversionProgress * 100))%")
@@ -721,7 +755,7 @@ struct NowPlayingView: View {
                             .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
-                    if !item.isHLS {
+                    if item.isVideo && !item.isHLS && item.fileExtension.lowercased() != "mp4" {
                         Button {
                             Task {
                                 await mediaManager.convertToMP4(item: item)
@@ -736,12 +770,14 @@ struct NowPlayingView: View {
                         .disabled(mediaManager.convertingItemID != nil)
                     }
 
-                    ShareLink(item: item.fileURL) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    if !item.isHLS {
+                        ShareLink(item: item.fileURL) {
+                            Label("Share", systemImage: "square.and.arrow.up")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
                     }
                 }
 
@@ -790,9 +826,10 @@ struct NowPlayingView: View {
                         }
                     }
 
-                    if !PartyQueueService.shared.parties.isEmpty {
+                    let activeParties = PartyQueueService.shared.parties.filter { $0.isEnded != true }
+                    if !activeParties.isEmpty {
                         Divider()
-                        ForEach(PartyQueueService.shared.parties) { party in
+                        ForEach(activeParties) { party in
                             Button {
                                 PartyQueueService.shared.queueLocalItem(item, to: party.id)
                             } label: {
@@ -846,7 +883,9 @@ struct NowPlayingView: View {
                             collabAddSongsGroupID = IdentifiableUUID(id: groupID)
                         },
                         onDismissParentForVideo: {
-                            dismiss()
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                displayMode = .player
+                            }
                         }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1198,7 +1237,7 @@ private struct TrackProgressSliderView: View {
             .foregroundStyle(labelColor)
         }
         .onAppear {
-            scrubPosition = mediaManager.currentTime
+            scrubPosition = min(max(mediaManager.currentTime, 0), max(mediaManager.duration, 1))
         }
         .onDisappear {
             if isEditingScrubber {
@@ -1206,9 +1245,13 @@ private struct TrackProgressSliderView: View {
                 mediaManager.endScrubbing(at: scrubPosition)
             }
         }
+        .onChange(of: mediaManager.currentItem?.relativePath) { _, _ in
+            isEditingScrubber = false
+            scrubPosition = 0
+        }
         .onChange(of: mediaManager.currentTime) { _, newTime in
             if !isEditingScrubber {
-                scrubPosition = newTime
+                scrubPosition = min(max(newTime, 0), max(mediaManager.duration, 1))
             }
         }
     }

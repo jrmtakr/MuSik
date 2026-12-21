@@ -40,6 +40,19 @@ struct UserQueueSheetView: View {
             .sheet(isPresented: $showAddSongsSheet) {
                 QueueSongPickerSheet()
             }
+            .alert(
+                "Notice",
+                isPresented: Binding(
+                    get: { mediaManager.errorMessage != nil },
+                    set: { if !$0 { mediaManager.errorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) {
+                    mediaManager.errorMessage = nil
+                }
+            } message: {
+                Text(mediaManager.errorMessage ?? "")
+            }
         }
         .actionFeedbackHUD()
     }
@@ -99,10 +112,14 @@ struct UserQueueContentView: View {
             QueueSongPickerSheet()
         }
         .onAppear {
+            selectedTab = discoverQueue.isPlayingFromDiscoverQueue ? .discover : .upNext
             if (selectedTab == .discover || discoverQueue.isPlayingFromDiscoverQueue),
                let current = mediaManager.currentItem {
                 discoverQueue.refreshIfNeeded(for: current)
             }
+        }
+        .onChange(of: discoverQueue.isPlayingFromDiscoverQueue) { _, isDiscover in
+            selectedTab = isDiscover ? .discover : .upNext
         }
         .onChange(of: mediaManager.currentItem?.relativePath) { _, _ in
             if (selectedTab == .discover || discoverQueue.isPlayingFromDiscoverQueue),
@@ -487,7 +504,7 @@ struct UserQueueContentView: View {
         AppHaptics.selection()
         Task {
             await discoverQueue.discoverMore()
-            await Task.yield()
+            try? await Task.sleep(nanoseconds: 60_000_000)
             if let firstID = discoverQueue.visibleItems.first?.id {
                 withAnimation(.easeOut(duration: 0.28)) {
                     scrollProxy.scrollTo(firstID, anchor: .top)

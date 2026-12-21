@@ -853,7 +853,7 @@ struct LibraryView: View {
             }
             .tint(.teal)
 
-            if !item.isHLS {
+            if item.isVideo && !item.isHLS && item.fileExtension.lowercased() != "mp4" {
                 Button {
                     Task {
                         await mediaManager.convertToMP4(item: item)
@@ -865,7 +865,7 @@ struct LibraryView: View {
                 .disabled(mediaManager.convertingItemID != nil)
             }
         }
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 mediaManager.delete(item)
             } label: {

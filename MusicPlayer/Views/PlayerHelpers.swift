@@ -399,6 +399,16 @@ struct EditTrackInfoSheet: View {
                 VerifyTrackArtistSheet(item: item) { confirmedArtist, confirmedTitle in
                     artistText = confirmedArtist
                     titleText = confirmedTitle
+                    if pickedCover != nil || removeCustomCover || !albumText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        mediaManager.updateTrackInfo(
+                            for: item,
+                            title: confirmedTitle,
+                            artist: confirmedArtist,
+                            album: albumText,
+                            coverImage: pickedCover,
+                            removeCustomCover: removeCustomCover
+                        )
+                    }
                     dismiss()
                 }
             }

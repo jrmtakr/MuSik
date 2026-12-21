@@ -8,19 +8,35 @@ struct MiniPlayerBar: View {
 
     @State private var swipeOffsetX: CGFloat = 0
     @State private var isDismissing = false
+    @State private var dismissWorkItem: DispatchWorkItem?
 
-    private func dismissMiniPlayer(direction: CGFloat) {
+    private func cancelPendingDismiss() {
+        dismissWorkItem?.cancel()
+        dismissWorkItem = nil
+        swipeOffsetX = 0
+        isDismissing = false
+    }
+
+    private func dismissMiniPlayer(direction: CGFloat, itemPath: String) {
         guard !isDismissing else { return }
         isDismissing = true
         AppHaptics.light()
         withAnimation(.easeOut(duration: 0.2)) {
             swipeOffsetX = direction >= 0 ? 420 : -420
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+        dismissWorkItem?.cancel()
+        let work = DispatchWorkItem {
+            guard isDismissing, mediaManager.currentItem?.relativePath == itemPath else {
+                swipeOffsetX = 0
+                isDismissing = false
+                return
+            }
             mediaManager.stop()
             swipeOffsetX = 0
             isDismissing = false
         }
+        dismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
     }
 
     var body: some View {
@@ -44,7 +60,8 @@ struct MiniPlayerBar: View {
                             .lineLimit(1)
 
                         HStack(spacing: 4) {
-                            Text(item.artist ?? (item.isVideo ? "Video" : "Audio"))
+                            let artistText = (item.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            Text(artistText.isEmpty ? (item.isVideo ? "Video" : "Audio") : artistText)
                                 .lineLimit(1)
                             Text("•")
                             MiniPlayerTimeText()
@@ -121,7 +138,10 @@ struct MiniPlayerBar: View {
             .offset(x: swipeOffsetX)
             .opacity(max(0.15, 1.0 - min(abs(swipeOffsetX) / 220.0, 0.85)))
             .contentShape(Rectangle())
-            .onTapGesture(perform: onExpand)
+            .onTapGesture {
+                guard !isDismissing else { return }
+                onExpand()
+            }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24, coordinateSpace: .local)
                     .onChanged { value in
@@ -135,9 +155,11 @@ struct MiniPlayerBar: View {
                     .onEnded { value in
                         guard !isDismissing else { return }
                         let dx = value.translation.width
+                        let dy = value.translation.height
                         let predicted = value.predictedEndTranslation.width
-                        if abs(dx) > 90 || abs(predicted) > 150 {
-                            dismissMiniPlayer(direction: dx != 0 ? dx : predicted)
+                        let isHorizontal = abs(dx) > abs(dy) * 1.15 && swipeOffsetX != 0
+                        if isHorizontal && (abs(dx) > 90 || abs(predicted) > 150) {
+                            dismissMiniPlayer(direction: dx != 0 ? dx : predicted, itemPath: item.relativePath)
                         } else {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                                 swipeOffsetX = 0
@@ -145,9 +167,11 @@ struct MiniPlayerBar: View {
                         }
                     }
             )
+            .onAppear {
+                cancelPendingDismiss()
+            }
             .onChange(of: item.relativePath) { _, _ in
-                swipeOffsetX = 0
-                isDismissing = false
+                cancelPendingDismiss()
             }
         } else if !mediaManager.upNextItems.isEmpty, let onQueueTap {
             let queued = mediaManager.upNextItems

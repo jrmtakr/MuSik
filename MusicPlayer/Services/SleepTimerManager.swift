@@ -23,7 +23,8 @@ final class SleepTimerManager {
         cancelTimer()
         guard minutes > 0 else { return }
 
-        let totalSeconds = minutes * 60
+        let clampedMinutes = min(max(minutes, 1), 1440)
+        let totalSeconds = clampedMinutes * 60
         let endDate = Date().addingTimeInterval(TimeInterval(totalSeconds))
         remainingSeconds = totalSeconds
 

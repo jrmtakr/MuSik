@@ -9,9 +9,11 @@ struct MediaRowView: View {
     let onRename: () -> Void
     var onEditInfo: (() -> Void)? = nil
     var onMove: (() -> Void)? = nil
+    var onRemoveFromPlaylist: (() -> Void)? = nil
 
     @State private var songIDService = SongIdentificationService.shared
     @State private var showVerifyArtistSheet = false
+    @State private var showDeleteConfirmation = false
     @State private var collabSendTarget: CollabSongNoteTarget?
 
     private var isCurrent: Bool {
@@ -181,10 +183,14 @@ struct MediaRowView: View {
 
             Menu {
                 Button {
-                    if isPendingAIAnalysis {
-                        songIDService.prioritize(item)
+                    if isCurrent && mediaManager.isPlaying {
+                        mediaManager.pause()
+                    } else {
+                        if isPendingAIAnalysis {
+                            songIDService.prioritize(item)
+                        }
+                        onPlay()
                     }
-                    onPlay()
                 } label: {
                     Label(isCurrent && mediaManager.isPlaying ? "Pause" : "Play",
                           systemImage: isCurrent && mediaManager.isPlaying ? "pause.fill" : "play.fill")
@@ -253,9 +259,10 @@ struct MediaRowView: View {
                         }
                     }
 
-                    if !PartyQueueService.shared.parties.isEmpty {
+                    let activeParties = PartyQueueService.shared.parties.filter { $0.isEnded != true }
+                    if !activeParties.isEmpty {
                         Divider()
-                        ForEach(PartyQueueService.shared.parties) { party in
+                        ForEach(activeParties) { party in
                             Button {
                                 PartyQueueService.shared.queueLocalItem(item, to: party.id)
                             } label: {
@@ -289,32 +296,37 @@ struct MediaRowView: View {
                     }
                 }
 
-                if !item.isHLS {
-                    if item.isVideo {
+                if !item.isHLS && item.isVideo {
+                    Button {
+                        Task {
+                            await mediaManager.extractAudioToM4A(item: item)
+                        }
+                    } label: {
+                        Label("Extract Audio (.m4a)", systemImage: "music.note")
+                    }
+                    .disabled(mediaManager.convertingItemID != nil)
+
+                    if item.fileExtension.lowercased() != "mp4" {
                         Button {
                             Task {
-                                await mediaManager.extractAudioToM4A(item: item)
+                                await mediaManager.convertToMP4(item: item)
                             }
                         } label: {
-                            Label("Extract Audio (.m4a)", systemImage: "music.note")
+                            Label("Convert to MP4", systemImage: "film.stack")
                         }
                         .disabled(mediaManager.convertingItemID != nil)
                     }
-
-                    Button {
-                        Task {
-                            await mediaManager.convertToMP4(item: item)
-                        }
-                    } label: {
-                        Label("Convert to MP4", systemImage: "film.stack")
-                    }
-                    .disabled(mediaManager.convertingItemID != nil)
                 }
 
-                Button {
-                    onQuickLook()
-                } label: {
-                    Label("Quick Look", systemImage: "eye")
+                if !item.isHLS {
+                    Button {
+                        if mediaManager.isPlaying {
+                            mediaManager.pause()
+                        }
+                        onQuickLook()
+                    } label: {
+                        Label("Quick Look", systemImage: "eye")
+                    }
                 }
 
                 Button {
@@ -323,16 +335,26 @@ struct MediaRowView: View {
                     Label("Rename", systemImage: "pencil")
                 }
 
-                ShareLink(item: item.fileURL) {
-                    Label("Share", systemImage: "square.and.arrow.up")
+                if !item.isHLS {
+                    ShareLink(item: item.fileURL) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
                 }
 
                 Divider()
 
+                if let onRemoveFromPlaylist {
+                    Button(role: .destructive) {
+                        onRemoveFromPlaylist()
+                    } label: {
+                        Label("Remove from Playlist", systemImage: "minus.circle")
+                    }
+                }
+
                 Button(role: .destructive) {
-                    mediaManager.delete(item)
+                    showDeleteConfirmation = true
                 } label: {
-                    Label("Delete", systemImage: "trash")
+                    Label(onRemoveFromPlaylist != nil ? "Delete from Device" : "Delete", systemImage: "trash")
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
@@ -343,6 +365,18 @@ struct MediaRowView: View {
             }
         }
         .padding(.vertical, 4)
+        .confirmationDialog(
+            "Delete \"\(item.displayTitle)\" from device?",
+            isPresented: $showDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Delete Permanently", role: .destructive) {
+                mediaManager.delete(item)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes the file from your library and all playlists.")
+        }
         .sheet(isPresented: $showVerifyArtistSheet) {
             VerifyTrackArtistSheet(item: item)
         }

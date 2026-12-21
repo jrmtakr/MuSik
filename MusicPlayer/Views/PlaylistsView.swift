@@ -1031,6 +1031,9 @@ struct PlaylistDetailView: View {
                                         },
                                         onEditInfo: {
                                             editingInfoItem = item
+                                        },
+                                        onRemoveFromPlaylist: {
+                                            mediaManager.remove(item, from: playlist)
                                         }
                                     )
                                 }

@@ -4869,4 +4869,45 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertNil(LookupGenreCatalog.match(query: "Kanye West"))
         XCTAssertNil(LookupGenreCatalog.match(query: "Flashing Lights"))
     }
+
+    func testPlayerAnd3DotAuditFixes() {
+        // 1. Leading dots must be stripped so renaming can never hide a song as a dotfile
+        XCTAssertEqual(MediaManager.sanitizedDisplayName(".hidden song"), "hidden song")
+        XCTAssertEqual(MediaManager.sanitizedDisplayName("..."), "")
+        XCTAssertEqual(MediaManager.sanitizedDisplayName("My/Song:Name"), "MySongName")
+
+        // 2. RepeatMode.all on a 1-song playlist must loop instead of falling through to Discover Queue
+        XCTAssertFalse(
+            MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
+                activeQueueCount: 1,
+                hasQueuedUpNext: false,
+                repeatMode: .all,
+                isVideo: false
+            )
+        )
+        XCTAssertTrue(
+            MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
+                activeQueueCount: 1,
+                hasQueuedUpNext: false,
+                repeatMode: .off,
+                isVideo: false
+            )
+        )
+
+        // 3. Interruption .ended must never auto-resume music the user explicitly paused
+        XCTAssertFalse(
+            MediaManager.shouldAttemptResumeAfterInterruption(
+                wasPlayingBeforeInterruption: false,
+                optionsRaw: AVAudioSession.InterruptionOptions.shouldResume.rawValue,
+                userDidPause: true
+            )
+        )
+        XCTAssertTrue(
+            MediaManager.shouldAttemptResumeAfterInterruption(
+                wasPlayingBeforeInterruption: true,
+                optionsRaw: AVAudioSession.InterruptionOptions.shouldResume.rawValue,
+                userDidPause: false
+            )
+        )
+    }
 }

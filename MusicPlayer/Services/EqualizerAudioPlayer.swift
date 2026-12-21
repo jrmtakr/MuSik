@@ -412,6 +412,9 @@ final class EqualizerAudioPlayer {
         deckB.stop()
         deckA.volume = 1.0
         deckB.volume = 1.0
+        if engine.isRunning {
+            engine.pause()
+        }
         currentFile = nil
         isPlaying = false
         currentTime = 0
@@ -494,11 +497,14 @@ final class EqualizerAudioPlayer {
         currentTime = seekOffsetSeconds
 
         guard remainingFrames > 0 else {
+            let wasPlaying = isPlaying
             isPlaying = false
             stopProgressTimer()
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.scheduleGeneration == generation else { return }
-                self.onPlaybackEnded?()
+            if wasPlaying {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.scheduleGeneration == generation else { return }
+                    self.onPlaybackEnded?()
+                }
             }
             return false
         }

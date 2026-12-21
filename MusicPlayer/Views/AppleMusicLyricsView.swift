@@ -237,7 +237,7 @@ struct AppleMusicLyricsView: View {
                     }
 
                     HStack(spacing: 8) {
-                        if let script = songForeignScript {
+                        if let script = songForeignScript, lyricsService.finalizingKey != expectedKey {
                             Button {
                                 AppHaptics.selection()
                                 withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -285,14 +285,14 @@ struct AppleMusicLyricsView: View {
                 .padding(.bottom, 12)
             }
         }
-        .task(id: "\(lyricsService.currentLyrics?.cacheKey ?? "")|\(lyricsService.currentLyrics?.lines.count ?? 0)") {
+        .task(id: "\(lyricsService.currentLyrics?.cacheKey ?? "")|\(lyricsService.currentLyrics?.lines.count ?? 0)|\(lyricsService.currentLyrics?.lines.first?.id.uuidString ?? "")|\(lyricsService.currentLyrics?.lines.last?.id.uuidString ?? "")") {
             guard let lyrics = lyricsService.currentLyrics, lyrics.cacheKey == expectedKey else {
                 songForeignScript = nil
                 pronunciationByLineID = [:]
                 pronunciationCacheToken = ""
                 return
             }
-            let token = "\(lyrics.cacheKey)|\(lyrics.lines.count)"
+            let token = "\(lyrics.cacheKey)|\(lyrics.lines.count)|\(lyrics.lines.first?.id.uuidString ?? "")|\(lyrics.lines.last?.id.uuidString ?? "")"
             guard token != pronunciationCacheToken else { return }
             let computed = await Task.detached(priority: .userInitiated) {
                 LyricsPronunciationHelper.buildPronunciationMap(for: lyrics)

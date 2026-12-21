@@ -962,16 +962,18 @@ final class GroupPlaylistService {
         downloader: WebMediaDownloader,
         saveOfflineOnly: Bool = false
     ) async -> Bool {
-        activeGroupID = groupID
-        activeGroupTrackID = track.id
+        if !saveOfflineOnly {
+            activeGroupID = groupID
+            activeGroupTrackID = track.id
 
-        MediaManager.shared.externalQueueNextHandler = { [weak self] in
-            guard let self else { return false }
-            return self.stepGroupPlayback(offset: 1, downloader: downloader)
-        }
-        MediaManager.shared.externalQueuePreviousHandler = { [weak self] in
-            guard let self else { return false }
-            return self.stepGroupPlayback(offset: -1, downloader: downloader)
+            MediaManager.shared.externalQueueNextHandler = { [weak self] in
+                guard let self else { return false }
+                return self.stepGroupPlayback(offset: 1, downloader: downloader)
+            }
+            MediaManager.shared.externalQueuePreviousHandler = { [weak self] in
+                guard let self else { return false }
+                return self.stepGroupPlayback(offset: -1, downloader: downloader)
+            }
         }
 
         if !saveOfflineOnly, let localMatch = matchingLocalItem(for: track) {
