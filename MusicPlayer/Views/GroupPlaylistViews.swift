@@ -305,28 +305,31 @@ struct GroupPlaylistDetailView: View {
                         .padding(.vertical, 4)
                     }
 
-                    Section("Shared Queue (\(group.tracks.count))") {
+                    Section {
+                        ForEach(group.tracks) { track in
+                            groupTrackRow(track, in: group)
+                        }
+                        .onDelete { offsets in
+                            let victims = offsets.compactMap { group.tracks.indices.contains($0) ? group.tracks[$0] : nil }
+                            for track in victims {
+                                groupService.removeTrack(track.id, from: group.id)
+                            }
+                        }
+                    } header: {
+                        Text("Shared Queue (\(group.tracks.count))")
+                    } footer: {
                         if group.tracks.isEmpty {
-                            VStack(spacing: 8) {
+                            VStack(spacing: 6) {
                                 Text("No songs added yet.")
                                     .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
                                 Text("Tap \"Add Songs\" above to send a song from your library or search online. Friends with this code/link will see it live!")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
-                        } else {
-                            ForEach(group.tracks) { track in
-                                groupTrackRow(track, in: group)
-                            }
-                            .onDelete { offsets in
-                                let victims = offsets.compactMap { group.tracks.indices.contains($0) ? group.tracks[$0] : nil }
-                                for track in victims {
-                                    groupService.removeTrack(track.id, from: group.id)
-                                }
-                            }
+                            .padding(.vertical, 14)
                         }
                     }
                 }
@@ -400,48 +403,48 @@ struct GroupPlaylistDetailView: View {
                         }
                     }
                 }
-                .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
-                .sheet(isPresented: $showAddSongsSheet) {
-                    GroupAddSongsSheet(groupID: group.id)
-                }
-                .sheet(isPresented: $showMessagesSheet) {
-                    CollabMessagesSheet(groupID: group.id) { _ in
-                        showAddSongsSheet = true
-                    }
-                }
-                .alert("Rename Group Playlist", isPresented: $showRenameAlert) {
-                    TextField("Playlist name", text: $renameText)
-                    Button("Cancel", role: .cancel) {}
-                    Button("Save") {
-                        groupService.renameGroupPlaylist(id: group.id, to: renameText)
-                    }
-                }
-                .alert("Your Display Name", isPresented: $showEditNicknameAlert) {
-                    TextField("Your name", text: $nicknameInput)
-                    Button("Cancel", role: .cancel) {}
-                    Button("Save") {
-                        let cleaned = nicknameInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !cleaned.isEmpty {
-                            groupService.userDisplayName = cleaned
-                        }
-                    }
-                }
-                .confirmationDialog(
-                    "Leave \"\(group.name)\"?",
-                    isPresented: $showLeaveConfirm,
-                    titleVisibility: .visible
-                ) {
-                    Button("Leave Group Playlist", role: .destructive) {
-                        groupService.leaveGroupPlaylist(id: group.id)
-                        dismiss()
-                    }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("You can rejoin anytime with code \(group.formattedCode).")
-                }
             } else {
                 ContentUnavailableView("Group Not Found", systemImage: "person.2.slash")
             }
+        }
+        .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+        .sheet(isPresented: $showAddSongsSheet) {
+            GroupAddSongsSheet(groupID: groupID)
+        }
+        .sheet(isPresented: $showMessagesSheet) {
+            CollabMessagesSheet(groupID: groupID) { _ in
+                showAddSongsSheet = true
+            }
+        }
+        .alert("Rename Group Playlist", isPresented: $showRenameAlert) {
+            TextField("Playlist name", text: $renameText)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                groupService.renameGroupPlaylist(id: groupID, to: renameText)
+            }
+        }
+        .alert("Your Display Name", isPresented: $showEditNicknameAlert) {
+            TextField("Your name", text: $nicknameInput)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                let cleaned = nicknameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    groupService.userDisplayName = cleaned
+                }
+            }
+        }
+        .confirmationDialog(
+            "Leave \"\(group?.name ?? "Group Playlist")\"?",
+            isPresented: $showLeaveConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Leave Group Playlist", role: .destructive) {
+                groupService.leaveGroupPlaylist(id: groupID)
+                dismiss()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You can rejoin anytime with code \(group?.formattedCode ?? "").")
         }
         .onAppear {
             groupService.startObservingGroup(id: groupID)
@@ -479,15 +482,48 @@ struct GroupPlaylistDetailView: View {
             } label: {
                 HStack(spacing: 12) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(isActive ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))
+                        if let artStr = track.artworkURLString, let artURL = URL(string: artStr) {
+                            AsyncImage(url: artURL) { phase in
+                                if let image = phase.image {
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(isActive ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))
+                                        .overlay {
+                                            Image(systemName: "music.note")
+                                                .foregroundStyle(isActive ? Color.accentColor : .primary)
+                                        }
+                                }
+                            }
                             .frame(width: 44, height: 44)
-                        if isResolving {
-                            ProgressView()
-                                .controlSize(.small)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay {
+                                if isResolving {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.black.opacity(0.45))
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(.white)
+                                } else if isActive && mediaManager.isPlaying {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.black.opacity(0.4))
+                                    Image(systemName: "waveform")
+                                        .foregroundStyle(.white)
+                                }
+                            }
                         } else {
-                            Image(systemName: isActive && mediaManager.isPlaying ? "waveform" : "music.note")
-                                .foregroundStyle(isActive ? Color.accentColor : .primary)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(isActive ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))
+                                .frame(width: 44, height: 44)
+                            if isResolving {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: isActive && mediaManager.isPlaying ? "waveform" : "music.note")
+                                    .foregroundStyle(isActive ? Color.accentColor : .primary)
+                            }
                         }
                     }
 
@@ -534,7 +570,7 @@ struct GroupPlaylistDetailView: View {
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 } else if track.gifURL != nil {
-                                    Text("TikTok GIF")
+                                    Text("GIF")
                                         .font(.caption2.weight(.medium))
                                         .foregroundStyle(.secondary)
                                 }
@@ -622,12 +658,13 @@ struct GroupAddSongsSheet: View {
             onSendLocal: { item in
                 groupService.sendLocalItem(item, to: groupID)
             },
-            onSendSearched: { title, artist, videoID, durationSeconds in
+            onSendSearched: { title, artist, videoID, durationSeconds, artworkURLString in
                 groupService.sendSearchedSong(
                     title: title,
                     artist: artist,
                     youtubeVideoID: videoID,
                     durationSeconds: durationSeconds,
+                    artworkURLString: artworkURLString,
                     to: groupID
                 )
             },
@@ -644,16 +681,19 @@ struct CollaborativeAddSongsSheet: View {
     let navigationTitle: String
     let actionTitle: String
     let onSendLocal: (MediaItem) -> Void
-    let onSendSearched: (String, String, String?, Double?) -> Void
+    let onSendSearched: (String, String, String?, Double?, String?) -> Void
     var allowOptionalNoteComposer: Bool = false
     var targetGroupID: UUID? = nil
 
     private struct SearchSongHitRow: Identifiable, Hashable {
         let id = UUID()
-        let videoID: String
+        let key: String
+        let videoID: String?
         let title: String
         let artist: String
+        let album: String?
         let durationSeconds: Double?
+        let artworkURL: URL?
     }
 
     @State private var sourceTab: GroupAddSourceTab = .library
@@ -664,6 +704,8 @@ struct CollaborativeAddSongsSheet: View {
     @State private var sentKeys: Set<String> = []
     @State private var composerTarget: CollabSongNoteTarget?
     @State private var pendingComposerSentKey: String?
+    @State private var searchHistory = SongSearchHistoryStore.shared
+    @FocusState private var isSearchFieldFocused: Bool
 
     private var filteredLibraryItems: [MediaItem] {
         let trimmed = libraryFilter.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -672,6 +714,10 @@ struct CollaborativeAddSongsSheet: View {
             $0.displayTitle.localizedCaseInsensitiveContains(trimmed) ||
                 ($0.artist?.localizedCaseInsensitiveContains(trimmed) ?? false)
         }
+    }
+
+    private var matchingHistoryEntries: [String] {
+        searchHistory.filtered(matching: searchQuery)
     }
 
     var body: some View {
@@ -738,7 +784,7 @@ struct CollaborativeAddSongsSheet: View {
                                                 .foregroundStyle(.primary)
                                         }
                                         .buttonStyle(.plain)
-                                        .accessibilityLabel("Add with Note or Sticker")
+                                        .accessibilityLabel("Add with Note or GIF")
                                     }
 
                                     Button {
@@ -765,10 +811,28 @@ struct CollaborativeAddSongsSheet: View {
                 } else {
                     VStack(spacing: 0) {
                         HStack(spacing: 8) {
-                            TextField("Search song or artist...", text: $searchQuery)
-                                .textFieldStyle(.roundedBorder)
-                                .submitLabel(.search)
-                                .onSubmit { performSearch() }
+                            HStack(spacing: 6) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                TextField("Search official song or artist...", text: $searchQuery)
+                                    .autocorrectionDisabled()
+                                    .submitLabel(.search)
+                                    .focused($isSearchFieldFocused)
+                                    .onSubmit { performSearch() }
+                                if !searchQuery.isEmpty {
+                                    Button {
+                                        searchQuery = ""
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                             Button("Search") {
                                 performSearch()
@@ -777,27 +841,68 @@ struct CollaborativeAddSongsSheet: View {
                             .disabled(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSearching)
                         }
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 10)
+                        .padding(.bottom, 8)
+
+                        if isSearchFieldFocused && !matchingHistoryEntries.isEmpty {
+                            SearchHistoryDropdownView(
+                                entries: Array(matchingHistoryEntries.prefix(6)),
+                                onSelect: { pastQuery in
+                                    searchQuery = pastQuery
+                                    isSearchFieldFocused = false
+                                    performSearch(queryOverride: pastQuery)
+                                },
+                                onDelete: { pastQuery in
+                                    searchHistory.remove(pastQuery)
+                                }
+                            )
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 8)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
 
                         if isSearching {
                             Spacer()
-                            ProgressView("Searching songs...")
+                            ProgressView("Searching official songs...")
                             Spacer()
                         } else if searchResults.isEmpty {
                             ContentUnavailableView(
                                 "Search Any Song",
                                 systemImage: "magnifyingglass",
-                                description: Text("Find a song by name or artist and send it live.")
+                                description: Text("Find an official song by name or artist and send it live.")
                             )
                         } else {
                             List(searchResults) { hit in
-                                let alreadySent = sentKeys.contains(hit.videoID)
+                                let alreadySent = sentKeys.contains(hit.key)
                                 HStack(spacing: 12) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Color.secondary.opacity(0.16))
+                                        if let artURL = hit.artworkURL {
+                                            AsyncImage(url: artURL) { phase in
+                                                if let image = phase.image {
+                                                    image
+                                                        .resizable()
+                                                        .scaledToFill()
+                                                } else {
+                                                    Image(systemName: "music.note")
+                                                        .font(.subheadline)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                        } else {
+                                            Image(systemName: "music.note")
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .frame(width: 44, height: 44)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(hit.title)
                                             .font(.subheadline.weight(.semibold))
                                             .lineLimit(2)
-                                        HStack(spacing: 6) {
+                                        HStack(spacing: 5) {
                                             if !hit.artist.isEmpty {
                                                 Text(hit.artist)
                                             }
@@ -814,14 +919,16 @@ struct CollaborativeAddSongsSheet: View {
 
                                     if allowOptionalNoteComposer {
                                         Button {
-                                            pendingComposerSentKey = hit.videoID
+                                            isSearchFieldFocused = false
+                                            pendingComposerSentKey = hit.key
                                             composerTarget = CollabSongNoteTarget(
                                                 groupID: targetGroupID,
                                                 songTitle: hit.title,
                                                 songArtist: hit.artist,
                                                 localItem: nil,
                                                 youtubeVideoID: hit.videoID,
-                                                durationSeconds: hit.durationSeconds
+                                                durationSeconds: hit.durationSeconds,
+                                                artworkURLString: hit.artworkURL?.absoluteString
                                             )
                                         } label: {
                                             Image(systemName: "bubble.and.pencil")
@@ -832,12 +939,19 @@ struct CollaborativeAddSongsSheet: View {
                                                 .foregroundStyle(.primary)
                                         }
                                         .buttonStyle(.plain)
-                                        .accessibilityLabel("Add with Note or Sticker")
+                                        .accessibilityLabel("Add with Note or GIF")
                                     }
 
                                     Button {
-                                        sentKeys.insert(hit.videoID)
-                                        onSendSearched(hit.title, hit.artist, hit.videoID, hit.durationSeconds)
+                                        isSearchFieldFocused = false
+                                        sentKeys.insert(hit.key)
+                                        onSendSearched(
+                                            hit.title,
+                                            hit.artist,
+                                            hit.videoID,
+                                            hit.durationSeconds,
+                                            hit.artworkURL?.absoluteString
+                                        )
                                     } label: {
                                         Text(alreadySent ? "Sent" : actionTitle)
                                             .font(.caption.weight(.bold))
@@ -853,6 +967,7 @@ struct CollaborativeAddSongsSheet: View {
                                 }
                             }
                             .listStyle(.plain)
+                            .scrollDismissesKeyboard(.interactively)
                         }
                     }
                 }
@@ -876,26 +991,105 @@ struct CollaborativeAddSongsSheet: View {
         }
     }
 
-    private func performSearch() {
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func performSearch(queryOverride: String? = nil) {
+        let query = (queryOverride ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
+        isSearchFieldFocused = false
+        searchHistory.record(query)
         isSearching = true
         Task {
-            let rawHits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 15)
-            var seen = Set<String>()
-            let deduped = rawHits.compactMap { hit -> SearchSongHitRow? in
-                guard !hit.videoID.isEmpty, seen.insert(hit.videoID).inserted else { return nil }
-                return SearchSongHitRow(
-                    videoID: hit.videoID,
-                    title: hit.title,
-                    artist: hit.artist,
-                    durationSeconds: hit.durationSeconds
+            let officialHits = await TrendingArtistsService.shared.searchOfficialSongs(query: query, limit: 15)
+            var rows: [SearchSongHitRow] = officialHits.map { song in
+                SearchSongHitRow(
+                    key: "cat:\(song.id)",
+                    videoID: nil,
+                    title: song.title,
+                    artist: song.artistName,
+                    album: song.albumName,
+                    durationSeconds: song.durationSeconds,
+                    artworkURL: song.artworkURL
                 )
             }
+
+            // Fallback to YouTube only when the official catalog has zero matches (e.g. unreleased/SoundCloud-only tracks).
+            if rows.isEmpty {
+                let rawHits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 10)
+                var seen = Set<String>()
+                rows = rawHits.compactMap { hit -> SearchSongHitRow? in
+                    guard !hit.videoID.isEmpty, seen.insert(hit.videoID).inserted else { return nil }
+                    return SearchSongHitRow(
+                        key: "yt:\(hit.videoID)",
+                        videoID: hit.videoID,
+                        title: hit.title,
+                        artist: hit.artist,
+                        album: nil,
+                        durationSeconds: hit.durationSeconds,
+                        artworkURL: URL(string: "https://i.ytimg.com/vi/\(hit.videoID)/mqdefault.jpg")
+                    )
+                }
+            }
+
             await MainActor.run {
-                searchResults = deduped
+                searchResults = rows
                 isSearching = false
             }
         }
+    }
+}
+
+/// Reusable dropdown list of recent searches with a per-item × delete button on the right.
+struct SearchHistoryDropdownView: View {
+    let entries: [String]
+    let onSelect: (String) -> Void
+    let onDelete: (String) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(entries.enumerated()), id: \.element) { idx, entry in
+                HStack(spacing: 10) {
+                    Button {
+                        onSelect(entry)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(entry)
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        AppHaptics.selection()
+                        onDelete(entry)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Delete \(entry) from search history")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+
+                if idx < entries.count - 1 {
+                    Divider()
+                        .padding(.leading, 34)
+                }
+            }
+        }
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 0.8)
+        )
     }
 }

@@ -8,6 +8,7 @@ struct GroupPlaylistTrack: Identifiable, Hashable, Codable {
     var artist: String
     var youtubeVideoID: String?
     var durationSeconds: Double?
+    var artworkURLString: String? = nil
     var addedBy: String
     var addedAt: TimeInterval
     var note: String? = nil
@@ -75,7 +76,7 @@ enum GroupPlaylistStickerPalette {
             return hit.label
         }
         if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
-            return "TikTok Sticker"
+            return "Sticker"
         }
         return trimmed
     }
@@ -526,6 +527,7 @@ final class GroupPlaylistService {
         artist: String,
         youtubeVideoID: String?,
         durationSeconds: Double?,
+        artworkURLString: String? = nil,
         to groupID: UUID,
         note: String? = nil,
         sticker: String? = nil,
@@ -538,14 +540,17 @@ final class GroupPlaylistService {
         let cleanNote = normalizedOptional(note)
         let cleanSticker = normalizedOptional(sticker)
         let cleanGif = normalizedOptional(gifURL)
+        let cleanArt = normalizedOptional(artworkURLString)
+        let cleanVID = normalizedOptional(youtubeVideoID)
         let nowTS = Date().timeIntervalSince1970
 
         let track = GroupPlaylistTrack(
             id: UUID(),
             title: cleanTitle,
             artist: cleanArtist,
-            youtubeVideoID: youtubeVideoID,
+            youtubeVideoID: cleanVID,
             durationSeconds: durationSeconds,
+            artworkURLString: cleanArt,
             addedBy: normalizedSenderName,
             addedAt: nowTS,
             note: cleanNote,
@@ -584,6 +589,23 @@ final class GroupPlaylistService {
         let topic = Self.topicName(forCode: group.code)
         Task {
             await publishEvent(evt, topic: topic)
+            if cleanVID == nil,
+               let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                   title: cleanTitle,
+                   artist: cleanArtist
+               ) {
+                let updateEvt = GroupPlaylistEventPayload(
+                    id: UUID(),
+                    senderID: deviceSenderID,
+                    senderName: normalizedSenderName,
+                    timestamp: Date().timeIntervalSince1970,
+                    kind: .updateTrackVideoID,
+                    trackID: track.id,
+                    youtubeVideoID: resolvedVID
+                )
+                applyEvent(updateEvt, toGroupID: groupID)
+                await publishEvent(updateEvt, topic: topic)
+            }
         }
     }
 

@@ -2621,9 +2621,7 @@ final class TrendingArtistsService {
         let filteredAlbums = albums.filter {
             !Self.isUnofficialCoverOrTribute(title: $0.title, artist: $0.artistName, queryAllowsCover: allowCovers)
         }
-        let filteredSongs = songs.filter {
-            !Self.isUnofficialCoverOrTribute(title: $0.title, artist: $0.artistName, album: $0.albumName, queryAllowsCover: allowCovers)
-        }
+        let filteredSongs = Self.filterOfficialSongs(songs, query: trimmed)
         let rankedSongs = Self.rankLookupSongs(filteredSongs, query: trimmed)
         let rankedAlbums = Self.rankLookupAlbums(filteredAlbums, query: trimmed)
 
@@ -2634,6 +2632,152 @@ final class TrendingArtistsService {
             genreMatch: matchedGenre,
             genreTracks: genreTracks
         )
+    }
+
+    /// Searches official catalog releases (Apple iTunes) and filters out unofficial uploads,
+    /// karaoke/covers, live bootlegs, remixes, and duplicate compilation copies unless explicitly
+    /// requested in the user's query. Official remasters are always kept.
+    func searchOfficialSongs(query: String, limit: Int = 15) async -> [LookupSongMatch] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2,
+              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            return []
+        }
+        let raw = await Self.searchITunesSongs(encoded: encoded, limit: max(25, limit * 2))
+        let filtered = Self.filterOfficialSongs(raw, query: trimmed)
+        let ranked = Self.rankLookupSongs(filtered, query: trimmed)
+        return Array(ranked.prefix(limit))
+    }
+
+    /// Keeps only official studio songs & official remasters unless the user explicitly searched
+    /// for an alternate version (e.g. "live", "remix", "acoustic", "instrumental", "cover").
+    /// Also collapses duplicate identical releases from greatest-hits compilations.
+    nonisolated static func filterOfficialSongs(_ songs: [LookupSongMatch], query: String) -> [LookupSongMatch] {
+        let qLower = query.lowercased()
+        let qWords = Set(qLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        let allowCovers = qWords.contains("cover") || qWords.contains("covers") || qWords.contains("karaoke") || qWords.contains("tribute")
+
+        // Version tags that should be excluded unless the user specifically typed them.
+        let conditionalVersionMarkers: [(marker: String, queryTokens: [String])] = [
+            ("live", ["live", "concert", "tour", "unplugged", "apollo", "mtv"]),
+            ("concert", ["live", "concert"]),
+            ("unplugged", ["unplugged", "acoustic", "live"]),
+            ("induction", ["induction", "live", "hall"]),
+            ("prince's trust", ["trust", "live"]),
+            ("at the apollo", ["apollo", "live"]),
+            ("at the rainbow", ["rainbow", "live"]),
+            ("remix", ["remix", "mix", "club", "dj", "dub"]),
+            ("club mix", ["remix", "mix", "club"]),
+            ("extended", ["extended", "mix", "remix"]),
+            ("dub mix", ["dub", "remix", "mix"]),
+            ("radio edit", ["radio", "edit"]),
+            ("acoustic", ["acoustic", "unplugged"]),
+            ("instrumental", ["instrumental", "karaoke", "backing"]),
+            ("backing track", ["backing", "instrumental", "karaoke"]),
+            ("demo", ["demo", "rough", "early"]),
+            ("rough mix", ["rough", "demo", "early"]),
+            ("early mix", ["early", "demo", "rough"]),
+            ("alternate", ["alternate", "alt", "version"]),
+            ("sped up", ["sped", "nightcore", "fast"]),
+            ("slowed", ["slowed", "reverb", "chopped"]),
+            ("nightcore", ["nightcore", "sped"]),
+            ("8d audio", ["8d"]),
+            ("mashup", ["mashup", "medley"]),
+            ("medley", ["medley", "mashup"]),
+            ("commentary", ["commentary", "interview"]),
+            ("interview", ["interview", "commentary"]),
+            ("re-recorded", ["rerecorded", "recorded"]),
+            ("music video", ["video"]),
+            ("1983 video", ["video", "1983"]),
+            (" vs ", ["vs", "versus", "remix"]),
+            (" vs. ", ["vs", "versus", "remix"]),
+            (" versus ", ["vs", "versus", "remix"]),
+            ("orchestral", ["orchestral", "symphonic", "orchestra"]),
+            ("symphonic", ["symphonic", "orchestral"]),
+            ("lullaby", ["lullaby"]),
+            ("8-bit", ["8bit", "8", "chiptune"]),
+            ("ringtone", ["ringtone"]),
+            ("acapella", ["acapella", "cappella"]),
+            ("a cappella", ["acapella", "cappella"])
+        ]
+
+        var kept: [LookupSongMatch] = []
+        var seenOfficialKey = Set<String>()
+
+        for song in songs {
+            if isUnofficialCoverOrTribute(
+                title: song.title,
+                artist: song.artistName,
+                album: song.albumName,
+                queryAllowsCover: allowCovers
+            ) {
+                continue
+            }
+
+            let titleLower = song.title.lowercased()
+            let artistLower = song.artistName.lowercased()
+            let albumLower = (song.albumName ?? "").lowercased()
+            let titleAndAlbum = " \(titleLower) \(albumLower) "
+            let titleWords = Set(titleLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+
+            // Reject non-studio alternate versions unless user explicitly asked for that version.
+            var rejectedAlternate = false
+            for rule in conditionalVersionMarkers {
+                let userRequested = rule.queryTokens.contains { qWords.contains($0) || qLower.contains($0) }
+                if userRequested { continue }
+
+                if rule.marker.contains(" ") {
+                    if titleAndAlbum.contains(rule.marker) || " \(artistLower) ".contains(rule.marker) {
+                        rejectedAlternate = true
+                        break
+                    }
+                } else {
+                    // For single-word markers, check word boundaries in title (or live/karaoke/tribute in album).
+                    if titleWords.contains(rule.marker) {
+                        rejectedAlternate = true
+                        break
+                    }
+                    if (rule.marker == "live" || rule.marker == "concert" || rule.marker == "unplugged" || rule.marker == "instrumental" || rule.marker == "acoustic") {
+                        let albumWords = Set(albumLower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+                        if albumWords.contains(rule.marker) {
+                            rejectedAlternate = true
+                            break
+                        }
+                    }
+                }
+            }
+            if rejectedAlternate { continue }
+
+            // Allow official studio version AND official remaster, but collapse duplicate compilation copies.
+            let isRemaster = titleLower.contains("remaster")
+            let baseTitle = stripEditionSuffixes(song.title)
+            let normBase = ArtistDatabase.normalizeLookupKey(baseTitle)
+            let normArtist = ArtistDatabase.normalizeLookupKey(song.artistName)
+            let versionBucket = isRemaster ? "remaster" : "studio"
+            let dedupeKey = "\(normBase)|\(normArtist)|\(versionBucket)"
+            guard !normBase.isEmpty, seenOfficialKey.insert(dedupeKey).inserted else { continue }
+
+            kept.append(song)
+        }
+
+        return kept
+    }
+
+    private nonisolated static func stripEditionSuffixes(_ title: String) -> String {
+        var cleaned = title
+        let patterns = [
+            "\\s*[\\(\\[][^\\)\\]]*(?:remaster(?:ed)?|deluxe|anniversary|mono|stereo|single\\s+version|album\\s+version|bonus\\s+track|explicit|clean|\\d{4})[^\\)\\]]*[\\)\\]]",
+            "\\s*-\\s*(?:\\d{4}\\s+)?remaster(?:ed)?\\b.*$",
+            "\\s*-\\s*(?:single|album)\\s+version\\b.*$"
+        ]
+        for pattern in patterns {
+            cleaned = cleaned.replacingOccurrences(
+                of: pattern,
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            )
+        }
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Fetches a large randomized pool (40–80 tracks) of real popular songs in the matched genre
@@ -2887,8 +3031,8 @@ final class TrendingArtistsService {
         }
     }
 
-    private static func searchITunesSongs(encoded: String) async -> [LookupSongMatch] {
-        guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=song&limit=8") else {
+    private static func searchITunesSongs(encoded: String, limit: Int = 20) async -> [LookupSongMatch] {
+        guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=song&limit=\(max(8, min(50, limit)))") else {
             return []
         }
         var req = URLRequest(url: url)
@@ -2940,5 +3084,54 @@ final class TrendingArtistsService {
         if let decoded = try? decoder.decode(TrendingArtistsPersistedState.self, from: data) {
             state = decoded
         }
+    }
+}
+
+/// Persisted recent song search history shared across Lookup, Group Playlist Add Songs, and Jam Queue Add Songs.
+@MainActor
+@Observable
+final class SongSearchHistoryStore {
+    static let shared = SongSearchHistoryStore()
+
+    private static let defaultsKey = "musicplayer.songSearchHistory.v1"
+    private static let maxEntries = 15
+
+    var entries: [String] = []
+
+    private init() {
+        if let saved = UserDefaults.standard.stringArray(forKey: Self.defaultsKey) {
+            entries = saved
+        }
+    }
+
+    func record(_ rawQuery: String) {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return }
+        entries.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+        entries.insert(trimmed, at: 0)
+        if entries.count > Self.maxEntries {
+            entries = Array(entries.prefix(Self.maxEntries))
+        }
+        persist()
+    }
+
+    func remove(_ query: String) {
+        entries.removeAll { $0.caseInsensitiveCompare(query) == .orderedSame }
+        persist()
+    }
+
+    func clearAll() {
+        entries.removeAll()
+        persist()
+    }
+
+    func filtered(matching rawQuery: String) -> [String] {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return entries }
+        return entries.filter { $0.localizedCaseInsensitiveContains(trimmed) }
+    }
+
+    private func persist() {
+        UserDefaults.standard.set(entries, forKey: Self.defaultsKey)
     }
 }

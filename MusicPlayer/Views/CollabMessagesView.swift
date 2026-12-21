@@ -1,8 +1,8 @@
 import SwiftUI
 
 private enum CollabComposerMediaTab: String, CaseIterable {
-    case stickers = "TikTok Stickers"
-    case gifs = "TikTok GIFs"
+    case stickers = "Stickers"
+    case gifs = "GIFs"
 }
 
 struct CollabMessagesView: View {
@@ -363,7 +363,7 @@ struct CollabMessagesView: View {
 
     private func quickMessageComposer(for group: GroupPlaylist) -> some View {
         VStack(spacing: 8) {
-            // TikTok Stickers / GIFs switcher + live refresh bar
+            // Stickers / GIFs switcher + live refresh bar
             HStack(spacing: 7) {
                 ForEach(CollabComposerMediaTab.allCases, id: \.rawValue) { tab in
                     let isTab = mediaTab == tab
@@ -371,7 +371,7 @@ struct CollabMessagesView: View {
                         AppHaptics.selection()
                         mediaTab = tab
                     } label: {
-                        Text(tab == .stickers ? "TikTok Stickers" : "TikTok GIFs")
+                        Text(tab == .stickers ? "Stickers" : "GIFs")
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
@@ -415,7 +415,7 @@ struct CollabMessagesView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Search TikTok Stickers and GIFs")
+                .accessibilityLabel("Search Stickers and GIFs")
 
                 Button {
                     AppHaptics.selection()
@@ -439,12 +439,12 @@ struct CollabMessagesView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(tiktokMedia.isRefreshing)
-                .accessibilityLabel("Refresh TikTok Stickers and GIFs")
+                .accessibilityLabel("Refresh Stickers and GIFs")
             }
 
             if showTikTokSearch {
                 HStack(spacing: 6) {
-                    TextField("Search TikTok moods (e.g. dance, vibe, hype)...", text: $tiktokSearchQuery)
+                    TextField("Search GIFs or Stickers (e.g. dance, vibe, hype)...", text: $tiktokSearchQuery)
                         .font(.caption)
                         .foregroundStyle(isEmbeddedDarkGlass ? .white : .primary)
                         .padding(.horizontal, 10)
@@ -589,7 +589,7 @@ struct CollabMessagesView: View {
 
                 let composerPlaceholder = (attachCurrentTrack ? mediaManager.currentItem?.displayTitle : nil)
                     .map { "Note for \($0)..." }
-                    ?? "Write a message or pick TikTok sticker/GIF..."
+                    ?? "Write a message or pick a GIF/sticker..."
                 TextField(composerPlaceholder, text: $draftNote)
                 .font(.subheadline)
                 .foregroundStyle(isEmbeddedDarkGlass ? .white : .primary)
@@ -691,6 +691,7 @@ struct CollabSongNoteTarget: Identifiable {
     let localItem: MediaItem?
     let youtubeVideoID: String?
     let durationSeconds: Double?
+    var artworkURLString: String? = nil
 }
 
 struct CollabSongNoteComposerSheet: View {
@@ -703,8 +704,9 @@ struct CollabSongNoteComposerSheet: View {
 
     @State private var chosenGroupID: UUID?
     @State private var noteText: String = ""
-    @State private var selectedSticker: String? = nil
     @State private var selectedGifURL: String? = nil
+    @State private var gifSearchQuery: String = ""
+    @State private var isSubmitting = false
 
     private var effectiveGroupID: UUID? {
         chosenGroupID ?? target.groupID ?? groupService.defaultMessageGroup?.id
@@ -714,13 +716,34 @@ struct CollabSongNoteComposerSheet: View {
         NavigationStack {
             Form {
                 Section("Song") {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(target.songTitle)
-                            .font(.headline)
-                        if !target.songArtist.isEmpty {
-                            Text(target.songArtist)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                    HStack(spacing: 12) {
+                        if let artStr = target.artworkURLString, let artURL = URL(string: artStr) {
+                            AsyncImage(url: artURL) { phase in
+                                if let image = phase.image {
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.secondary.opacity(0.16))
+                                        .overlay {
+                                            Image(systemName: "music.note")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                }
+                            }
+                            .frame(width: 44, height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(target.songTitle)
+                                .font(.headline)
+                            if !target.songArtist.isEmpty {
+                                Text(target.songArtist)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                     .padding(.vertical, 2)
@@ -740,71 +763,46 @@ struct CollabSongNoteComposerSheet: View {
                 }
 
                 Section {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(tiktokMedia.stickers.prefix(12)) { asset in
-                                let selected = selectedSticker == asset.urlString
+                    HStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            TextField("Search GIFs (e.g. hype, dance, fire)...", text: $gifSearchQuery)
+                                .font(.subheadline)
+                                .autocorrectionDisabled()
+                                .submitLabel(.search)
+                                .onSubmit {
+                                    tiktokMedia.refreshCatalog(query: gifSearchQuery, force: true)
+                                }
+                            if !gifSearchQuery.isEmpty {
                                 Button {
-                                    AppHaptics.selection()
-                                    selectedSticker = (selectedSticker == asset.urlString) ? nil : asset.urlString
+                                    gifSearchQuery = ""
+                                    tiktokMedia.refreshCatalog(query: "", force: true)
                                 } label: {
-                                    TikTokStickerView(rawSticker: asset.urlString, size: 42)
-                                        .padding(6)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .fill(selected ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.10))
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .strokeBorder(selected ? Color.accentColor : .clear, lineWidth: 1.5)
-                                        )
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
                             }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                            ForEach(GroupPlaylistStickerPalette.presets, id: \.code) { preset in
-                                let selected = selectedSticker == preset.code
-                                Button {
-                                    AppHaptics.selection()
-                                    selectedSticker = (selectedSticker == preset.code) ? nil : preset.code
-                                } label: {
-                                    VStack(spacing: 3) {
-                                        TikTokStickerView(rawSticker: preset.code, size: 32)
-                                        Text(preset.label)
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(selected ? .white : .secondary)
-                                            .lineLimit(1)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(selected ? Color.accentColor : Color.secondary.opacity(0.12))
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
+                        Button("Search") {
+                            tiktokMedia.refreshCatalog(query: gifSearchQuery, force: true)
                         }
-                        .padding(.vertical, 4)
-                    }
-                } header: {
-                    HStack {
-                        Text("Optional TikTok Sticker")
-                        Spacer()
-                        Button {
-                            tiktokMedia.refreshCatalog(force: true)
-                        } label: {
-                            Label(tiktokMedia.isRefreshing ? "Refreshing" : "Refresh", systemImage: "arrow.clockwise")
-                                .font(.caption2.weight(.semibold))
-                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                         .disabled(tiktokMedia.isRefreshing)
                     }
-                }
 
-                Section("Optional TikTok GIF") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
-                            ForEach(tiktokMedia.gifs.prefix(15)) { gifAsset in
+                            ForEach(tiktokMedia.gifs.prefix(18)) { gifAsset in
                                 let selected = selectedGifURL == gifAsset.urlString
                                 Button {
                                     AppHaptics.selection()
@@ -827,6 +825,18 @@ struct CollabSongNoteComposerSheet: View {
                         }
                         .padding(.vertical, 4)
                     }
+                } header: {
+                    HStack {
+                        Text("Optional GIF")
+                        Spacer()
+                        Button {
+                            tiktokMedia.refreshCatalog(query: gifSearchQuery, force: true)
+                        } label: {
+                            Label(tiktokMedia.isRefreshing ? "Searching..." : "Refresh", systemImage: "arrow.clockwise")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .disabled(tiktokMedia.isRefreshing)
+                    }
                 }
 
                 Section("Optional Note / Message") {
@@ -836,19 +846,18 @@ struct CollabSongNoteComposerSheet: View {
 
                 Section {
                     let hasExtras = !noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || selectedSticker != nil
                         || selectedGifURL != nil
                     Button {
                         sendAndDismiss()
                     } label: {
                         HStack {
                             Spacer()
-                            Text(hasExtras ? "Add Song with Note / Sticker / GIF" : "Add Song (No Note)")
+                            Text(hasExtras ? "Add Song with Note / GIF" : "Add Song (No Note)")
                                 .font(.headline)
                             Spacer()
                         }
                     }
-                    .disabled(effectiveGroupID == nil)
+                    .disabled(effectiveGroupID == nil || isSubmitting)
                 }
             }
             .applyAppTheme()
@@ -860,7 +869,7 @@ struct CollabSongNoteComposerSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Add") { sendAndDismiss() }
-                        .disabled(effectiveGroupID == nil)
+                        .disabled(effectiveGroupID == nil || isSubmitting)
                 }
             }
             .onAppear {
@@ -872,22 +881,40 @@ struct CollabSongNoteComposerSheet: View {
     }
 
     private func sendAndDismiss() {
-        guard let gid = effectiveGroupID else { return }
-        if let local = target.localItem {
-            groupService.sendLocalItem(local, to: gid, note: noteText, sticker: selectedSticker, gifURL: selectedGifURL)
+        guard !isSubmitting, let gid = effectiveGroupID else { return }
+        isSubmitting = true
+        UIApplication.shared.dismissKeyboard()
+
+        let finalNote = noteText
+        let finalGif = selectedGifURL
+        let completed = onCompleted
+        let localItem = target.localItem
+        let songTitle = target.songTitle
+        let songArtist = target.songArtist
+        let videoID = target.youtubeVideoID
+        let durationSeconds = target.durationSeconds
+        let artworkURLString = target.artworkURLString
+
+        if let local = localItem {
+            groupService.sendLocalItem(local, to: gid, note: finalNote, sticker: nil, gifURL: finalGif)
         } else {
             groupService.sendSearchedSong(
-                title: target.songTitle,
-                artist: target.songArtist,
-                youtubeVideoID: target.youtubeVideoID,
-                durationSeconds: target.durationSeconds,
+                title: songTitle,
+                artist: songArtist,
+                youtubeVideoID: videoID,
+                durationSeconds: durationSeconds,
+                artworkURLString: artworkURLString,
                 to: gid,
-                note: noteText,
-                sticker: selectedSticker,
-                gifURL: selectedGifURL
+                note: finalNote,
+                sticker: nil,
+                gifURL: finalGif
             )
         }
-        onCompleted?(gid)
         dismiss()
+        if let completed {
+            Task { @MainActor in
+                completed(gid)
+            }
+        }
     }
 }

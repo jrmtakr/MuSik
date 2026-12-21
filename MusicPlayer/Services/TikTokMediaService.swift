@@ -48,7 +48,8 @@ final class TikTokMediaService {
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
     private var catalogFileURL: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("tiktok_media_catalog.json")
     }
@@ -100,11 +101,11 @@ final class TikTokMediaService {
             isRefreshing = false
 
             if newDiscoveries > 0 {
-                statusText = "Refreshed • +\(newDiscoveries) new from TikTok"
+                statusText = "Refreshed • +\(newDiscoveries) new"
             } else if !fetched.stickers.isEmpty || !fetched.gifs.isEmpty {
                 statusText = "Up to date • \(mergedStickers.count) stickers, \(mergedGifs.count) GIFs"
             } else {
-                statusText = "Showing cached TikTok stickers & GIFs"
+                statusText = "Showing cached Stickers & GIFs"
             }
 
             if trimmedQuery.isEmpty {
@@ -133,10 +134,10 @@ final class TikTokMediaService {
             ]
         } else {
             targetTasks = [
-                ("https://giphy.com/search/tiktok-\(slug)-stickers", .sticker, "GIPHY TikTok", .giphyHTML),
-                ("https://giphy.com/search/tiktok-\(slug)-gifs", .gif, "GIPHY TikTok", .giphyHTML),
-                ("https://giphy.com/search/\(slug)-tiktok", .gif, "GIPHY TikTok", .giphyHTML),
-                ("https://tenor.com/search/tiktok-\(slug)-gifs", .gif, "Tenor TikTok", .tenorHTML)
+                ("https://giphy.com/search/\(slug)-stickers", .sticker, "GIPHY", .giphyHTML),
+                ("https://giphy.com/search/\(slug)-gifs", .gif, "GIPHY", .giphyHTML),
+                ("https://giphy.com/search/\(slug)", .gif, "GIPHY", .giphyHTML),
+                ("https://tenor.com/search/\(slug)-gifs", .gif, "Tenor", .tenorHTML)
             ]
         }
 
@@ -378,7 +379,8 @@ private final class AnimatedImageCache {
     let memory = NSCache<NSString, UIImage>()
 
     private var diskDir: URL {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let base = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent("TikTokAnimatedMedia", isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         return base
@@ -446,7 +448,7 @@ struct AnimatedTikTokImageView: View {
                     Image(systemName: "music.note.tv.fill")
                         .font(.system(size: 32, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.75))
-                    Text("TikTok GIF")
+                    Text("GIF")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.6))
                 }

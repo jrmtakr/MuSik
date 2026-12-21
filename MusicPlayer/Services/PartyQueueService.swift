@@ -9,6 +9,7 @@ struct PartyQueueEntry: Identifiable, Hashable, Codable {
     var artist: String
     var youtubeVideoID: String?
     var durationSeconds: Double?
+    var artworkURLString: String? = nil
     var queuedBy: String
     var queuedBySenderID: String
     var localQueuedAt: TimeInterval
@@ -597,19 +598,26 @@ final class PartyQueueService {
         artist: String,
         youtubeVideoID: String?,
         durationSeconds: Double?,
+        artworkURLString: String? = nil,
         to partyID: UUID
     ) {
         guard let party = parties.first(where: { $0.id == partyID }) else { return }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return }
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanVID = youtubeVideoID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveVID = (cleanVID?.isEmpty == false) ? cleanVID : nil
+        let cleanArt = artworkURLString?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveArt = (cleanArt?.isEmpty == false) ? cleanArt : nil
 
         let now = Date().timeIntervalSince1970
         let entry = PartyQueueEntry(
             id: UUID(),
             title: cleanTitle,
-            artist: artist.trimmingCharacters(in: .whitespacesAndNewlines),
-            youtubeVideoID: youtubeVideoID,
+            artist: cleanArtist,
+            youtubeVideoID: effectiveVID,
             durationSeconds: durationSeconds,
+            artworkURLString: effectiveArt,
             queuedBy: currentMemberName,
             queuedBySenderID: deviceSenderID,
             localQueuedAt: now,
@@ -631,6 +639,20 @@ final class PartyQueueService {
         let topic = Self.topicName(forCode: party.code)
         Task {
             await publishEvent(evt, topic: topic)
+            if effectiveVID == nil,
+               let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(title: cleanTitle, artist: cleanArtist) {
+                let vidEvt = PartyQueueEventPayload(
+                    id: UUID(),
+                    senderID: deviceSenderID,
+                    senderName: currentMemberName,
+                    timestamp: Date().timeIntervalSince1970,
+                    kind: .updateEntryVideoID,
+                    entryID: entry.id,
+                    youtubeVideoID: resolvedVID
+                )
+                applyEvent(vidEvt, serverTime: nil, toPartyID: partyID)
+                await publishEvent(vidEvt, topic: topic)
+            }
         }
     }
 
@@ -640,6 +662,7 @@ final class PartyQueueService {
             artist: oldEntry.artist,
             youtubeVideoID: oldEntry.youtubeVideoID,
             durationSeconds: oldEntry.durationSeconds,
+            artworkURLString: oldEntry.artworkURLString,
             to: partyID
         )
     }

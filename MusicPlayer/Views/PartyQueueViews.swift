@@ -421,64 +421,6 @@ struct PartyQueueDetailView: View {
                         }
                     }
                 }
-                .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
-                .sheet(isPresented: $showQueueSongsSheet) {
-                    CollaborativeAddSongsSheet(
-                        navigationTitle: "Add to Jam Queue",
-                        actionTitle: "Add to Jam",
-                        onSendLocal: { item in
-                            partyService.queueLocalItem(item, to: party.id)
-                        },
-                        onSendSearched: { title, artist, videoID, durationSeconds in
-                            partyService.queueSearchedSong(
-                                title: title,
-                                artist: artist,
-                                youtubeVideoID: videoID,
-                                durationSeconds: durationSeconds,
-                                to: party.id
-                            )
-                        }
-                    )
-                }
-                .sheet(isPresented: $showQRInviteSheet) {
-                    jamQRInviteSheet(party)
-                }
-                .alert("Rename Jam", isPresented: $showRenameAlert) {
-                    TextField("Jam name", text: $renameText)
-                    Button("Cancel", role: .cancel) {}
-                    Button("Save") {
-                        partyService.renameParty(id: party.id, to: renameText)
-                    }
-                }
-                .alert("Your Display Name", isPresented: $showEditNicknameAlert) {
-                    TextField("Your name", text: $nicknameInput)
-                    Button("Cancel", role: .cancel) {}
-                    Button("Save") {
-                        let cleaned = nicknameInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !cleaned.isEmpty {
-                            groupService.userDisplayName = cleaned
-                        }
-                    }
-                }
-                .confirmationDialog(
-                    isHost ? "End Jam \"\(party.name)\"?" : "Leave \"\(party.name)\"?",
-                    isPresented: $showLeaveConfirm,
-                    titleVisibility: .visible
-                ) {
-                    if isHost {
-                        Button("End Jam for Everyone", role: .destructive) {
-                            partyService.endJamForEveryone(id: party.id)
-                            dismiss()
-                        }
-                    }
-                    Button("Leave Only My Device", role: .destructive) {
-                        partyService.leaveParty(id: party.id)
-                        dismiss()
-                    }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("Code: \(party.formattedCode)")
-                }
             } else {
                 ContentUnavailableView(
                     "Jam Ended",
@@ -486,6 +428,67 @@ struct PartyQueueDetailView: View {
                     description: Text(partyService.lastSyncError ?? "The host ended this Jam session.")
                 )
             }
+        }
+        .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+        .sheet(isPresented: $showQueueSongsSheet) {
+            CollaborativeAddSongsSheet(
+                navigationTitle: "Add to Jam Queue",
+                actionTitle: "Add to Jam",
+                onSendLocal: { item in
+                    partyService.queueLocalItem(item, to: partyID)
+                },
+                onSendSearched: { title, artist, videoID, durationSeconds, artworkURLString in
+                    partyService.queueSearchedSong(
+                        title: title,
+                        artist: artist,
+                        youtubeVideoID: videoID,
+                        durationSeconds: durationSeconds,
+                        artworkURLString: artworkURLString,
+                        to: partyID
+                    )
+                }
+            )
+        }
+        .sheet(isPresented: $showQRInviteSheet) {
+            if let party {
+                jamQRInviteSheet(party)
+            }
+        }
+        .alert("Rename Jam", isPresented: $showRenameAlert) {
+            TextField("Jam name", text: $renameText)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                partyService.renameParty(id: partyID, to: renameText)
+            }
+        }
+        .alert("Your Display Name", isPresented: $showEditNicknameAlert) {
+            TextField("Your name", text: $nicknameInput)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                let cleaned = nicknameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    groupService.userDisplayName = cleaned
+                }
+            }
+        }
+        .confirmationDialog(
+            isHost ? "End Jam \"\(party?.name ?? "Jam")\"?" : "Leave \"\(party?.name ?? "Jam")\"?",
+            isPresented: $showLeaveConfirm,
+            titleVisibility: .visible
+        ) {
+            if isHost {
+                Button("End Jam for Everyone", role: .destructive) {
+                    partyService.endJamForEveryone(id: partyID)
+                    dismiss()
+                }
+            }
+            Button("Leave Only My Device", role: .destructive) {
+                partyService.leaveParty(id: partyID)
+                dismiss()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Code: \(party?.formattedCode ?? "")")
         }
         .onAppear {
             partyService.activePartyID = partyID
@@ -830,32 +833,36 @@ struct PartyQueueDetailView: View {
     }
 
     private func upNextSection(_ party: PartyQueueSession) -> some View {
-        Section("Up Next in Jam (\(party.upNext.count))") {
+        Section {
+            ForEach(party.upNext) { entry in
+                let position = (party.upNext.firstIndex(where: { $0.id == entry.id }) ?? 0) + 1
+                partyEntryRow(entry, position: position, party: party)
+            }
+            .onMove { source, destination in
+                guard canControl else { return }
+                partyService.moveUpNext(from: source, to: destination, in: party.id)
+            }
+            .onDelete { offsets in
+                let victims = offsets.compactMap { party.upNext.indices.contains($0) ? party.upNext[$0] : nil }
+                for entry in victims {
+                    partyService.removeEntry(entry.id, from: party.id)
+                }
+            }
+        } header: {
+            Text("Up Next in Jam (\(party.upNext.count))")
+        } footer: {
             if party.upNext.isEmpty {
-                VStack(spacing: 8) {
+                VStack(spacing: 6) {
                     Text("Queue is empty.")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
                     Text("Tap \"Add Songs\" or \"Blend My Favorites\" to add tracks to the Jam.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-            } else {
-                ForEach(Array(party.upNext.enumerated()), id: \.element.id) { idx, entry in
-                    partyEntryRow(entry, position: idx + 1, party: party)
-                }
-                .onMove { source, destination in
-                    guard canControl else { return }
-                    partyService.moveUpNext(from: source, to: destination, in: party.id)
-                }
-                .onDelete { offsets in
-                    let victims = offsets.compactMap { party.upNext.indices.contains($0) ? party.upNext[$0] : nil }
-                    for entry in victims {
-                        partyService.removeEntry(entry.id, from: party.id)
-                    }
-                }
+                .padding(.vertical, 12)
             }
         }
     }
@@ -943,16 +950,45 @@ struct PartyQueueDetailView: View {
 
         return HStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(position == 1 ? Color.green.opacity(0.22) : Color.secondary.opacity(0.14))
-                    .frame(width: 40, height: 40)
-                if isResolving {
-                    ProgressView()
-                        .controlSize(.small)
+                if let artStr = entry.artworkURLString, let artURL = URL(string: artStr) {
+                    AsyncImage(url: artURL) { phase in
+                        if let image = phase.image {
+                            image
+                                .resizable()
+                                .scaledToFill()
+                        } else {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(position == 1 ? Color.green.opacity(0.22) : Color.secondary.opacity(0.14))
+                                .overlay {
+                                    Text("#\(position)")
+                                        .font(.caption.monospacedDigit().weight(.bold))
+                                        .foregroundStyle(position == 1 ? .green : .primary)
+                                }
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay {
+                        if isResolving {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.black.opacity(0.45))
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                        }
+                    }
                 } else {
-                    Text("#\(position)")
-                        .font(.caption.monospacedDigit().weight(.bold))
-                        .foregroundStyle(position == 1 ? .green : .primary)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(position == 1 ? Color.green.opacity(0.22) : Color.secondary.opacity(0.14))
+                        .frame(width: 44, height: 44)
+                    if isResolving {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("#\(position)")
+                            .font(.caption.monospacedDigit().weight(.bold))
+                            .foregroundStyle(position == 1 ? .green : .primary)
+                    }
                 }
             }
 
@@ -1029,14 +1065,26 @@ struct PartyQueueDetailView: View {
         }
     }
 
+    private static let qrCIContext = CIContext()
+    private static let qrImageCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 24
+        return cache
+    }()
+
     private static func qrCodeImage(for string: String) -> UIImage? {
-        let context = CIContext()
+        let key = string as NSString
+        if let cached = qrImageCache.object(forKey: key) {
+            return cached
+        }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(string.utf8)
         filter.correctionLevel = "M"
         guard let outputImage = filter.outputImage else { return nil }
         let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
-        return UIImage(cgImage: cgImage)
+        guard let cgImage = qrCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+        let rendered = UIImage(cgImage: cgImage)
+        qrImageCache.setObject(rendered, forKey: key)
+        return rendered
     }
 }

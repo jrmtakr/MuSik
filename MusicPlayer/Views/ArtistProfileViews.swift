@@ -1083,13 +1083,33 @@ struct LookupTabView: View {
     @State private var isStartingRadio = false
     @State private var displayedGenreTracks: [LookupSongMatch] = []
     @State private var navigateToArtistName: String?
+    @State private var searchHistory = SongSearchHistoryStore.shared
     @FocusState private var isSearchFocused: Bool
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    searchBar
+                    VStack(spacing: 8) {
+                        searchBar
+
+                        let historyMatches = searchHistory.filtered(matching: query)
+                        if isSearchFocused && !historyMatches.isEmpty {
+                            SearchHistoryDropdownView(
+                                entries: Array(historyMatches.prefix(6)),
+                                onSelect: { pastQuery in
+                                    query = pastQuery
+                                    isSearchFocused = false
+                                    searchHistory.record(pastQuery)
+                                    scheduleSearch(for: pastQuery, immediate: true)
+                                },
+                                onDelete: { pastQuery in
+                                    searchHistory.remove(pastQuery)
+                                }
+                            )
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+                    }
 
                     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmed.count < 2 {
@@ -1156,6 +1176,8 @@ struct LookupTabView: View {
                     .submitLabel(.search)
                     .focused($isSearchFocused)
                     .onSubmit {
+                        isSearchFocused = false
+                        searchHistory.record(query)
                         scheduleSearch(for: query, immediate: true)
                     }
                 if !query.isEmpty {

@@ -10,9 +10,9 @@ enum PlaylistSortOrder: String, CaseIterable, Identifiable {
 }
 
 private enum SmartPlaylistKind: String, Identifiable {
-    case offline = "Offline Songs"
-    case liked = "Liked Songs"
     case lastPlayed = "Last Played"
+    case liked = "Liked Songs"
+    case offline = "All Songs"
     case offlineVideos = "Offline Videos"
     case allOffline = "All Offline Media"
 
@@ -238,11 +238,12 @@ struct PlaylistsView: View {
                     }
 
                     Section("Library Collections") {
-                        smartPlaylistRow(.offline, count: mediaManager.audioItems.count)
-                        smartPlaylistRow(.liked, count: mediaManager.favoriteItems.count)
                         smartPlaylistRow(.lastPlayed, count: mediaManager.recentItems.count)
-                        smartPlaylistRow(.offlineVideos, count: mediaManager.videoItems.count)
-                        smartPlaylistRow(.allOffline, count: mediaManager.items.count)
+                        smartPlaylistRow(.liked, count: mediaManager.favoriteItems.count)
+                        smartPlaylistRow(.offline, count: mediaManager.audioItems.count)
+                        if !mediaManager.videoItems.isEmpty {
+                            smartPlaylistRow(.offlineVideos, count: mediaManager.videoItems.count)
+                        }
                     }
 
                     Section("Group Playlists (Live)") {

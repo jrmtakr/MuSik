@@ -4969,4 +4969,52 @@ final class MuseJRMTests: XCTestCase {
             )
         )
     }
+
+    func testOfficialSongFilterKeepsStudioAndRemasterAndDropsClutter() {
+        let candidates: [LookupSongMatch] = [
+            LookupSongMatch(id: "1", title: "Owner of a Lonely Heart", artistName: "Yes", albumName: "90125", durationSeconds: 267, artworkURL: nil),
+            LookupSongMatch(id: "2", title: "Owner of a Lonely Heart (2009 Remaster)", artistName: "Yes", albumName: "90125 (Deluxe)", durationSeconds: 268, artworkURL: nil),
+            LookupSongMatch(id: "3", title: "Owner of a Lonely Heart", artistName: "Yes", albumName: "Classic Yes", durationSeconds: 267, artworkURL: nil),
+            LookupSongMatch(id: "4", title: "Owner of a Lonely Heart (Live At The Apollo)", artistName: "Yes", albumName: "Live at the Apollo", durationSeconds: 489, artworkURL: nil),
+            LookupSongMatch(id: "5", title: "\"Owner of a Lonely Heart\" | 2017 Induction", artistName: "Yes", albumName: "Hall of Fame", durationSeconds: 361, artworkURL: nil),
+            LookupSongMatch(id: "6", title: "Owner of a Lonely Heart (The Prince's Trust)", artistName: "Yes", albumName: "Benefit", durationSeconds: 343, artworkURL: nil),
+            LookupSongMatch(id: "7", title: "Owner of a Lonely Heart 1983 Video", artistName: "Yes", albumName: "Videos", durationSeconds: 264, artworkURL: nil),
+            LookupSongMatch(id: "8", title: "Owner of a Lonely Heart", artistName: "Max Graham Vs Yes", albumName: "Club Hits", durationSeconds: 182, artworkURL: nil),
+            LookupSongMatch(id: "9", title: "Owner of a Lonely Heart (Karaoke Version)", artistName: "The Karaoke Channel", albumName: "Karaoke Hits", durationSeconds: 265, artworkURL: nil),
+        ]
+
+        // Standard search keeps ONLY the official studio version + official remaster (deduped)
+        let standard = TrendingArtistsService.filterOfficialSongs(candidates, query: "Owner of a lonely heart")
+        XCTAssertEqual(standard.map(\.id), ["1", "2"])
+
+        // Explicitly searching "live" allows live versions
+        let withLive = TrendingArtistsService.filterOfficialSongs(candidates, query: "Owner of a lonely heart live")
+        XCTAssertTrue(withLive.contains(where: { $0.id == "4" }))
+        XCTAssertFalse(withLive.contains(where: { $0.id == "9" }))
+    }
+
+    @MainActor
+    func testSongSearchHistoryRecordFilterAndPerItemDelete() {
+        let store = SongSearchHistoryStore.shared
+        let original = store.entries
+        defer {
+            store.clearAll()
+            for entry in original.reversed() {
+                store.record(entry)
+            }
+        }
+
+        store.clearAll()
+        store.record("Owner of a Lonely Heart")
+        store.record("Roundabout Yes")
+        store.record("owner of a lonely heart") // case-insensitive dedupe moves to top
+
+        XCTAssertEqual(store.entries.count, 2)
+        XCTAssertEqual(store.entries.first, "owner of a lonely heart")
+        XCTAssertEqual(store.filtered(matching: "round").count, 1)
+
+        store.remove("Roundabout Yes")
+        XCTAssertEqual(store.entries.count, 1)
+        XCTAssertFalse(store.entries.contains("Roundabout Yes"))
+    }
 }
