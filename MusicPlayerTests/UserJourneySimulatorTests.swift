@@ -326,14 +326,15 @@ final class UserJourneySimulatorTests: XCTestCase {
     // MARK: - 6. Single-Song Playlist / Empty Personal Queue Falls Through to Discover Queue
 
     func testUserJourneySingleSongPlaylistFallsThroughToDiscoverQueue() {
-        // Single song in playlist/library with empty Up Next should hand off to Discover Queue (even when repeatMode == .all).
+        // Single song in playlist/library with empty Up Next hands off to Discover Queue when repeatMode == .off,
+        // while explicit Loop All (.all) and Repeat One (.one) loop the playlist/track.
         XCTAssertTrue(MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
             activeQueueCount: 1,
             hasQueuedUpNext: false,
             repeatMode: .off,
             isVideo: false
         ))
-        XCTAssertTrue(MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
+        XCTAssertFalse(MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
             activeQueueCount: 1,
             hasQueuedUpNext: false,
             repeatMode: .all,
