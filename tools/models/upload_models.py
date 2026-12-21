@@ -22,6 +22,18 @@ def version_name(path: Path, folder: Path) -> str:
     return f"v{match[1]}-{datetime.fromtimestamp(path.stat().st_mtime):%Y%m%d}"
 
 
+def ask_for_key() -> str:
+    """A pop-up box where Ctrl+V works; the key shows as dots and is never printed."""
+    import tkinter
+    from tkinter import simpledialog
+    root = tkinter.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    key = simpledialog.askstring("MuseJRM", "Paste your Hugging Face access key (Ctrl+V), then click OK:", show="*", parent=root)
+    root.destroy()
+    return (key or "").strip()
+
+
 def main():
     training = Path(sys.argv[1])
     live = json.loads((training / "runs" / "current.json").read_text(encoding="utf-8-sig"))
@@ -32,8 +44,10 @@ def main():
     print(f"Lyrics model: {lyrics.parent.name}\nTiming model: {aligner.parent.name}\n")
 
     if not get_token():
-        print("Paste your Hugging Face access key below (it stays hidden), then press Enter.")
-        login(add_to_git_credential=False)
+        key = ask_for_key()
+        if not key:
+            sys.exit("No key was entered, so nothing was uploaded.")
+        login(token=key, add_to_git_credential=False)
     api = HfApi()
     api.create_repo(SOURCE, private=True, exist_ok=True)
     if not api.repo_info(SOURCE).private:
