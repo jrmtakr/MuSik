@@ -1,0 +1,75 @@
+name: Convert models
+
+# Turns the newest trained models (uploaded from the PC to the private repository) into iPhone models.
+# Needs one repository secret: HF_TOKEN, a Hugging Face access key with write access.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: convert-models
+
+jobs:
+  lyrics:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - name: Install the converter
+        run: |
+          git clone -q https://github.com/argmaxinc/whisperkittools.git ../wkt
+          git -C ../wkt checkout -q 84f77a8
+          pip install -q -e ../wkt
+      - name: Download the trained model
+        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
+        run: python tools/models/publish.py fetch lyrics lyrics-in
+      - name: Convert
+        run: bash tools/models/convert_lyrics.sh lyrics-in lyrics-out
+      - name: Test on spoken words
+        run: |
+          brew install -q whisperkit-cli
+          say -o t.aiff "The quick brown fox jumps over the lazy dog, and then it runs back home again."
+          afconvert -f WAVE -d LEI16@16000 -c 1 t.aiff t.wav
+          whisperkit-cli transcribe --model-path lyrics-out --audio-path t.wav --language en \
+            --audio-encoder-compute-units cpuOnly --text-decoder-compute-units cpuOnly | tee heard.txt
+          grep -qi "brown fox" heard.txt && grep -qi "home again" heard.txt
+      - name: Upload the converted model
+        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
+        run: python tools/models/publish.py put lyrics lyrics-out
+
+  aligner:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: pip install -q torch==2.5.0 torchaudio==2.5.0 coremltools==8.3.0 "numpy<2" huggingface-hub
+      - name: Download the trained model
+        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
+        run: python tools/models/publish.py fetch aligner aligner-in
+      - name: Convert and compare with the original
+        run: |
+          say -o t.aiff "The quick brown fox jumps over the lazy dog, and then it runs back home again."
+          afconvert -f WAVE -d LEI16@16000 -c 1 t.aiff t.wav
+          mkdir aligner-out
+          python tools/models/export_aligner.py aligner-in/best_mms_fa.pt aligner-out/mms_fa_aligner.mlpackage t.wav
+      - name: Upload the converted model
+        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
+        run: python tools/models/publish.py put aligner aligner-out
+
+  switch:
+    needs: [lyrics, aligner]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: pip install -q huggingface-hub
+      - name: Point the app at the new models
+        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
+        run: python tools/models/publish.py switch

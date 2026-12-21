@@ -189,7 +189,7 @@ enum SongAudioListener {
         maxSeconds: Double = 15 * 60,
         allowModelDownload: Bool = true,
         languageHint: String? = nil,
-        lyricHintLines: [String]? = nil,
+        lyricHintLines: [LyricHint.Line]? = nil,
         onProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
     ) async -> ListenSummary {
         let langCtx = detectLanguageContext(title: titleHint ?? fileURL.deletingPathExtension().lastPathComponent, artist: artistHint)
@@ -201,23 +201,13 @@ enum SongAudioListener {
             return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental)
         }
         let effectiveHint = languageHint ?? whisperLanguageHint(title: titleHint, artist: artistHint)
-        let promptHint: String?
-        if let lyricHintLines, !lyricHintLines.isEmpty {
-            promptHint = WhisperTranscriptionEngine.buildTranscriptionPrompt(
-                title: titleHint,
-                artist: artistHint,
-                nearbyLines: lyricHintLines
-            )
-        } else {
-            promptHint = speechPromptHint(title: titleHint, artist: artistHint)
-        }
-
         if let summary = await WhisperTranscriptionEngine.shared.transcribeWholeFileSummary(
             fileURL: fileURL,
             maxSeconds: maxSeconds,
             allowDownload: allowModelDownload,
             languageHint: effectiveHint,
-            promptHint: promptHint,
+            hintHeader: LyricHint.header(title: titleHint, artist: artistHint),
+            hintLines: lyricHintLines ?? [],
             onProgress: onProgress
         ) {
             // Drop the speech model's non-lyric output before anything uses it: "[Music]" labels, repetition loops
@@ -384,19 +374,21 @@ enum SongAudioListener {
         return nil
     }
 
-    /// Short context hint for the speech model built from the song title and artist only
-    /// (cleaned of file-name / browser / channel noise). Never includes candidate lyrics.
-    nonisolated static func speechPromptHint(title: String?, artist: String?) -> String? {
+    /// The song title without file-name, browser and "(Official Video)" noise. Empty when there's nothing usable.
+    nonisolated static func cleanedHintTitle(_ title: String?) -> String {
         let cleanTitle = ArtistDatabase.stripBrowserPageTitleSuffix(title ?? "")
             .replacingOccurrences(of: #"(?i)[\(\[][^\)\]]*(?:official|video|audio|lyric|visualizer|mv|hd|4k)[^\)\]]*[\)\]]"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard cleanTitle.count >= 2 else { return nil }
+        return cleanTitle.count >= 2 ? cleanTitle : ""
+    }
+
+    /// The artist without channel noise ("- Topic", "VEVO"). Empty for placeholders like "Unknown Artist".
+    nonisolated static func cleanedHintArtist(_ artist: String?) -> String {
         let cleanArtist = (artist ?? "")
             .replacingOccurrences(of: #"(?i)\s*-\s*topic$|vevo$"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let generic: Set<String> = ["", "unknown", "unknown artist", "various artists"]
-        let hint = generic.contains(cleanArtist.lowercased()) ? cleanTitle : "\(cleanTitle) — \(cleanArtist)"
-        return String(hint.prefix(80))
+        return generic.contains(cleanArtist.lowercased()) ? "" : cleanArtist
     }
 
     struct SyncAccuracyReport: Sendable, Equatable {

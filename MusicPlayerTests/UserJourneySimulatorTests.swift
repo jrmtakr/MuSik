@@ -849,15 +849,8 @@ final class UserJourneySimulatorTests: XCTestCase {
         )
 
         // 4. Song with no lyrics: title + artist + previous 2-3 transcribed lines prompt, and Custom user edits never overwritten.
-        let prompt = WhisperTranscriptionEngine.buildTranscriptionPrompt(
-            title: "Flashing Lights",
-            artist: "Kanye West",
-            nearbyLines: ["She don't believe in shooting stars", "But she believe in shoes and cars"]
-        )
-        XCTAssertNotNil(prompt)
-        XCTAssertTrue(prompt!.contains("Flashing Lights by Kanye West"))
-        XCTAssertTrue(prompt!.contains("shooting stars"))
-        XCTAssertLessThanOrEqual(WhisperTranscriptionEngine.maxPromptTokens, 200)
+        XCTAssertEqual(LyricHint.header(title: "Flashing Lights", artist: "Kanye West"), "Kanye West - Flashing Lights.")
+        XCTAssertEqual(LyricHint.maxTokens, 120)
 
         let customUserLyrics = ResolvedTrackLyrics(
             cacheKey: "k_custom", trackTitle: "Stronger", artistName: "Kanye West",

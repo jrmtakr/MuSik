@@ -29,7 +29,10 @@ actor ForcedAligner {
     static let edgeSeconds = 5.0
     static let blank = 0
     /// Version tag saved onto finalized lyrics so model upgrades can re-check low-confidence tracks once.
-    nonisolated static let currentAlignerVersion = "mms-fa-aligner-coreml-v1"
+    /// Stays on the old name until the new model is set up on the phone.
+    nonisolated static var currentAlignerVersion: String {
+        FileManager.default.fileExists(atPath: Source.wanted.compiledURL.path) ? Source.wanted.version : Source.stock.version
+    }
     /// Per-line minimum average log-probability; below this, keep the downloaded line time rather than bad word times.
     nonisolated static let minimumLineAverageLogProb = -6.0
 
@@ -41,22 +44,48 @@ actor ForcedAligner {
     ]
 
     private static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "ForcedAligner")
-    private static let repoBase = "https://huggingface.co/chordai/mms-fa-aligner-coreml/resolve/main/mms_fa_aligner.mlpackage/"
-    private static let packageFiles: [(path: String, bytes: Int64)] = [
-        ("Manifest.json", 617),
-        ("Data/com.apple.CoreML/model.mlmodel", 302_515),
-        ("Data/com.apple.CoreML/weights/weight.bin", 630_959_608)
-    ]
 
-    static var modelsFolder: URL {
+    /// Where one aligner model is downloaded from and kept. Each version has its own files on the phone, so the old
+    /// one keeps working until the new one is ready.
+    struct Source: Sendable {
+        let version: String
+        let baseURL: String
+        let files: [ModelCatalog.PackageFile]
+        let fileStem: String
+
+        static let stock = Source(
+            version: "mms-fa-aligner-coreml-v1",
+            baseURL: "https://huggingface.co/chordai/mms-fa-aligner-coreml/resolve/main/mms_fa_aligner.mlpackage/",
+            files: [
+                .init(path: "Manifest.json", bytes: 617),
+                .init(path: "Data/com.apple.CoreML/model.mlmodel", bytes: 302_515),
+                .init(path: "Data/com.apple.CoreML/weights/weight.bin", bytes: 630_959_608)
+            ],
+            fileStem: "mms_fa_aligner"
+        )
+
+        /// The user's own trained aligner once the catalog names it, otherwise the stock one.
+        static var wanted: Source {
+            guard let own = ModelCatalog.current?.aligner else { return stock }
+            return Source(
+                version: own.version,
+                baseURL: "https://huggingface.co/\(ModelCatalog.repoID)/resolve/main/\(own.package)/",
+                files: own.files,
+                fileStem: own.version
+            )
+        }
+
+        var packageURL: URL { ForcedAligner.modelsFolder.appendingPathComponent(fileStem + ".mlpackage", isDirectory: true) }
+        var compiledURL: URL { ForcedAligner.modelsFolder.appendingPathComponent(fileStem + ".mlmodelc", isDirectory: true) }
+        var isSetUp: Bool { FileManager.default.fileExists(atPath: compiledURL.path) }
+    }
+
+    nonisolated static var modelsFolder: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AlignerModels", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
-
-    private static var packageURL: URL { modelsFolder.appendingPathComponent("mms_fa_aligner.mlpackage", isDirectory: true) }
-    private static var compiledURL: URL { modelsFolder.appendingPathComponent("mms_fa_aligner.mlmodelc", isDirectory: true) }
 
     private var model: MLModel?
     private var loadTask: Task<MLModel?, Never>?
@@ -133,11 +162,12 @@ actor ForcedAligner {
     }
 
     func refreshStatus() {
-        if model != nil || (hasVerifiedReady && FileManager.default.fileExists(atPath: Self.compiledURL.path)) {
+        let onPhone = Source.wanted.isSetUp || Source.stock.isSetUp
+        if model != nil || (hasVerifiedReady && onPhone) {
             Self.publish(.ready, fraction: 1)
         } else if loadTask != nil {
             return
-        } else if FileManager.default.fileExists(atPath: Self.compiledURL.path) {
+        } else if onPhone {
             Self.publish(.downloaded, fraction: 1)
         } else if lastFailure != nil {
             Self.publish(.failed)
@@ -181,31 +211,15 @@ actor ForcedAligner {
             return nil
         }
         let task = Task<MLModel?, Never> {
-            let fm = FileManager.default
-            if !fm.fileExists(atPath: Self.compiledURL.path) {
-                guard allowDownload else { return nil }
-                Self.publish(.downloading, fraction: 0)
-                guard await Self.downloadPackage() else { return nil }
-                Self.publish(.preparing, fraction: 1)
-                guard let compiled = try? await MLModel.compileModel(at: Self.packageURL) else { return nil }
-                try? fm.removeItem(at: Self.compiledURL)
-                do {
-                    try fm.moveItem(at: compiled, to: Self.compiledURL)
-                } catch {
-                    return nil
-                }
-                try? fm.removeItem(at: Self.packageURL)
+            let wanted = Source.wanted
+            if !wanted.isSetUp, allowDownload { await Self.downloadAndCompile(wanted) }
+            if wanted.isSetUp, let loaded = Self.load(wanted) {
+                Self.removeOtherModels(keeping: wanted)
+                return loaded
             }
-            Self.publish(.preparing, fraction: 1)
-            let defaults = UserDefaults.standard
-            defaults.set(Self.launchID, forKey: Self.pendingKey)
-            defaults.synchronize()
-            let config = MLModelConfiguration()
-            // Not the graphics chip: iOS blocks it in the background, and songs are timed on the home screen too.
-            config.computeUnits = .cpuAndNeuralEngine
-            let loaded = try? MLModel(contentsOf: Self.compiledURL, configuration: config)
-            defaults.removeObject(forKey: Self.pendingKey)
-            return loaded
+            // The new model isn't here yet or doesn't load on this phone: keep timing lyrics with the stock one.
+            guard wanted.version != Source.stock.version, Source.stock.isSetUp else { return nil }
+            return Self.load(.stock)
         }
         loadTask = task
         let loaded = await task.value
@@ -226,9 +240,10 @@ actor ForcedAligner {
     /// Downloads the model's files without setting it up, so the download can run alongside the speech model's while
     /// the memory-heavy setup waits until the speech model is ready.
     func downloadOnly() async {
-        guard model == nil, loadTask == nil, !FileManager.default.fileExists(atPath: Self.compiledURL.path) else { return }
+        let wanted = Source.wanted
+        guard model == nil, loadTask == nil, !wanted.isSetUp else { return }
         Self.publish(.downloading, fraction: 0)
-        if await Self.downloadPackage() {
+        if await Self.downloadPackage(wanted) {
             Self.publish(.downloaded, fraction: 1)
         } else {
             lastFailure = Date()
@@ -236,12 +251,45 @@ actor ForcedAligner {
         }
     }
 
-    private static func downloadPackage() async -> Bool {
+    private static func downloadAndCompile(_ source: Source) async {
         let fm = FileManager.default
-        let total = Double(packageFiles.reduce(0) { $0 + $1.bytes })
+        publish(.downloading, fraction: 0)
+        guard await downloadPackage(source) else { return }
+        publish(.preparing, fraction: 1)
+        guard let compiled = try? await MLModel.compileModel(at: source.packageURL) else { return }
+        try? fm.removeItem(at: source.compiledURL)
+        guard (try? fm.moveItem(at: compiled, to: source.compiledURL)) != nil else { return }
+        try? fm.removeItem(at: source.packageURL)
+    }
+
+    private static func load(_ source: Source) -> MLModel? {
+        publish(.preparing, fraction: 1)
+        let defaults = UserDefaults.standard
+        defaults.set(launchID, forKey: pendingKey)
+        defaults.synchronize()
+        let config = MLModelConfiguration()
+        // Not the graphics chip: iOS blocks it in the background, and songs are timed on the home screen too.
+        config.computeUnits = .cpuAndNeuralEngine
+        let loaded = try? MLModel(contentsOf: source.compiledURL, configuration: config)
+        defaults.removeObject(forKey: pendingKey)
+        return loaded
+    }
+
+    /// Each aligner takes about 630 MB, so older ones are deleted once a newer one has loaded.
+    private static func removeOtherModels(keeping source: Source) {
+        let fm = FileManager.default
+        for url in (try? fm.contentsOfDirectory(at: modelsFolder, includingPropertiesForKeys: nil)) ?? []
+        where ["mlmodelc", "mlpackage"].contains(url.pathExtension) && url.lastPathComponent != source.compiledURL.lastPathComponent {
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    private static func downloadPackage(_ source: Source) async -> Bool {
+        let fm = FileManager.default
+        let total = Double(source.files.reduce(0) { $0 + $1.bytes })
         var done = 0.0
-        for file in packageFiles {
-            let dest = packageURL.appendingPathComponent(file.path)
+        for file in source.files {
+            let dest = source.packageURL.appendingPathComponent(file.path)
             if let size = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value, size == file.bytes {
                 done += Double(file.bytes)
                 continue
@@ -249,7 +297,7 @@ actor ForcedAligner {
             let before = done
             let bytes = Double(file.bytes)
             let reporter = DownloadProgressReporter(onProgress: { ForcedAligner.publishProgress((before + bytes * $0) / total) })
-            guard let url = URL(string: repoBase + file.path),
+            guard let url = URL(string: source.baseURL + file.path),
                   let fetched = try? await URLSession.shared.download(from: url, delegate: reporter),
                   (fetched.1 as? HTTPURLResponse)?.statusCode == 200 else {
                 return false

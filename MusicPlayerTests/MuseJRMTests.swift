@@ -399,10 +399,31 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertNil(SongAudioListener.whisperLanguageHint(title: "Crazy my Beat", artist: "Coda"))
         XCTAssertNil(SongAudioListener.whisperLanguageHint(title: "月亮代表我的心", artist: nil), "Han-only text stays on auto-detect")
 
-        XCTAssertEqual(SongAudioListener.speechPromptHint(title: "stay", artist: "datfootdive - Topic"), "stay — datfootdive")
-        XCTAssertEqual(SongAudioListener.speechPromptHint(title: "crazy my beat - Google Search", artist: ""), "crazy my beat")
-        XCTAssertEqual(SongAudioListener.speechPromptHint(title: "Lemon (Official Video)", artist: "Unknown Artist"), "Lemon")
-        XCTAssertNil(SongAudioListener.speechPromptHint(title: nil, artist: "Coda"))
+        XCTAssertEqual(LyricHint.header(title: "stay", artist: "datfootdive - Topic"), "datfootdive - stay.")
+        XCTAssertEqual(LyricHint.header(title: "Lemon (Official Video)", artist: "Kenshi Yonezu"), "Kenshi Yonezu - Lemon.")
+        XCTAssertNil(LyricHint.header(title: "Lemon", artist: "Unknown Artist"), "The model never saw a hint without an artist")
+        XCTAssertNil(LyricHint.header(title: nil, artist: "Coda"))
+    }
+
+    func testLyricHintMatchesTrainingFormat() {
+        let lines = [
+            LyricHint.Line(text: "too old", time: 5), LyricHint.Line(text: "first", time: 40),
+            LyricHint.Line(text: " second ", time: 45), LyricHint.Line(text: "third", time: 50),
+            LyricHint.Line(text: "inside the window", time: 60)
+        ]
+        XCTAssertEqual(LyricHint.previousLines(lines, before: 58), ["second", "third"])
+        XCTAssertEqual(LyricHint.previousLines(lines, before: 0), [])
+        XCTAssertEqual(LyricHint.text(header: "Artist - Title.", previous: ["second", "third"]), " Artist - Title. second third")
+        XCTAssertEqual(LyricHint.trimmed(Array(0..<200)), Array(80..<200), "The end of the hint is kept, not the start")
+    }
+
+    func testModelCatalogParsing() {
+        let good = #"{"lyrics":{"variant":"musejrm-lyrics-v59","hints":true},"aligner":{"version":"musejrm-aligner-v56","package":"musejrm-aligner-v56/a.mlpackage","files":[{"path":"Data/com.apple.CoreML/weights/weight.bin","bytes":10}]}}"#
+        XCTAssertEqual(ModelCatalog.parse(Data(good.utf8))?.lyrics?.variant, "musejrm-lyrics-v59")
+        XCTAssertNil(ModelCatalog.parse(Data(good.replacingOccurrences(of: "musejrm-aligner-v56/a", with: "../a").utf8)))
+        XCTAssertNil(ModelCatalog.parse(Data("not json".utf8)))
+        XCTAssertEqual(SpeechModelBackgroundDownloader.repoID(forVariant: "musejrm-lyrics-v59"), ModelCatalog.repoID)
+        XCTAssertEqual(SpeechModelBackgroundDownloader.repoID(forVariant: "openai_whisper-base"), "argmaxinc/whisperkit-coreml")
     }
 
     func testOnlyPublishedTimingIsScoredForAccuracy() {

@@ -1253,19 +1253,18 @@ final class SyncedLyricsService {
                     audioDuration: item.durationSeconds
                 )
                 if eval.shouldFallbackToWhisper {
-                    // Re-transcribe once using the title, artist, and nearby downloaded lyric lines as a Whisper prompt
-                    // (capped at ~200 tokens) so remixes / sped-up takes / different mixes get a fair second pass.
+                    // Re-transcribe once with the downloaded lines before each 30 s window as the hint
+                    // (see LyricHint) so remixes / sped-up takes / different mixes get a fair second pass.
                     let hintLines = bestDownloaded.lines
                         .filter { !$0.isInstrumentalBreak && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                        .prefix(12)
-                        .map(\.text)
+                        .map { LyricHint.Line(text: $0.text, time: $0.startTime) }
                     let hintedSummary = await Self.listenSummaryBounded(
                         to: item.fileURL,
                         titleHint: rawTitle,
                         artistHint: rawArtist.isEmpty ? nil : rawArtist,
                         maxSeconds: 15 * 60,
                         timeoutSeconds: 40.0,
-                        lyricHintLines: hintLines
+                        lyricHintLines: bestDownloaded.isTimeSynced ? hintLines : nil
                     )
                     guard !Task.isCancelled else { return }
                     if !hintedSummary.words.isEmpty {
@@ -1356,7 +1355,7 @@ final class SyncedLyricsService {
         artistHint: String?,
         maxSeconds: Double,
         timeoutSeconds: Double,
-        lyricHintLines: [String]? = nil
+        lyricHintLines: [LyricHint.Line]? = nil
     ) async -> SongAudioListener.ListenSummary {
         final class SummaryGate: @unchecked Sendable {
             private let lock = NSLock()

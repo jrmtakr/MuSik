@@ -99,43 +99,12 @@ actor WhisperTranscriptionEngine {
 
     /// Whisper large-v3 turbo (compressed, 632 MB): far more accurate on sung and rapped lyrics than small. If it
     /// can't load on this phone, small and then base are used instead.
-    static let primaryVariantName = "openai_whisper-large-v3-v20240930_turbo_632MB"
+    static let stockVariantName = "openai_whisper-large-v3-v20240930_turbo_632MB"
+    /// The model to use: the user's own trained one once the catalog names it, otherwise the stock one.
+    nonisolated static var primaryVariantName: String { ModelCatalog.current?.lyrics?.variant ?? stockVariantName }
     /// Saved onto finalized lyrics so shipping a newer Whisper model triggers a one-time re-check on low-confidence tracks.
-    nonisolated static let currentModelVersion = primaryVariantName
-    /// Maximum prompt tokens passed to `DecodingOptions.promptTokens` (~200 tokens keeps Whisper focused without bloating context).
-    nonisolated static let maxPromptTokens = 200
-
-    /// Builds a clean Whisper context prompt from song title, artist, and nearby lyric or previously transcribed lines.
-    nonisolated static func buildTranscriptionPrompt(
-        title: String?,
-        artist: String?,
-        nearbyLines: [String] = [],
-        maxChars: Int = 680
-    ) -> String? {
-        var parts: [String] = []
-        let cleanTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanTitle.isEmpty && !cleanArtist.isEmpty {
-            parts.append("\(cleanTitle) by \(cleanArtist).")
-        } else if !cleanTitle.isEmpty {
-            parts.append("\(cleanTitle).")
-        } else if !cleanArtist.isEmpty {
-            parts.append("\(cleanArtist).")
-        }
-
-        let cleanedLines = nearbyLines
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if !cleanedLines.isEmpty {
-            parts.append(cleanedLines.joined(separator: " / "))
-        }
-        guard !parts.isEmpty else { return nil }
-        let combined = parts.joined(separator: " ")
-        if combined.count <= maxChars {
-            return combined
-        }
-        return String(combined.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    /// Stays on the old name until the new model is on the phone, so lyrics are never tagged with a model that didn't run.
+    nonisolated static var currentModelVersion: String { primaryModelOnPhone ? primaryVariantName : stockVariantName }
     static let fallbackVariantNames = ["openai_whisper-small", "openai_whisper-base"]
     private static let savedFolderDefaultsKey = "musejrm.whisper.modelFolder.v3"
     /// Time cap for loading/compiling the model on device (the download itself is not capped). The first setup of
@@ -156,12 +125,12 @@ actor WhisperTranscriptionEngine {
     }
 
     /// The big model's largest file is on the phone (from a download or a restored copy).
-    static var primaryModelOnPhone: Bool {
+    nonisolated static var primaryModelOnPhone: Bool {
         let folder = SpeechModelBackgroundDownloader.variantFolder(base: modelsBaseURL, variant: primaryVariantName)
         return FileManager.default.fileExists(atPath: folder.appendingPathComponent("AudioEncoder.mlmodelc/weights/weight.bin").path)
     }
 
-    private static var modelsBaseURL: URL {
+    nonisolated private static var modelsBaseURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("WhisperModels", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -216,6 +185,7 @@ actor WhisperTranscriptionEngine {
     func downloadNow() async -> Bool {
         lastFailureAt = nil
         await ModelKeeper.shared.skipRestore()
+        await ModelCatalog.refresh()
         // All models download at the same time.
         async let separator = VocalSeparator.shared.loadedModel()
         async let alignerFiles: Void = ForcedAligner.shared.downloadOnly()
@@ -284,6 +254,7 @@ actor WhisperTranscriptionEngine {
             Self.publish(.notDownloaded, fraction: 0)
             return
         }
+        await ModelCatalog.refresh()
         // The vocal separation model (about 33 MB) downloads alongside the speech model, so both are ready together.
         async let separator = VocalSeparator.shared.loadedModel()
         // The word timing model (about 630 MB) downloads at the same time too, and is set up once the speech model
@@ -374,12 +345,14 @@ actor WhisperTranscriptionEngine {
         maxSeconds: Double = 15 * 60,
         allowDownload: Bool = false,
         languageHint: String? = nil,
-        promptHint: String? = nil,
+        hintHeader: String? = nil,
+        hintLines: [LyricHint.Line] = [],
         onProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
     ) async -> TranscriptionSummary? {
         // The same song is often listened to twice in a row (identifying it, then checking lyric timing while it
         // plays). Reuse the recent result instead of running separation and the speech model again.
-        let cacheKey = Self.transcriptCacheKey(for: fileURL)
+        // Listening again with downloaded lines as hints is a different listen, so it isn't answered from the first one.
+        let cacheKey = Self.transcriptCacheKey(for: fileURL).map { hintLines.isEmpty ? $0 : $0 + "|hinted" }
         // Reusable when it already covered the whole song, or at least as much as is asked for now.
         if let cacheKey, let cached = recentTranscripts[cacheKey],
            cached.wholeSong || cached.coveredSeconds >= maxSeconds - 0.5 {
@@ -404,7 +377,8 @@ actor WhisperTranscriptionEngine {
                 maxSeconds: runSeconds,
                 allowDownload: allowDownload,
                 languageHint: languageHint,
-                promptHint: promptHint,
+                hintHeader: hintHeader,
+                hintLines: hintLines,
                 onProgress: onProgress
             )
         }
@@ -456,7 +430,8 @@ actor WhisperTranscriptionEngine {
         maxSeconds: Double,
         allowDownload: Bool,
         languageHint: String?,
-        promptHint: String?,
+        hintHeader: String?,
+        hintLines: [LyricHint.Line],
         onProgress: (@Sendable (Int, Int, Double) -> Void)?
     ) async -> TranscriptionSummary? {
         // One song is listened to at a time, the playing song first: skipping through several songs used to listen
@@ -519,14 +494,20 @@ actor WhisperTranscriptionEngine {
             noSpeechThreshold: 0.92,
             chunkingStrategy: nil
         )
-        // Context hint (title, artist, and optional nearby downloaded or previous transcribed lines), capped at ~200 tokens.
-        if let promptHint, !promptHint.isEmpty, let tokenizer = kit.tokenizer {
-            let promptTokens = tokenizer.encode(text: " " + promptHint)
-                .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
-            if !promptTokens.isEmpty {
-                options.promptTokens = Array(promptTokens.prefix(Self.maxPromptTokens))
-            }
+        // Hints only go to a model that was trained with them; any other model gets worse.
+        let isOwnModel = kit.modelFolder?.lastPathComponent == ModelCatalog.current?.lyrics?.variant
+        if isOwnModel, let tokenizer = kit.tokenizer {
+            options.suppressTokens = Self.suppressedTokens(modelFolder: kit.modelFolder, tokenizer: tokenizer)
         }
+        let hintHeader = (isOwnModel && ModelCatalog.current?.lyrics?.hints == true) ? hintHeader : nil
+        func hintTokens(previous: [String]) -> [Int]? {
+            guard let hintHeader, let tokenizer = kit.tokenizer else { return nil }
+            let tokens = tokenizer.encode(text: LyricHint.text(header: hintHeader, previous: previous))
+                .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+            return tokens.isEmpty ? nil : LyricHint.trimmed(tokens)
+        }
+        // The first window has no lines before it.
+        options.promptTokens = hintTokens(previous: [])
 
         onProgress?(1, totalChunks, totalSec)
         // Parallel listening: split the song into overlapping 30s slices (every part of the song is kept, nothing
@@ -569,21 +550,49 @@ actor WhisperTranscriptionEngine {
             // Cap parallel slice workers to 2 so Neural Engine overlaps CPU prep without doubling/tripling
             // CoreML decoder memory (which caused iOS Jetsam 298 terminations on 8 GB iPhones too).
             sliceOptions.concurrentWorkerCount = 2
-            var arrays = slices.map { Array(pcm.samples[$0.start..<$0.end]) }
-            let outcomes = await kit.transcribeWithResults(
-                audioArrays: arrays,
-                decodeOptions: sliceOptions,
-                callback: { progress in
-                    let step = max(1, min(totalChunks, progress.windowId + 1))
-                    onProgress?(step, totalChunks, totalSec)
-                    return !Task.isCancelled
+            func store(_ results: [TranscriptionResult], slice: TranscriptionSlice) {
+                sliceResultSets.append((results, Double(slice.start) / Double(sampleRate), slice.keepStart..<slice.keepEnd))
+            }
+            if hintHeader != nil, hintLines.isEmpty {
+                // No downloaded lines: each window is hinted with the last lines heard in the one before it, so the
+                // windows have to run in order.
+                var previous: [String] = []
+                for (index, slice) in slices.enumerated() {
+                    guard !Task.isCancelled else { break }
+                    var windowOptions = sliceOptions
+                    windowOptions.promptTokens = hintTokens(previous: previous)
+                    previous = []
+                    if let results = try? await kit.transcribe(
+                        audioArray: Array(pcm.samples[slice.start..<slice.end]),
+                        decodeOptions: windowOptions,
+                        callback: { _ in !Task.isCancelled }
+                    ) {
+                        store(results, slice: slice)
+                        previous = Self.hintableLines(from: results)
+                    }
+                    onProgress?(min(totalChunks, index + 1), totalChunks, totalSec)
                 }
-            )
-            arrays.removeAll(keepingCapacity: false)
-            for (index, outcome) in outcomes.enumerated() where index < slices.count {
-                if case .success(let results) = outcome {
-                    let slice = slices[index]
-                    sliceResultSets.append((results, Double(slice.start) / Double(sampleRate), slice.keepStart..<slice.keepEnd))
+            } else {
+                var arrays = slices.map { Array(pcm.samples[$0.start..<$0.end]) }
+                let windowOptions: [DecodingOptions?] = slices.map { slice in
+                    var own = sliceOptions
+                    own.promptTokens = hintTokens(
+                        previous: LyricHint.previousLines(hintLines, before: Double(slice.start) / Double(sampleRate))
+                    )
+                    return own
+                }
+                let outcomes = await kit.transcribeWithOptions(
+                    audioArrays: arrays,
+                    decodeOptionsArray: windowOptions,
+                    callback: { progress in
+                        let step = max(1, min(totalChunks, progress.windowId + 1))
+                        onProgress?(step, totalChunks, totalSec)
+                        return !Task.isCancelled
+                    }
+                )
+                arrays.removeAll(keepingCapacity: false)
+                for (index, outcome) in outcomes.enumerated() where index < slices.count {
+                    if case .success(let results) = outcome { store(results, slice: slices[index]) }
                 }
             }
             guard !sliceResultSets.isEmpty else { return nil }
@@ -713,21 +722,8 @@ actor WhisperTranscriptionEngine {
                         noSpeechThreshold: 0.96,
                         chunkingStrategy: nil
                     )
-                    if let tokenizer = kit.tokenizer {
-                        let existingSnippet = words.prefix(24).map(\.rawText).joined(separator: " ")
-                        let rescuePrompt = Self.buildTranscriptionPrompt(
-                            title: promptHint,
-                            artist: nil,
-                            nearbyLines: existingSnippet.isEmpty ? [] : [existingSnippet]
-                        )
-                        if let rescuePrompt, !rescuePrompt.isEmpty {
-                            let rescueTokens = tokenizer.encode(text: " " + rescuePrompt)
-                                .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
-                            if !rescueTokens.isEmpty {
-                                rescueOpts.promptTokens = Array(rescueTokens.prefix(Self.maxPromptTokens))
-                            }
-                        }
-                    }
+                    rescueOpts.promptTokens = hintTokens(previous: [])
+                    rescueOpts.suppressTokens = options.suppressTokens
                     if let rescueResults = try? await kit.transcribe(audioArray: rescueSamples, decodeOptions: rescueOpts) {
                         let rescued = extractWords(from: rescueResults, timeUpperBound: firstWordTime - 0.15).words
                         if !rescued.isEmpty {
@@ -746,6 +742,32 @@ actor WhisperTranscriptionEngine {
             avgNoSpeechProb: avgNoSpeech,
             durationSeconds: totalSec
         )
+    }
+
+    /// The last lines of a window worth passing on. Repetition loops and near-silence aren't, or one bad window
+    /// would spoil every window after it.
+    nonisolated static func hintableLines(from results: [TranscriptionResult]) -> [String] {
+        results.flatMap(\.segments)
+            .filter { $0.noSpeechProb < 0.8 && $0.compressionRatio < 2.4 }
+            .map {
+                $0.text.replacingOccurrences(of: #"<\|[^>]+\|>"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            .filter { !$0.isEmpty }
+            .suffix(LyricHint.lineCount)
+    }
+
+    /// The tokens the model's own settings block, minus parentheses, which it was trained to use for ad-libs.
+    private static func suppressedTokens(modelFolder: URL?, tokenizer: WhisperTokenizer) -> [Int] {
+        guard let url = modelFolder?.appendingPathComponent("generation_config.json"),
+              let data = try? Data(contentsOf: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let blocked = json["suppress_tokens"] as? [Int] else { return [] }
+        let parentheses = ["(", ")", " (", " )", "((", "))", " ((", "),", ")."].compactMap { text -> Int? in
+            let ids = tokenizer.encode(text: text).filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+            return ids.count == 1 ? ids[0] : nil
+        }
+        return blocked.filter { !parentheses.contains($0) }
     }
 
     private static let transcribeLogger = Logger(subsystem: "com.personal.musicplayer.offline", category: "SpeechModel")
@@ -887,6 +909,7 @@ actor WhisperTranscriptionEngine {
         if let loaded {
             self.whisperKit = loaded
             self.hasVerifiedReady = true
+            if loadedTier == .neuralEngine { Self.removeReplacedModels(keeping: loaded.modelFolder) }
             self.lastFailureAt = nil
             if self.activeTranscriptions == 0 {
                 self.scheduleIdleUnload()
@@ -1087,6 +1110,7 @@ actor WhisperTranscriptionEngine {
         return try? await WhisperKit.download(
             variant: variant,
             downloadBase: modelsBaseURL,
+            from: SpeechModelBackgroundDownloader.repoID(forVariant: variant),
             progressCallback: { progress in publish(.downloading, fraction: progress.fractionCompleted) }
         )
     }
@@ -1134,12 +1158,25 @@ actor WhisperTranscriptionEngine {
         whisperKit = attempt.kit
         loadedTier = attempt.tier
         UserDefaults.standard.set(folder, forKey: Self.savedFolderDefaultsKey)
+        if attempt.tier == .neuralEngine { Self.removeReplacedModels(keeping: attempt.kit.modelFolder) }
         Self.publish(.ready, fraction: 1, detail: "model=\(Self.primaryVariantName) chip=\(attempt.tier.name) upgraded")
         if attempt.tier != .neuralEngine {
             // The big model replaced a stand-in but isn't on the Neural Engine yet: carry straight on with that.
             lastUpgradeAttempt = nil
             Task { await self.upgradeIfNeeded() }
         }
+    }
+
+    /// Deletes the big models that the user's own model replaced (about 630 MB each), once it runs on the Neural Engine.
+    private static func removeReplacedModels(keeping folder: URL?) {
+        guard let kept = folder?.lastPathComponent, kept.hasPrefix("musejrm-"), kept == primaryVariantName else { return }
+        let fm = FileManager.default
+        let own = SpeechModelBackgroundDownloader.variantFolder(base: modelsBaseURL, variant: kept).deletingLastPathComponent()
+        for url in (try? fm.contentsOfDirectory(at: own, includingPropertiesForKeys: nil)) ?? []
+        where url.lastPathComponent.hasPrefix("musejrm-") && url.lastPathComponent != kept {
+            try? fm.removeItem(at: url)
+        }
+        try? fm.removeItem(at: SpeechModelBackgroundDownloader.variantFolder(base: modelsBaseURL, variant: stockVariantName))
     }
 
     private var upgrading = false

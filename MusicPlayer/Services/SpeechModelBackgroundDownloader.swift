@@ -8,7 +8,12 @@ import os
 final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     static let shared = SpeechModelBackgroundDownloader()
     static let sessionIdentifier = "com.personal.musicplayer.offline.speechmodel"
-    static let repoID = "argmaxinc/whisperkit-coreml"
+    static let stockRepoID = "argmaxinc/whisperkit-coreml"
+
+    /// The user's own models live in their own repository; everything else is a stock WhisperKit model.
+    static func repoID(forVariant variant: String) -> String {
+        variant.hasPrefix("musejrm-") ? ModelCatalog.repoID : stockRepoID
+    }
     private static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "SpeechModel")
 
     struct RemoteFile: Decodable, Equatable, Sendable {
@@ -56,7 +61,7 @@ final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegat
 
     static func variantFolder(base: URL, variant: String) -> URL {
         base.appendingPathComponent("models", isDirectory: true)
-            .appendingPathComponent(repoID, isDirectory: true)
+            .appendingPathComponent(repoID(forVariant: variant), isDirectory: true)
             .appendingPathComponent(variant, isDirectory: true)
     }
 
@@ -64,13 +69,14 @@ final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegat
         let encoded = remotePath.split(separator: "/").map {
             String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
         }.joined(separator: "/")
-        return URL(string: "https://huggingface.co/\(repoID)/resolve/main/\(encoded)")
+        let variant = remotePath.split(separator: "/").first.map(String.init) ?? ""
+        return URL(string: "https://huggingface.co/\(repoID(forVariant: variant))/resolve/main/\(encoded)")
     }
 
     /// The local file a finished download belongs at, worked out from its URL alone so downloads that finish
     /// after the app was relaunched still land in the right place.
     static func destination(forRemoteURL url: URL, base: URL) -> URL? {
-        let marker = "/\(repoID)/resolve/main/"
+        let marker = "/resolve/main/"
         let path = url.path
         guard let range = path.range(of: marker) else { return nil }
         let remotePath = String(path[range.upperBound...])
@@ -107,7 +113,7 @@ final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegat
     /// Downloads every file of `variant` that's missing. Returns the model folder, or nil if the listing or any
     /// file failed (the caller then falls back to WhisperKit's own download).
     func download(variant: String, base: URL, progress: @escaping @Sendable (Double) -> Void) async -> URL? {
-        guard let listURL = URL(string: "https://huggingface.co/api/models/\(Self.repoID)/tree/main/\(variant)?recursive=true"),
+        guard let listURL = URL(string: "https://huggingface.co/api/models/\(Self.repoID(forVariant: variant))/tree/main/\(variant)?recursive=true"),
               let fetched = try? await URLSession.shared.data(from: listURL),
               (fetched.1 as? HTTPURLResponse)?.statusCode == 200,
               let listing = try? JSONDecoder().decode([RemoteFile].self, from: fetched.0) else {
