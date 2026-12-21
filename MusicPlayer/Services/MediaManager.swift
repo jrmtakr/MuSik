@@ -11,7 +11,6 @@ struct RemoteStreamCandidate: Sendable, Equatable {
     let isVideo: Bool
 }
 
-@Observable
 struct ListeningHistoryEntry: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
     let title: String
@@ -43,6 +42,7 @@ struct ListeningHistoryEntry: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+@Observable
 final class MediaManager {
     static let shared = MediaManager()
 
