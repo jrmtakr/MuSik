@@ -159,13 +159,219 @@ struct LookupSongMatch: Identifiable, Hashable, Sendable {
     let artworkURL: URL?
 }
 
+struct LookupGenreMatch: Identifiable, Hashable, Sendable {
+    let id: String
+    let displayName: String
+    let subtitle: String
+    let systemImage: String
+    let accentName: String
+    let iTunesGenreID: Int?
+    let deezerGenreID: Int?
+    let searchTerms: [String]
+    let aliases: [String]
+}
+
+enum LookupGenreCatalog {
+    static let allGenres: [LookupGenreMatch] = [
+        LookupGenreMatch(
+            id: "rock", displayName: "Rock", subtitle: "Popular & Classic Rock Hits",
+            systemImage: "guitars.fill", accentName: "red",
+            iTunesGenreID: 21, deezerGenreID: 152,
+            searchTerms: ["popular rock hits", "classic rock anthems"],
+            aliases: ["rock", "rock music", "rock radio", "rock songs", "rock hits"]
+        ),
+        LookupGenreMatch(
+            id: "classic-rock", displayName: "Classic Rock", subtitle: "70s, 80s & 90s Rock Legends",
+            systemImage: "guitars.fill", accentName: "orange",
+            iTunesGenreID: 21, deezerGenreID: 152,
+            searchTerms: ["classic rock", "queen led zeppelin fleetwood mac", "ac dc nirvana guns n roses"],
+            aliases: ["classic rock", "70s rock", "80s rock", "90s rock", "dad rock"]
+        ),
+        LookupGenreMatch(
+            id: "hip-hop", displayName: "Hip-Hop & Rap", subtitle: "Top Rap & Hip-Hop Anthems",
+            systemImage: "waveform.path.ecg", accentName: "purple",
+            iTunesGenreID: 18, deezerGenreID: 116,
+            searchTerms: ["hip hop hits", "rap anthems"],
+            aliases: ["hip hop", "hip-hop", "hiphop", "rap", "rap music", "hip hop radio", "rap radio", "trap", "drill"]
+        ),
+        LookupGenreMatch(
+            id: "pop", displayName: "Pop", subtitle: "Chart-Topping Pop Hits",
+            systemImage: "sparkles", accentName: "pink",
+            iTunesGenreID: 14, deezerGenreID: 132,
+            searchTerms: ["top pop hits", "pop radio"],
+            aliases: ["pop", "pop music", "pop radio", "top 40", "pop hits"]
+        ),
+        LookupGenreMatch(
+            id: "rnb", displayName: "R&B & Soul", subtitle: "Smooth R&B & Modern Soul",
+            systemImage: "heart.fill", accentName: "indigo",
+            iTunesGenreID: 15, deezerGenreID: 165,
+            searchTerms: ["r&b hits", "soul music"],
+            aliases: ["r&b", "rnb", "r and b", "soul", "r&b soul", "neo soul", "rnb radio"]
+        ),
+        LookupGenreMatch(
+            id: "alternative", displayName: "Alternative", subtitle: "Alt-Rock & Modern Classics",
+            systemImage: "bolt.fill", accentName: "teal",
+            iTunesGenreID: 20, deezerGenreID: 85,
+            searchTerms: ["alternative rock hits", "alt rock"],
+            aliases: ["alternative", "alt", "alt rock", "alternative rock", "grunge", "punk", "punk rock"]
+        ),
+        LookupGenreMatch(
+            id: "indie", displayName: "Indie", subtitle: "Indie Pop & Indie Rock Favorites",
+            systemImage: "music.mic", accentName: "mint",
+            iTunesGenreID: 20, deezerGenreID: 85,
+            searchTerms: ["indie rock hits", "indie pop tame impala arctic monkeys", "mac demarco clairo"],
+            aliases: ["indie", "indie rock", "indie pop", "indie music", "shoegaze"]
+        ),
+        LookupGenreMatch(
+            id: "electronic", displayName: "Electronic & EDM", subtitle: "Dance, House & Electronic Bangers",
+            systemImage: "dial.high.fill", accentName: "cyan",
+            iTunesGenreID: 7, deezerGenreID: 106,
+            searchTerms: ["edm hits", "electronic dance"],
+            aliases: ["electronic", "edm", "dance", "house", "techno", "dubstep", "trance", "electro", "club"]
+        ),
+        LookupGenreMatch(
+            id: "metal", displayName: "Metal", subtitle: "Heavy Metal & Hard Rock",
+            systemImage: "flame.fill", accentName: "red",
+            iTunesGenreID: 1153, deezerGenreID: 464,
+            searchTerms: ["heavy metal hits", "metallica slipknot iron maiden", "hard rock metal"],
+            aliases: ["metal", "heavy metal", "hard rock", "metalcore", "thrash metal", "nu metal"]
+        ),
+        LookupGenreMatch(
+            id: "country", displayName: "Country", subtitle: "Top Country Hits & Classics",
+            systemImage: "sun.max.fill", accentName: "orange",
+            iTunesGenreID: 6, deezerGenreID: 84,
+            searchTerms: ["country hits", "modern country"],
+            aliases: ["country", "country music", "country radio", "americana", "folk"]
+        ),
+        LookupGenreMatch(
+            id: "jazz", displayName: "Jazz", subtitle: "Timeless Jazz & Smooth Standards",
+            systemImage: "music.quarternote.3", accentName: "brown",
+            iTunesGenreID: 11, deezerGenreID: 129,
+            searchTerms: ["jazz classics", "miles davis john coltrane"],
+            aliases: ["jazz", "jazz music", "smooth jazz", "jazz radio", "bebop", "blues", "funk"]
+        ),
+        LookupGenreMatch(
+            id: "latin", displayName: "Latin & Reggaeton", subtitle: "Reggaeton, Bachata & Latin Hits",
+            systemImage: "flame", accentName: "orange",
+            iTunesGenreID: 12, deezerGenreID: 197,
+            searchTerms: ["reggaeton hits", "latin pop bad bunny"],
+            aliases: ["latin", "reggaeton", "spanish", "salsa", "bachata", "corridos", "musica mexicana"]
+        ),
+        LookupGenreMatch(
+            id: "kpop", displayName: "K-Pop", subtitle: "Global K-Pop Chart Hits",
+            systemImage: "star.fill", accentName: "pink",
+            iTunesGenreID: 51, deezerGenreID: 16,
+            searchTerms: ["k-pop hits", "bts blackpink newjeans stray kids"],
+            aliases: ["kpop", "k-pop", "k pop", "korean pop"]
+        ),
+        LookupGenreMatch(
+            id: "jpop", displayName: "J-Pop & Anime", subtitle: "Japanese Pop & Anime Openings",
+            systemImage: "sparkles.tv", accentName: "purple",
+            iTunesGenreID: 27, deezerGenreID: 16,
+            searchTerms: ["j-pop hits", "yoasobi kenshi yonezu ado", "anime opening hits"],
+            aliases: ["jpop", "j-pop", "j pop", "anime", "anime music", "anime ost", "japanese"]
+        ),
+        LookupGenreMatch(
+            id: "afrobeats", displayName: "Afrobeats", subtitle: "Afrobeats & Amapiano Anthems",
+            systemImage: "globe.europe.africa.fill", accentName: "green",
+            iTunesGenreID: 19, deezerGenreID: 2,
+            searchTerms: ["afrobeats hits", "burna boy wizkid rema tems"],
+            aliases: ["afrobeats", "afrobeat", "afropop", "amapiano", "african"]
+        ),
+        LookupGenreMatch(
+            id: "lofi", displayName: "Lo-Fi & Chill", subtitle: "Chill Beats to Study & Relax",
+            systemImage: "moon.stars.fill", accentName: "indigo",
+            iTunesGenreID: nil, deezerGenreID: nil,
+            searchTerms: ["lofi hip hop chill", "nujabes j dilla chillhop", "lo-fi study beats"],
+            aliases: ["lofi", "lo-fi", "lo fi", "chill", "chillhop", "study music", "ambient"]
+        ),
+        LookupGenreMatch(
+            id: "phonk", displayName: "Phonk", subtitle: "Drift Phonk & Brazilian Phonk",
+            systemImage: "car.fill", accentName: "purple",
+            iTunesGenreID: nil, deezerGenreID: nil,
+            searchTerms: ["drift phonk", "kordhell dvrst phonk", "brazilian phonk"],
+            aliases: ["phonk", "drift phonk", "brazilian phonk", "gym phonk"]
+        ),
+        LookupGenreMatch(
+            id: "reggae", displayName: "Reggae", subtitle: "Roots Reggae & Dancehall",
+            systemImage: "leaf.fill", accentName: "green",
+            iTunesGenreID: 24, deezerGenreID: 144,
+            searchTerms: ["reggae hits", "bob marley dancehall"],
+            aliases: ["reggae", "dancehall", "dub", "ska"]
+        ),
+        LookupGenreMatch(
+            id: "classical", displayName: "Classical", subtitle: "Orchestral & Piano Masterpieces",
+            systemImage: "pianokeys", accentName: "blue",
+            iTunesGenreID: 5, deezerGenreID: 98,
+            searchTerms: ["classical piano masterpieces", "mozart beethoven chopin"],
+            aliases: ["classical", "orchestra", "piano", "symphony", "instrumental"]
+        ),
+        LookupGenreMatch(
+            id: "soundtrack", displayName: "Soundtrack & OST", subtitle: "Movie & Video Game Soundtracks",
+            systemImage: "film.fill", accentName: "blue",
+            iTunesGenreID: 16, deezerGenreID: 173,
+            searchTerms: ["movie soundtrack hits", "video game soundtrack ost", "hans zimmer c418"],
+            aliases: ["soundtrack", "ost", "video game", "video game music", "gaming", "movie soundtrack", "scores"]
+        )
+    ]
+
+    static let quickBrowseGenres: [LookupGenreMatch] = {
+        let featuredIDs = ["rock", "hip-hop", "pop", "rnb", "electronic", "indie", "metal", "country", "jazz", "latin", "kpop", "jpop", "lofi", "soundtrack"]
+        return featuredIDs.compactMap { id in allGenres.first(where: { $0.id == id }) }
+    }()
+
+    nonisolated static func match(query: String) -> LookupGenreMatch? {
+        let cleaned = query
+            .lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        guard cleaned.count >= 2 else { return nil }
+
+        // Direct alias match first (e.g. "rock", "hip hop", "r&b", "kpop", "rock radio")
+        if let exact = allGenres.first(where: { genre in
+            genre.displayName.lowercased() == cleaned || genre.aliases.contains(cleaned)
+        }) {
+            return exact
+        }
+
+        // Strip trailing "radio", "songs", "music", "playlist", "mix", "hits" and check again
+        let stripped = cleaned
+            .replacingOccurrences(of: #"\s+(radio|songs|music|playlist|mix|hits|vibes|tracks)$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if stripped != cleaned, !stripped.isEmpty {
+            if let match = allGenres.first(where: { genre in
+                genre.displayName.lowercased() == stripped || genre.aliases.contains(stripped)
+            }) {
+                return match
+            }
+        }
+        return nil
+    }
+}
+
 struct LookupCatalogResults: Sendable {
     let artists: [LookupArtistMatch]
     let albums: [ArtistReleaseItem]
     let songs: [LookupSongMatch]
+    let genreMatch: LookupGenreMatch?
+    let genreTracks: [LookupSongMatch]
+
+    init(
+        artists: [LookupArtistMatch],
+        albums: [ArtistReleaseItem],
+        songs: [LookupSongMatch],
+        genreMatch: LookupGenreMatch? = nil,
+        genreTracks: [LookupSongMatch] = []
+    ) {
+        self.artists = artists
+        self.albums = albums
+        self.songs = songs
+        self.genreMatch = genreMatch
+        self.genreTracks = genreTracks
+    }
 
     var isEmpty: Bool {
-        artists.isEmpty && albums.isEmpty && songs.isEmpty
+        artists.isEmpty && albums.isEmpty && songs.isEmpty && genreTracks.isEmpty
     }
 }
 
@@ -2153,10 +2359,18 @@ final class TrendingArtistsService {
             return LookupCatalogResults(artists: [], albums: [], songs: [])
         }
 
+        let matchedGenre = LookupGenreCatalog.match(query: trimmed)
+
         async let artistsTask = Self.searchITunesArtists(encoded: encoded)
         async let albumsTask = Self.searchITunesAlbums(encoded: encoded)
         async let songsTask = Self.searchITunesSongs(encoded: encoded)
-        let (remoteArtists, albums, songs) = await (artistsTask, albumsTask, songsTask)
+        async let genreTracksTask: [LookupSongMatch] = {
+            if let matchedGenre {
+                return await Self.fetchGenrePopularTracks(for: matchedGenre)
+            }
+            return []
+        }()
+        let (remoteArtists, albums, songs, genreTracks) = await (artistsTask, albumsTask, songsTask, genreTracksTask)
 
         // Enrich artist matches with cached artist artwork or matching album/song artwork.
         var artByArtistKey: [String: URL] = [:]
@@ -2214,8 +2428,136 @@ final class TrendingArtistsService {
         return LookupCatalogResults(
             artists: Array(mergedArtists.prefix(8)),
             albums: Array(rankedAlbums.prefix(8)),
-            songs: Array(rankedSongs.prefix(8))
+            songs: Array(rankedSongs.prefix(8)),
+            genreMatch: matchedGenre,
+            genreTracks: genreTracks
         )
+    }
+
+    /// Fetches a large randomized pool (40–80 tracks) of real popular songs in the matched genre
+    /// by combining Apple iTunes Genre Top Songs RSS, Deezer Genre Charts, and curated iTunes queries.
+    nonisolated static func fetchGenrePopularTracks(for genre: LookupGenreMatch) async -> [LookupSongMatch] {
+        async let itunesRSS: [LookupSongMatch] = {
+            guard let gid = genre.iTunesGenreID else { return [] }
+            return await fetchITunesGenreRSSTracks(genreID: gid)
+        }()
+        async let deezerChart: [LookupSongMatch] = {
+            guard let did = genre.deezerGenreID else { return [] }
+            return await fetchDeezerGenreChartTracks(genreID: did)
+        }()
+        async let searchFallback: [LookupSongMatch] = {
+            guard genre.iTunesGenreID == nil || genre.searchTerms.count >= 2 else { return [] }
+            var combined: [LookupSongMatch] = []
+            for term in genre.searchTerms.prefix(2) {
+                if let enc = term.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+                    let hits = await searchITunesSongs(encoded: enc)
+                    combined.append(contentsOf: hits)
+                }
+            }
+            return combined
+        }()
+
+        let (rss, dz, fb) = await (itunesRSS, deezerChart, searchFallback)
+        let pool = rss + dz + fb
+
+        var seen = Set<String>()
+        var deduped: [LookupSongMatch] = []
+        deduped.reserveCapacity(pool.count)
+        for song in pool {
+            if Self.isUnofficialCoverOrTribute(title: song.title, artist: song.artistName, album: song.albumName) {
+                continue
+            }
+            let key = "\(ArtistDatabase.normalizeLookupKey(song.title))|\(ArtistDatabase.normalizeLookupKey(song.artistName))"
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            deduped.append(song)
+        }
+        deduped.shuffle()
+        return Array(deduped.prefix(65))
+    }
+
+    nonisolated private static func fetchITunesGenreRSSTracks(genreID: Int) async -> [LookupSongMatch] {
+        guard let url = URL(string: "https://itunes.apple.com/us/rss/topsongs/limit=50/genre=\(genreID)/json") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 7
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let feed = json["feed"] as? [String: Any],
+              let entries = feed["entry"] as? [[String: Any]] else {
+            return []
+        }
+
+        var out: [LookupSongMatch] = []
+        for entry in entries {
+            let title = (entry["im:name"] as? [String: Any])?["label"] as? String ?? ""
+            let artist = (entry["im:artist"] as? [String: Any])?["label"] as? String ?? ""
+            guard !title.isEmpty, !artist.isEmpty else { continue }
+            let album = ((entry["im:collection"] as? [String: Any])?["im:name"] as? [String: Any])?["label"] as? String
+            let idVal = ((entry["id"] as? [String: Any])?["attributes"] as? [String: Any])?["im:id"] as? String ?? "\(title)|\(artist)"
+            let images = entry["im:image"] as? [[String: Any]] ?? []
+            let rawArt = (images.last?["label"] as? String)
+                .map { $0.replacingOccurrences(of: "170x170bb", with: "600x600bb").replacingOccurrences(of: "100x100bb", with: "600x600bb") }
+            var durationSecs: Double?
+            if let links = entry["link"] as? [[String: Any]] {
+                for l in links {
+                    if let durDict = l["im:duration"] as? [String: Any],
+                       let msStr = durDict["label"] as? String,
+                       let ms = Double(msStr), ms > 10_000 {
+                        durationSecs = ms / 1000.0
+                        break
+                    }
+                }
+            }
+            out.append(LookupSongMatch(
+                id: "itunes-rss-\(idVal)",
+                title: title,
+                artistName: artist,
+                albumName: album,
+                durationSeconds: durationSecs,
+                artworkURL: rawArt.flatMap(URL.init(string:))
+            ))
+        }
+        return out
+    }
+
+    nonisolated private static func fetchDeezerGenreChartTracks(genreID: Int) async -> [LookupSongMatch] {
+        guard let url = URL(string: "https://api.deezer.com/chart/\(genreID)/tracks?limit=50") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 7
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = json["data"] as? [[String: Any]] else {
+            return []
+        }
+
+        var out: [LookupSongMatch] = []
+        for row in rows {
+            let title = row["title"] as? String ?? ""
+            let artistDict = row["artist"] as? [String: Any]
+            let artist = artistDict?["name"] as? String ?? ""
+            guard !title.isEmpty, !artist.isEmpty else { continue }
+            let albumDict = row["album"] as? [String: Any]
+            let album = albumDict?["title"] as? String
+            let artStr = (albumDict?["cover_xl"] as? String)
+                ?? (albumDict?["cover_big"] as? String)
+                ?? (albumDict?["cover_medium"] as? String)
+            let dur = (row["duration"] as? NSNumber)?.doubleValue
+            let rowID = (row["id"] as? NSNumber)?.stringValue ?? "\(title)|\(artist)"
+            out.append(LookupSongMatch(
+                id: "dz-genre-\(rowID)",
+                title: title,
+                artistName: artist,
+                albumName: album,
+                durationSeconds: dur,
+                artworkURL: artStr.flatMap(URL.init(string:))
+            ))
+        }
+        return out
     }
 
     /// Ranks Lookup song matches so queries like "Last Call Kanye West" always put Kanye West's

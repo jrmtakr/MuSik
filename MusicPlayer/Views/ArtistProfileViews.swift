@@ -1053,6 +1053,8 @@ struct LookupTabView: View {
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>?
     @State private var busySongID: String?
+    @State private var isStartingRadio = false
+    @State private var displayedGenreTracks: [LookupSongMatch] = []
     @FocusState private var isSearchFocused: Bool
 
     var body: some View {
@@ -1116,7 +1118,7 @@ struct LookupTabView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Search any artist, album, or song", text: $query)
+                TextField("Search artist, album, song, or genre (e.g. Rock)", text: $query)
                     .textInputAutocapitalization(.words)
                     .autocorrectionDisabled()
                     .submitLabel(.search)
@@ -1189,6 +1191,46 @@ struct LookupTabView: View {
             }
         }
 
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Genres & Radio")
+                .font(.headline)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LookupGenreCatalog.quickBrowseGenres) { genre in
+                        Button {
+                            AppHaptics.selection()
+                            query = genre.displayName
+                            isSearchFocused = false
+                            scheduleSearch(for: genre.displayName, immediate: true)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: genre.systemImage)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(genreAccentColor(genre.accentName))
+                                Text(genre.displayName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                genreAccentColor(genre.accentName).opacity(0.14),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    genreAccentColor(genre.accentName).opacity(0.28),
+                                    lineWidth: 0.8
+                                )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+
         if !trendingService.artists.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Trending Artists")
@@ -1243,6 +1285,11 @@ struct LookupTabView: View {
 
     @ViewBuilder
     private var liveResultsContent: some View {
+        if let genre = results.genreMatch, !displayedGenreTracks.isEmpty {
+            genreRadioHeroCard(genre: genre, tracks: displayedGenreTracks)
+            genrePopularSongsSection(genre: genre, tracks: displayedGenreTracks)
+        }
+
         if !results.artists.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Artists")
@@ -1442,6 +1489,211 @@ struct LookupTabView: View {
         }
     }
 
+    private func genreAccentColor(_ name: String) -> Color {
+        switch name {
+        case "red": return .red
+        case "orange": return .orange
+        case "purple": return .purple
+        case "pink": return .pink
+        case "indigo": return .indigo
+        case "teal": return .teal
+        case "mint": return .mint
+        case "cyan": return .cyan
+        case "green": return .green
+        case "brown": return .brown
+        default: return .blue
+        }
+    }
+
+    private func genreRadioHeroCard(genre: LookupGenreMatch, tracks: [LookupSongMatch]) -> some View {
+        let tint = genreAccentColor(genre.accentName)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(.white.opacity(0.18))
+                        .frame(width: 54, height: 54)
+                    Image(systemName: genre.systemImage)
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.caption.weight(.bold))
+                        Text("GENRE RADIO")
+                            .font(.caption2.weight(.heavy))
+                            .tracking(0.8)
+                    }
+                    .foregroundStyle(.white.opacity(0.85))
+
+                    Text("\(genre.displayName) Radio")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    Text("\(tracks.count) popular tracks • Endless auto-queue")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
+                }
+
+                Spacer()
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    guard !isStartingRadio else { return }
+                    AppHaptics.medium()
+                    isStartingRadio = true
+                    showPlayerSheet = true
+                    let snapshot = tracks
+                    Task {
+                        _ = await DiscoverQueueService.shared.startGenreRadio(genre: genre, tracks: snapshot)
+                        isStartingRadio = false
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        if isStartingRadio {
+                            ProgressView()
+                                .tint(tint)
+                                .scaleEffect(0.85)
+                        } else {
+                            Image(systemName: "play.fill")
+                        }
+                        Text("Play \(genre.displayName) Radio")
+                            .font(.subheadline.weight(.bold))
+                    }
+                    .foregroundStyle(tint)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isStartingRadio)
+
+                Button {
+                    AppHaptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        displayedGenreTracks.shuffle()
+                    }
+                } label: {
+                    Image(systemName: "shuffle")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(.white.opacity(0.22), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Shuffle Genre Songs")
+            }
+        }
+        .padding(16)
+        .background(
+            LinearGradient(
+                colors: [tint, tint.opacity(0.72), Color.black.opacity(0.65)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            ),
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
+        .shadow(color: tint.opacity(0.28), radius: 12, y: 5)
+    }
+
+    private func genrePopularSongsSection(genre: LookupGenreMatch, tracks: [LookupSongMatch]) -> some View {
+        let previewTracks = Array(tracks.prefix(20))
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Popular \(genre.displayName) Songs")
+                    .font(.headline)
+                Spacer()
+                Button {
+                    AppHaptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        displayedGenreTracks.shuffle()
+                    }
+                } label: {
+                    Label("Mix", systemImage: "shuffle")
+                        .font(.caption.weight(.semibold))
+                }
+            }
+
+            VStack(spacing: 0) {
+                ForEach(Array(previewTracks.enumerated()), id: \.element.id) { idx, song in
+                    let localMatch = offlineSongMatch(title: song.title)
+                    Button {
+                        AppHaptics.selection()
+                        showPlayerSheet = true
+                        busySongID = song.id
+                        let snapshot = tracks
+                        Task {
+                            _ = await DiscoverQueueService.shared.startGenreRadio(
+                                genre: genre,
+                                tracks: snapshot,
+                                startAt: idx
+                            )
+                            busySongID = nil
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            AsyncImage(url: song.artworkURL) { img in
+                                img.resizable().scaledToFill()
+                            } placeholder: {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.secondary.opacity(0.2))
+                                    .overlay {
+                                        Image(systemName: "music.note")
+                                            .foregroundStyle(.secondary)
+                                    }
+                            }
+                            .frame(width: 44, height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(song.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    if localMatch != nil {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                                let durText = song.durationSeconds.map { MediaTimeFormatter.format($0) }
+                                let sub = [song.artistName, durText].compactMap { $0 }.joined(separator: " • ")
+                                Text(sub)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if busySongID == song.id {
+                                ProgressView().scaleEffect(0.8)
+                            } else {
+                                Image(systemName: "play.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(genreAccentColor(genre.accentName))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if idx < previewTracks.count - 1 {
+                        Divider().padding(.leading, 68)
+                    }
+                }
+            }
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+    }
+
     private func artistAvatar(url: URL?, name: String) -> some View {
         AsyncImage(url: url) { img in
             img.resizable().scaledToFill()
@@ -1474,6 +1726,7 @@ struct LookupTabView: View {
         guard trimmed.count >= 2 else {
             isSearching = false
             results = LookupCatalogResults(artists: [], albums: [], songs: [])
+            displayedGenreTracks = []
             return
         }
         isSearching = true
@@ -1485,6 +1738,7 @@ struct LookupTabView: View {
             let found = await trendingService.searchCatalog(query: trimmed)
             guard !Task.isCancelled else { return }
             results = found
+            displayedGenreTracks = found.genreTracks
             isSearching = false
         }
     }

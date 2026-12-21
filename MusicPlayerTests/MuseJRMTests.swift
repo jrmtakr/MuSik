@@ -4857,4 +4857,16 @@ final class MuseJRMTests: XCTestCase {
         // English / Latin-script lyrics must return nil (no redundant subtitle)
         XCTAssertNil(LyricsPronunciationHelper.pronunciation(for: "Flashing lights, lights, lights"))
     }
+
+    func testLookupGenreCatalogMatching() {
+        XCTAssertEqual(LookupGenreCatalog.match(query: "rock")?.id, "rock")
+        XCTAssertEqual(LookupGenreCatalog.match(query: "Rock Radio")?.id, "rock")
+        XCTAssertEqual(LookupGenreCatalog.match(query: "classic rock")?.id, "classic-rock")
+        XCTAssertEqual(LookupGenreCatalog.match(query: "hip hop")?.id, "hip-hop")
+        XCTAssertEqual(LookupGenreCatalog.match(query: "r&b")?.id, "rnb")
+        XCTAssertEqual(LookupGenreCatalog.match(query: "kpop")?.id, "kpop")
+        XCTAssertEqual(LookupGenreCatalog.match(query: "lofi")?.id, "lofi")
+        XCTAssertNil(LookupGenreCatalog.match(query: "Kanye West"))
+        XCTAssertNil(LookupGenreCatalog.match(query: "Flashing Lights"))
+    }
 }

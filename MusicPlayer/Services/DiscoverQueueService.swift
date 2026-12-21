@@ -257,6 +257,113 @@ final class DiscoverQueueService {
         }
     }
 
+    /// Starts a Genre Radio station with a massive shuffled auto-queue (40–65 popular tracks)
+    /// and immediately begins playing the selected track (or a random first track).
+    func startGenreRadio(
+        genre: LookupGenreMatch,
+        tracks: [LookupSongMatch],
+        startAt index: Int? = nil
+    ) async -> Bool {
+        guard !tracks.isEmpty else { return false }
+        let mm = MediaManager.shared
+
+        let chosenIndex: Int
+        let remaining: [LookupSongMatch]
+        if let idx = index, tracks.indices.contains(idx) {
+            chosenIndex = idx
+            var rest = Array(tracks[(idx + 1)...]) + Array(tracks[..<idx])
+            rest.shuffle()
+            remaining = rest
+        } else {
+            let shuffled = tracks.shuffled()
+            chosenIndex = 0
+            remaining = Array(shuffled.dropFirst())
+            let first = shuffled[0]
+            return await launchGenreRadio(genre: genre, first: first, remaining: remaining, mediaManager: mm)
+        }
+
+        return await launchGenreRadio(
+            genre: genre,
+            first: tracks[chosenIndex],
+            remaining: remaining,
+            mediaManager: mm
+        )
+    }
+
+    private func launchGenreRadio(
+        genre: LookupGenreMatch,
+        first: LookupSongMatch,
+        remaining: [LookupSongMatch],
+        mediaManager mm: MediaManager
+    ) async -> Bool {
+        refreshTask?.cancel()
+        prefetchTask?.cancel()
+        isLoading = false
+        statusMessage = nil
+
+        seedKey = "genre-radio::\(genre.id)"
+        seedTitle = "\(genre.displayName) Radio"
+        seedArtist = genre.displayName
+        usedSeedVideoIDs.removeAll()
+
+        let localItems = mm.items
+        let queueItems: [DiscoverQueueItem] = remaining.map { song in
+            let normTitle = ArtistDatabase.normalizeLookupKey(song.title)
+            let normArtist = ArtistDatabase.normalizeLookupKey(song.artistName)
+            let localPath = localItems.first(where: {
+                !$0.relativePath.hasPrefix("__remote__/")
+                && ArtistDatabase.normalizeLookupKey($0.displayTitle) == normTitle
+                && (normArtist.isEmpty || ArtistDatabase.normalizeLookupKey($0.artist ?? "") == normArtist)
+            })?.relativePath
+            let durText: String? = song.durationSeconds.map { secs in
+                let total = max(0, Int(secs.rounded()))
+                return String(format: "%d:%02d", total / 60, total % 60)
+            }
+            return DiscoverQueueItem(
+                id: "genre-\(genre.id)-\(song.id)",
+                videoID: nil,
+                title: song.title,
+                artist: song.artistName,
+                album: song.albumName,
+                artworkURL: song.artworkURL,
+                durationSeconds: song.durationSeconds,
+                durationText: durText,
+                kind: .song,
+                localRelativePath: localPath,
+                relationReason: "\(genre.displayName) Radio"
+            )
+        }
+
+        items = queueItems
+        isAutoPlayEnabled = true
+        enterDiscoverPlaybackMode(preservingPlaylistID: mm.activePlaylistID)
+        mm.statusMessage = "\(genre.displayName) Radio: \(queueItems.count + 1) tracks queued"
+
+        let firstNormTitle = ArtistDatabase.normalizeLookupKey(first.title)
+        let firstNormArtist = ArtistDatabase.normalizeLookupKey(first.artistName)
+        if let local = localItems.first(where: {
+            !$0.relativePath.hasPrefix("__remote__/")
+            && ArtistDatabase.normalizeLookupKey($0.displayTitle) == firstNormTitle
+            && (firstNormArtist.isEmpty || ArtistDatabase.normalizeLookupKey($0.artist ?? "") == firstNormArtist)
+        }) {
+            return mm.play(local)
+        }
+
+        mm.preparePendingRemoteTrack(
+            title: first.title,
+            artist: first.artistName,
+            artworkURL: first.artworkURL,
+            durationSeconds: first.durationSeconds
+        )
+        return await TrendingArtistsService.shared.playArtistTrackAdFree(
+            title: first.title,
+            artist: first.artistName,
+            isVideo: false,
+            artworkURL: first.artworkURL,
+            expectedDurationSeconds: first.durationSeconds
+        )
+    }
+
     // MARK: - Playback Tracking & Auto-Refresh
 
     /// The queue screen reads this on every redraw; working it out compared every item's cleaned title against the
@@ -519,7 +626,24 @@ final class DiscoverQueueService {
 
         guard let videoID = discoverItem.videoID,
               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(videoID)") else {
-            return false
+            // Genre Radio / catalog-seeded Discover tracks have no pre-resolved YouTube videoID yet:
+            // resolve and stream them directly via TrendingArtistsService (with auto-cache & artwork).
+            recordPlayedDiscoverItem(discoverItem)
+            if let removedIndex, removedIndex < items.count, items[removedIndex].id == discoverItem.id {
+                items.remove(at: removedIndex)
+            }
+            let started = await TrendingArtistsService.shared.playArtistTrackAdFree(
+                title: discoverItem.title,
+                artist: discoverItem.artist,
+                isVideo: discoverItem.kind == .video,
+                artworkURL: discoverItem.artworkURL,
+                expectedDurationSeconds: discoverItem.durationSeconds
+            )
+            lastPlayAttemptStartedPlayback = started
+            if !started && autoAdvanceOnFailure && !items.isEmpty {
+                return await playNextAutoDiscover(after: mm.currentItem, forceAdvance: true)
+            }
+            return started
         }
 
         let preferVideo = discoverItem.kind == .video || (mm.currentItem?.isVideo == true)
