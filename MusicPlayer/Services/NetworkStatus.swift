@@ -85,7 +85,20 @@ final class NetworkStatus: @unchecked Sendable {
         try? await Task.sleep(nanoseconds: 1_000_000_000)
         while Date() < deadline {
             if saveMayStart(bufferedAhead: MediaManager.shared.bufferedAheadSeconds) { return }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    /// On Wi-Fi, lets the save begin the moment the song is audible, or after `limit` seconds if it isn't by then.
+    @MainActor
+    static func waitUntilSongIsPlaying(
+        limit: TimeInterval = 2.2,
+        position: @MainActor () -> Double = { MediaManager.shared.currentTime }
+    ) async {
+        let deadline = Date().addingTimeInterval(limit)
+        while Date() < deadline, !Task.isCancelled {
+            if position() > 0.05 { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 
