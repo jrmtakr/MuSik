@@ -81,7 +81,7 @@ def phone_report(address: str) -> dict:
 def original_model(training: Path, variant: str) -> Path:
     wanted = variant.removeprefix("musejrm-lyrics-")
     for weights in (training / "runs").glob("turbo-lyrics-v*/merged/model.safetensors"):
-        if version_name(weights, weights.parent.parent) == wanted:
+        if (wanted + "-").startswith(version_name(weights, weights.parent.parent) + "-"):
             return weights.parent
     sys.exit(f"The original of {variant} isn't in the training folder any more, so there's nothing to compare with.")
 
