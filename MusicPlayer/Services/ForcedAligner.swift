@@ -370,8 +370,8 @@ actor ForcedAligner {
         defer {
             if let cleanup = readable.cleanupURL { try? FileManager.default.removeItem(at: cleanup) }
         }
-        let duration = (try? await AVURLAsset(url: readable.url).load(.duration).seconds) ?? 0
-        guard duration.isFinite, duration > 5, duration <= VocalSeparator.maxSeparatedSeconds else {
+        let duration = await VocalSeparator.songSeconds(of: readable.url)
+        guard duration > 5, duration <= VocalSeparator.maxSeparatedSeconds else {
             Self.log(String(format: "MJRM align skipped: length %.0fs file=%@", duration, fileURL.lastPathComponent))
             return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: String(format: "duration %.0fs out of range", duration))
         }

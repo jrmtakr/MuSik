@@ -387,8 +387,8 @@ actor WhisperTranscriptionEngine {
         // Listen to the whole song once (when it isn't very long), even if only the start was asked for: the rest
         // is asked for moments later anyway, and listening once is much faster than listening two or three times.
         var runSeconds = maxSeconds
-        if let duration = try? await AVURLAsset(url: fileURL).load(.duration).seconds,
-           duration.isFinite, duration > maxSeconds, duration <= VocalSeparator.maxSeparatedSeconds {
+        let duration = await VocalSeparator.songSeconds(of: fileURL)
+        if duration > maxSeconds, duration <= VocalSeparator.maxSeparatedSeconds {
             runSeconds = duration + 1
         }
         let task = Task {

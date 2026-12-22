@@ -12,7 +12,7 @@ packages:
     exactVersion: 6.1.4
   WhisperKit:
     url: https://github.com/argmaxinc/WhisperKit.git
-    exactVersion: 1.1.1
+    exactVersion: 1.2.0
 targets:
   MusicPlayer:
     type: application

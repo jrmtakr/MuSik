@@ -320,13 +320,44 @@ actor VocalSeparator {
     /// memory low.
     static let maxSeparatedSeconds: Double = 8 * 60
 
+    private static let measured = OSAllocatedUnfairLock(initialState: [String: Double]())
+
+    /// How long the song really is, or 0 if it can't be read. Some downloaded .m4a files claim twice their length,
+    /// which made a 5-minute song look too long to separate or time. Only a length over the limit is checked, by
+    /// reading the file through.
+    nonisolated static func songSeconds(of url: URL) async -> Double {
+        let asset = AVURLAsset(url: url)
+        guard let claimed = try? await asset.load(.duration).seconds, claimed.isFinite, claimed > 0 else { return 0 }
+        guard claimed > maxSeparatedSeconds, claimed <= maxSeparatedSeconds * 2.1 else { return claimed }
+        let key = cacheKey(for: url)
+        if let key, let known = measured.withLock({ $0[key] }) { return known }
+        guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
+              let reader = try? AVAssetReader(asset: asset) else { return claimed }
+        let rate = 8_000.0
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return claimed }
+        reader.add(output)
+        guard reader.startReading() else { return claimed }
+        var frames = 0
+        while let buffer = output.copyNextSampleBuffer() { frames += CMSampleBufferGetNumSamples(buffer) }
+        guard reader.status == .completed, frames > 0 else { return claimed }
+        let real = min(claimed, Double(frames) / rate)
+        if let key { measured.withLock { $0[key] = real } }
+        return real
+    }
+
     /// The vocals of `fileURL` (first `maxSeconds`), mono at 16 kHz for the speech model, or nil if separation
     /// isn't available.
     func vocals16k(from fileURL: URL, maxSeconds: Double) async -> [Float]? {
         guard AppSettings.isLyricAnalysisEnabled else { return nil }
         guard let model = await loadedModel() else { return nil }
-        let duration = (try? await AVURLAsset(url: fileURL).load(.duration).seconds) ?? 0
-        guard duration.isFinite, duration > 0 else { return nil }
+        let duration = await Self.songSeconds(of: fileURL)
+        guard duration > 0 else { return nil }
         let wanted = max(0, Int(maxSeconds * 16_000))
         // A song is listened to several times (identifying it, checking lyrics, timing words), often at once. Separate
         // the whole song a single time and hand every caller the part it asked for.
