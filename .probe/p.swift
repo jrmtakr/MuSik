@@ -1,6 +1,5 @@
 import AVFoundation
-let sem = DispatchSemaphore(value: 0)
-Task {
+Task.detached {
   for f in CommandLine.arguments.dropFirst() {
     let u = URL(fileURLWithPath: f)
     let a = AVURLAsset(url: u)
@@ -13,12 +12,12 @@ Task {
     item.forwardPlaybackEndTime = CMTime(seconds: 60.05, preferredTimescale: 600)
     var ended = false
     let o = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: nil) { _ in ended = true }
-    try? await Task.sleep(nanoseconds: 1_000_000_000)
+    try? await Task.sleep(nanoseconds: 3_000_000_000)
     _ = await p.seek(to: CMTime(seconds: 57, preferredTimescale: 600))
     p.play(); try? await Task.sleep(nanoseconds: 6_000_000_000)
     print("::notice title=\(f) player::status=\(item.status.rawValue) duration=\(item.duration.seconds) endFired=\(ended) at=\(p.currentTime().seconds)")
     NotificationCenter.default.removeObserver(o)
   }
-  sem.signal()
+  exit(0)
 }
-sem.wait()
+dispatchMain()
