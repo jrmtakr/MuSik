@@ -5428,6 +5428,8 @@ final class MuseJRMTests: XCTestCase {
         let download = dir.appendingPathComponent("download.m4a")
         try data.write(to: download)
         XCTAssertTrue(FFmpegMediaService.hasFragmentedMP4Layout(at: download))
+        let untouchedLength = try await AVURLAsset(url: download).load(.duration).seconds
+        print("MJRM Apple length of an untouched 60 s fragmented file: \(untouchedLength)")
         let result = try XCTUnwrap(FFmpegMediaService.validateDownloadedMedia(at: download, expectedDurationSeconds: 60))
         XCTAssertTrue(result.didRepairInflatedHeader)
         XCTAssertEqual(result.durationSeconds, 60, accuracy: 0.2)

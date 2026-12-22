@@ -8,8 +8,17 @@ enum LyricsLengthMigration {
             .appendingPathComponent("LyricsCache", isDirectory: true)
     }
 
-    @MainActor
+    /// Runs right away on the main thread, so the copy exists before the lyrics view asks for the new name.
     static func keepLyrics(for item: MediaItem, trueDuration: Double) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { copyLyrics(for: item, trueDuration: trueDuration) }
+        } else {
+            Task { @MainActor in copyLyrics(for: item, trueDuration: trueDuration) }
+        }
+    }
+
+    @MainActor
+    private static func copyLyrics(for item: MediaItem, trueDuration: Double) {
         func key(_ seconds: Double) -> String {
             var copy = item
             copy.durationSeconds = seconds
