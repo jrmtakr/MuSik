@@ -1766,6 +1766,87 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(WebMediaDownloader.piecesAtOnce, 6)
     }
 
+    // MARK: - Fast caching
+
+    private func streamFromLoopback(
+        _ mode: RangeTestServer.Mode, body: Data, pieceBytes: Int64 = WebMediaDownloader.wholeSongPieceBytes
+    ) async throws -> (file: Data, written: Int64, total: Int64?, served: Int) {
+        let server = try RangeTestServer(body: body, mode: mode)
+        defer { server.stop() }
+        let port = try await server.start()
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).bin")
+        FileManager.default.createFile(atPath: dest.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: dest) }
+        let handle = try FileHandle(forWritingTo: dest)
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/song"))
+        let out = await WebMediaDownloader.streamLargePieces(
+            from: url, headers: [:], handle: handle, expectedTotal: nil, pieceBytes: pieceBytes, onProgress: nil
+        )
+        try handle.close()
+        return (try Data(contentsOf: dest), out.written, out.total, server.requestCount)
+    }
+
+    private func fakeSong(_ count: Int) -> Data {
+        Data((0..<count).map { UInt8(truncatingIfNeeded: ($0 &* 31) ^ ($0 >> 8)) | 0x80 })
+    }
+
+    func testWholeSongArrivesInOneRequest() async throws {
+        let song = fakeSong(3_400_000)
+        let out = try await streamFromLoopback(.normal, body: song)
+        XCTAssertEqual(out.file, song)
+        XCTAssertEqual(out.total, Int64(song.count))
+        XCTAssertEqual(out.served, 1)
+    }
+
+    func testLongFileIsJoinedFromSeveralPiecesExactly() async throws {
+        let song = fakeSong(1_000_001)
+        let out = try await streamFromLoopback(.normal, body: song, pieceBytes: 300_000)
+        XCTAssertEqual(out.file, song)
+        XCTAssertEqual(out.served, 4)
+    }
+
+    func testRefusedOrCutOffDownloadKeepsOnlyGoodBeginning() async throws {
+        let song = fakeSong(500_000)
+        let refused = try await streamFromLoopback(.refuse, body: song)
+        XCTAssertEqual(refused.written, 0)
+        XCTAssertTrue(refused.file.isEmpty)
+
+        let ignoredRange = try await streamFromLoopback(.ignoreRange, body: song)
+        XCTAssertEqual(ignoredRange.written, 0, "A 200 reply is left to the older path")
+
+        let cut = try await streamFromLoopback(.cutOff(after: 200_000), body: song)
+        XCTAssertLessThan(cut.written, Int64(song.count))
+        XCTAssertEqual(cut.file, song.prefix(Int(cut.written)))
+    }
+
+    func testClientsAreCheckedAtTheSameTimeAndKeepTheirOrder() async throws {
+        let lists = try (0..<3).map { i in
+            [DetectedBrowserMedia(url: try XCTUnwrap(URL(string: "https://example.com/\(i)")), isHLS: false, isAudio: true)]
+        }
+        let running = PeakCounter()
+        let out = await YouTubeStreamResolver.probeAll(lists, preferAudio: true) { streams, _ in
+            await running.enter()
+            try? await Task.sleep(nanoseconds: streams[0].url.lastPathComponent == "0" ? 600_000_000 : 300_000_000)
+            await running.leave()
+            return streams
+        }
+        XCTAssertEqual(out.map { $0.first?.url.lastPathComponent }, ["0", "1", "2"])
+        let peak = await running.peak
+        XCTAssertEqual(peak, 3)
+    }
+
+    func testFinishedDownloadIsSavedUnderTheLookedUpName() async {
+        let given = WebMediaDownloader.ImportNames(title: "Raw (Official Video)", artist: "SomeChannel", uploader: nil, releaseTags: nil)
+        let lookup = Task { () -> SongIdentificationService.ResolvedYouTubeName in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            return .init(title: "Raw", artist: "Artist", uploader: "SomeChannel", smallLabels: ["Live"], nameSource: "test", isVerified: true)
+        }
+        let looked = await WebMediaDownloader.importNames(from: lookup, otherwise: given)
+        XCTAssertEqual(looked, .init(title: "Raw", artist: "Artist", uploader: "SomeChannel", releaseTags: ["Live"]))
+        let plain = await WebMediaDownloader.importNames(from: nil, otherwise: given)
+        XCTAssertEqual(plain, given)
+    }
+
     func testLyricTimingIsOnUnlessTurnedOff() {
         let key = "musicplayer.lyrics.analysisEnabled"
         let saved = UserDefaults.standard.object(forKey: key)
@@ -5792,5 +5873,96 @@ final class MuseJRMTests: XCTestCase {
         )
         XCTAssertFalse(toDelete.contains("queued_next.m4a"), "Active/queued tracks must never be deleted by Smart Storage")
         XCTAssertTrue(toDelete.contains("evictable_old.m4a"))
+    }
+}
+
+private actor PeakCounter {
+    private var now = 0
+    private(set) var peak = 0
+    func enter() { now += 1; peak = max(peak, now) }
+    func leave() { now -= 1 }
+}
+
+/// A tiny local web server that answers Range requests, for download tests that must not touch the internet.
+private final class RangeTestServer: @unchecked Sendable {
+    enum Mode { case normal, refuse, ignoreRange, cutOff(after: Int) }
+
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "range-test-server")
+    private let body: Data
+    private let mode: Mode
+    private var served = 0
+
+    init(body: Data, mode: Mode) throws {
+        self.body = body
+        self.mode = mode
+        listener = try NWListener(using: .tcp)
+    }
+
+    var requestCount: Int { queue.sync { served } }
+
+    func stop() { listener.cancel() }
+
+    func start() async throws -> UInt16 {
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { return }
+            connection.start(queue: self.queue)
+            self.readRequest(connection, soFar: Data())
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            var resumed = false
+            listener.stateUpdateHandler = { [listener] state in
+                guard !resumed else { return }
+                if case .ready = state {
+                    resumed = true
+                    continuation.resume(returning: listener.port?.rawValue ?? 0)
+                } else if case .failed(let error) = state {
+                    resumed = true
+                    continuation.resume(throwing: error)
+                }
+            }
+            listener.start(queue: queue)
+        }
+    }
+
+    private func readRequest(_ connection: NWConnection, soFar: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, done, error in
+            guard let self, let data, error == nil else { return connection.cancel() }
+            let request = soFar + data
+            guard let text = String(data: request, encoding: .utf8), text.contains("\r\n\r\n") else {
+                return done ? connection.cancel() : self.readRequest(connection, soFar: request)
+            }
+            self.served += 1
+            self.reply(connection, to: text)
+        }
+    }
+
+    private func reply(_ connection: NWConnection, to request: String) {
+        var start = 0
+        var end = body.count - 1
+        if let line = request.components(separatedBy: "\r\n").first(where: { $0.lowercased().hasPrefix("range: bytes=") }) {
+            let parts = line.dropFirst("range: bytes=".count).split(separator: "-")
+            start = Int(parts[0]) ?? 0
+            end = min(end, parts.count > 1 ? Int(parts[1]) ?? end : end)
+        }
+        var status = "206 Partial Content"
+        var payload = body.subdata(in: start..<(end + 1))
+        var length = payload.count
+        switch mode {
+        case .normal: break
+        case .refuse:
+            status = "403 Forbidden"
+            payload = Data()
+            length = 0
+        case .ignoreRange:
+            status = "200 OK"
+            payload = body
+            length = body.count
+        case .cutOff(let after):
+            payload = payload.prefix(after)
+        }
+        let head = "HTTP/1.1 \(status)\r\nContent-Type: audio/mp4\r\nContent-Length: \(length)\r\n"
+            + "Content-Range: bytes \(start)-\(end)/\(body.count)\r\nConnection: close\r\n\r\n"
+        connection.send(content: Data(head.utf8) + payload, completion: .contentProcessed { _ in connection.cancel() })
     }
 }
