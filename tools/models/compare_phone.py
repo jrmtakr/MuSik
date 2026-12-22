@@ -26,6 +26,25 @@ def words(text: str) -> list[str]:
     return re.sub(r"[^\w\s']", " ", text.lower().replace("\u2019", "'")).split()
 
 
+def without_loops(text: list[str]) -> list[str]:
+    """Both models sometimes get stuck repeating a phrase. Counting every repeat would drown the real differences, so
+    a phrase of up to 8 words said more than 4 times in a row counts twice."""
+    out, i = [], 0
+    while i < len(text):
+        for size in range(1, 9):
+            phrase, count = text[i:i + size], 1
+            while len(phrase) == size and text[i + count * size:i + (count + 1) * size] == phrase:
+                count += 1
+            if count > 4:
+                out += phrase * 2
+                i += count * size
+                break
+        else:
+            out.append(text[i])
+            i += 1
+    return out
+
+
 def differences(a: list[str], b: list[str]) -> int:
     row = list(range(len(b) + 1))
     for i, x in enumerate(a, 1):
@@ -143,7 +162,8 @@ def main():
         song_words, song_diff, examples = 0, 0, []
         for window in song["windows"]:
             clip = audio[round(window["start"] * 16000):round(window["end"] * 16000)]
-            here, phone = words(transcribe(processor, model, clip, window["hintTokens"])), words(re.sub(r"<\|[^>]*\|>", " ", window["text"]))
+            here = without_loops(words(transcribe(processor, model, clip, window["hintTokens"])))
+            phone = without_loops(words(re.sub(r"<\|[^>]*\|>", " ", window["text"])))
             wrong = differences(here, phone)
             song_words += max(len(here), len(phone))
             song_diff += wrong
