@@ -1764,18 +1764,24 @@ enum YouTubeStreamResolver {
 
         // Adaptive H.264/HEVC Video + Best AAC M4A Audio
         if let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] {
-            let sortedAudio = adaptive.compactMap { fmt -> (bitrate: Int, url: URL, ext: String, label: String)? in
+            let sortedAudio = adaptive.compactMap { fmt -> (isAACLC: Bool, bitrate: Int, url: URL, ext: String, label: String)? in
                 guard let mime = (fmt["mimeType"] as? String)?.lowercased(),
                       mime.contains("audio/mp4"),
                       let urlStr = fmt["url"] as? String,
                       let audioURL = URL(string: urlStr) else {
                     return nil
                 }
+                // Prefer AAC-LC (mp4a.40.2, e.g. itag 140) over HE-AAC SBR (mp4a.40.5, e.g. itag 139)
+                // for full fidelity and native AVAudioFile frame-length accuracy.
+                let isAACLC = !mime.contains("mp4a.40.5")
                 let bitrate = (fmt["bitrate"] as? NSNumber)?.intValue ?? 0
                 let kbps = bitrate > 0 ? "\(bitrate / 1000)kbps" : ""
                 let label = kbps.isEmpty ? "Audio (.m4a)" : "Audio .m4a (\(kbps))"
-                return (bitrate, audioURL, "m4a", label)
-            }.sorted { $0.bitrate > $1.bitrate }
+                return (isAACLC, bitrate, audioURL, "m4a", label)
+            }.sorted {
+                if $0.isAACLC != $1.isAACLC { return $0.isAACLC && !$1.isAACLC }
+                return $0.bitrate > $1.bitrate
+            }
             let bestAudio = sortedAudio.first
 
             let adaptiveVideos = adaptive.compactMap { fmt -> (height: Int, isAVC: Bool, bitrate: Int, url: URL, label: String)? in

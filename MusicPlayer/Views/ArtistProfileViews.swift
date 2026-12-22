@@ -192,6 +192,10 @@ struct ArtistProfileView: View {
                                     playerSheetBinding.wrappedValue = true
                                 }
                             } else {
+                                if busyStreamKey == song.id {
+                                    playerSheetBinding.wrappedValue = true
+                                    return
+                                }
                                 Task { await streamSongAdFree(song) }
                             }
                         } label: {
@@ -288,6 +292,10 @@ struct ArtistProfileView: View {
     }
 
     private func streamSongAdFree(_ song: ArtistTopSongItem) async {
+        guard busyStreamKey != song.id else {
+            playerSheetBinding.wrappedValue = true
+            return
+        }
         let artistName = profile?.canonicalName ?? song.artistName
         mediaManager.preparePendingRemoteTrack(
             title: song.title,
@@ -304,7 +312,9 @@ struct ArtistProfileView: View {
             artworkURL: song.artworkURL,
             expectedDurationSeconds: song.durationSeconds
         )
-        busyStreamKey = nil
+        if busyStreamKey == song.id {
+            busyStreamKey = nil
+        }
     }
 
     private func playMusicVideo(_ video: ArtistMusicVideoItem) async {
@@ -760,28 +770,34 @@ struct ArtistReleaseDetailView: View {
                                 .frame(width: 24)
 
                             Button {
-                                Task {
-                                    if let localMatch {
-                                        _ = mediaManager.play(localMatch)
-                                        showPlayerSheet?.wrappedValue = true
-                                        return
-                                    }
-                                    let trackArtist = track.artistName.isEmpty ? release.artistName : track.artistName
-                                    mediaManager.preparePendingRemoteTrack(
-                                        title: track.title,
-                                        artist: trackArtist,
-                                        artworkURL: release.artworkURL,
-                                        durationSeconds: track.durationSeconds
-                                    )
+                                if let localMatch {
+                                    _ = mediaManager.play(localMatch)
                                     showPlayerSheet?.wrappedValue = true
-                                    busyTrackKey = track.id
+                                    return
+                                }
+                                if busyTrackKey == track.id {
+                                    showPlayerSheet?.wrappedValue = true
+                                    return
+                                }
+                                let trackArtist = track.artistName.isEmpty ? release.artistName : track.artistName
+                                mediaManager.preparePendingRemoteTrack(
+                                    title: track.title,
+                                    artist: trackArtist,
+                                    artworkURL: release.artworkURL,
+                                    durationSeconds: track.durationSeconds
+                                )
+                                showPlayerSheet?.wrappedValue = true
+                                busyTrackKey = track.id
+                                Task {
                                     _ = await trendingService.playArtistTrackAdFree(
                                         title: track.title,
                                         artist: trackArtist,
                                         artworkURL: release.artworkURL,
                                         expectedDurationSeconds: track.durationSeconds
                                     )
-                                    busyTrackKey = nil
+                                    if busyTrackKey == track.id {
+                                        busyTrackKey = nil
+                                    }
                                 }
                             } label: {
                                 VStack(alignment: .leading, spacing: 2) {
@@ -1344,6 +1360,20 @@ struct LookupTabView: View {
             genrePopularSongsSection(genre: genre, tracks: displayedGenreTracks)
         }
 
+        ForEach(results.sectionOrder, id: \.self) { section in
+            switch section {
+            case .artists:
+                lookupArtistsSection
+            case .songs:
+                lookupSongsSection
+            case .albums:
+                lookupAlbumsSection
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var lookupArtistsSection: some View {
         if !results.artists.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Artists")
@@ -1393,7 +1423,10 @@ struct LookupTabView: View {
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
+    }
 
+    @ViewBuilder
+    private var lookupAlbumsSection: some View {
         if !results.albums.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Albums")
@@ -1452,7 +1485,10 @@ struct LookupTabView: View {
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
+    }
 
+    @ViewBuilder
+    private var lookupSongsSection: some View {
         if !results.songs.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Songs")
@@ -1460,30 +1496,36 @@ struct LookupTabView: View {
 
                 VStack(spacing: 0) {
                     ForEach(Array(results.songs.enumerated()), id: \.element.id) { idx, song in
-                        let localMatch = offlineSongMatch(title: song.title)
+                        let localMatch = offlineSongMatch(title: song.title, artist: song.artistName)
                         HStack(spacing: 8) {
                             Button {
-                                Task {
-                                    if let localMatch {
-                                        _ = mediaManager.play(localMatch)
-                                        showPlayerSheet = true
-                                        return
-                                    }
-                                    mediaManager.preparePendingRemoteTrack(
-                                        title: song.title,
-                                        artist: song.artistName,
-                                        artworkURL: song.artworkURL,
-                                        durationSeconds: song.durationSeconds
-                                    )
+                                if let localMatch {
+                                    _ = mediaManager.play(localMatch)
                                     showPlayerSheet = true
-                                    busySongID = song.id
+                                    return
+                                }
+                                if busySongID == song.id {
+                                    showPlayerSheet = true
+                                    return
+                                }
+                                mediaManager.preparePendingRemoteTrack(
+                                    title: song.title,
+                                    artist: song.artistName,
+                                    artworkURL: song.artworkURL,
+                                    durationSeconds: song.durationSeconds
+                                )
+                                showPlayerSheet = true
+                                busySongID = song.id
+                                Task {
                                     _ = await trendingService.playArtistTrackAdFree(
                                         title: song.title,
                                         artist: song.artistName,
                                         artworkURL: song.artworkURL,
                                         expectedDurationSeconds: song.durationSeconds
                                     )
-                                    busySongID = nil
+                                    if busySongID == song.id {
+                                        busySongID = nil
+                                    }
                                 }
                             } label: {
                                 HStack(spacing: 12) {
@@ -1542,7 +1584,9 @@ struct LookupTabView: View {
                                             artworkURL: song.artworkURL,
                                             durationSeconds: song.durationSeconds
                                         )
-                                        busySongID = nil
+                                        if busySongID == song.id {
+                                            busySongID = nil
+                                        }
                                     }
                                 },
                                 onGoToArtist: song.artistName.isEmpty ? nil : {
@@ -1557,7 +1601,9 @@ struct LookupTabView: View {
                                             artist: song.artistName,
                                             downloader: downloader
                                         )
-                                        busySongID = nil
+                                        if busySongID == song.id {
+                                            busySongID = nil
+                                        }
                                     }
                                 }
                             )
@@ -1708,10 +1754,14 @@ struct LookupTabView: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(previewTracks.enumerated()), id: \.element.id) { idx, song in
-                    let localMatch = offlineSongMatch(title: song.title)
+                    let localMatch = offlineSongMatch(title: song.title, artist: song.artistName)
                     HStack(spacing: 8) {
                         Button {
                             AppHaptics.selection()
+                            if busySongID == song.id {
+                                showPlayerSheet = true
+                                return
+                            }
                             showPlayerSheet = true
                             busySongID = song.id
                             let snapshot = tracks
@@ -1721,7 +1771,9 @@ struct LookupTabView: View {
                                     tracks: snapshot,
                                     startAt: idx
                                 )
-                                busySongID = nil
+                                if busySongID == song.id {
+                                    busySongID = nil
+                                }
                             }
                         } label: {
                             HStack(spacing: 12) {
@@ -1828,13 +1880,23 @@ struct LookupTabView: View {
         .clipShape(Circle())
     }
 
-    private func offlineSongMatch(title: String) -> MediaItem? {
+    private func offlineSongMatch(title: String, artist: String? = nil) -> MediaItem? {
         let key = ArtistDatabase.normalizeLookupKey(title)
         guard !key.isEmpty else { return nil }
+        let targetArtistKey = ArtistDatabase.normalizeLookupKey(artist ?? "")
         return mediaManager.items.first { item in
             guard !item.relativePath.hasPrefix("__remote__/") else { return false }
             let itemKey = ArtistDatabase.normalizeLookupKey(item.displayTitle)
-            return itemKey == key || itemKey.contains(key)
+            let titleMatches = (itemKey == key) || (key.count >= 5 && itemKey.contains(key))
+            guard titleMatches else { return false }
+            if !targetArtistKey.isEmpty,
+               let rawItemArtist = item.artist, !rawItemArtist.isEmpty {
+                let itemArtistKey = ArtistDatabase.normalizeLookupKey(rawItemArtist)
+                if !itemArtistKey.isEmpty && !itemArtistKey.contains(targetArtistKey) && !targetArtistKey.contains(itemArtistKey) {
+                    return false
+                }
+            }
+            return true
         }
     }
 

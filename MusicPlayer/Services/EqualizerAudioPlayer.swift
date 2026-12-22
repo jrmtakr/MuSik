@@ -298,10 +298,55 @@ final class EqualizerAudioPlayer {
         activeNode.volume = 1.0
     }
 
+    /// Returns true for HE-AAC v1/v2 (SBR/PS) formats where CoreAudio `AVAudioFile` misreports
+    /// `file.length / processingFormat.sampleRate` as 2x the real song length with half trailing silence.
+    nonisolated static func isHEAACFormatID(_ formatID: AudioFormatID) -> Bool {
+        formatID == kAudioFormatMPEG4AAC_HE || formatID == kAudioFormatMPEG4AAC_HE_V2
+    }
+
+    /// Detects CoreAudio `AVAudioFile` / `ExtAudioFile` implicit-SBR frame-count mismatches where
+    /// `Double(file.length) / processingFormat.sampleRate` reports ~2x the true MP4 container duration.
+    nonisolated static func hasMismatchedFrameDuration(
+        audioFileDuration: Double,
+        containerDuration: Double?
+    ) -> Bool {
+        guard audioFileDuration.isFinite, audioFileDuration > 1.0,
+              let containerDuration, containerDuration.isFinite, containerDuration > 1.0 else {
+            return false
+        }
+        return audioFileDuration > containerDuration * 1.15 && (audioFileDuration - containerDuration) > 2.0
+    }
+
+    private func validateAudioFileForEngine(_ file: AVAudioFile, url: URL) throws {
+        let formatID = file.fileFormat.streamDescription.pointee.mFormatID
+        if Self.isHEAACFormatID(formatID) {
+            throw NSError(
+                domain: "EqualizerAudioPlayer",
+                code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "HE-AAC SBR stream uses AVPlayer for accurate duration and SBR decoding"]
+            )
+        }
+        let sampleRate = file.processingFormat.sampleRate
+        let eqDuration = sampleRate > 0 ? Double(file.length) / sampleRate : 0
+        let ext = url.pathExtension.lowercased()
+        let shouldCheckContainer = ["m4a", "mp4", "m4b", "aac", "mov", "3gp"].contains(ext)
+            || file.fileFormat.sampleRate <= 24_000
+        if shouldCheckContainer,
+           let containerDur = FFmpegMediaService.probeMetadata(for: url)?.durationSeconds,
+           Self.hasMismatchedFrameDuration(audioFileDuration: eqDuration, containerDuration: containerDur) {
+            throw NSError(
+                domain: "EqualizerAudioPlayer",
+                code: -4,
+                userInfo: [NSLocalizedDescriptionKey: "AVAudioFile duration (\(Int(eqDuration))s) mismatches container duration (\(Int(containerDur))s); using AVPlayer"]
+            )
+        }
+    }
+
     func play(url: URL, fadeInDuration: Double = 0, startImmediately: Bool = true) throws {
         abortCrossfade()
         rebuildGraphIfNeeded()
         let file = try AVAudioFile(forReading: url)
+        try validateAudioFileForEngine(file, url: url)
         let format = file.processingFormat
         let sampleRate = format.sampleRate
 
@@ -365,6 +410,7 @@ final class EqualizerAudioPlayer {
         let clampedFade = max(0.5, crossfadeDuration)
         rebuildGraphIfNeeded()
         let newFile = try AVAudioFile(forReading: url)
+        try validateAudioFileForEngine(newFile, url: url)
         let format = newFile.processingFormat
         let sampleRate = format.sampleRate
         guard sampleRate > 0, format.channelCount > 0 else {

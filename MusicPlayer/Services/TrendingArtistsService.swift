@@ -349,25 +349,34 @@ enum LookupGenreCatalog {
     }
 }
 
+enum LookupResultSection: String, CaseIterable, Hashable, Sendable {
+    case artists
+    case songs
+    case albums
+}
+
 struct LookupCatalogResults: Sendable {
     let artists: [LookupArtistMatch]
     let albums: [ArtistReleaseItem]
     let songs: [LookupSongMatch]
     let genreMatch: LookupGenreMatch?
     let genreTracks: [LookupSongMatch]
+    let sectionOrder: [LookupResultSection]
 
     init(
         artists: [LookupArtistMatch],
         albums: [ArtistReleaseItem],
         songs: [LookupSongMatch],
         genreMatch: LookupGenreMatch? = nil,
-        genreTracks: [LookupSongMatch] = []
+        genreTracks: [LookupSongMatch] = [],
+        sectionOrder: [LookupResultSection] = [.artists, .songs, .albums]
     ) {
         self.artists = artists
         self.albums = albums
         self.songs = songs
         self.genreMatch = genreMatch
         self.genreTracks = genreTracks
+        self.sectionOrder = sectionOrder
     }
 
     var isEmpty: Bool {
@@ -415,6 +424,8 @@ final class TrendingArtistsService {
     @ObservationIgnored private var midnightRefreshTimer: Timer?
     @ObservationIgnored private var didRegisterBGTask = false
     @ObservationIgnored private var inFlightPhotoKeys: Set<String> = []
+    @ObservationIgnored private var activePlayRequestGeneration: UInt64 = 0
+    @ObservationIgnored private var activePlayRequestKey: String?
 
     var trendingSongs: [TrendingSongItem] {
         state.trendingSongs ?? []
@@ -1116,6 +1127,20 @@ final class TrendingArtistsService {
         fromDiscoverQueue: Bool = false,
         onTerminalFailure: (@MainActor () -> Bool)? = nil
     ) async -> Bool {
+        let requestKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))|\(isVideo)"
+        // Ignore duplicate rapid taps on the exact same song while it is already resolving/starting.
+        if activePlayRequestKey == requestKey {
+            return true
+        }
+        activePlayRequestGeneration &+= 1
+        let myGeneration = activePlayRequestGeneration
+        activePlayRequestKey = requestKey
+        defer {
+            if activePlayRequestGeneration == myGeneration {
+                activePlayRequestKey = nil
+            }
+        }
+
         var found: YouTubeResolvedResult?
         let cacheKey = Self.prewarmKey(title: title, artist: artist)
         if !isVideo,
@@ -1143,6 +1168,10 @@ final class TrendingArtistsService {
                 isVideo: isVideo,
                 expectedDurationSeconds: expectedDurationSeconds
             )
+        }
+        // If another song was tapped while we were resolving, abort cleanly so we never hijack or double-cache.
+        guard activePlayRequestGeneration == myGeneration else {
+            return false
         }
         guard let resolved = found, !resolved.streams.isEmpty else {
             if MediaManager.shared.currentItem?.relativePath.contains("/pending/") == true {
@@ -1234,6 +1263,21 @@ final class TrendingArtistsService {
                         if MediaManager.shared.currentTime > 0.4 { break }
                         try? await Task.sleep(nanoseconds: 250_000_000)
                     }
+                }
+                // Re-check offline & in-flight download status after the head-start delay so duplicate taps never re-cache.
+                let nowOffline = MediaManager.shared.items.contains { item in
+                    guard !item.relativePath.hasPrefix("__remote__/") else { return false }
+                    if let vid = MediaManager.shared.customMetadataByPath[item.relativePath]?.sourceVideoID,
+                       !vid.isEmpty, vid == resolvedVID {
+                        return true
+                    }
+                    let itemKey = ArtistDatabase.normalizeLookupKey(item.displayTitle)
+                    let targetKey = ArtistDatabase.normalizeLookupKey(title)
+                    return !targetKey.isEmpty && itemKey == targetKey
+                }
+                guard !nowOffline,
+                      !WebMediaDownloader.shared.isDownloadAlreadyActive(url: cacheMedia.url, videoID: resolvedVID, title: title) else {
+                    return
                 }
                 WebMediaDownloader.shared.cacheMediaStream(
                     cacheMedia,
@@ -2666,13 +2710,183 @@ final class TrendingArtistsService {
         let rankedSongs = Self.rankLookupSongs(filteredSongs, query: trimmed, popularityRanks: deezerRanks)
         let rankedAlbums = Self.rankLookupAlbums(filteredAlbums, query: trimmed)
 
-        return LookupCatalogResults(
-            artists: Array(mergedArtists.prefix(8)),
-            albums: Array(rankedAlbums.prefix(8)),
-            songs: Array(rankedSongs.prefix(8)),
+        let finalArtists = Array(mergedArtists.prefix(8))
+        let finalAlbums = Array(rankedAlbums.prefix(8))
+        let finalSongs = Array(rankedSongs.prefix(8))
+        let draft = LookupCatalogResults(
+            artists: finalArtists,
+            albums: finalAlbums,
+            songs: finalSongs,
             genreMatch: matchedGenre,
             genreTracks: genreTracks
         )
+        let order = Self.preferredLookupSectionOrder(query: trimmed, results: draft)
+
+        return LookupCatalogResults(
+            artists: finalArtists,
+            albums: finalAlbums,
+            songs: finalSongs,
+            genreMatch: matchedGenre,
+            genreTracks: genreTracks,
+            sectionOrder: order
+        )
+    }
+
+    /// Infers whether the user's Lookup query is targeting an Artist, a Song, or an Album so the
+    /// most relevant section automatically appears at the top of Lookup results.
+    nonisolated static func preferredLookupSectionOrder(
+        query: String,
+        results: LookupCatalogResults
+    ) -> [LookupResultSection] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normQuery = ArtistDatabase.normalizeLookupKey(trimmed)
+        let qWords = normQuery.split(separator: " ").map(String.init)
+        let qWordSet = Set(qWords)
+        guard !normQuery.isEmpty, !qWordSet.isEmpty else {
+            return [.artists, .songs, .albums]
+        }
+
+        let lowerRaw = trimmed.lowercased()
+        let hasByClause = lowerRaw.range(of: #"\s+by\s+"#, options: .regularExpression) != nil
+        let hasSongHint = hasByClause
+            || qWordSet.contains("song")
+            || qWordSet.contains("track")
+            || qWordSet.contains("lyrics")
+            || qWordSet.contains("feat")
+            || qWordSet.contains("ft")
+        let hasAlbumHint = qWordSet.contains("album")
+            || qWordSet.contains("ep")
+            || qWordSet.contains("lp")
+            || qWordSet.contains("mixtape")
+            || qWordSet.contains("soundtrack")
+            || qWordSet.contains("ost")
+        let stopWords: Set<String> = ["by", "song", "track", "album", "ep", "lp", "the", "a", "an", "of"]
+        let directKnownArtistKey = ArtistDatabase.lookup(trimmed).map { ArtistDatabase.normalizeLookupKey($0.canonicalName) }
+
+        // 1. Score Artist intent
+        var artistScore = 0
+        for (idx, artist) in results.artists.prefix(4).enumerated() {
+            let normA = ArtistDatabase.normalizeLookupKey(artist.name)
+            guard !normA.isEmpty else { continue }
+            let aWords = Set(normA.split(separator: " ").map(String.init))
+            let isKnown = ArtistDatabase.lookup(artist.name) != nil
+            var candidateScore = 0
+
+            if normA == normQuery {
+                candidateScore = isKnown ? 200 : 180
+            } else if let directKnownArtistKey, normA == directKnownArtistKey {
+                candidateScore = 190
+            } else if normA.hasPrefix(normQuery + " ") {
+                candidateScore = isKnown ? 175 : 145
+            } else if normQuery.count >= 3 && normA.hasPrefix(normQuery) {
+                candidateScore = isKnown ? 150 : (artist.artworkURL != nil ? 120 : 95)
+            } else if qWordSet.isSubset(of: aWords) {
+                candidateScore = isKnown ? 120 : 95
+            } else if !aWords.isEmpty && aWords.isSubset(of: qWordSet) && qWordSet.count > aWords.count {
+                // Query includes artist name PLUS extra words (usually a song or album title).
+                candidateScore = 20
+            }
+            candidateScore = max(0, candidateScore - idx * 14)
+            if candidateScore > artistScore {
+                artistScore = candidateScore
+            }
+        }
+        if let directKnownArtistKey, artistScore < 185, !results.artists.isEmpty,
+           results.artists.contains(where: { ArtistDatabase.normalizeLookupKey($0.name) == directKnownArtistKey }) {
+            artistScore = 185
+        }
+
+        // 2. Score Song intent
+        var songScore = 0
+        for (idx, song) in results.songs.prefix(6).enumerated() {
+            let coreTitle = splitCoreTitleAndSuffix(song.title).core
+            let normTitle = ArtistDatabase.normalizeLookupKey(coreTitle)
+            let normFullTitle = ArtistDatabase.normalizeLookupKey(song.title)
+            let normArtist = ArtistDatabase.normalizeLookupKey(song.artistName)
+            guard !normTitle.isEmpty else { continue }
+            let tWords = Set(normTitle.split(separator: " ").map(String.init))
+            let aWords = Set(normArtist.split(separator: " ").map(String.init))
+            let isKnownArtist = ArtistDatabase.lookup(song.artistName) != nil
+
+            let nonArtistQ = qWordSet.subtracting(aWords).subtracting(stopWords)
+            let nonArtistTitleHits = nonArtistQ.intersection(tWords).count
+            let artistHits = qWordSet.intersection(aWords).count
+            let titleHits = qWordSet.intersection(tWords).count
+            let significantTitleWords = tWords.subtracting(stopWords)
+
+            var candidateScore = 0
+            if normTitle == normQuery || normFullTitle == normQuery {
+                candidateScore = isKnownArtist ? 180 : 170
+            } else if nonArtistTitleHits >= 1 && artistHits >= 1 {
+                // Combined "<song> <artist>" or "<artist> <song>" query (e.g. "Get Em High Kanye", "Roundabout Yes").
+                let coversWholeTitle = !significantTitleWords.isEmpty && significantTitleWords.isSubset(of: qWordSet)
+                candidateScore = (coversWholeTitle || nonArtistTitleHits >= 2) ? 230 : 205
+            } else if normQuery.count >= 4 && normTitle.hasPrefix(normQuery) {
+                candidateScore = isKnownArtist ? 145 : 135
+            } else if qWords.count >= 2 && nonArtistTitleHits >= 2 &&
+                        Double(titleHits) / Double(max(1, qWordSet.subtracting(stopWords).count)) >= 0.6 {
+                candidateScore = isKnownArtist ? 150 : 135
+            }
+            if candidateScore > 0 {
+                candidateScore = max(0, candidateScore - idx * 6)
+                if candidateScore > songScore {
+                    songScore = candidateScore
+                }
+            }
+        }
+        if hasSongHint && !results.songs.isEmpty {
+            songScore += 35
+        }
+
+        // 3. Score Album intent (full albums only so "- Single" rows never steal top spot from Songs)
+        var albumScore = 0
+        for (idx, album) in results.albums.prefix(5).enumerated() {
+            let isFullAlbum = !album.isSingleOrEP && (album.trackCount == 0 || album.trackCount >= 4)
+            guard isFullAlbum else { continue }
+            let coreAlbum = splitCoreTitleAndSuffix(album.title).core
+            let normAlbum = ArtistDatabase.normalizeLookupKey(coreAlbum)
+            let normArtist = ArtistDatabase.normalizeLookupKey(album.artistName)
+            guard !normAlbum.isEmpty else { continue }
+            let alWords = Set(normAlbum.split(separator: " ").map(String.init))
+            let aWords = Set(normArtist.split(separator: " ").map(String.init))
+            let isKnownArtist = ArtistDatabase.lookup(album.artistName) != nil
+
+            let nonArtistQ = qWordSet.subtracting(aWords).subtracting(stopWords)
+            let nonArtistAlbumHits = nonArtistQ.intersection(alWords).count
+            let artistHits = qWordSet.intersection(aWords).count
+            let significantAlbumWords = alWords.subtracting(stopWords)
+
+            var candidateScore = 0
+            if normAlbum == normQuery {
+                candidateScore = isKnownArtist ? 185 : 175
+            } else if nonArtistAlbumHits >= 1 && artistHits >= 1 {
+                let coversWholeAlbum = !significantAlbumWords.isEmpty && significantAlbumWords.isSubset(of: qWordSet)
+                candidateScore = (coversWholeAlbum || nonArtistAlbumHits >= 2) ? 225 : 200
+            } else if normQuery.count >= 4 && normAlbum.hasPrefix(normQuery) {
+                candidateScore = isKnownArtist ? 140 : 130
+            }
+            if candidateScore > 0 {
+                candidateScore = max(0, candidateScore - idx * 8)
+                if candidateScore > albumScore {
+                    albumScore = candidateScore
+                }
+            }
+        }
+        if hasAlbumHint && !results.albums.isEmpty {
+            albumScore += 40
+        }
+
+        let scored: [(section: LookupResultSection, score: Int, tieBreak: Int)] = [
+            (.artists, artistScore, 3),
+            (.songs, songScore, 2),
+            (.albums, albumScore, 1)
+        ]
+        return scored.sorted { lhs, rhs in
+            if lhs.score != rhs.score {
+                return lhs.score > rhs.score
+            }
+            return lhs.tieBreak > rhs.tieBreak
+        }.map(\.section)
     }
 
     /// Searches official catalog releases (Apple iTunes cross-checked with Deezer licensed popularity)

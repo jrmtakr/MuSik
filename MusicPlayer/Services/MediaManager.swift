@@ -2008,6 +2008,17 @@ final class MediaManager {
         keepExternalQueue: Bool = false,
         fromDiscoverQueue: Bool = false
     ) -> Bool {
+        // Absorb accidental rapid double-taps (< 0.6s) on the exact same already-starting local track.
+        if currentItem?.relativePath == item.relativePath,
+           !item.relativePath.hasPrefix("__remote__/"),
+           isPlaying,
+           !userDidPause,
+           currentTime < 0.6,
+           activePlaylistID == playlistID,
+           activeOfflineScope == ((playlistID == nil && !fromDiscoverQueue) ? offlineScope : nil),
+           Date().timeIntervalSince(lastPlaybackStartAt) < 0.6 {
+            return true
+        }
         holdLockScreenTransitionAssertion()
         guard FileManager.default.fileExists(atPath: item.fileURL.path) else {
             errorMessage = "File not found: \(item.fileName)"
@@ -2023,6 +2034,22 @@ final class MediaManager {
         if !Self.ensureLockScreenReadableProtection(at: item.fileURL) {
             needsProtectionRepairRetry = true
         }
+        // Auto-heal any already-cached .m4a whose MP4 header was inflated to 2x length (e.g. 9:38 for a 4:49 song).
+        // Fast <1ms header check on healthy files; ~30ms lossless atomic remux on broken cached files.
+        let item: MediaItem = {
+            guard !item.isVideo,
+                  let repairedDur = FFmpegMediaService.repairInflatedM4ADurationInPlace(url: item.fileURL) else {
+                return item
+            }
+            var healed = item
+            healed.durationSeconds = repairedDur
+            durationsByPath[item.relativePath] = repairedDur
+            if let idx = items.firstIndex(where: { $0.relativePath == item.relativePath }) {
+                items[idx].durationSeconds = repairedDur
+                itemsByPath[item.relativePath] = items[idx]
+            }
+            return healed
+        }()
 
         if isAIAnalysisPending(for: item) {
             let capturedItem = item
@@ -2101,6 +2128,7 @@ final class MediaManager {
             return true
         }
 
+        var avFallbackDuration = item.durationSeconds ?? 0
         if !item.isVideo {
             do {
                 let effectiveRate = Self.effectivePlaybackRate(playbackRate)
@@ -2132,6 +2160,17 @@ final class MediaManager {
             } catch {
                 equalizerPlayer.stop()
                 isUsingEqualizerBackend = false
+                // If EQ rejected an HE-AAC/SBR file whose cached duration was poisoned to 2x by an older build,
+                // read the true container header duration immediately so the player never flashes a 2x length.
+                if let probed = FFmpegMediaService.probeMetadata(for: item.fileURL)?.durationSeconds,
+                   probed.isFinite, probed > 0 {
+                    avFallbackDuration = probed
+                    durationsByPath[item.relativePath] = probed
+                    if let idx = items.firstIndex(where: { $0.relativePath == item.relativePath }) {
+                        items[idx].durationSeconds = probed
+                        itemsByPath[item.relativePath] = items[idx]
+                    }
+                }
             }
         }
 
@@ -2143,7 +2182,7 @@ final class MediaManager {
         player = newPlayer
         currentItem = item
         currentTime = 0
-        duration = item.durationSeconds ?? 0
+        duration = avFallbackDuration
 
         attachTimeObserver(to: newPlayer, playerItem: playerItem)
         attachEndObserver(to: playerItem)
@@ -7400,6 +7439,12 @@ final class MediaManager {
                 self.duration = itemDuration
                 if let path = self.currentItem?.relativePath {
                     self.durationsByPath[path] = itemDuration
+                    if !path.hasPrefix("__remote__/"),
+                       let idx = self.items.firstIndex(where: { $0.relativePath == path }),
+                       abs((self.items[idx].durationSeconds ?? 0) - itemDuration) > 0.5 {
+                        self.items[idx].durationSeconds = itemDuration
+                        self.itemsByPath[path] = self.items[idx]
+                    }
                 }
                 if let currentItem = self.currentItem {
                     self.updateNowPlayingInfo(for: currentItem)
