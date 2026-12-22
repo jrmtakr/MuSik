@@ -2696,7 +2696,9 @@ enum ArtistDatabase {
             if normalizedMatchCoreTitle(parsed.title) == wantedCore,
                let parsedArtist = parsed.artist, !parsedArtist.isEmpty,
                areArtistsCompatible(parsedArtist, cleanTargetArtist) {
-                return true
+                // Name parsing drops tags like "(Slowed)" and "(Unreleased)". Without this check, a saved edit or
+                // leak would count as the released song and play in its place.
+                return LookupOtherResultsService.isSameRelease(itemFileName, targetTitle)
             }
         }
         return false
