@@ -1,0 +1,637 @@
+import Foundation
+
+/// Where an unofficial upload in Lookup's "Other" section comes from. Declaration order is display order.
+enum LookupOtherSource: String, CaseIterable, Hashable, Sendable {
+    case youtube
+    case soundcloud
+    case internetArchive
+
+    var displayName: String {
+        switch self {
+        case .youtube: return "YouTube"
+        case .soundcloud: return "SoundCloud"
+        case .internetArchive: return "Internet Archive"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .youtube: return "play.rectangle.fill"
+        case .soundcloud: return "waveform"
+        case .internetArchive: return "building.columns.fill"
+        }
+    }
+
+    /// The site's own search page for `query`, opened in the in-app browser by the "More" row.
+    func searchPageURL(for query: String) -> URL? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let encoded = LookupOtherResultsService.queryEncoded(trimmed) else { return nil }
+        switch self {
+        case .youtube: return URL(string: "https://m.youtube.com/results?search_query=\(encoded)")
+        case .soundcloud: return URL(string: "https://soundcloud.com/search/sounds?q=\(encoded)")
+        case .internetArchive: return URL(string: "https://archive.org/search?query=\(encoded)&and%5B%5D=mediatype%3A%22audio%22")
+        }
+    }
+}
+
+/// One specific upload. Playing or saving it always uses this upload, never a similar one.
+struct LookupOtherUpload: Identifiable, Hashable, Sendable {
+    var id: String { "\(source.rawValue):\(uploadID)" }
+    let source: LookupOtherSource
+    let uploadID: String
+    /// Title exactly as uploaded, so version notes such as "v2" or "OG" stay visible.
+    let rawTitle: String
+    let uploader: String
+    let durationSeconds: Double?
+    let playCount: Int
+    let artworkURL: URL?
+    let pageURL: URL
+    /// Set only when the source hands out a permanent file link (Internet Archive).
+    let directAudioURL: URL?
+    /// Posted by the artist or their label, so it isn't an unofficial upload.
+    let isOfficial: Bool
+
+    var youTubeVideoID: String? { source == .youtube ? uploadID : nil }
+
+    /// Title and artist used for playback, saving and lyrics.
+    var trackLabels: (title: String, artist: String) {
+        let labels = ArtistDatabase.sanitizeYouTubeTrackLabels(
+            rawTitle: rawTitle,
+            rawAuthor: uploader.isEmpty ? nil : uploader
+        )
+        let title = labels.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = (labels.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (title.isEmpty ? rawTitle : title, artist.isEmpty ? uploader : artist)
+    }
+}
+
+struct LookupOtherSection: Identifiable, Hashable, Sendable {
+    var id: LookupOtherSource { source }
+    let source: LookupOtherSource
+    let uploads: [LookupOtherUpload]
+}
+
+/// Finds unofficial uploads (unreleased songs, leaks, loose tracks) for the bottom of Lookup.
+/// Official results stay in Songs; only a few of the most played matches per source are shown here.
+enum LookupOtherResultsService {
+    /// Ordinary searches show a few uploads per source under the official results. A search for a slowed or
+    /// sped-up version has the screen to itself and shows up to 20 in all.
+    static func maxUploads(from source: LookupOtherSource, query: String) -> Int {
+        guard isVersionSearch(query) else { return 3 }
+        return source == .internetArchive ? 4 : 8
+    }
+
+    /// "blinding lights slowed": a song plus a slowed, sped-up or nightcore version of it. Such versions are
+    /// fan edits, so Lookup shows only the "Other" section. "Speed up" alone is an ordinary title search.
+    static func isVersionSearch(_ query: String) -> Bool {
+        !speedEdits(in: query).isEmpty && !removingSpeedEditWords(from: query).isEmpty
+    }
+
+    private static let userAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+
+    // MARK: - Search
+
+    /// Searches every source at once and reports the sections again as each source answers,
+    /// so one slow site never holds back the others.
+    static func search(
+        query: String,
+        officialSongs: [LookupSongMatch],
+        onUpdate: @MainActor @escaping ([LookupOtherSection]) -> Void
+    ) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2 else { return }
+        var bySource: [LookupOtherSource: [LookupOtherUpload]] = [:]
+        await withTaskGroup(of: (LookupOtherSource, [LookupOtherUpload]).self) { group in
+            for source in LookupOtherSource.allCases {
+                group.addTask {
+                    let found: [LookupOtherUpload]
+                    switch source {
+                    case .youtube: found = await searchYouTube(query: trimmed)
+                    case .soundcloud: found = await YouTubeStreamResolver.searchSoundCloudUploads(query: trimmed)
+                    case .internetArchive: found = await searchInternetArchive(query: trimmed)
+                    }
+                    return (source, found)
+                }
+            }
+            for await (source, found) in group {
+                guard !Task.isCancelled else { return }
+                bySource[source] = selectUploads(
+                    found,
+                    query: trimmed,
+                    officialSongs: officialSongs,
+                    limit: maxUploads(from: source, query: trimmed)
+                )
+                let current = sections(from: bySource)
+                await onUpdate(current)
+            }
+        }
+    }
+
+    static func sections(from bySource: [LookupOtherSource: [LookupOtherUpload]]) -> [LookupOtherSection] {
+        LookupOtherSource.allCases.compactMap { source in
+            guard let uploads = bySource[source], !uploads.isEmpty else { return nil }
+            return LookupOtherSection(source: source, uploads: uploads)
+        }
+    }
+
+    // MARK: - Choosing what to show
+
+    /// Keeps uploads that match the search and aren't already covered by Songs, most played first.
+    static func selectUploads(
+        _ uploads: [LookupOtherUpload],
+        query: String,
+        officialSongs: [LookupSongMatch],
+        limit: Int = 3
+    ) -> [LookupOtherUpload] {
+        let queryWords = Set(words(query))
+        // Someone who types "unreleased" or "demo" wants that version even when the song is also out officially.
+        let wantsAlternateRelease = !queryWords.isDisjoint(with: unreleasedWords)
+
+        let isVersionSearch = Self.isVersionSearch(query)
+        let wantedEdits = isVersionSearch ? speedEdits(in: query) : []
+
+        var kept: [(upload: LookupOtherUpload, isFullMatch: Bool, offset: Int)] = []
+        for (offset, upload) in uploads.enumerated() {
+            if let duration = upload.durationSeconds, duration < 45 || duration > 20 * 60 { continue }
+            // Official uploads belong in Songs. They only fill in here when the catalogs found nothing at all.
+            if upload.isOfficial && !officialSongs.isEmpty && !isVersionSearch { continue }
+            if hasUnwantedKind(title: upload.rawTitle, uploader: upload.uploader, query: query) { continue }
+            // "blinding lights slowed" is asking for that edit, so the normal version isn't an answer.
+            guard wantedEdits.isEmpty || !wantedEdits.isDisjoint(with: speedEdits(in: upload.rawTitle)) else { continue }
+            let coverage = queryCoverage(query: query, text: "\(upload.uploader) \(upload.rawTitle)")
+            guard coverage >= 0.75 else { continue }
+            if !wantsAlternateRelease,
+               officialSongs.contains(where: { isReupload(upload, of: $0) }) {
+                continue
+            }
+            kept.append((upload, coverage >= 0.999, offset))
+        }
+
+        kept.sort { lhs, rhs in
+            if lhs.isFullMatch != rhs.isFullMatch { return lhs.isFullMatch }
+            if lhs.upload.playCount != rhs.upload.playCount { return lhs.upload.playCount > rhs.upload.playCount }
+            return lhs.offset < rhs.offset
+        }
+
+        // Every slowed or sped-up edit is a different edit, so those all stay.
+        if isVersionSearch { return Array(kept.prefix(limit).map(\.upload)) }
+
+        // Several people often post the same leak; keep the most played copy.
+        var seenTitles = Set<String>()
+        var out: [LookupOtherUpload] = []
+        for entry in kept {
+            let labels = entry.upload.trackLabels
+            let key = comparableTitle(entry.upload.rawTitle, removingArtist: labels.artist)
+            guard seenTitles.insert(key.isEmpty ? entry.upload.id : key).inserted else { continue }
+            out.append(entry.upload)
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    /// Share of the meaningful search words found in `text`, tolerating split or joined words
+    /// ("no stylist" and "NOSTYLIST"), half-typed words and single-letter typos.
+    static func queryCoverage(query: String, text: String) -> Double {
+        let withoutEdits = removingSpeedEditWords(from: query)
+        let allTokens = words(withoutEdits.isEmpty ? query : withoutEdits)
+        let meaningful = allTokens.filter { !fillerQueryWords.contains($0) && !unreleasedWords.contains($0) }
+        let tokens = meaningful.isEmpty ? allTokens : meaningful
+        guard !tokens.isEmpty else { return 0 }
+
+        let textWords = words(text)
+        var available = Set(textWords)
+        for (a, b) in zip(textWords, textWords.dropFirst()) {
+            available.insert(a + b)
+        }
+        let compact = textWords.joined()
+
+        var covered = Array(repeating: false, count: tokens.count)
+        for i in tokens.indices {
+            let token = tokens[i]
+            if available.contains(token) {
+                covered[i] = true
+            } else if token.unicodeScalars.contains(where: { $0.value > 0x2E7F }) {
+                // Japanese, Chinese and Korean titles have no reliable word breaks.
+                covered[i] = compact.contains(token)
+            } else if token.count >= 4, textWords.contains(where: { $0.hasPrefix(token) }) {
+                covered[i] = true
+            } else if token.count >= 5, textWords.contains(where: { isWithinOneEdit($0, token) }) {
+                covered[i] = true
+            }
+            if i + 1 < tokens.count, available.contains(token + tokens[i + 1]) {
+                covered[i] = true
+                covered[i + 1] = true
+            }
+        }
+        return Double(covered.filter { $0 }.count) / Double(tokens.count)
+    }
+
+    /// True when the upload is just a copy of a song already listed under Songs.
+    static func isReupload(_ upload: LookupOtherUpload, of song: LookupSongMatch) -> Bool {
+        let artistKeys = ([song.artistName] + ArtistDatabase.splitAndCanonicalize(song.artistName))
+            .map { ArtistDatabase.normalizeLookupKey($0) }
+            .filter { !$0.isEmpty }
+        let haystack = " \(ArtistDatabase.normalizeLookupKey("\(upload.uploader) \(upload.rawTitle)")) "
+        guard artistKeys.contains(where: { haystack.contains(" \($0) ") }) else { return false }
+
+        let officialTitle = comparableTitle(
+            TrendingArtistsService.splitCoreTitleAndSuffix(song.title).core,
+            removingArtist: ""
+        )
+        guard !officialTitle.isEmpty else { return false }
+        return artistKeys.contains { comparableTitle(upload.rawTitle, removingArtist: $0) == officialTitle }
+    }
+
+    /// The title without the artist, guest credits and upload labels. Version notes such as "v2" stay,
+    /// so a different version is never mistaken for the released song.
+    static func comparableTitle(_ rawTitle: String, removingArtist artist: String) -> String {
+        let withoutCredits = rawTitle.replacingOccurrences(
+            of: #"(?i)[\(\[]?\s*\b(?:feat\.?|ft\.?|featuring|prod\.?(?:\s+by)?)\s[^\)\]\-–|]*[\)\]]?"#,
+            with: " ",
+            options: .regularExpression
+        )
+        var padded = " \(ArtistDatabase.normalizeLookupKey(withoutCredits)) "
+        let artistKey = ArtistDatabase.normalizeLookupKey(artist)
+        if !artistKey.isEmpty, padded != " \(artistKey) " {
+            padded = padded.replacingOccurrences(of: " \(artistKey) ", with: " ")
+        }
+        let titleWords = padded.split(separator: " ").map(String.init)
+        let core = titleWords.filter { !uploadLabelWords.contains($0) }
+        return (core.isEmpty ? titleWords : core).joined()
+    }
+
+    /// Covers, karaoke, reactions, sped-up edits, live recordings and so on, unless the search asks for them.
+    static func hasUnwantedKind(title: String, uploader: String, query: String) -> Bool {
+        let paddedTitle = " \(ArtistDatabase.normalizeLookupKey(title)) "
+        let paddedQuery = " \(ArtistDatabase.normalizeLookupKey(query)) "
+        let asksForCover = [" cover ", " covers ", " karaoke ", " tribute "].contains { paddedQuery.contains($0) }
+        if TrendingArtistsService.isUnofficialCoverOrTribute(
+            title: title,
+            artist: uploader,
+            queryAllowsCover: asksForCover
+        ) {
+            return true
+        }
+        if !speedEdits(in: title).isSubset(of: speedEdits(in: query)) { return true }
+        for phrase in unwantedKinds where paddedTitle.contains(" \(phrase) ") {
+            let firstWord = phrase.split(separator: " ").first.map(String.init) ?? phrase
+            if !paddedQuery.contains(" \(firstWord) ") { return true }
+        }
+        // "live" is common in real titles, so it only counts inside a version note.
+        if !paddedQuery.contains(" live ") {
+            let suffix = TrendingArtistsService.splitCoreTitleAndSuffix(title).suffix
+            let paddedSuffix = " \(ArtistDatabase.normalizeLookupKey(suffix)) "
+            if paddedSuffix.hasPrefix(" live ") || paddedSuffix.hasSuffix(" live ") { return true }
+        }
+        return false
+    }
+
+    private static let unreleasedWords: Set<String> = [
+        "unreleased", "leak", "leaked", "leaks", "snippet", "demo", "og", "alt", "alternate"
+    ]
+
+    private static let fillerQueryWords: Set<String> = [
+        "the", "a", "an", "by", "of", "and", "feat", "ft", "featuring", "song", "songs", "official", "audio",
+        "youtube", "soundcloud"
+    ]
+
+    private static let uploadLabelWords: Set<String> = [
+        "official", "audio", "video", "music", "lyrics", "lyric", "visualizer", "visualiser", "hd", "hq", "4k",
+        "explicit", "clean", "unreleased", "leak", "leaked", "new", "full", "song", "with", "cdq"
+    ]
+
+    private static let unwantedKinds: [String] = [
+        "reaction", "reacts", "reacting", "tutorial", "lesson", "how to", "type beat", "1 hour", "one hour",
+        "10 hours", "loop", "looped", "8d",
+        "bass boosted", "instrumental", "remix", "mashup", "megamix", "interview", "podcast", "trailer",
+        "review", "ranking", "behind the scenes", "full album", "playlist", "live at", "live from", "live in",
+        "live on", "concert", "ringtone", "acapella", "piano version", "guitar lesson"
+    ]
+
+    enum SpeedEdit: CaseIterable {
+        case slowed, spedUp
+
+        /// The different names people use for the same edit, longest first.
+        var names: [String] {
+            switch self {
+            case .slowed: return ["slowed and reverb", "slowed down", "slowed reverb", "slow version", "slowed", "reverb"]
+            case .spedUp: return ["sped up", "speed up", "speeded up", "night core", "nightcore", "spedup"]
+            }
+        }
+    }
+
+    static func speedEdits(in text: String) -> Set<SpeedEdit> {
+        let padded = " \(ArtistDatabase.normalizeLookupKey(text)) "
+        return Set(SpeedEdit.allCases.filter { edit in edit.names.contains { padded.contains(" \($0) ") } })
+    }
+
+    private static func removingSpeedEditWords(from text: String) -> String {
+        var padded = " \(ArtistDatabase.normalizeLookupKey(text)) "
+        for name in SpeedEdit.allCases.flatMap(\.names) {
+            padded = padded.replacingOccurrences(of: " \(name) ", with: " ")
+        }
+        return padded.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func words(_ text: String) -> [String] {
+        ArtistDatabase.normalizeLookupKey(text).split(separator: " ").map(String.init)
+    }
+
+    static func isWithinOneEdit(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs), b = Array(rhs)
+        guard abs(a.count - b.count) <= 1 else { return false }
+        var i = 0
+        while i < min(a.count, b.count), a[i] == b[i] { i += 1 }
+        if a.count == b.count { return a.dropFirst(i + 1).elementsEqual(b.dropFirst(i + 1)) }
+        return a.count > b.count
+            ? a.dropFirst(i + 1).elementsEqual(b.dropFirst(i))
+            : a.dropFirst(i).elementsEqual(b.dropFirst(i + 1))
+    }
+
+    static func queryEncoded(_ text: String) -> String? {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return text.addingPercentEncoding(withAllowedCharacters: allowed)
+    }
+
+    /// "1.2M plays" style label; nil when the source gave no count.
+    static func playCountText(_ count: Int) -> String? {
+        guard count > 0 else { return nil }
+        func short(_ value: Double, _ unit: String) -> String {
+            let rounded = (value * 10).rounded(.down) / 10
+            return rounded >= 100 || rounded == rounded.rounded()
+                ? "\(Int(rounded))\(unit) plays"
+                : "\(rounded)\(unit) plays"
+        }
+        if count >= 1_000_000_000 { return short(Double(count) / 1_000_000_000, "B") }
+        if count >= 1_000_000 { return short(Double(count) / 1_000_000, "M") }
+        if count >= 1_000 { return short(Double(count) / 1_000, "K") }
+        return count == 1 ? "1 play" : "\(count) plays"
+    }
+
+    // MARK: - YouTube
+
+    /// Also asks for "<query> unreleased", since a plain search for a known artist returns only official videos.
+    private static func searchYouTube(query: String) async -> [LookupOtherUpload] {
+        let asksForSpecificVersion = !Set(words(query)).isDisjoint(with: unreleasedWords) || !speedEdits(in: query).isEmpty
+        async let plain = fetchYouTubeUploads(query: query)
+        async let unreleased = asksForSpecificVersion ? [] : fetchYouTubeUploads(query: "\(query) unreleased")
+        var seen = Set<String>()
+        let combined = await plain + unreleased
+        return combined.filter { seen.insert($0.uploadID).inserted }
+    }
+
+    private static func fetchYouTubeUploads(query: String) async -> [LookupOtherUpload] {
+        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false") else { return [] }
+        let clientVersion = "2.20260301.01.00"
+        let body: [String: Any] = [
+            "context": ["client": ["clientName": "WEB", "clientVersion": clientVersion, "hl": "en", "gl": "US"]],
+            "query": query
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return [] }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = bodyData
+        request.timeoutInterval = 7
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+        request.setValue("1", forHTTPHeaderField: "X-YouTube-Client-Name")
+        request.setValue(clientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+        guard let root = await fetchJSON(request) else { return [] }
+        return parseYouTubeUploads(from: root)
+    }
+
+    static func parseYouTubeUploads(from root: Any) -> [LookupOtherUpload] {
+        var out: [LookupOtherUpload] = []
+        var seen = Set<String>()
+        func walk(_ node: Any, depth: Int) {
+            guard depth < 22 else { return }
+            if let array = node as? [Any] {
+                for item in array { walk(item, depth: depth + 1) }
+                return
+            }
+            guard let dict = node as? [String: Any] else { return }
+            if let video = dict["videoRenderer"] as? [String: Any] {
+                if let upload = youTubeUpload(from: video), seen.insert(upload.uploadID).inserted {
+                    out.append(upload)
+                }
+                return
+            }
+            for value in dict.values where value is [String: Any] || value is [Any] {
+                walk(value, depth: depth + 1)
+            }
+        }
+        walk(root, depth: 0)
+        return out
+    }
+
+    private static func youTubeUpload(from video: [String: Any]) -> LookupOtherUpload? {
+        guard let videoID = video["videoId"] as? String, !videoID.isEmpty,
+              let title = youTubeText(video["title"]), !title.isEmpty,
+              // Live streams and premieres have no length.
+              let duration = youTubeText(video["lengthText"]).flatMap({ PlaylistURLImporter.parseDurationSeconds($0) }),
+              let pageURL = URL(string: "https://www.youtube.com/watch?v=\(videoID)") else {
+            return nil
+        }
+        let uploader = youTubeText(video["ownerText"]) ?? youTubeText(video["longBylineText"]) ?? ""
+        let badges = (video["ownerBadges"] as? [[String: Any]]) ?? []
+        let hasArtistBadge = badges.contains {
+            (($0["metadataBadgeRenderer"] as? [String: Any])?["style"] as? String) == "BADGE_STYLE_TYPE_VERIFIED_ARTIST"
+        }
+        let lowerUploader = uploader.lowercased()
+        let views = (youTubeText(video["viewCountText"]) ?? "").filter(\.isNumber)
+        return LookupOtherUpload(
+            source: .youtube,
+            uploadID: videoID,
+            rawTitle: title,
+            uploader: uploader,
+            durationSeconds: duration,
+            playCount: Int(views) ?? 0,
+            artworkURL: URL(string: "https://i.ytimg.com/vi/\(videoID)/mqdefault.jpg"),
+            pageURL: pageURL,
+            directAudioURL: nil,
+            isOfficial: hasArtistBadge || lowerUploader.hasSuffix(" - topic") || lowerUploader.hasSuffix("vevo")
+        )
+    }
+
+    private static func youTubeText(_ node: Any?) -> String? {
+        guard let dict = node as? [String: Any] else { return nil }
+        if let simple = dict["simpleText"] as? String { return simple }
+        guard let runs = dict["runs"] as? [[String: Any]] else { return nil }
+        let joined = runs.compactMap { $0["text"] as? String }.joined()
+        return joined.isEmpty ? nil : joined
+    }
+
+    // MARK: - Internet Archive
+
+    private static func searchInternetArchive(query: String) async -> [LookupOtherUpload] {
+        // Every word must appear, and letters and digits only, so nothing is read as search syntax.
+        let terms = words(query)
+            .filter { !fillerQueryWords.contains($0) }
+            .map { $0.filter { $0.isLetter || $0.isNumber } }
+            .filter { !$0.isEmpty }
+        guard !terms.isEmpty,
+              let encoded = queryEncoded("(\(terms.joined(separator: " AND "))) AND mediatype:(audio)"),
+              let url = URL(string: "https://archive.org/advancedsearch.php?q=\(encoded)&fl%5B%5D=identifier&fl%5B%5D=downloads&sort%5B%5D=downloads+desc&rows=4&page=1&output=json") else {
+            return []
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 6
+        guard let root = await fetchJSON(request) as? [String: Any],
+              let docs = (root["response"] as? [String: Any])?["docs"] as? [[String: Any]] else {
+            return []
+        }
+        return await withTaskGroup(of: [LookupOtherUpload].self) { group in
+            for doc in docs {
+                guard let identifier = doc["identifier"] as? String,
+                      let encodedID = queryEncoded(identifier),
+                      let metadataURL = URL(string: "https://archive.org/metadata/\(encodedID)") else { continue }
+                let downloads = (doc["downloads"] as? NSNumber)?.intValue ?? 0
+                group.addTask {
+                    var request = URLRequest(url: metadataURL)
+                    request.timeoutInterval = 6
+                    guard let item = await fetchJSON(request) as? [String: Any] else { return [] }
+                    return parseInternetArchiveItem(item, identifier: identifier, downloads: downloads, query: query)
+                }
+            }
+            var out: [LookupOtherUpload] = []
+            for await uploads in group { out += uploads }
+            return out
+        }
+    }
+
+    /// The best-matching MP3 in an Archive item. One per item, because an item is usually a whole collection.
+    static func parseInternetArchiveItem(
+        _ item: [String: Any],
+        identifier: String,
+        downloads: Int,
+        query: String
+    ) -> [LookupOtherUpload] {
+        func text(_ value: Any?) -> String {
+            (value as? String) ?? (value as? [String])?.first ?? ""
+        }
+        let metadata = (item["metadata"] as? [String: Any]) ?? [:]
+        let creator = text(metadata["creator"])
+        let files = (item["files"] as? [[String: Any]]) ?? []
+        guard let pageURL = URL(string: "https://archive.org/details/\(identifier)") else { return [] }
+
+        var best: (upload: LookupOtherUpload, coverage: Double)?
+        for file in files {
+            guard let name = file["name"] as? String, name.lowercased().hasSuffix(".mp3"),
+                  let path = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+                  let audioURL = URL(string: "https://archive.org/download/\(identifier)/\(path)") else { continue }
+            let fileName = ((name as NSString).lastPathComponent as NSString).deletingPathExtension
+            let tagTitle = text(file["title"])
+            let title = tagTitle.isEmpty ? fileName : tagTitle
+            let tagArtist = text(file["artist"])
+            let artist = tagArtist.isEmpty ? creator : tagArtist
+            let coverage = queryCoverage(query: query, text: "\(artist) \(title)")
+            guard coverage > (best?.coverage ?? 0) else { continue }
+            let length = text(file["length"])
+            best = (LookupOtherUpload(
+                source: .internetArchive,
+                uploadID: "\(identifier)/\(name)",
+                rawTitle: title,
+                uploader: artist,
+                durationSeconds: Double(length) ?? PlaylistURLImporter.parseDurationSeconds(length),
+                playCount: downloads,
+                artworkURL: URL(string: "https://archive.org/services/img/\(identifier)"),
+                pageURL: pageURL,
+                directAudioURL: audioURL,
+                isOfficial: false
+            ), coverage)
+        }
+        return best.map { [$0.upload] } ?? []
+    }
+
+    private static func fetchJSON(_ request: URLRequest) async -> Any? {
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            return nil
+        }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    // MARK: - Playing the exact upload
+
+    /// Stream links for this upload only. Never swaps in another upload: with unreleased songs, a lookalike is
+    /// usually a different version or a different song.
+    static func resolveStreams(
+        for upload: LookupOtherUpload,
+        fresh: Bool = false,
+        interactive: Bool = true
+    ) async -> YouTubeResolvedResult? {
+        let labels = upload.trackLabels
+        switch upload.source {
+        case .youtube:
+            return await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                for: upload.pageURL,
+                videoID: upload.uploadID,
+                titleHint: labels.title,
+                authorHint: labels.artist,
+                durationHint: upload.durationSeconds,
+                bypassCache: fresh,
+                interactiveFast: interactive,
+                preferAudio: true,
+                preferAlternateClients: fresh,
+                allowAlternateUploadFallback: false
+            )
+        case .soundcloud:
+            let streams = await YouTubeStreamResolver.resolveSoundCloudUpload(
+                trackID: upload.uploadID,
+                title: labels.title,
+                artist: labels.artist
+            )
+            return result(for: upload, streams: streams)
+        case .internetArchive:
+            guard let audioURL = upload.directAudioURL else { return nil }
+            return result(for: upload, streams: [
+                DetectedBrowserMedia(
+                    url: audioURL,
+                    isHLS: false,
+                    isAudio: true,
+                    title: labels.title,
+                    author: labels.artist,
+                    qualityLabel: "MP3 Audio",
+                    referer: upload.pageURL.absoluteString,
+                    durationSeconds: upload.durationSeconds
+                )
+            ])
+        }
+    }
+
+    private static func result(for upload: LookupOtherUpload, streams: [DetectedBrowserMedia]) -> YouTubeResolvedResult? {
+        guard !streams.isEmpty else { return nil }
+        let labels = upload.trackLabels
+        return YouTubeResolvedResult(
+            videoID: upload.youTubeVideoID ?? "",
+            title: labels.title,
+            author: labels.artist,
+            durationSeconds: streams.first?.durationSeconds ?? upload.durationSeconds,
+            streams: streams,
+            errorReason: nil
+        )
+    }
+
+    /// The saved copy of this exact upload, if there is one.
+    @MainActor
+    static func savedCopy(of upload: LookupOtherUpload) -> MediaItem? {
+        let mediaManager = MediaManager.shared
+        if let videoID = upload.youTubeVideoID {
+            return mediaManager.existingMediaItem(forVideoID: videoID)
+        }
+        let labels = upload.trackLabels
+        let titleKey = ArtistDatabase.normalizeLookupKey(labels.title)
+        guard !titleKey.isEmpty, let expected = upload.durationSeconds else { return nil }
+        return mediaManager.items.first { item in
+            guard let duration = item.durationSeconds, abs(duration - expected) <= 3 else { return false }
+            let artist = item.artist ?? ""
+            return ArtistDatabase.normalizeLookupKey(item.displayTitle) == titleKey
+                && (artist.isEmpty || ArtistDatabase.areArtistsCompatible(artist, labels.artist))
+                && mediaManager.isPlayableCachedMediaItem(item)
+        }
+    }
+}
