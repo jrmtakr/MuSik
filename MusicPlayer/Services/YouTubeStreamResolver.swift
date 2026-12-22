@@ -1965,6 +1965,10 @@ enum YouTubeStreamResolver {
         func store(_ id: String) {
             cached = (id, Date())
         }
+
+        func clear() {
+            cached = nil
+        }
     }
 
     private static let scClientCache = SoundCloudClientIDCache()
@@ -2972,5 +2976,162 @@ enum YouTubeStreamResolver {
             return cid
         }
         return nil
+    }
+}
+
+// MARK: - SoundCloud uploads for Lookup's "Other" section
+
+extension YouTubeStreamResolver {
+    /// Public, fully playable SoundCloud tracks for a search, with play counts.
+    static func searchSoundCloudUploads(query: String, limit: Int = 30) async -> [LookupOtherUpload] {
+        guard let encoded = LookupOtherResultsService.queryEncoded(query),
+              let root = await fetchSoundCloudAPI(path: "search/tracks?q=\(encoded)&limit=\(limit)") as? [String: Any],
+              let collection = root["collection"] as? [[String: Any]] else {
+            return []
+        }
+        return collection.compactMap(soundCloudUpload(from:))
+    }
+
+    /// Stream links for one exact SoundCloud track.
+    static func resolveSoundCloudUpload(trackID: String, title: String, artist: String) async -> [DetectedBrowserMedia] {
+        // Track details are fetched again on every play because their stream permission expires.
+        guard let track = await fetchSoundCloudAPI(path: "tracks/\(trackID)") as? [String: Any],
+              let candidate = playableSoundCloudCandidate(from: track),
+              let clientID = await scClientCache.current() else {
+            return []
+        }
+        return await resolveSoundCloudStream(
+            from: candidate,
+            clientID: clientID,
+            targetTitle: title,
+            targetAuthor: artist,
+            targetDuration: candidate.durationSeconds
+        ) ?? []
+    }
+
+    static func soundCloudUpload(from track: [String: Any]) -> LookupOtherUpload? {
+        guard let trackID = (track["id"] as? NSNumber)?.stringValue,
+              let candidate = playableSoundCloudCandidate(from: track) else {
+            return nil
+        }
+        let user = track["user"] as? [String: Any]
+        let publisher = track["publisher_metadata"] as? [String: Any]
+        let isrc = (publisher?["isrc"] as? String) ?? ""
+        let artwork = (track["artwork_url"] as? String) ?? (user?["avatar_url"] as? String)
+        return LookupOtherUpload(
+            source: .soundcloud,
+            uploadID: trackID,
+            rawTitle: candidate.title,
+            uploader: candidate.artist,
+            durationSeconds: candidate.durationSeconds,
+            playCount: (track["playback_count"] as? NSNumber)?.intValue ?? 0,
+            artworkURL: artwork.flatMap { URL(string: $0.replacingOccurrences(of: "-large.", with: "-t300x300.")) },
+            pageURL: candidate.permalinkURL,
+            directAudioURL: nil,
+            // Only released recordings carry an ISRC.
+            isOfficial: !isrc.isEmpty && !LookupOtherResultsService.saysUnreleased(candidate.title)
+        )
+    }
+
+    /// Nil for paid, blocked and preview-only tracks, which would stop after 30 seconds.
+    private static func playableSoundCloudCandidate(from track: [String: Any]) -> SoundCloudTrackCandidate? {
+        // MONETIZE is an ordinary full-length track with ads on the site; SNIP and BLOCK are the unplayable ones.
+        if let policy = (track["policy"] as? String)?.uppercased(), ["SNIP", "BLOCK"].contains(policy) { return nil }
+        if let model = (track["monetization_model"] as? String)?.uppercased(), model.contains("SUB_HIGH_TIER") { return nil }
+        let fullMs = (track["full_duration"] as? NSNumber)?.doubleValue ?? 0
+        let durationMs = (track["duration"] as? NSNumber)?.doubleValue ?? fullMs
+        if fullMs > 0, durationMs > 0, abs(durationMs - fullMs) > 5_000 { return nil }
+        let title = ((track["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let username = (((track["user"] as? [String: Any])?["username"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty,
+              let permalinkURL = (track["permalink_url"] as? String).flatMap(URL.init(string:)) else {
+            return nil
+        }
+        let rawTranscodings = ((track["media"] as? [String: Any])?["transcodings"] as? [[String: Any]]) ?? []
+        let transcodings: [(urlString: String, isHLS: Bool, isProgressive: Bool, isAAC: Bool)] = rawTranscodings.compactMap { entry in
+            guard let urlString = entry["url"] as? String else { return nil }
+            let format = entry["format"] as? [String: Any]
+            let proto = ((format?["protocol"] as? String) ?? "").lowercased()
+            let mime = ((format?["mime_type"] as? String) ?? "").lowercased()
+            if let ms = (entry["duration"] as? NSNumber)?.doubleValue, ms > 0, fullMs > 0, abs(ms - fullMs) > 5_000 {
+                return nil
+            }
+            guard isPlayableSoundCloudTranscoding(
+                urlString: urlString,
+                protocolName: proto,
+                mimeType: mime,
+                snipped: (entry["snipped"] as? Bool) ?? false
+            ) else {
+                return nil
+            }
+            return (
+                urlString,
+                proto == "hls" || urlString.contains("/hls"),
+                proto == "progressive" || urlString.contains("/progressive"),
+                mime.contains("mp4")
+            )
+        }
+        guard !transcodings.isEmpty else { return nil }
+        let lengthMs = fullMs > 0 ? fullMs : durationMs
+        return SoundCloudTrackCandidate(
+            title: title,
+            artist: username,
+            permalinkURL: permalinkURL,
+            durationSeconds: lengthMs > 0 ? lengthMs / 1000.0 : nil,
+            trackAuth: (track["track_authorization"] as? String) ?? "",
+            transcodings: transcodings
+        )
+    }
+
+    /// Calls SoundCloud's web API, fetching a new site key once if the saved one was refused.
+    private static func fetchSoundCloudAPI(path: String) async -> Any? {
+        for attempt in 0..<2 {
+            guard !Task.isCancelled, let clientID = await soundCloudClientID() else { return nil }
+            let separator = path.contains("?") ? "&" : "?"
+            guard let url = URL(string: "https://api-v2.soundcloud.com/\(path)\(separator)client_id=\(clientID)") else { return nil }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 6
+            request.setValue(desktopBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  let http = response as? HTTPURLResponse else {
+                return nil
+            }
+            if (200...299).contains(http.statusCode) {
+                return try? JSONSerialization.jsonObject(with: data)
+            }
+            guard attempt == 0, http.statusCode == 401 || http.statusCode == 403 else { return nil }
+            await scClientCache.clear()
+        }
+        return nil
+    }
+
+    private static func soundCloudClientID() async -> String? {
+        if let cached = await scClientCache.current() { return cached }
+        guard let url = URL(string: "https://soundcloud.com/search/sounds?q=music") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 5
+        request.setValue(desktopBrowserUserAgent, forHTTPHeaderField: "User-Agent")
+        guard let (data, _) = try? await URLSession.shared.data(for: request),
+              let html = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        // The page carries its own key; reading it saves downloading the site's scripts.
+        if let clientID = soundCloudPageClientID(in: html) {
+            await scClientCache.store(clientID)
+            return clientID
+        }
+        return await resolveSoundCloudClientID(fromHTML: html)
+    }
+
+    static func soundCloudPageClientID(in html: String) -> String? {
+        guard let regex = try? NSRegularExpression(
+                  pattern: #""hydratable"\s*:\s*"apiClient"\s*,\s*"data"\s*:\s*\{\s*"id"\s*:\s*"([A-Za-z0-9]{20,40})""#
+              ),
+              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              let range = Range(match.range(at: 1), in: html) else {
+            return nil
+        }
+        return String(html[range])
     }
 }

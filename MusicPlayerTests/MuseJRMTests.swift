@@ -5107,6 +5107,109 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(helloOfficial.contains(where: { $0.id == "lionel" }))
     }
 
+    func testLookupQueryMatchIgnoresSpacingAndUnfinishedArtistNames() {
+        func match(_ title: String, _ artist: String, _ query: String) -> TrendingArtistsService.LookupQueryMatch {
+            TrendingArtistsService.lookupQueryMatch(title: title, artist: artist, query: query)
+        }
+        XCTAssertEqual(match("NOSTYLIST", "Destroy Lonely", "no stylist destroy"), .titleAndArtist)
+        XCTAssertEqual(match("NOSTYLIST", "Destroy Lonely", "nostylist by destroy lonely"), .titleAndArtist)
+        XCTAssertEqual(match("NOSTYLIST", "Destroy Lonely", "destroy lonely no stylist"), .titleAndArtist)
+        XCTAssertEqual(match("NOSTYLIST", "Destroy Lonely", "No Stylist"), .titleOnly)
+        XCTAssertEqual(match("President (feat. Ken Carson)", "Southside", "president ken carson"), .titleAndArtist)
+
+        XCTAssertEqual(match("No Stylist (feat. Drake)", "French Montana", "no stylist destroy"), .none)
+        XCTAssertEqual(match("ONTHEFLOOR", "Destroy Lonely", "no stylist destroy"), .none)
+        XCTAssertEqual(match("Freeze X Rockstar made carti", "CALLNINE88", "rockstar made carti"), .none)
+        XCTAssertEqual(match("NOSTYLIST", "Destroy Lonely", "destroy lonely"), .none)
+        XCTAssertEqual(match("NOSTYLIST", "Destroy Lonely", ""), .none)
+    }
+
+    func testLookupAddsReleasedSongsThatAppleSearchMisses() {
+        // What Apple and Deezer really return for "no stylist destroy".
+        let apple: [LookupSongMatch] = [
+            LookupSongMatch(id: "a1", title: "risk", artistName: "Destroy Lonely", albumName: "</3³", durationSeconds: 150, artworkURL: nil),
+            LookupSongMatch(id: "a2", title: "No Stylist (feat. Drake)", artistName: "French Montana", albumName: "MONTANA", durationSeconds: 192, artworkURL: nil),
+        ]
+        func row(_ id: Int, _ title: String, _ artist: String, _ album: String, _ rank: Int) -> [String: Any] {
+            ["id": id, "title": title, "duration": 180, "rank": rank, "readable": true,
+             "artist": ["name": artist], "album": ["title": album]]
+        }
+        let deezer = TrendingArtistsService.parseDeezerCatalogRows([
+            row(1, "NOSTYLIST", "Destroy Lonely", "NO STYLIST", 525_971),
+            row(2, "NOSTYLIST", "Destroy Lonely", "NS+ (ULTRA)", 245_428),
+            row(3, "ONTHEFLOOR", "Destroy Lonely", "NO STYLIST", 121_025),
+            row(4, "NOSTYLIST (Karaoke Version)", "Destroy Lonely Karaoke", "Karaoke", 300_000),
+            row(5, "NOSTYLIST", "Destroy Tributes", "Uploads", 900),
+        ])
+        let query = "no stylist destroy"
+        let merged = TrendingArtistsService.mergeOfficialSongs(
+            iTunes: apple, deezer: deezer.songs, query: query, popularityRanks: deezer.ranks
+        )
+        XCTAssertEqual(merged.map(\.id), ["a1", "a2", "dz-search-1"])
+        XCTAssertEqual(merged.last?.durationSeconds, 180)
+
+        let ranked = TrendingArtistsService.rankLookupSongs(merged, query: query, popularityRanks: deezer.ranks)
+        XCTAssertEqual(ranked.first?.title, "NOSTYLIST")
+        let order = TrendingArtistsService.preferredLookupSectionOrder(
+            query: query,
+            results: LookupCatalogResults(artists: [], albums: [], songs: ranked)
+        )
+        XCTAssertEqual(order.first, .songs)
+
+        // Typing only the title adds the well-known song, not a cover band's version of it.
+        let covers = TrendingArtistsService.parseDeezerCatalogRows([
+            row(7, "Bohemian Rhapsody", "Queen", "A Night at the Opera", 780_000),
+            row(8, "Bohemian Rhapsody", "Hindley Street Country Club", "Covers Band", 213_257),
+        ])
+        XCTAssertEqual(
+            TrendingArtistsService.mergeOfficialSongs(
+                iTunes: [], deezer: covers.songs, query: "bohemian rhapsody", popularityRanks: covers.ranks
+            ).map(\.id),
+            ["dz-search-7"]
+        )
+
+        // An artist's name is never split into a title and an artist.
+        let oceanDrive = TrendingArtistsService.parseDeezerCatalogRows([row(6, "Frank", "Ocean Drive", "Frank", 400_000)])
+        XCTAssertTrue(
+            TrendingArtistsService.mergeOfficialSongs(
+                iTunes: [], deezer: oceanDrive.songs, query: "Frank Ocean", popularityRanks: oceanDrive.ranks
+            ).isEmpty
+        )
+
+        // Neither is a complete song title.
+        let purple = TrendingArtistsService.parseDeezerCatalogRows([
+            row(9, "Purple", "Rain", "Purple", 300_000),
+            row(10, "Purple Rain", "Prince", "Purple Rain", 800_000),
+        ])
+        let purpleMerged = TrendingArtistsService.mergeOfficialSongs(
+            iTunes: [], deezer: purple.songs, query: "purple rain", popularityRanks: purple.ranks
+        )
+        XCTAssertEqual(purpleMerged.map(\.id), ["dz-search-10"])
+
+        // With only a title typed, a popular upload by an unknown artist isn't added.
+        let unknown = TrendingArtistsService.parseDeezerCatalogRows([row(11, "Hello", "Zzqx Unknown Uploads", "Hello", 990_000)])
+        XCTAssertTrue(
+            TrendingArtistsService.mergeOfficialSongs(
+                iTunes: [], deezer: unknown.songs, query: "hello", popularityRanks: unknown.ranks
+            ).isEmpty
+        )
+
+        // Works when Apple returns nothing, and never duplicates a song Apple already has.
+        XCTAssertEqual(
+            TrendingArtistsService.mergeOfficialSongs(
+                iTunes: [], deezer: deezer.songs, query: "nostylist destroy lonely", popularityRanks: deezer.ranks
+            ).map(\.id),
+            ["dz-search-1"]
+        )
+        let appleHasIt = [LookupSongMatch(id: "a3", title: "NOSTYLIST", artistName: "Destroy Lonely", albumName: "NO STYLIST", durationSeconds: 180, artworkURL: nil)]
+        XCTAssertEqual(
+            TrendingArtistsService.mergeOfficialSongs(
+                iTunes: appleHasIt, deezer: deezer.songs, query: query, popularityRanks: deezer.ranks
+            ).map(\.id),
+            ["a3"]
+        )
+    }
+
     @MainActor
     func testSongSearchHistoryRecordFilterAndPerItemDelete() {
         let store = SongSearchHistoryStore.shared
