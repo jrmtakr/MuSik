@@ -123,6 +123,14 @@ final class SongMenuTests: XCTestCase {
             .environment(PartyQueueService.shared)
             .environment(ListeningWrappedService.shared)
             .environment(TrendingArtistsService.shared)
+            .environment(SleepTimerManager.shared)
+            .environment(PlaylistImportManager.shared)
+            .environment(PlaylistTimeMachineService.shared)
+            .environment(SystemActionRouter.shared)
+            .environment(SyncedLyricsService.shared)
+            .environment(TikTokMediaService.shared)
+            .environment(WholeSongAIService.shared)
+            .environment(WiFiTransferServer())
     }
 
     @MainActor
