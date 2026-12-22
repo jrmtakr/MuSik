@@ -1,9 +1,11 @@
 """Moves models between Hugging Face and the cloud Mac. The access key comes from the HF_TOKEN environment variable.
 
-  publish.py needed lyrics|aligner [part]    is it still to be converted? (written for the workflow)
+  publish.py needed lyrics|aligner           is it still to be converted? (written for the workflow)
   publish.py fetch lyrics|aligner <folder>   download the model named in request.json (private originals)
   publish.py put lyrics|aligner <folder>     upload the converted model (private too)
-  publish.py get lyrics <folder>             download the converted model
+  publish.py park lyrics <folder>            keep a converted part privately until the Mac has checked it
+  publish.py unpark lyrics <folder>          download the parked parts
+  publish.py settings lyrics <folder>        download just the trained model's settings files
   publish.py passed lyrics                   note that it passed the spoken test
   publish.py switch                          point the app at the new models (last step, only when both are up)
 """
@@ -49,8 +51,8 @@ def phone_files() -> dict:
 def main():
     action = sys.argv[1]
     if action == "needed":
-        kind, part = sys.argv[2], (sys.argv[3:] or [None])[0]
-        wanted = f"{part}.mlmodelc/coremldata.bin" if part else {"lyrics": PASSED, "aligner": "mms_fa_aligner.mlpackage/Manifest.json"}[kind]
+        kind = sys.argv[2]
+        wanted = {"lyrics": PASSED, "aligner": "mms_fa_aligner.mlpackage/Manifest.json"}[kind]
         done = f"{target(kind)}/{wanted}" in phone_files()
         print("Already converted." if done else "Needs converting.")
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -66,10 +68,21 @@ def main():
         api.create_repo(PHONE, private=True, exist_ok=True)
         assert api.repo_info(PHONE).private, "the phone models' repository must be private"
         api.upload_folder(repo_id=PHONE, folder_path=folder, path_in_repo=target(kind), commit_message=f"Add {target(kind)}")
-    elif action == "get":
+    elif action == "park":
         kind, folder = sys.argv[2:4]
-        snapshot_download(PHONE, allow_patterns=f"{target(kind)}/*", local_dir="hf-download", token=api.token)
-        Path("hf-download", target(kind)).rename(folder)
+        assert api.repo_info(SOURCE).private, "the trained models' repository must be private"
+        api.upload_folder(repo_id=SOURCE, folder_path=folder, path_in_repo=f"converted/{target(kind)}",
+                          commit_message=f"Converted part of {target(kind)}")
+    elif action == "unpark":
+        kind, folder = sys.argv[2:4]
+        prefix = f"converted/{target(kind)}"
+        snapshot_download(SOURCE, allow_patterns=f"{prefix}/*", local_dir="hf-download", token=api.token)
+        Path("hf-download", prefix).rename(folder)
+    elif action == "settings":
+        kind, folder = sys.argv[2:4]
+        Path(folder).mkdir()
+        for name in ("config.json", "generation_config.json"):
+            Path(folder, name).write_bytes(Path(hf_hub_download(SOURCE, f"{kind}/{request()[kind]}/{name}", token=api.token)).read_bytes())
     elif action == "passed":
         name = target(sys.argv[2])
         api.upload_file(repo_id=PHONE, path_in_repo=f"{name}/{PASSED}", path_or_fileobj=b"Passed the spoken test.\n",
