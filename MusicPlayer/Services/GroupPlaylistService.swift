@@ -955,8 +955,11 @@ final class GroupPlaylistService {
         }
 
         // Prune removed items consistently after snapshot merge
+        // Copy the lookup table out first. Reading `groups` inside a closure that is mutating `groups`
+        // is an exclusivity violation, which aborts the app as soon as the group holds one song.
+        let removedTimestamps = groups[idx].removedTrackTimestamps
         groups[idx].tracks.removeAll { track in
-            if let removedAt = groups[idx].removedTrackTimestamps[track.id], removedAt >= track.addedAt {
+            if let removedAt = removedTimestamps[track.id], removedAt >= track.addedAt {
                 return true
             }
             return false
