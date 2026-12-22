@@ -1770,7 +1770,7 @@ final class MuseJRMTests: XCTestCase {
 
     private func streamFromLoopback(
         _ mode: RangeTestServer.Mode, body: Data, pieceBytes: Int64 = WebMediaDownloader.wholeSongPieceBytes
-    ) async throws -> (file: Data, written: Int64, total: Int64?, served: Int) {
+    ) async throws -> (file: Data, written: Int64, total: Int64?, served: Int, status: Int) {
         let server = try RangeTestServer(body: body, mode: mode)
         defer { server.stop() }
         let port = try await server.start()
@@ -1783,7 +1783,7 @@ final class MuseJRMTests: XCTestCase {
             from: url, headers: [:], handle: handle, expectedTotal: nil, pieceBytes: pieceBytes, onProgress: nil
         )
         try handle.close()
-        return (try Data(contentsOf: dest), out.written, out.total, server.requestCount)
+        return (try Data(contentsOf: dest), out.written, out.total, server.requestCount, out.status)
     }
 
     private func fakeSong(_ count: Int) -> Data {
@@ -1809,6 +1809,7 @@ final class MuseJRMTests: XCTestCase {
         let song = fakeSong(500_000)
         let refused = try await streamFromLoopback(.refuse, body: song)
         XCTAssertEqual(refused.written, 0)
+        XCTAssertEqual(refused.status, 403)
         XCTAssertTrue(refused.file.isEmpty)
 
         let ignoredRange = try await streamFromLoopback(.ignoreRange, body: song)
@@ -1817,6 +1818,32 @@ final class MuseJRMTests: XCTestCase {
         let cut = try await streamFromLoopback(.cutOff(after: 200_000), body: song)
         XCTAssertLessThan(cut.written, Int64(song.count))
         XCTAssertEqual(cut.file, song.prefix(Int(cut.written)))
+    }
+
+    func testLockedStreamIsRecognisedWithOneSmallRequest() async throws {
+        for (mode, locked) in [(RangeTestServer.Mode.refuse, true), (.normal, false)] {
+            let server = try RangeTestServer(body: fakeSong(3_000_000), mode: mode)
+            let port = try await server.start()
+            let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/song"))
+            let result = await WebMediaDownloader.isLockedPastFirstMegabyte(url, headers: [:], total: 3_000_000)
+            XCTAssertEqual(result, locked)
+            XCTAssertEqual(server.requestCount, 1)
+            server.stop()
+        }
+        let short = await WebMediaDownloader.isLockedPastFirstMegabyte(
+            try XCTUnwrap(URL(string: "http://127.0.0.1:1/x")), headers: [:], total: 900_000
+        )
+        XCTAssertFalse(short, "A file under 1 MB has no locked part")
+    }
+
+    @MainActor
+    func testWiFiSaveStartsWhenTheSongIsAudible() async {
+        let begun = Date()
+        await NetworkStatus.waitUntilSongIsPlaying(limit: 5, position: { Date().timeIntervalSince(begun) > 0.2 ? 0.1 : 0 })
+        XCTAssertLessThan(Date().timeIntervalSince(begun), 2.5)
+        let silent = Date()
+        await NetworkStatus.waitUntilSongIsPlaying(limit: 0.3, position: { 0 })
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(silent), 0.3, "Still starts if the song never plays")
     }
 
     func testClientsAreCheckedAtTheSameTimeAndKeepTheirOrder() async throws {

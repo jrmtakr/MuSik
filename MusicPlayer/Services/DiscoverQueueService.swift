@@ -835,7 +835,7 @@ final class DiscoverQueueService {
             if NetworkStatus.shared.isOnCellular {
                 await NetworkStatus.waitForPlaybackHeadStart()
             } else {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                await NetworkStatus.waitUntilSongIsPlaying()
             }
             guard !Task.isCancelled else { return }
 
