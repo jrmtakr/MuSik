@@ -5013,10 +5013,10 @@ final class MuseJRMTests: XCTestCase {
             LookupSongMatch(id: "lionel", title: "Hello", artistName: "Lionel Richie", albumName: "Can't Slow Down", durationSeconds: 251, artworkURL: nil),
         ]
         let ranks: [String: Int] = [
-            "ownerofalonelyheart|yes": 880_000,
-            "ownerofalonelyheart|alexrivera": 4_200,
+            "owner of a lonely heart|yes": 880_000,
+            "owner of a lonely heart|alex rivera": 4_200,
             "hello|adele": 940_000,
-            "hello|lionelrichie": 760_000,
+            "hello|lionel richie": 760_000,
         ]
         let officialOnly = TrendingArtistsService.filterOfficialSongs(coverCheck, query: "Owner of a lonely heart", popularityRanks: ranks)
         XCTAssertTrue(officialOnly.contains(where: { $0.id == "yes" }))

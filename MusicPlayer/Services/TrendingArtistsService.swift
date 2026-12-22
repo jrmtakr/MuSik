@@ -2826,12 +2826,25 @@ final class TrendingArtistsService {
                 continue
             }
 
-            let titleLower = song.title.lowercased()
-            let isRemaster = titleLower.contains("remaster")
-            let (coreTitle, _) = splitCoreTitleAndSuffix(song.title)
+            let (coreTitle, suffix) = splitCoreTitleAndSuffix(song.title)
+            let suffixLower = suffix.lowercased()
+            let albumLower = (song.albumName ?? "").lowercased()
             let normCore = ArtistDatabase.normalizeLookupKey(coreTitle)
             let normArtist = ArtistDatabase.normalizeLookupKey(song.artistName)
-            let versionBucket = isRemaster ? "remaster" : "studio"
+            let versionBucket: String
+            if suffixLower.contains("remaster") || song.title.lowercased().contains("remaster") {
+                versionBucket = "remaster"
+            } else if suffixLower.contains("live") || albumLower.contains("live") {
+                versionBucket = "live"
+            } else if suffixLower.contains("remix") || suffixLower.contains("mix") {
+                versionBucket = "remix"
+            } else if suffixLower.contains("acoustic") || suffixLower.contains("unplugged") {
+                versionBucket = "acoustic"
+            } else if suffixLower.contains("instrumental") {
+                versionBucket = "instrumental"
+            } else {
+                versionBucket = "studio"
+            }
             let dedupeKey = "\(normCore)|\(normArtist)|\(versionBucket)"
             guard !normCore.isEmpty, seenOfficialKey.insert(dedupeKey).inserted else { continue }
 
