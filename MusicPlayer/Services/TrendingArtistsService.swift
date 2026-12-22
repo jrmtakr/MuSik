@@ -2881,8 +2881,12 @@ final class TrendingArtistsService {
         let (deezerAlbums, deezerArtists) = await (deezerAlbumsTask, deezerArtistsTask)
         let addedArtists = OfficialCatalogSearch.missingArtists(deezerArtists, from: appleArtists, query: trimmed)
         let remoteArtists = addedArtists + (appleArtists ?? [])
+        let isArtistSearch = OfficialCatalogSearch.isArtistSearch(trimmed, deezerArtists: deezerArtists)
         let addedAlbums = appleAlbums.map {
-            OfficialCatalogSearch.missingAlbums(deezerAlbums, from: $0, query: trimmed)
+            OfficialCatalogSearch.missingAlbums(
+                deezerAlbums, from: $0, query: trimmed,
+                isArtistSearch: isArtistSearch, deezerSongs: deezer.songs, ranks: deezer.ranks
+            )
         } ?? []
         let albums = appleAlbums.map { $0 + addedAlbums } ?? OfficialCatalogSearch.missingReleases(deezerAlbums, from: [])
         let songs = appleSongs ?? deezer.songs
@@ -2935,7 +2939,7 @@ final class TrendingArtistsService {
             !Self.isUnofficialCoverOrTribute(title: $0.title, artist: $0.artistName, queryAllowsCover: allowCovers)
         }
         let merged = await OfficialCatalogSearch.officialSongs(
-            query: trimmed, apple: appleSongs, deezer: deezer.songs, ranks: deezer.ranks
+            query: trimmed, apple: appleSongs, deezer: deezer.songs, ranks: deezer.ranks, deezerAlbumIDs: deezer.albumIDs
         )
         let rankedSongs = Self.rankLookupSongs(merged.songs, query: trimmed, popularityRanks: deezer.ranks)
         let rankedAlbums = Self.rankLookupAlbums(filteredAlbums, query: trimmed)
@@ -2944,9 +2948,10 @@ final class TrendingArtistsService {
         let finalArtists = Array(mergedArtists.prefix(8 + addedArtists.count))
         let finalAlbums = Array(rankedAlbums.prefix(8 + addedAlbums.count))
         let finalSongs = Array(rankedSongs.prefix(8 + merged.addedCount))
+        // Albums added to an artist search don't change which section comes first.
         let draft = LookupCatalogResults(
             artists: finalArtists,
-            albums: finalAlbums,
+            albums: isArtistSearch ? finalAlbums.filter { !addedAlbums.contains($0) } : finalAlbums,
             songs: finalSongs,
             genreMatch: matchedGenre,
             genreTracks: genreTracks
@@ -3136,7 +3141,7 @@ final class TrendingArtistsService {
         async let deezerTask = Self.searchDeezerCatalog(encoded: encoded)
         let (raw, deezer) = await (rawTask, deezerTask)
         let merged = await OfficialCatalogSearch.officialSongs(
-            query: trimmed, apple: raw, deezer: deezer.songs, ranks: deezer.ranks
+            query: trimmed, apple: raw, deezer: deezer.songs, ranks: deezer.ranks, deezerAlbumIDs: deezer.albumIDs
         )
         let ranked = Self.rankLookupSongs(merged.songs, query: trimmed, popularityRanks: deezer.ranks)
         return Array(ranked.prefix(limit))
@@ -3450,6 +3455,8 @@ final class TrendingArtistsService {
         let (core, suffix) = splitCoreTitleAndSuffix(title)
         let compactTitle = ArtistDatabase.normalizeLookupKey(core).replacingOccurrences(of: " ", with: "")
         guard !words.isEmpty, !compactTitle.isEmpty else { return .none }
+        // Checked first: "Acid Rap" is a whole title, not "Acid" by Chance the Rapper.
+        if words.joined() == compactTitle { return .titleOnly }
 
         let normArtist = ArtistDatabase.normalizeLookupKey(artist)
         let compactArtist = normArtist.replacingOccurrences(of: " ", with: "")
@@ -3479,7 +3486,7 @@ final class TrendingArtistsService {
                 return .titleAndArtist
             }
         }
-        return words.joined() == compactTitle ? .titleOnly : .none
+        return .none
     }
 
     /// `lookupQueryMatch` for a whole result list. A query that is really one name must not be split into a title
@@ -3517,7 +3524,7 @@ final class TrendingArtistsService {
         ArtistDatabase.normalizeLookupKey(splitCoreTitleAndSuffix(title).core).replacingOccurrences(of: " ", with: "")
     }
 
-    nonisolated private static func lookupPopularity(of song: LookupSongMatch, in ranks: [String: Int]) -> Int {
+    nonisolated static func lookupPopularity(of song: LookupSongMatch, in ranks: [String: Int]) -> Int {
         let core = ArtistDatabase.normalizeLookupKey(splitCoreTitleAndSuffix(song.title).core)
         return ranks["\(core)|\(ArtistDatabase.normalizeLookupKey(song.artistName))"] ?? 0
     }
@@ -3562,9 +3569,11 @@ final class TrendingArtistsService {
 
     /// Searches Deezer's official licensed track catalog. Returns the songs themselves, plus exact popularity ranks
     /// (`"normCoreTitle|normArtist" -> rank`) used to suppress obscure unmarked covers and rank official hits #1.
-    nonisolated private static func searchDeezerCatalog(encoded: String) async -> (songs: [LookupSongMatch], ranks: [String: Int]) {
+    nonisolated private static func searchDeezerCatalog(
+        encoded: String
+    ) async -> (songs: [LookupSongMatch], ranks: [String: Int], albumIDs: [String: Int]) {
         guard let url = URL(string: "https://api.deezer.com/search/track?q=\(encoded)&limit=25") else {
-            return ([], [:])
+            return ([], [:], [:])
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 4.5
@@ -3573,9 +3582,16 @@ final class TrendingArtistsService {
               (200...299).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rows = root["data"] as? [[String: Any]] else {
-            return ([], [:])
+            return ([], [:], [:])
         }
-        return parseDeezerCatalogRows(rows)
+        let catalog = parseDeezerCatalogRows(rows)
+        var albumIDs: [String: Int] = [:]
+        for row in rows {
+            guard let id = (row["id"] as? NSNumber)?.stringValue,
+                  let albumID = ((row["album"] as? [String: Any])?["id"] as? NSNumber)?.intValue else { continue }
+            albumIDs["\(deezerSearchIDPrefix)-\(id)"] = albumID
+        }
+        return (catalog.songs, catalog.ranks, albumIDs)
     }
 
     nonisolated static let deezerSearchIDPrefix = "dz-search"

@@ -12,20 +12,43 @@ enum OfficialCatalogSearch {
         query: String,
         apple: [LookupSongMatch]?,
         deezer: [LookupSongMatch],
-        ranks: [String: Int]
+        ranks: [String: Int],
+        deezerAlbumIDs: [String: Int]
     ) async -> (songs: [LookupSongMatch], addedCount: Int) {
         let base = apple ?? deezer
-        let baseCount = TrendingArtistsService.filterOfficialSongs(base, query: query, popularityRanks: ranks).count
-        var songs = TrendingArtistsService.mergeOfficialSongs(
+        let baseSongs = TrendingArtistsService.filterOfficialSongs(base, query: query, popularityRanks: ranks)
+        let baseIDs = Set(baseSongs.map(\.id))
+        let merged = TrendingArtistsService.mergeOfficialSongs(
             iTunes: base, deezer: deezer, query: query, popularityRanks: ranks
         )
+        var songs: [LookupSongMatch] = []
+        for song in merged {
+            if !baseIDs.contains(song.id), let albumID = deezerAlbumIDs[song.id], await isBootlegCompilation(albumID) { continue }
+            songs.append(song)
+        }
         if shouldAskYouTubeMusic(query: query, songs: songs, ranks: ranks) {
             let tracks = await searchYouTubeMusic(query: query)
             for track in missingTracks(tracks, from: songs, query: query, ranks: ranks) {
                 if await isOnArtistsOwnRelease(track) { songs.append(track.song) }
             }
         }
-        return (songs, max(0, songs.count - baseCount))
+        return (songs, songs.count - baseSongs.count)
+    }
+
+    /// Leaked songs do get onto the stores under the real artist's name, inside "Various Artists" bootlegs such as
+    /// "Exclusive Tunes S.G. 44". Only the few songs being added are checked, and only a clear answer removes one.
+    private static func isBootlegCompilation(_ albumID: Int) async -> Bool {
+        guard let url = URL(string: "https://api.deezer.com/album/\(albumID)") else { return false }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 4.5
+        guard let album = await fetchJSON(request) as? [String: Any] else { return false }
+        return isVariousArtistsCompilation(album)
+    }
+
+    static func isVariousArtistsCompilation(_ album: [String: Any]) -> Bool {
+        let kind = ((album["record_type"] as? String) ?? "").lowercased()
+        let owner = ((album["artist"] as? [String: Any])?["name"] as? String) ?? ""
+        return kind.hasPrefix("compil") && ArtistDatabase.normalizeLookupKey(owner) == "various artists"
     }
 
     /// Only a search that names a song and its artist, and that nothing answered so far, goes to YouTube Music.
@@ -78,7 +101,8 @@ enum OfficialCatalogSearch {
 
         var found: [LookupSongMatch] = []
         for upload in uploads.sorted(by: { $0.playCount > $1.playCount }) {
-            guard upload.isOfficial, upload.source == .youtube,
+            // "Topic" channels are generated from the same store catalogs that were already checked, bootlegs included.
+            guard upload.isOfficial, upload.source == .youtube, !upload.uploader.lowercased().hasSuffix("- topic"),
                   let duration = upload.durationSeconds, (45...1200).contains(duration) else { continue }
             let labels = upload.trackLabels
             guard isChannel(upload.uploader, ofArtist: labels.artist) else { continue }
@@ -105,10 +129,10 @@ enum OfficialCatalogSearch {
         return Array(zip(found, matches).filter { $0.1 == .titleAndArtist }.map(\.0).prefix(2))
     }
 
-    /// "Frank Ocean", "Frank Ocean - Topic" and "FrankOceanVEVO" are all Frank Ocean's channels.
+    /// "Frank Ocean" and "FrankOceanVEVO" are both Frank Ocean's channels.
     static func isChannel(_ channel: String, ofArtist artist: String) -> Bool {
         let name = channel.replacingOccurrences(
-            of: #"(?i)(\s*-\s*topic|\s*vevo|\s+official)\s*$"#, with: "", options: .regularExpression
+            of: #"(?i)(\s*vevo|\s+official)\s*$"#, with: "", options: .regularExpression
         )
         func compact(_ text: String) -> String {
             ArtistDatabase.normalizeLookupKey(text).replacingOccurrences(of: " ", with: "")
@@ -119,12 +143,15 @@ enum OfficialCatalogSearch {
 
     // MARK: - Albums
 
-    /// Deezer albums that the search names and Apple's results lack. A search for just an artist's name adds
-    /// that artist's own albums, because Apple often answers it with other people's singles.
+    /// Deezer albums that the search names and Apple's results lack. A search for just a well-known artist's name
+    /// adds that artist's own albums, because Apple often answers it with other people's singles.
     static func missingAlbums(
         _ deezer: [DeezerRelease],
         from apple: [ArtistReleaseItem],
-        query: String
+        query: String,
+        isArtistSearch: Bool,
+        deezerSongs: [LookupSongMatch],
+        ranks: [String: Int]
     ) -> [ArtistReleaseItem] {
         func asSong(_ album: ArtistReleaseItem) -> LookupSongMatch {
             LookupSongMatch(
@@ -132,7 +159,25 @@ enum OfficialCatalogSearch {
                 albumName: nil, durationSeconds: nil, artworkURL: nil
             )
         }
+        /// Many people reuse a famous album title. The real one is by a known artist or has a popular song on it.
+        func isWellKnown(_ album: ArtistReleaseItem) -> Bool {
+            if ArtistDatabase.lookup(album.artistName) != nil { return true }
+            let core = TrendingArtistsService.lookupCompactCore(album.title)
+            return deezerSongs.contains { song in
+                TrendingArtistsService.lookupCompactCore(song.albumName ?? "") == core
+                    && ArtistDatabase.areArtistsCompatible(song.artistName, album.artistName)
+                    && TrendingArtistsService.lookupPopularity(of: song, in: ranks) >= 200_000
+            }
+        }
         let queryKey = ArtistDatabase.normalizeLookupKey(query)
+        let queryWords = queryKey.split(separator: " ").map(String.init)
+        /// The search has to spell out the whole title and part of the artist's own name, not a guest credit.
+        func isNamedInFull(_ album: ArtistReleaseItem) -> Bool {
+            let artistWords = ArtistDatabase.normalizeLookupKey(album.artistName).split(separator: " ")
+            return queryWords.joined().contains(TrendingArtistsService.lookupCompactCore(album.title))
+                && queryWords.contains { word in artistWords.contains { $0 == word || (word.count >= 3 && $0.hasPrefix(word)) } }
+        }
+
         let songs = deezer.map { asSong($0.item) }
         let matches = TrendingArtistsService.lookupQueryMatches(songs + apple.map(asSong), query: query, popularityRanks: [:])
         let wanted = zip(deezer, matches).filter { release, match in
@@ -142,11 +187,13 @@ enum OfficialCatalogSearch {
                       title: item.title, artist: item.artistName, album: nil, query: query
                   ),
                   ArtistDatabase.normalizeLookupKey(item.artistName) != "various artists" else { return false }
+            if isArtistSearch {
+                return !item.isSingleOrEP && ArtistDatabase.normalizeLookupKey(item.artistName) == queryKey
+            }
             switch match {
-            case .titleAndArtist: return true
-            // Many people reuse a famous album title, so with no artist typed only known artists are added.
-            case .titleOnly: return !item.isSingleOrEP && ArtistDatabase.lookup(item.artistName) != nil
-            case .none: return !item.isSingleOrEP && ArtistDatabase.normalizeLookupKey(item.artistName) == queryKey
+            case .titleAndArtist: return isNamedInFull(item) && (!item.isSingleOrEP || isWellKnown(item))
+            case .titleOnly: return !item.isSingleOrEP && isWellKnown(item)
+            case .none: return false
             }
         }.map(\.0)
         return Array(missingReleases(wanted, from: apple).prefix(4))
@@ -179,7 +226,12 @@ enum OfficialCatalogSearch {
                 return apple
             }
         }
-        let added = missingReleases(deezer, from: apple)
+        // Live takes and remixes that Apple doesn't list would only bury the real releases.
+        let added = missingReleases(deezer.filter {
+            apple.isEmpty || !TrendingArtistsService.hasDisallowedAlternateVersion(
+                title: $0.item.title, artist: $0.item.artistName, album: nil, query: ""
+            )
+        }, from: apple)
         guard !added.isEmpty else { return apple }
         return (apple + added).enumerated().sorted { lhs, rhs in
             let left = lhs.element.releaseDate ?? .distantPast
@@ -193,6 +245,15 @@ enum OfficialCatalogSearch {
     struct DeezerArtist {
         let match: LookupArtistMatch
         let fanCount: Int
+    }
+
+    /// True when the whole search is a well-known artist's name. "Purple Rain" is also a small band's name, but
+    /// people who search for it want the Prince album.
+    static func isArtistSearch(_ query: String, deezerArtists: [DeezerArtist]) -> Bool {
+        let queryKey = ArtistDatabase.normalizeLookupKey(query)
+        return ArtistDatabase.lookup(query) != nil || deezerArtists.contains {
+            $0.fanCount >= 10_000 && ArtistDatabase.normalizeLookupKey($0.match.name) == queryKey
+        }
     }
 
     /// Artists the search names that Apple didn't return. If Apple didn't answer, Deezer's list stands in.
@@ -373,8 +434,8 @@ enum OfficialCatalogSearch {
         }
     }
 
-    /// Leaked songs do turn up on YouTube Music under the real artist's name, inside a "Various Artists"
-    /// bootleg. The song counts as official only when the release it sits on is the artist's own.
+    /// The same bootlegs are on YouTube Music, so a song counts as official only when the release it sits on is
+    /// the artist's own.
     private static func isOnArtistsOwnRelease(_ track: YouTubeMusicTrack) async -> Bool {
         guard let root = await youTubeMusic("browse", ["browseId": track.albumBrowseID]),
               let owner = releaseOwner(from: root) else { return false }
