@@ -2918,7 +2918,9 @@ final class TrendingArtistsService {
 
         let finalArtists = Array(mergedArtists.prefix(8))
         let finalAlbums = Array(rankedAlbums.prefix(8))
-        let finalSongs = Array(rankedSongs.prefix(8))
+        // Added songs get their own room, so they never push one of Apple's results off the list.
+        let addedCount = mergedSongs.filter { $0.id.hasPrefix(Self.deezerSearchIDPrefix) }.count
+        let finalSongs = Array(rankedSongs.prefix(8 + addedCount))
         let draft = LookupCatalogResults(
             artists: finalArtists,
             albums: finalAlbums,
@@ -3455,12 +3457,44 @@ final class TrendingArtistsService {
         return words.joined() == compactTitle ? .titleOnly : .none
     }
 
-    /// True when the whole query is an artist's name ("Frank Ocean"), so it must not be split into a
-    /// title and an artist ("Frank" by "Ocean Drive").
-    nonisolated private static func queryIsArtistName(_ query: String, songs: [LookupSongMatch]) -> Bool {
+    /// `lookupQueryMatch` for a whole result list. A query that is really one name must not be split into a title
+    /// and an artist: "Frank Ocean" is not "Frank" by Ocean Drive, and "Purple Rain" is not "Purple" by Rain.
+    nonisolated private static func lookupQueryMatches(
+        _ songs: [LookupSongMatch],
+        query: String,
+        popularityRanks: [String: Int]
+    ) -> [LookupQueryMatch] {
         let normQuery = ArtistDatabase.normalizeLookupKey(query)
-        return ArtistDatabase.lookup(query) != nil
+        let compactQuery = normQuery.replacingOccurrences(of: " ", with: "")
+        let isArtistName = ArtistDatabase.lookup(query) != nil
             || songs.contains { ArtistDatabase.normalizeLookupKey($0.artistName) == normQuery }
+
+        // Popularity of the best-known song whose title is the entire query; nil when there is none.
+        var wholeTitleRank: Int?
+        for song in songs where lookupCompactCore(song.title) == compactQuery {
+            wholeTitleRank = max(wholeTitleRank ?? 0, lookupPopularity(of: song, in: popularityRanks))
+        }
+        for (key, rank) in popularityRanks {
+            let title = key.prefix { $0 != "|" }.replacingOccurrences(of: " ", with: "")
+            if title == compactQuery { wholeTitleRank = max(wholeTitleRank ?? 0, rank) }
+        }
+
+        return songs.map { song in
+            let match = lookupQueryMatch(title: song.title, artist: song.artistName, query: query)
+            guard match == .titleAndArtist else { return match }
+            if isArtistName { return .none }
+            if let wholeTitleRank, lookupPopularity(of: song, in: popularityRanks) <= wholeTitleRank { return .none }
+            return match
+        }
+    }
+
+    nonisolated private static func lookupCompactCore(_ title: String) -> String {
+        ArtistDatabase.normalizeLookupKey(splitCoreTitleAndSuffix(title).core).replacingOccurrences(of: " ", with: "")
+    }
+
+    nonisolated private static func lookupPopularity(of song: LookupSongMatch, in ranks: [String: Int]) -> Int {
+        let core = ArtistDatabase.normalizeLookupKey(splitCoreTitleAndSuffix(song.title).core)
+        return ranks["\(core)|\(ArtistDatabase.normalizeLookupKey(song.artistName))"] ?? 0
     }
 
     /// Adds official songs that Deezer found and Apple's search missed. Apple's search returns nothing for some
@@ -3473,35 +3507,31 @@ final class TrendingArtistsService {
         popularityRanks: [String: Int]
     ) -> [LookupSongMatch] {
         let official = filterOfficialSongs(iTunes, query: query, popularityRanks: popularityRanks)
-
-        func compactCore(_ title: String) -> String {
-            ArtistDatabase.normalizeLookupKey(splitCoreTitleAndSuffix(title).core).replacingOccurrences(of: " ", with: "")
-        }
-        func rank(_ song: LookupSongMatch) -> Int {
-            let core = ArtistDatabase.normalizeLookupKey(splitCoreTitleAndSuffix(song.title).core)
-            return popularityRanks["\(core)|\(ArtistDatabase.normalizeLookupKey(song.artistName))"] ?? 0
-        }
-
-        let isArtistQuery = queryIsArtistName(query, songs: iTunes + deezer)
-        let candidates = filterOfficialSongs(deezer, query: query, popularityRanks: popularityRanks).compactMap { song in
-            let match = lookupQueryMatch(title: song.title, artist: song.artistName, query: query)
-            let isCandidate = match == .titleOnly || (match == .titleAndArtist && !isArtistQuery)
-            return isCandidate ? (song: song, match: match, core: compactCore(song.title), rank: rank(song)) : nil
+        let songs = filterOfficialSongs(deezer, query: query, popularityRanks: popularityRanks)
+        let matches = lookupQueryMatches(songs, query: query, popularityRanks: popularityRanks)
+        let candidates = zip(songs, matches).filter { $0.1 != .none }.map { song, match in
+            (song: song, match: match, core: lookupCompactCore(song.title), rank: lookupPopularity(of: song, in: popularityRanks))
         }
         let topRankByTitle = Dictionary(candidates.map { ($0.core, $0.rank) }, uniquingKeysWith: max)
 
-        let additions = candidates.filter { candidate in
-            // Covers and lookalike uploads sit well below the real song of the same title. With no artist typed
-            // there is less to go on, so the bar is higher.
-            let topRank = topRankByTitle[candidate.core] ?? 0
-            let isPopularEnough = candidate.match == .titleAndArtist
-                ? candidate.rank >= topRank / 5
-                : candidate.rank >= max(200_000, topRank / 2)
-            return isPopularEnough && !official.contains {
-                compactCore($0.title) == candidate.core
+        let missing = candidates.filter { candidate in
+            !official.contains {
+                lookupCompactCore($0.title) == candidate.core
                     && ArtistDatabase.areArtistsCompatible($0.artistName, candidate.song.artistName)
             }
-        }.map(\.song)
+        }
+        // Covers and lookalike uploads sit well below the real song of the same title.
+        let named = missing.filter { $0.match == .titleAndArtist && $0.rank >= (topRankByTitle[$0.core] ?? 0) / 5 }
+        // With only a title typed, many artists can share it: add just the two biggest hits by known artists.
+        let titleOnly = missing
+            .filter { candidate in
+                candidate.match == .titleOnly
+                    && candidate.rank >= max(200_000, (topRankByTitle[candidate.core] ?? 0) / 2)
+                    && ArtistDatabase.lookup(candidate.song.artistName) != nil
+            }
+            .sorted { $0.rank > $1.rank }
+            .prefix(2)
+        let additions = (named + titleOnly).map(\.song)
         return official + additions
     }
 
@@ -3523,6 +3553,8 @@ final class TrendingArtistsService {
         return parseDeezerCatalogRows(rows)
     }
 
+    nonisolated static let deezerSearchIDPrefix = "dz-search"
+
     nonisolated static func parseDeezerCatalogRows(_ rows: [[String: Any]]) -> (songs: [LookupSongMatch], ranks: [String: Int]) {
         var ranks: [String: Int] = [:]
         for row in rows {
@@ -3535,7 +3567,7 @@ final class TrendingArtistsService {
                 ranks[key] = rank
             }
         }
-        return (parseDeezerTracks(rows, idPrefix: "dz-search"), ranks)
+        return (parseDeezerTracks(rows, idPrefix: deezerSearchIDPrefix), ranks)
     }
 
     /// Fetches a large randomized pool (40–80 tracks) of real popular songs in the matched genre
@@ -3712,10 +3744,10 @@ final class TrendingArtistsService {
         guard !queryTokens.isEmpty, songs.count > 1 else { return songs }
 
         // A song the whole query names goes above songs that only share words with it.
-        let isArtistQuery = queryIsArtistName(query, songs: songs)
-        let matchBonus = songs.map { song -> Int in
-            switch lookupQueryMatch(title: song.title, artist: song.artistName, query: query) {
-            case .titleAndArtist: return isArtistQuery ? 0 : 200
+        let matches = lookupQueryMatches(songs, query: query, popularityRanks: popularityRanks)
+        let matchBonus = zip(songs, matches).map { song, match -> Int in
+            switch match {
+            case .titleAndArtist: return 200
             // lookupItemScore already rewards an exact title; this covers one that differs only in spacing.
             case .titleOnly:
                 let core = ArtistDatabase.normalizeLookupKey(splitCoreTitleAndSuffix(song.title).core)
