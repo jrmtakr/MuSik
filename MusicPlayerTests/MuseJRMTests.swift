@@ -5095,6 +5095,24 @@ final class MuseJRMTests: XCTestCase {
             ).isEmpty
         )
 
+        // Neither is a complete song title.
+        let purple = TrendingArtistsService.parseDeezerCatalogRows([
+            row(9, "Purple", "Rain", "Purple", 300_000),
+            row(10, "Purple Rain", "Prince", "Purple Rain", 800_000),
+        ])
+        let purpleMerged = TrendingArtistsService.mergeOfficialSongs(
+            iTunes: [], deezer: purple.songs, query: "purple rain", popularityRanks: purple.ranks
+        )
+        XCTAssertEqual(purpleMerged.map(\.id), ["dz-search-10"])
+
+        // With only a title typed, a popular upload by an unknown artist isn't added.
+        let unknown = TrendingArtistsService.parseDeezerCatalogRows([row(11, "Hello", "Zzqx Unknown Uploads", "Hello", 990_000)])
+        XCTAssertTrue(
+            TrendingArtistsService.mergeOfficialSongs(
+                iTunes: [], deezer: unknown.songs, query: "hello", popularityRanks: unknown.ranks
+            ).isEmpty
+        )
+
         // Works when Apple returns nothing, and never duplicates a song Apple already has.
         XCTAssertEqual(
             TrendingArtistsService.mergeOfficialSongs(
