@@ -1201,9 +1201,10 @@ final class TrendingArtistsService {
         artworkURL: URL? = nil,
         expectedDurationSeconds: Double? = nil,
         fromDiscoverQueue: Bool = false,
+        exactUpload: LookupOtherUpload? = nil,
         onTerminalFailure: (@MainActor () -> Bool)? = nil
     ) async -> Bool {
-        let requestKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))|\(isVideo)"
+        let requestKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))|\(isVideo)|\(exactUpload?.id ?? "")"
         // Ignore duplicate rapid taps on the exact same song while it is already resolving/starting.
         if activePlayRequestKey == requestKey {
             return true
@@ -1219,7 +1220,9 @@ final class TrendingArtistsService {
 
         var found: YouTubeResolvedResult?
         let cacheKey = Self.prewarmKey(title: title, artist: artist)
-        if !isVideo,
+        if let exactUpload {
+            found = await LookupOtherResultsService.resolveStreams(for: exactUpload)
+        } else if !isVideo,
            let cached = prewarmedStreamsByTrackKey.removeValue(forKey: cacheKey),
            cached.pathGen == NetworkStatus.shared.pathGeneration,
            Date().timeIntervalSince(cached.at) < 15 * 60 {
@@ -1237,7 +1240,7 @@ final class TrendingArtistsService {
                 )
             }
         }
-        if found == nil {
+        if found == nil, exactUpload == nil {
             found = await resolveFastTrackStream(
                 title: title,
                 artist: artist,
@@ -1253,7 +1256,9 @@ final class TrendingArtistsService {
             if MediaManager.shared.currentItem?.relativePath.contains("/pending/") == true {
                 MediaManager.shared.clearPendingRemotePlaceholder()
             }
-            MediaManager.shared.errorMessage = "Could not find an ad-free stream for \"\(title)\"."
+            MediaManager.shared.errorMessage = exactUpload.map {
+                "This \($0.source.displayName) upload of \"\(title)\" can't be played right now."
+            } ?? "Could not find an ad-free stream for \"\(title)\"."
             return false
         }
 
@@ -1272,6 +1277,8 @@ final class TrendingArtistsService {
             )
         }
         let resolvedVID = resolved.videoID
+        // SoundCloud and Internet Archive uploads have no YouTube ID, so none may be attached to them.
+        let sourceVideoID: String? = resolvedVID.isEmpty ? nil : resolvedVID
         let watchURL = URL(string: "https://www.youtube.com/watch?v=\(resolvedVID)")
         let resolvedArtwork = artworkURL ?? URL(string: "https://i.ytimg.com/vi/\(resolvedVID)/hqdefault.jpg")
         let safeExpectedDuration = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
@@ -1282,12 +1289,22 @@ final class TrendingArtistsService {
             artist: artist,
             headers: stream.customHeaders,
             isVideo: DiscoverQueueService.candidateIsVideo(stream, preferVideo: isVideo),
-            sourceVideoID: resolvedVID,
+            sourceVideoID: sourceVideoID,
             artworkURL: resolvedArtwork,
             durationSeconds: playbackDuration,
             fromDiscoverQueue: fromDiscoverQueue,
             fallbackCandidates: fallbackCandidates,
             onRetryResolve: {
+                if let exactUpload {
+                    guard let fresh = await LookupOtherResultsService.resolveStreams(for: exactUpload, fresh: true) else { return nil }
+                    return DiscoverQueueService.prioritizedPlayableStreams(from: fresh.streams, preferVideo: isVideo).map {
+                        RemoteStreamCandidate(
+                            url: $0.url,
+                            headers: $0.customHeaders,
+                            isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: isVideo)
+                        )
+                    }
+                }
                 guard let watchURL,
                       let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
                           for: watchURL,
@@ -1310,14 +1327,22 @@ final class TrendingArtistsService {
             },
             onTerminalFailure: onTerminalFailure
         )
+        // Without a YouTube ID, Smart Storage would treat an automatic copy as the user's own file and never
+        // clean it up, so SoundCloud and Internet Archive uploads are only saved when the user asks.
+        guard sourceVideoID != nil else { return true }
         // Automatically cache the Lookup / Artist track in the background AFTER AVPlayer has a healthy head start
         // so the background download never competes with 5G initial playback buffering.
-        let alreadyOffline = MediaManager.shared.findVerifiedLocalMatch(
-            title: title,
-            artist: artist,
-            expectedDuration: safeExpectedDuration,
-            videoID: resolvedVID
-        ) != nil
+        // An exact upload counts as saved only when that same upload is saved, not a song with a similar name.
+        func isSavedOffline() -> Bool {
+            if let exactUpload { return LookupOtherResultsService.savedCopy(of: exactUpload) != nil }
+            return MediaManager.shared.findVerifiedLocalMatch(
+                title: title,
+                artist: artist,
+                expectedDuration: safeExpectedDuration,
+                videoID: resolvedVID
+            ) != nil
+        }
+        let alreadyOffline = isSavedOffline()
         if !alreadyOffline {
             let cacheMedia = DetectedBrowserMedia(
                 url: stream.url,
@@ -1343,12 +1368,7 @@ final class TrendingArtistsService {
                     }
                 }
                 // Re-check offline & in-flight download status after the head-start delay so duplicate taps never re-cache.
-                let nowOffline = MediaManager.shared.findVerifiedLocalMatch(
-                    title: title,
-                    artist: artist,
-                    expectedDuration: safeExpectedDuration,
-                    videoID: resolvedVID
-                ) != nil
+                let nowOffline = isSavedOffline()
                 guard !nowOffline,
                       !WebMediaDownloader.shared.isDownloadAlreadyActive(url: cacheMedia.url, videoID: resolvedVID, title: title) else {
                     return
@@ -1372,15 +1392,18 @@ final class TrendingArtistsService {
         artist: String,
         playNext: Bool,
         downloader: WebMediaDownloader,
-        expectedDurationSeconds: Double? = nil
+        expectedDurationSeconds: Double? = nil,
+        exactUpload: LookupOtherUpload? = nil
     ) {
         let mm = MediaManager.shared
         let safeExpected = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
-        if let local = mm.findVerifiedLocalMatch(
-            title: title,
-            artist: artist,
-            expectedDuration: safeExpected
-        ) {
+        let savedMatch: MediaItem?
+        if let exactUpload {
+            savedMatch = LookupOtherResultsService.savedCopy(of: exactUpload)
+        } else {
+            savedMatch = mm.findVerifiedLocalMatch(title: title, artist: artist, expectedDuration: safeExpected)
+        }
+        if let local = savedMatch {
             if playNext {
                 mm.addToNextPlay(local)
             } else {
@@ -1395,7 +1418,8 @@ final class TrendingArtistsService {
                 title: title,
                 artist: artist,
                 downloader: downloader,
-                expectedDurationSeconds: safeExpected
+                expectedDurationSeconds: safeExpected,
+                exactUpload: exactUpload
             ) {
                 if playNext {
                     mm.addToNextPlay(saved)
@@ -1412,7 +1436,8 @@ final class TrendingArtistsService {
         title: String,
         artist: String,
         artworkURL: URL?,
-        durationSeconds: Double?
+        durationSeconds: Double?,
+        exactUpload: LookupOtherUpload? = nil
     ) async -> Bool {
         let mm = MediaManager.shared
         mm.preparePendingRemoteTrack(
@@ -1428,6 +1453,7 @@ final class TrendingArtistsService {
             artworkURL: artworkURL,
             expectedDurationSeconds: durationSeconds,
             fromDiscoverQueue: true,
+            exactUpload: exactUpload,
             onTerminalFailure: {
                 guard !MediaManager.shared.isUserPaused else { return true }
                 Task { @MainActor in
@@ -1450,15 +1476,21 @@ final class TrendingArtistsService {
         artist: String,
         downloader: WebMediaDownloader,
         targetPlaylistID: UUID? = nil,
-        expectedDurationSeconds: Double? = nil
+        expectedDurationSeconds: Double? = nil,
+        exactUpload: LookupOtherUpload? = nil
     ) async -> MediaItem? {
         let safeExpected = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
-        var found = await resolveOfficialAudioStream(
-            title: title,
-            artist: artist,
-            expectedDurationSeconds: safeExpected
-        )
-        if found == nil {
+        var found: YouTubeResolvedResult?
+        if let exactUpload {
+            found = await LookupOtherResultsService.resolveStreams(for: exactUpload, interactive: false)
+        } else {
+            found = await resolveOfficialAudioStream(
+                title: title,
+                artist: artist,
+                expectedDurationSeconds: safeExpected
+            )
+        }
+        if found == nil, exactUpload == nil {
             let hits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 8)
             if let best = Self.pickBestYouTubeHit(hits, title: title, artist: artist, expectedDurationSeconds: safeExpected),
                let watchURL = URL(string: "https://www.youtube.com/watch?v=\(best.videoID)") {
@@ -1482,6 +1514,7 @@ final class TrendingArtistsService {
         let ordered = audioOnly.isEmpty ? videoDirect : (audioOnly + videoDirect)
         guard let primary = ordered.first else { return nil }
 
+        let sourceVideoID: String? = resolved.videoID.isEmpty ? nil : resolved.videoID
         let resolvedDur = (resolved.durationSeconds ?? 0) > 10 ? resolved.durationSeconds : nil
         let media = DetectedBrowserMedia(
             url: primary.url,
@@ -1502,7 +1535,7 @@ final class TrendingArtistsService {
                 media,
                 fallbackStreams: Array(ordered.dropFirst()),
                 targetPlaylistID: targetPlaylistID,
-                sourceVideoID: resolved.videoID,
+                sourceVideoID: sourceVideoID,
                 preferAudioOnly: audioOnlyPreferred,
                 isVerifiedCatalogMetadata: true
             )
@@ -1510,7 +1543,7 @@ final class TrendingArtistsService {
             return await downloader.downloadGroupTrackOffline(
                 media,
                 fallbackStreams: Array(ordered.dropFirst()),
-                sourceVideoID: resolved.videoID,
+                sourceVideoID: sourceVideoID,
                 preferAudioOnly: audioOnlyPreferred,
                 isVerifiedCatalogMetadata: true
             )
