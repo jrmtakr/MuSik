@@ -5489,4 +5489,307 @@ final class MuseJRMTests: XCTestCase {
         )
         XCTAssertEqual(chosen?.videoID, "full531")
     }
+
+    // MARK: - Deep Song-Integrity Hardening Suite
+
+    @MainActor
+    func testMP4BoxStructureAndPlayableMediaGuardsRejectTruncatedAndPoisonedFiles() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mjrm_integrity_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        func makeBox(type: String, payload: Data) -> Data {
+            var d = Data()
+            var size = UInt32(8 + payload.count).bigEndian
+            d.append(Data(bytes: &size, count: 4))
+            d.append(Data(type.utf8.prefix(4)))
+            d.append(payload)
+            return d
+        }
+
+        // 1. Valid top-level ISO-BMFF container (ftyp + moov + mdat)
+        var validMP4 = Data()
+        validMP4.append(makeBox(type: "ftyp", payload: Data("M4A \u{0}\u{0}\u{0}\u{0}M4A isom".utf8)))
+        validMP4.append(makeBox(type: "moov", payload: Data(repeating: 0x01, count: 32)))
+        validMP4.append(makeBox(type: "mdat", payload: Data(repeating: 0xAA, count: 64)))
+        let validURL = tmpDir.appendingPathComponent("valid_boxes.m4a")
+        try validMP4.write(to: validURL)
+        XCTAssertTrue(FFmpegMediaService.isMP4BoxStructureComplete(at: validURL))
+
+        // 2. Truncated faststart MP4 (mdat claims 5000 bytes, file cuts off after 64 bytes)
+        var truncatedMP4 = Data()
+        truncatedMP4.append(makeBox(type: "ftyp", payload: Data("M4A \u{0}\u{0}\u{0}\u{0}M4A isom".utf8)))
+        truncatedMP4.append(makeBox(type: "moov", payload: Data(repeating: 0x01, count: 32)))
+        var bogusMdatSize = UInt32(5008).bigEndian
+        truncatedMP4.append(Data(bytes: &bogusMdatSize, count: 4))
+        truncatedMP4.append(Data("mdat".utf8))
+        truncatedMP4.append(Data(repeating: 0xAA, count: 64))
+        let truncatedURL = tmpDir.appendingPathComponent("truncated.m4a")
+        try truncatedMP4.write(to: truncatedURL)
+        XCTAssertFalse(FFmpegMediaService.isMP4BoxStructureComplete(at: truncatedURL))
+        XCTAssertNil(FFmpegMediaService.validateDownloadedMedia(at: truncatedURL, expectedDurationSeconds: 180, requireAudio: true))
+
+        // 3. Empty file & >1KB HTML 403 error payload (catches the old inverted size < 512 check!)
+        let emptyURL = tmpDir.appendingPathComponent("empty.m4a")
+        try Data().write(to: emptyURL)
+        XCTAssertNil(FFmpegMediaService.validateDownloadedMedia(at: emptyURL, expectedDurationSeconds: nil, requireAudio: true))
+
+        let bigHTML = "<!DOCTYPE html><html><body>403 Forbidden" + String(repeating: " padding", count: 250) + "</body></html>"
+        let htmlURL = tmpDir.appendingPathComponent("poison.m4a")
+        try Data(bigHTML.utf8).write(to: htmlURL)
+        XCTAssertNil(FFmpegMediaService.validateDownloadedMedia(at: htmlURL, expectedDurationSeconds: nil, requireAudio: true))
+
+        // 4. MediaManager.isPlayableCachedMediaItem rejects 0-byte, >512B HTML, and truncated real MP4
+        let docDir = MediaItem.documentsDirectory
+        let testPrefix = "mjrm_guard_\(UUID().uuidString)"
+        let htmlRel = "\(testPrefix)_html.m4a"
+        let truncRel = "\(testPrefix)_trunc.m4a"
+        let emptyRel = "\(testPrefix)_empty.m4a"
+        let okRel = "\(testPrefix)_ok.m4a"
+        defer {
+            for rel in [htmlRel, truncRel, emptyRel, okRel] {
+                try? FileManager.default.removeItem(at: docDir.appendingPathComponent(rel))
+            }
+        }
+        try Data(bigHTML.utf8).write(to: docDir.appendingPathComponent(htmlRel))
+        try truncatedMP4.write(to: docDir.appendingPathComponent(truncRel))
+        try Data().write(to: docDir.appendingPathComponent(emptyRel))
+        try validMP4.write(to: docDir.appendingPathComponent(okRel))
+
+        func makeItem(_ rel: String) -> MediaItem {
+            MediaItem(id: UUID(), name: rel, fileName: rel, relativePath: rel)
+        }
+        XCTAssertFalse(MediaManager.shared.isPlayableCachedMediaItem(makeItem(htmlRel)), ">512B HTML must never pass playability check")
+        XCTAssertFalse(MediaManager.shared.isPlayableCachedMediaItem(makeItem(truncRel)), "Truncated MP4 must never pass playability check")
+        XCTAssertFalse(MediaManager.shared.isPlayableCachedMediaItem(makeItem(emptyRel)), "Empty 0-byte file must never pass playability check")
+        XCTAssertTrue(MediaManager.shared.isPlayableCachedMediaItem(makeItem(okRel)), "Complete ISO-BMFF container should pass")
+    }
+
+    func testSoundCloudPreviewRejectionAndHLSExpiryParsing() {
+        // SoundCloud Go+ 30-second preview transcodings must always be rejected
+        XCTAssertFalse(YouTubeStreamResolver.isPlayableSoundCloudTranscoding(
+            urlString: "https://api-v2.soundcloud.com/media/soundcloud:tracks:123/abc/preview/hls",
+            protocolName: "hls",
+            mimeType: "audio/mpeg",
+            snipped: false
+        ))
+        XCTAssertFalse(YouTubeStreamResolver.isPlayableSoundCloudTranscoding(
+            urlString: "https://api-v2.soundcloud.com/media/soundcloud:tracks:123/abc/stream/hls",
+            protocolName: "hls",
+            mimeType: "audio/mpeg",
+            snipped: true
+        ))
+        XCTAssertTrue(YouTubeStreamResolver.isPlayableSoundCloudTranscoding(
+            urlString: "https://api-v2.soundcloud.com/media/soundcloud:tracks:123/abc/stream/progressive",
+            protocolName: "progressive",
+            mimeType: "audio/mpeg",
+            snipped: false
+        ))
+
+        // URL expiry check catches both query-string ?expire= and HLS path /expire/<epoch>/
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let expiredQuery = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?expire=1799999000&itag=140")!
+        let freshQuery = URL(string: "https://rr1---sn.googlevideo.com/videoplayback?expire=1800010000&itag=140")!
+        let expiredHLS = URL(string: "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1799999000/id/abc/playlist.m3u8")!
+        let freshHLS = URL(string: "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1800010000/id/abc/playlist.m3u8")!
+
+        XCTAssertFalse(YouTubeStreamResolver.isStreamURLUnexpired(expiredQuery, now: now))
+        XCTAssertTrue(YouTubeStreamResolver.isStreamURLUnexpired(freshQuery, now: now))
+        XCTAssertFalse(YouTubeStreamResolver.isStreamURLUnexpired(expiredHLS, now: now))
+        XCTAssertTrue(YouTubeStreamResolver.isStreamURLUnexpired(freshHLS, now: now))
+    }
+
+    func testEqualizerBidirectionalFrameDurationMismatchGuard() {
+        XCTAssertTrue(EqualizerAudioPlayer.hasMismatchedFrameDuration(audioFileDuration: 578.0, containerDuration: 289.0))
+        XCTAssertTrue(EqualizerAudioPlayer.hasMismatchedFrameDuration(audioFileDuration: 120.0, containerDuration: 240.0))
+        XCTAssertFalse(EqualizerAudioPlayer.hasMismatchedFrameDuration(audioFileDuration: 240.5, containerDuration: 240.0))
+        XCTAssertFalse(EqualizerAudioPlayer.hasMismatchedFrameDuration(audioFileDuration: 10.0, containerDuration: 11.5))
+    }
+
+    func testArtistDatabaseCatalogNonCollisionAndStrictOfflineMatching() {
+        // 2-pass catalog prevents band/solo alias collisions
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Joy Division"), "Joy Division")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("New Order"), "New Order")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("No Doubt"), "No Doubt")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Gwen Stefani"), "Gwen Stefani")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Quavo"), "Quavo")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Migos"), "Migos")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("The xx"), "The xx")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Jamie xx"), "Jamie xx")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Big Thief"), "Big Thief")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Adrianne Lenker"), "Adrianne Lenker")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Black Eyed Peas"), "Black Eyed Peas")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Fergie"), "Fergie")
+
+        // Numbered artists & song titles survive stripLeadingTrackNumber
+        XCTAssertEqual(ArtistDatabase.stripLeadingTrackNumber("50 Cent"), "50 Cent")
+        XCTAssertEqual(ArtistDatabase.stripLeadingTrackNumber("21 Savage"), "21 Savage")
+        XCTAssertEqual(ArtistDatabase.stripLeadingTrackNumber("7 Rings"), "7 Rings")
+        XCTAssertEqual(ArtistDatabase.stripLeadingTrackNumber("99 Problems"), "99 Problems")
+        XCTAssertEqual(ArtistDatabase.stripLeadingTrackNumber("01. Stronger"), "Stronger")
+        XCTAssertEqual(ArtistDatabase.stripLeadingTrackNumber("03 - Last Call"), "Last Call")
+
+        // Unseparated prefix scan never mangles "Future Nostalgia"
+        let fn = ArtistDatabase.sanitizeYouTubeTrackDetails(rawTitle: "Future Nostalgia", rawAuthor: "Dua Lipa")
+        XCTAssertEqual(fn.title, "Future Nostalgia")
+        XCTAssertEqual(fn.artist, "Dua Lipa")
+
+        // Real artist names never tripped by mid-word uploader tokens ("idk", "lover", "yt", "news", "tv")
+        XCTAssertFalse(ArtistDatabase.looksLikeUploaderChannel("David Kushner"))
+        XCTAssertFalse(ArtistDatabase.looksLikeUploaderChannel("Donald Glover"))
+        XCTAssertFalse(ArtistDatabase.looksLikeUploaderChannel("Huey Lewis & The News"))
+        XCTAssertFalse(ArtistDatabase.looksLikeUploaderChannel("TV On The Radio"))
+        XCTAssertFalse(ArtistDatabase.looksLikeUploaderChannel("Peyton"))
+
+        // Strict offline matching rejects short-title substring false positives, cross-artist collisions, and sequels
+        XCTAssertFalse(ArtistDatabase.matchesOfflineCatalogTrack(
+            itemTitle: "Time to Make History",
+            itemArtist: "Shoji Meguro",
+            itemFileName: "Time to Make History.m4a",
+            targetTitle: "Time",
+            targetArtist: "Pink Floyd"
+        ))
+        XCTAssertFalse(ArtistDatabase.matchesOfflineCatalogTrack(
+            itemTitle: "Hello",
+            itemArtist: "Adele",
+            itemFileName: "Hello.m4a",
+            targetTitle: "Hello",
+            targetArtist: "Lionel Richie"
+        ))
+        XCTAssertFalse(ArtistDatabase.matchesOfflineCatalogTrack(
+            itemTitle: "Moog City 2",
+            itemArtist: "C418",
+            itemFileName: "Moog City 2.m4a",
+            targetTitle: "Moog City",
+            targetArtist: "C418"
+        ))
+        XCTAssertTrue(ArtistDatabase.matchesOfflineCatalogTrack(
+            itemTitle: "Stronger (2007 Remaster)",
+            itemArtist: "Kanye West",
+            itemFileName: "Stronger.m4a",
+            targetTitle: "Stronger",
+            targetArtist: "Kanye West"
+        ))
+    }
+
+    func testOfficialAudioMatcherRemastersShortTitlesAndDurationFit() {
+        // Allows official studio remaster and picks best duration-fitting candidate
+        let remasterSongs: [(videoID: String, title: String, artist: String, durationSeconds: Double?)] = [
+            ("padded25m", "Last Call", "Kanye West", 1500.0),
+            ("studio12m", "Last Call (2004 Remaster)", "Kanye West", 760.0)
+        ]
+        let picked = PlaylistURLImporter.bestOfficialAudio(
+            among: remasterSongs,
+            title: "Last Call",
+            artist: "Kanye West",
+            expectedDurationSeconds: 760.0
+        )
+        XCTAssertEqual(picked?.videoID, "studio12m")
+
+        // Real titles that happen to be common filter words ("Clean", "Music") still match
+        let cleanSongs: [(videoID: String, title: String, artist: String, durationSeconds: Double?)] = [
+            ("tsClean", "Clean", "Taylor Swift", 271.0)
+        ]
+        XCTAssertEqual(
+            PlaylistURLImporter.bestOfficialAudio(among: cleanSongs, title: "Clean", artist: "Taylor Swift")?.videoID,
+            "tsClean"
+        )
+
+        // Sequels are never confused for the original track
+        let moogSongs: [(videoID: String, title: String, artist: String, durationSeconds: Double?)] = [
+            ("moog2", "Moog City 2", "C418", 180.0),
+            ("moog1", "Moog City", "C418", 160.0)
+        ]
+        XCTAssertEqual(
+            PlaylistURLImporter.bestOfficialAudio(among: moogSongs, title: "Moog City", artist: "C418")?.videoID,
+            "moog1"
+        )
+    }
+
+    func testSiriRankingProtectsShortSongsWordBoundariesAndByPrepositions() {
+        // Genuine 55s song is NOT penalized as a clip just because an unrelated 4m upload exists
+        let hits: [PlaySongIntent.YouTubeSearchHit] = [
+            (videoID: "unrelated4m", title: "Random 4 Minute Chill Mix", artist: "Some Channel", durationSeconds: 240.0),
+            (videoID: "fert55", title: "Fertilizer", artist: "Frank Ocean", durationSeconds: 55.0)
+        ]
+        let ranked = PlaySongIntent.rankSearchHits(hits, parsedTitle: "Fertilizer", parsedArtist: "Frank Ocean")
+        XCTAssertEqual(ranked.first?.videoID, "fert55")
+
+        // Word-boundary tag checks never penalize "Eclipse" ("clip") or "Recovery" ("cover")
+        let eclipseHits: [PlaySongIntent.YouTubeSearchHit] = [
+            (videoID: "eclipseOfficial", title: "Eclipse", artist: "Pink Floyd", durationSeconds: 132.0),
+            (videoID: "eclipseReaction", title: "Eclipse Reaction Clip", artist: "Reactor", durationSeconds: 420.0)
+        ]
+        let rankedEclipse = PlaySongIntent.rankSearchHits(eclipseHits, parsedTitle: "Eclipse", parsedArtist: "Pink Floyd")
+        XCTAssertEqual(rankedEclipse.first?.videoID, "eclipseOfficial")
+
+        // Spoken "by" preposition song titles are not split into bogus artists
+        let standByMe = SongEntityQuery.parseSpokenQuery("Stand by Me")
+        XCTAssertEqual(standByMe.title, "Stand by Me")
+        XCTAssertEqual(standByMe.artist, "")
+
+        let stepByStep = SongEntityQuery.parseSpokenQuery("Step by Step")
+        XCTAssertEqual(stepByStep.title, "Step by Step")
+        XCTAssertEqual(stepByStep.artist, "")
+
+        let strongerByKanye = SongEntityQuery.parseSpokenQuery("Stronger by Kanye West")
+        XCTAssertEqual(strongerByKanye.title, "Stronger")
+        XCTAssertEqual(strongerByKanye.artist, "Kanye West")
+    }
+
+    func testTrendingOfficialFiltersAndDurationValidators() {
+        // Real studio titles ("Cover Me Up", "Tribute") and studio albums ("LONG.LIVE.A$AP") pass cleanly
+        let songs = [
+            LookupSongMatch(id: "asap1", title: "Goldie", artistName: "A$AP Rocky", albumName: "LONG.LIVE.A$AP", durationSeconds: nil, artworkURL: nil),
+            LookupSongMatch(id: "asap2", title: "Goldie", artistName: "A$AP Rocky", albumName: "LONG.LIVE.A$AP", durationSeconds: 192.0, artworkURL: nil),
+            LookupSongMatch(id: "isbell", title: "Cover Me Up", artistName: "Jason Isbell", albumName: "Southeastern", durationSeconds: 293.0, artworkURL: nil),
+            LookupSongMatch(id: "tenacious", title: "Tribute", artistName: "Tenacious D", albumName: "Tenacious D", durationSeconds: 248.0, artworkURL: nil),
+            LookupSongMatch(id: "liveBootleg", title: "Goldie (Live at Apollo)", artistName: "A$AP Rocky", albumName: "Live at Apollo", durationSeconds: 210.0, artworkURL: nil)
+        ]
+        let filtered = TrendingArtistsService.filterOfficialSongs(songs, query: "Goldie")
+        XCTAssertTrue(filtered.contains(where: { $0.id == "asap1" && $0.durationSeconds == 192.0 }), "Duplicate studio row should upgrade missing durationSeconds")
+        XCTAssertTrue(filtered.contains(where: { $0.id == "isbell" }))
+        XCTAssertTrue(filtered.contains(where: { $0.id == "tenacious" }))
+        XCTAssertFalse(filtered.contains(where: { $0.id == "liveBootleg" }))
+
+        // Artist compatibility avoids raw substring false positive ("Ye" vs "Yes") while accepting collaborations
+        XCTAssertTrue(TrendingArtistsService.isUnofficialCoverOrTribute(title: "Roundabout", artist: "Yes", expectedArtist: "Ye"))
+        XCTAssertFalse(TrendingArtistsService.isUnofficialCoverOrTribute(title: "Die With A Smile", artist: "Lady Gaga & Bruno Mars", expectedArtist: "Bruno Mars"))
+
+        // pickBestYouTubeHit preserves title/artist relevance alongside duration fit
+        let hits: [(videoID: String, title: String, artist: String, durationSeconds: Double?)] = [
+            ("wrongSong", "Totally Different Song", "Random Channel", 235.0),
+            ("rightSong", "Stronger", "Kanye West", 242.0)
+        ]
+        XCTAssertEqual(
+            TrendingArtistsService.pickBestYouTubeHit(hits, title: "Stronger", artist: "Kanye West", expectedDurationSeconds: 235.0)?.videoID,
+            "rightSong"
+        )
+
+        // Duration validators reject 30s unreadable Deezer previews & bogus <=10s iTunes millis
+        XCTAssertNil(TrendingArtistsService.validDeezerDuration(from: ["duration": 30, "readable": false]))
+        XCTAssertEqual(TrendingArtistsService.validDeezerDuration(from: ["duration": 235, "readable": true]), 235.0)
+        XCTAssertNil(TrendingArtistsService.validITunesMillisDuration(from: 5_000))
+        XCTAssertEqual(TrendingArtistsService.validITunesMillisDuration(from: 235_000) ?? 0, 235.0, accuracy: 0.01)
+    }
+
+    func testSmartStorageProtectsActiveAndQueuedTracksFromAutoCleanup() {
+        let oldDate = Date(timeIntervalSinceNow: -60 * 86_400)
+        let candidates = [
+            MediaManager.StorageCandidateInfo(relativePath: "queued_next.m4a", fileSize: 8_000_000, modifiedDate: oldDate, isVideo: false),
+            MediaManager.StorageCandidateInfo(relativePath: "evictable_old.m4a", fileSize: 8_000_000, modifiedDate: oldDate, isVideo: false)
+        ]
+        let toDelete = MediaManager.selectAutoCleanupCandidates(
+            items: candidates,
+            likedPaths: [],
+            playlistPaths: [],
+            currentlyPlayingPath: nil,
+            maxAgeDays: 14,
+            maxCacheBytes: 1_000_000,
+            protectedPaths: ["queued_next.m4a"]
+        )
+        XCTAssertFalse(toDelete.contains("queued_next.m4a"), "Active/queued tracks must never be deleted by Smart Storage")
+        XCTAssertTrue(toDelete.contains("evictable_old.m4a"))
+    }
 }

@@ -1026,7 +1026,8 @@ enum PlaylistURLImporter {
                    let badges = bottom["badges"] as? [[String: Any]] {
                     for badge in badges {
                         if let text = (badge["thumbnailBadgeViewModel"] as? [String: Any])?["text"] as? String,
-                           !text.isEmpty {
+                           !text.isEmpty,
+                           parseDurationSeconds(text) != nil {
                             duration = text
                             break outer
                         }
@@ -1415,7 +1416,7 @@ enum PlaylistURLImporter {
             guard let tTitle = entry["title"] as? String, !tTitle.isEmpty else { continue }
             let artist = (entry["subtitle"] as? String) ?? ""
             let durMs = (entry["duration"] as? NSNumber)?.intValue
-            let durText = durMs.map { formatMilliseconds($0) }
+            let durText = (durMs ?? 0) > 0 ? durMs.map { formatMilliseconds($0) } : nil
             tracks.append(
                 ExternalPlaylistTrack(
                     title: cleanTitle(tTitle),
@@ -1436,7 +1437,7 @@ enum PlaylistURLImporter {
     }
 
     private static func extractSpotifyMetaTracks(in html: String) -> [ExternalPlaylistTrack] {
-        // Fallback when Spotify serves lightweight HTML meta tags
+        // Fallback when Spotify serves lightweight HTML meta tags: never emit opaque 22-char base62 track IDs as song titles!
         var tracks: [ExternalPlaylistTrack] = []
         let pattern = "<meta[^>]+(?:name|property)=[\"']music:song[\"'][^>]+content=[\"']([^\"']+)[\"']"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
@@ -1447,6 +1448,8 @@ enum PlaylistURLImporter {
             guard let r = Range(m.range(at: 1), in: html) else { continue }
             let songURL = String(html[r])
             if let slug = URL(string: songURL)?.lastPathComponent, !slug.isEmpty {
+                let isOpaqueSpotifyID = slug.count == 22 && slug.range(of: #"^[A-Za-z0-9]{22}$"#, options: .regularExpression) != nil
+                if isOpaqueSpotifyID { continue }
                 tracks.append(ExternalPlaylistTrack(title: slug, artist: "", youtubeVideoID: nil, durationText: nil))
             }
         }
@@ -1487,13 +1490,14 @@ enum PlaylistURLImporter {
                         guard let name = entry["name"] as? String, !name.isEmpty else { continue }
                         let artist = extractLDArtist(entry["byArtist"])
                         let key = "\(name.lowercased())|\(artist.lowercased())"
+                        let durText = (entry["duration"] as? String).flatMap { parseISO8601Duration($0) }
                         if seenKeys.insert(key).inserted {
                             tracks.append(
                                 ExternalPlaylistTrack(
                                     title: cleanTitle(decodeHTMLEntities(name)),
                                     artist: decodeHTMLEntities(artist),
                                     youtubeVideoID: nil,
-                                    durationText: nil
+                                    durationText: durText
                                 )
                             )
                         }
@@ -1520,6 +1524,7 @@ enum PlaylistURLImporter {
     ) -> (playlistTitle: String?, tracks: [ExternalPlaylistTrack]) {
         var playlistTitle: String?
         var tracks: [ExternalPlaylistTrack] = []
+        let recommendationMarkers = ["more like", "related", "you might also", "similar", "recommended", "also heard", "featured on"]
 
         func walk(_ node: Any, depth: Int) {
             guard depth < 26 else { return }
@@ -1528,6 +1533,18 @@ enum PlaylistURLImporter {
                 return
             }
             guard let dict = node as? [String: Any] else { return }
+
+            // Skip recommendation / "More Like This" shelves so unrelated tracks don't pollute the playlist!
+            let shelfHeader = (
+                ((dict["header"] as? [String: Any])?["item"] as? [String: Any])?["titleLink"] as? [String: Any]
+            )?["title"] as? String
+                ?? (dict["header"] as? [String: Any])?["title"] as? String
+                ?? (dict["sectionId"] as? String)
+                ?? (dict["id"] as? String)
+            if let shelfHeader = shelfHeader?.lowercased(),
+               recommendationMarkers.contains(where: { shelfHeader.contains($0) }) {
+                return
+            }
 
             if playlistTitle == nil,
                let seo = dict["seoData"] as? [String: Any],
@@ -1551,14 +1568,21 @@ enum PlaylistURLImporter {
                     let cleanA = rawArtist.trimmingCharacters(in: .whitespacesAndNewlines)
                     let key = "\(cleanT.lowercased())|\(cleanA.lowercased())"
                     if seenKeys.insert(key).inserted {
-                        let durMs = (dict["duration"] as? NSNumber)?.intValue
-                            ?? ((dict["attributes"] as? [String: Any])?["durationInMillis"] as? NSNumber)?.intValue
+                        let durText: String? = {
+                            if let ms = ((dict["attributes"] as? [String: Any])?["durationInMillis"] as? NSNumber)?.intValue, ms > 0 {
+                                return formatMilliseconds(ms)
+                            }
+                            if let rawDur = (dict["duration"] as? NSNumber)?.intValue, rawDur > 0 {
+                                return rawDur > 7200 ? formatMilliseconds(rawDur) : formatMilliseconds(rawDur * 1000)
+                            }
+                            return nil
+                        }()
                         tracks.append(
                             ExternalPlaylistTrack(
                                 title: cleanT,
                                 artist: cleanA,
                                 youtubeVideoID: nil,
-                                durationText: durMs.map { formatMilliseconds($0) }
+                                durationText: durText
                             )
                         )
                         return
@@ -1579,12 +1603,35 @@ enum PlaylistURLImporter {
 
     // MARK: - YouTube InnerTube Track Search (Zero API Key)
 
-    static func findBestYouTubeVideoID(title: String, artist: String) async -> String? {
+    private static func isLiveVideoRenderer(_ vr: [String: Any], durationText: String) -> Bool {
+        if durationText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "LIVE" {
+            return true
+        }
+        if let badges = vr["badges"] as? [[String: Any]] {
+            for b in badges {
+                if let meta = b["metadataBadgeRenderer"] as? [String: Any] {
+                    let style = (meta["style"] as? String ?? "").uppercased()
+                    let label = (meta["label"] as? String ?? "").uppercased()
+                    if style.contains("LIVE") || label == "LIVE" {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    static func findBestYouTubeVideoID(
+        title: String,
+        artist: String,
+        expectedDurationSeconds: Double? = nil
+    ) async -> String? {
         guard let searchURL = URL(string: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false") else {
             return nil
         }
 
-        if AppSettings.prefersOfficialAudio, let official = await findOfficialAudio(title: title, artist: artist) {
+        if AppSettings.prefersOfficialAudio,
+           let official = await findOfficialAudio(title: title, artist: artist, expectedDurationSeconds: expectedDurationSeconds) {
             return official.videoID
         }
         let preTrimmedA = artist.replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
@@ -1630,7 +1677,8 @@ enum PlaylistURLImporter {
             $0.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
         }
         let targetTitleTokens = Set(fold(cleanedT).split { !$0.isLetter && !$0.isNumber }.map(String.init))
-        let significantTitleTokens = targetTitleTokens.filter { $0.count >= 2 && !uploadNoiseWords.contains($0) }
+        let filteredTitleTokens = targetTitleTokens.filter { $0.count >= 2 && !uploadNoiseWords.contains($0) }
+        let significantTitleTokens = filteredTitleTokens.isEmpty ? targetTitleTokens : filteredTitleTokens
         let wantedVersions = targetTitleTokens.intersection(otherVersionWords)
         let rawArtistTokens = Set(fold(cleanedA).split { !$0.isLetter && !$0.isNumber }.map(String.init)).filter { $0.count >= 2 }
         let weakArtistPrefixes: Set<String> = ["the", "a", "an", "and", "of", "dj", "mc", "lil", "big", "young", "baby", "mr", "ms", "dr"]
@@ -1648,33 +1696,58 @@ enum PlaylistURLImporter {
             if let vr = dict["videoRenderer"] as? [String: Any],
                let vid = vr["videoId"] as? String,
                !vid.isEmpty {
+                let durStr = ytText(vr["lengthText"]) ?? ""
+                if isLiveVideoRenderer(vr, durationText: durStr) {
+                    return
+                }
                 let rawVTitle = ytText(vr["title"]) ?? ""
                 let rawOwner = ytText(vr["ownerText"]) ?? ytText(vr["longBylineText"]) ?? ""
                 let vTitle = fold(rawVTitle)
                 let owner = fold(rawOwner)
                 let vTitleTokens = Set(vTitle.split { !$0.isLetter && !$0.isNumber }.map(String.init))
                 let ownerTokens = Set(owner.split { !$0.isLetter && !$0.isNumber }.map(String.init))
-                let durStr = ytText(vr["lengthText"]) ?? ""
                 let seconds = parseDurationSeconds(durStr)
 
                 var score = 0
                 var titleMatchCount = 0
                 var artistMatchCount = 0
                 let hasBadVersion = !vTitleTokens.intersection(otherVersionWords).subtracting(wantedVersions).isEmpty
-                if owner.contains("topic") { score += 4 }
+                if owner.hasSuffix("- topic") || owner.hasSuffix(" - topic") { score += 5 }
                 if vTitle.contains("official audio") || vTitle.contains("audio") { score += 3 }
                 if vTitle.contains("lyrics") { score += 1 }
-                if vTitle.contains("#shorts") { score -= 6 }
-                if hasBadVersion { score -= 10 }
-                if let seconds, seconds > 1100 { score -= 8 } // Avoid hour-long compilations for single songs
+                if vTitle.contains("#shorts") { score -= 12 }
+                if hasBadVersion { score -= 12 }
+                if let seconds {
+                    if let expected = expectedDurationSeconds, expected > 45 {
+                        let diff = abs(seconds - expected)
+                        if seconds <= 35 && expected >= 60 {
+                            score -= 20
+                        } else if seconds < expected * 0.65 {
+                            score -= 14
+                        } else if seconds > expected * 1.50 && diff > 30 {
+                            score -= 10
+                        } else if diff <= 12 {
+                            score += 8
+                        } else if diff <= 30 {
+                            score += 4
+                        }
+                    } else {
+                        if seconds < 45 { score -= 10 }
+                        if seconds > 1800 { score -= 10 }
+                    }
+                }
                 for tok in significantTitleTokens where vTitleTokens.contains(tok) {
                     score += 3
                     titleMatchCount += 1
                 }
-                for tok in effectiveArtistTokens where ownerTokens.contains(tok) || vTitleTokens.contains(tok)
-                    || (tok.count >= 4 && (owner.contains(tok) || vTitle.contains(tok))) {
-                    score += 4
-                    artistMatchCount += 1
+                if !cleanedA.isEmpty && ArtistDatabase.areArtistsCompatible(rawOwner.replacingOccurrences(of: " - Topic", with: ""), cleanedA) {
+                    score += 6
+                    artistMatchCount += max(1, effectiveArtistTokens.count)
+                } else {
+                    for tok in effectiveArtistTokens where ownerTokens.contains(tok) || vTitleTokens.contains(tok) {
+                        score += 4
+                        artistMatchCount += 1
+                    }
                 }
                 candidates.append((vid, score, titleMatchCount, artistMatchCount, hasBadVersion))
                 return
@@ -1762,6 +1835,10 @@ enum PlaylistURLImporter {
                    !vid.isEmpty,
                    let rawTitle = ytText(vr["title"]),
                    seen.insert(vid).inserted {
+                    let durText = ytText(vr["lengthText"]) ?? ""
+                    if isLiveVideoRenderer(vr, durationText: durText) {
+                        return
+                    }
                     let owner = (ytText(vr["ownerText"]) ?? ytText(vr["longBylineText"]) ?? "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let cleanedRaw = cleanTitle(rawTitle)
@@ -1769,8 +1846,17 @@ enum PlaylistURLImporter {
                         rawTitle: cleanedRaw,
                         rawAuthor: owner.isEmpty ? nil : owner
                     )
-                    let durSec = parseDurationSeconds(ytText(vr["lengthText"]) ?? "").map { Double($0) }
-                    results.append((vid, sanitized.title, sanitized.artist ?? "", durSec))
+                    // Preserve distinguishing version/clip markers from rawTitle so rankers never pick a
+                    // Karaoke/Slowed/Live/Snippet upload whose label got stripped before scoring.
+                    var scoredTitle = sanitized.title
+                    let lowerSanitized = " \(ArtistDatabase.normalizeLookupKey(scoredTitle)) "
+                    let lowerRaw = " \(ArtistDatabase.normalizeLookupKey(cleanedRaw)) "
+                    let preservedSignals = ["karaoke", "slowed", "sped up", "nightcore", "live", "acoustic", "instrumental", "cover", "snippet", "preview", "clip", "shorts", "1 hour", "10 hours", "extended", "remix", "8d", "ambient"]
+                    for signal in preservedSignals where lowerRaw.contains(" \(signal) ") && !lowerSanitized.contains(" \(signal) ") {
+                        scoredTitle += " (\(signal))"
+                    }
+                    let durSec = parseDurationSeconds(durText)
+                    results.append((vid, scoredTitle, sanitized.artist ?? "", durSec))
                     return
                 }
                 for (_, val) in dict {
@@ -1859,21 +1945,32 @@ enum PlaylistURLImporter {
                     let cols = flexCols.compactMap { ytText(($0["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any])?["text"]) }
                     let rawTitle = cols.first ?? ""
                     guard !rawTitle.isEmpty else { return }
-                    var artistName = ""
+                    var artistParts: [String] = []
                     var durSec: Double?
                     if cols.count > 1 {
                         let metaParts = cols[1].components(separatedBy: " • ")
                         for part in metaParts {
                             let clean = part.trimmingCharacters(in: .whitespacesAndNewlines)
                             if let sec = parseDurationSeconds(clean) {
-                                durSec = Double(sec)
-                            } else if artistName.isEmpty,
-                                      clean != "Song", clean != "Video",
-                                      !clean.hasSuffix("views"), !clean.hasSuffix("plays") {
-                                artistName = clean
+                                durSec = sec
+                            } else if !clean.isEmpty,
+                                      clean != "Song", clean != "Video", clean != "Album", clean != "EP", clean != "Single",
+                                      !clean.hasSuffix("views"), !clean.hasSuffix("plays"),
+                                      artistParts.isEmpty {
+                                artistParts.append(clean)
                             }
                         }
                     }
+                    if durSec == nil, let fixedCols = mr["fixedColumns"] as? [[String: Any]] {
+                        for fCol in fixedCols {
+                            if let fText = ytText((fCol["musicResponsiveListItemFixedColumnRenderer"] as? [String: Any])?["text"]),
+                               let sec = parseDurationSeconds(fText) {
+                                durSec = sec
+                                break
+                            }
+                        }
+                    }
+                    let artistName = artistParts.joined(separator: ", ")
                     results.append((vid, cleanTitle(rawTitle), artistName, durSec))
                 }
                 return
@@ -1899,7 +1996,11 @@ enum PlaylistURLImporter {
     /// remixes, live and sped-up versions are never picked unless the title asks for them. Used instead of a music
     /// video when "Official audio for YouTube search" is on: the album version has no skits or intros, so published
     /// lyric timing fits it.
-    static func findOfficialAudio(title: String, artist: String) async -> (videoID: String, durationSeconds: Double?)? {
+    static func findOfficialAudio(
+        title: String,
+        artist: String,
+        expectedDurationSeconds: Double? = nil
+    ) async -> (videoID: String, durationSeconds: Double?)? {
         let initialArtist = artist.replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let ytSanitized = ArtistDatabase.sanitizeYouTubeTrackLabels(
@@ -1910,7 +2011,14 @@ enum PlaylistURLImporter {
         let cleanedT = cleanSearchTerm(ytSanitized.title.isEmpty ? title : ytSanitized.title)
         guard !cleanedT.isEmpty else { return nil }
         let memoKey = (cleanedT + "|" + cleanedA).lowercased()
-        if let known = officialAudioMemo.value(for: memoKey) { return known.videoID.isEmpty ? nil : known }
+        if let cachedSongs = officialAudioMemo.candidates(for: memoKey) {
+            return bestOfficialAudio(
+                among: cachedSongs,
+                title: cleanedT,
+                artist: cleanedA,
+                expectedDurationSeconds: expectedDurationSeconds
+            )
+        }
 
         guard let url = URL(string: "https://music.youtube.com/youtubei/v1/search?prettyPrint=false") else { return nil }
         let body: [String: Any] = [
@@ -1944,9 +2052,13 @@ enum PlaylistURLImporter {
         }
         var seen = Set<String>()
         let songs = remixListItems(in: root, limit: 8, skipping: &seen)
-        let match = bestOfficialAudio(among: songs, title: cleanedT, artist: cleanedA)
-        officialAudioMemo.set(match ?? (videoID: "", durationSeconds: nil), for: memoKey)
-        return match
+        officialAudioMemo.setCandidates(songs, for: memoKey)
+        return bestOfficialAudio(
+            among: songs,
+            title: cleanedT,
+            artist: cleanedA,
+            expectedDurationSeconds: expectedDurationSeconds
+        )
     }
 
     /// Words that describe an upload rather than the song.
@@ -1954,18 +2066,25 @@ enum PlaylistURLImporter {
         "official", "video", "audio", "music", "lyrics", "lyric", "mv", "hd", "4k", "visualizer", "explicit", "clean"
     ]
 
-    /// Words that mark a different recording of a song.
+    /// Words that mark a different recording of a song (official remasters are allowed!).
     static let otherVersionWords: Set<String> = [
         "remix", "live", "sped", "slowed", "reverb", "nightcore", "acoustic", "instrumental", "karaoke", "cover",
-        "edit", "version", "demo", "mashup", "remaster", "remastered", "extended", "rework", "bootleg", "8d", "mix"
+        "edit", "version", "demo", "mashup", "extended", "rework", "bootleg", "8d", "mix",
+        "snippet", "preview", "teaser", "trailer", "interlude", "skit", "shorts", "short", "clip", "loop",
+        "tribute", "acapella", "lullaby", "chopped", "screwed", "interview", "reaction", "tutorial"
     ]
 
-    /// The first search result that is this song by this artist and the same recording kind (no remix or live
-    /// version unless the title says so). nil when none clearly matches.
+    /// Benign studio remaster/edition tokens that do not alter the recording identity.
+    private static let benignStudioEditionWords: Set<String> = [
+        "remaster", "remastered", "album", "single", "version", "radio", "edit", "deluxe", "mono", "stereo"
+    ]
+
+    /// Picks the best official studio audio result matching this song, artist, recording kind, and optional expected duration.
     static func bestOfficialAudio(
         among songs: [(videoID: String, title: String, artist: String, durationSeconds: Double?)],
         title: String,
-        artist: String
+        artist: String,
+        expectedDurationSeconds: Double? = nil
     ) -> (videoID: String, durationSeconds: Double?)? {
         func tokens(_ text: String) -> [String] {
             text.lowercased()
@@ -1982,23 +2101,49 @@ enum PlaylistURLImporter {
             }
             return out
         }
-        let wantedTitle = Set(coreTitleTokens(title))
+        let rawWantedTokens = tokens(title)
+        let strippedWanted = coreTitleTokens(title)
+        // Protect real song titles made solely of upload-noise words (e.g. "Clean" by Taylor Swift, "Music" by Madonna, "Audio" by LSD).
+        let wantedTitle = Set(strippedWanted.isEmpty ? rawWantedTokens : strippedWanted)
         guard !wantedTitle.isEmpty else { return nil }
         let wantedVersionWords = wantedTitle.intersection(otherVersionWords)
         let cleanedArtist = artist.replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let artistTokens = Set(tokens(cleanedArtist).filter { $0.count >= 2 })
 
-        for song in songs {
+        let sequelTokens: Set<String> = ["2", "3", "4", "ii", "iii", "iv", "pt", "part"]
+        var bestMatch: (videoID: String, durationSeconds: Double?, score: Double, index: Int)?
+
+        for (index, song) in songs.enumerated() {
             let fullSongTokens = Set(tokens(song.title))
-            let songCore = Set(coreTitleTokens(song.title))
+            let rawSongCore = coreTitleTokens(song.title)
+            let songCore = Set(rawSongCore.isEmpty ? Array(fullSongTokens) : rawSongCore)
             guard wantedTitle.isSubset(of: songCore) || wantedTitle.isSubset(of: fullSongTokens) else { continue }
-            // Never pick another recording kind (remix/live/slowed/cover) unless requested.
+
+            // Allow official studio remasters ("(2009 Remaster)", "(Remastered)", "(Album Version)") while rejecting
+            // remixes, live, slowed, covers, snippets, tributes, etc.
             let extra = fullSongTokens.subtracting(wantedTitle)
-            if !extra.intersection(otherVersionWords).subtracting(wantedVersionWords).isEmpty { continue }
-            // Reject unrelated longer songs that merely share a generic word like "Home" in "Take Me Home".
-            let unexpectedCore = songCore.subtracting(wantedTitle).subtracting(wantedVersionWords).subtracting(artistTokens)
-            let strippedCoreCount = max(1, songCore.subtracting(artistTokens).count)
+            let isRemasterOrAlbumVersion = extra.contains("remaster") || extra.contains("remastered")
+                || (extra.contains("album") && extra.contains("version"))
+                || (extra.contains("single") && extra.contains("version"))
+                || (extra.contains("radio") && extra.contains("edit"))
+            let disallowedExtras = extra.intersection(otherVersionWords).subtracting(wantedVersionWords)
+            if !disallowedExtras.isEmpty {
+                let onlyBenignEdition = isRemasterOrAlbumVersion && disallowedExtras.isSubset(of: ["version", "edit"])
+                if !onlyBenignEdition { continue }
+            }
+
+            // Strip benign studio remaster words + 4-digit remaster years (e.g. "2011 Remaster") from unexpected core check.
+            let remasterYearStripped = songCore.filter { tok in
+                if benignStudioEditionWords.contains(tok) && isRemasterOrAlbumVersion { return false }
+                if isRemasterOrAlbumVersion && tok.count == 4, let yr = Int(tok), (1950...2035).contains(yr) { return false }
+                return true
+            }
+            let unexpectedCore = remasterYearStripped.subtracting(wantedTitle).subtracting(wantedVersionWords).subtracting(artistTokens)
+            // Reject sequels ("Moog City 2") when user asked for the original ("Moog City").
+            if !unexpectedCore.intersection(sequelTokens).isEmpty { continue }
+
+            let strippedCoreCount = max(1, remasterYearStripped.subtracting(artistTokens).count)
             let coverage = Double(wantedTitle.count) / Double(strippedCoreCount)
             if !unexpectedCore.isEmpty && (coverage < 0.7 || unexpectedCore.count > 1) {
                 continue
@@ -2006,15 +2151,32 @@ enum PlaylistURLImporter {
             if !cleanedArtist.isEmpty {
                 let songArtistTrimmed = song.artist.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !songArtistTrimmed.isEmpty else { continue }
-                guard SyncedLyricsService.areArtistsCompatible(target: cleanedArtist, candidate: songArtistTrimmed) else { continue }
+                guard ArtistDatabase.areArtistsCompatible(cleanedArtist, songArtistTrimmed)
+                    || SyncedLyricsService.areArtistsCompatible(target: cleanedArtist, candidate: songArtistTrimmed) else { continue }
             } else if !unexpectedCore.isEmpty {
-                // Without an artist constraint, only accept an exact core title match.
                 continue
             }
-            if let seconds = song.durationSeconds, seconds < 30 || seconds > 900 { continue }
-            return (song.videoID, song.durationSeconds)
+            if let seconds = song.durationSeconds {
+                if seconds < 30 || seconds > 1800 { continue }
+                if let expected = expectedDurationSeconds, expected > 45 {
+                    if expected >= 60 && seconds <= 35 { continue }
+                    if expected < 420 && seconds < expected * 0.70 { continue }
+                    if seconds > expected * 1.50 && (seconds - expected) > 25 { continue }
+                }
+            }
+
+            var score = 100.0 - Double(index) * 2.0
+            if unexpectedCore.isEmpty { score += 15.0 }
+            if !isRemasterOrAlbumVersion { score += 5.0 }
+            if let expected = expectedDurationSeconds, expected > 45, let seconds = song.durationSeconds, seconds > 0 {
+                let diff = abs(seconds - expected)
+                score += max(-40.0, 25.0 - diff * 0.75)
+            }
+            if bestMatch == nil || score > bestMatch!.score {
+                bestMatch = (song.videoID, song.durationSeconds, score, index)
+            }
         }
-        return nil
+        return bestMatch.map { ($0.videoID, $0.durationSeconds) }
     }
 
     // MARK: - Helpers
@@ -2047,6 +2209,26 @@ enum PlaylistURLImporter {
         guard let dict = obj as? [String: Any],
               let runs = dict["runs"] as? [[String: Any]] else {
             return ytText(obj) ?? ""
+        }
+        let skipLabels: Set<String> = ["song", "video", "album", "ep", "single", "e", "•", "&", ","]
+        var names: [String] = []
+        for run in runs {
+            let raw = (run["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if raw.isEmpty { continue }
+            if raw.contains("•") {
+                if !names.isEmpty { break }
+                continue
+            }
+            let lower = raw.lowercased()
+            if skipLabels.contains(lower) || lower.hasSuffix("views") || lower.hasSuffix("plays") || parseDurationSeconds(raw) != nil {
+                continue
+            }
+            let clean = raw.replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { names.append(clean) }
+        }
+        if !names.isEmpty {
+            return names.joined(separator: ", ")
         }
         let firstPart = runs.first?["text"] as? String ?? ""
         return firstPart.replacingOccurrences(of: " - Topic", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2174,12 +2356,36 @@ enum PlaylistURLImporter {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
-    private static func parseDurationSeconds(_ text: String) -> Int? {
-        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ":").compactMap { Int($0) }
-        guard !parts.isEmpty else { return nil }
-        if parts.count == 2 { return parts[0] * 60 + parts[1] }
-        if parts.count == 3 { return parts[0] * 3600 + parts[1] * 60 + parts[2] }
-        return nil
+    private static func parseISO8601Duration(_ raw: String) -> String? {
+        let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard upper.hasPrefix("PT") else { return nil }
+        guard let regex = try? NSRegularExpression(pattern: #"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$"#),
+              let m = regex.firstMatch(in: upper, range: NSRange(upper.startIndex..., in: upper)) else {
+            return nil
+        }
+        func groupInt(_ idx: Int) -> Int {
+            guard let r = Range(m.range(at: idx), in: upper) else { return 0 }
+            return Int(upper[r]) ?? 0
+        }
+        let total = groupInt(1) * 3600 + groupInt(2) * 60 + groupInt(3)
+        guard total > 0 else { return nil }
+        return formatMilliseconds(total * 1000)
+    }
+
+    static func parseDurationSeconds(_ text: String) -> Double? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.allSatisfy({ $0.isNumber || $0 == ":" }) else { return nil }
+        let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false).compactMap { Int($0) }
+        guard parts.count == 2 || parts.count == 3,
+              parts.allSatisfy({ $0 >= 0 }),
+              parts.last! < 60 else { return nil }
+        if parts.count == 2 {
+            let total = parts[0] * 60 + parts[1]
+            return total > 0 ? Double(total) : nil
+        }
+        guard parts[1] < 60 else { return nil }
+        let total = parts[0] * 3600 + parts[1] * 60 + parts[2]
+        return total > 0 ? Double(total) : nil
     }
 
     private static func balancedJSONObject(in text: String, startingAt start: String.Index) -> String? {
@@ -2211,17 +2417,18 @@ enum PlaylistURLImporter {
     }
 }
 
-/// Remembered official-audio lookups (an empty id means "looked, no album version").
+/// Remembered official-audio candidate lists so duration-aware callers select the best duration-fitting match.
 final class OfficialAudioMemo: @unchecked Sendable {
+    typealias SongCandidate = (videoID: String, title: String, artist: String, durationSeconds: Double?)
     private let lock = NSLock()
-    private var entries: [String: (videoID: String, durationSeconds: Double?)] = [:]
+    private var entries: [String: [SongCandidate]] = [:]
 
-    func value(for key: String) -> (videoID: String, durationSeconds: Double?)? {
+    func candidates(for key: String) -> [SongCandidate]? {
         lock.lock(); defer { lock.unlock() }
         return entries[key]
     }
 
-    func set(_ value: (videoID: String, durationSeconds: Double?), for key: String) {
+    func setCandidates(_ value: [SongCandidate], for key: String) {
         lock.lock(); defer { lock.unlock() }
         if entries.count > 500 { entries.removeAll() }
         entries[key] = value

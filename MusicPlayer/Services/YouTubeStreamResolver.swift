@@ -154,12 +154,27 @@ enum YouTubeStreamResolver {
     }
 
     static func isStreamURLUnexpired(_ url: URL, minRemainingSeconds: TimeInterval = 120, now: Date = .now) -> Bool {
-        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let expStr = comps.queryItems?.first(where: { $0.name.lowercased() == "expire" })?.value,
-              let expEpoch = TimeInterval(expStr),
-              expEpoch > 1_000_000_000 else {
-            return true
+        var expEpoch: TimeInterval?
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let expStr = comps.queryItems?.first(where: {
+               let k = $0.name.lowercased()
+               return k == "expire" || k == "expires"
+           })?.value,
+           let val = TimeInterval(expStr),
+           val > 1_000_000_000 {
+            expEpoch = val
         }
+        // YouTube HLS manifests (e.g. VISIONOS) encode expiry in the path: `/expire/<epoch>/`
+        if expEpoch == nil {
+            let parts = url.pathComponents
+            if let idx = parts.firstIndex(where: { $0.lowercased() == "expire" }),
+               idx + 1 < parts.count,
+               let val = TimeInterval(parts[idx + 1]),
+               val > 1_000_000_000 {
+                expEpoch = val
+            }
+        }
+        guard let expEpoch else { return true }
         return expEpoch - now.timeIntervalSince1970 >= minRemainingSeconds
     }
 
@@ -358,7 +373,9 @@ enum YouTubeStreamResolver {
                 switch outcome {
                 case .resolved(let res):
                     group.cancelAll()
-                    if let res, !res.streams.isEmpty, !skipReachabilityProbe {
+                    // Never cache unprobed `interactiveFast` results into the shared download cache,
+                    // so non-interactive downloads never inherit unprobed 1MB-throttled/403 streams.
+                    if let res, !res.streams.isEmpty, !skipReachabilityProbe, !interactiveFast {
                         await resolvedStreamCache.store(res, hasCookies: hasCookies, pathGen: pathGen)
                     }
                     return res
@@ -1017,7 +1034,18 @@ enum YouTubeStreamResolver {
     }
 
     static func orderedCacheStreams(from streams: [DetectedBrowserMedia]) -> [DetectedBrowserMedia] {
-        let filtered = streams.filter { !isUnsupportedWebMURL($0.url) }
+        let filtered = streams.filter { stream in
+            guard !isUnsupportedWebMURL(stream.url),
+                  !WebMediaDownloader.isSABROrUMPURL(stream.url),
+                  isStreamURLUnexpired(stream.url, minRemainingSeconds: 60) else {
+                return false
+            }
+            if let paired = stream.pairedAudioURL,
+               (isUnsupportedWebMURL(paired) || WebMediaDownloader.isSABROrUMPURL(paired) || !isStreamURLUnexpired(paired, minRemainingSeconds: 60)) {
+                return false
+            }
+            return true
+        }
         let pool = filtered.isEmpty ? streams : filtered
         let videos = pool.filter { !$0.isAudio }
         let audios = pool.filter { $0.isAudio }
@@ -1678,13 +1706,15 @@ enum YouTubeStreamResolver {
         let channelID = (videoDetails?["channelId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let durStr = videoDetails?["lengthSeconds"] as? String
         let durNum = videoDetails?["lengthSeconds"] as? NSNumber
-        let durationSeconds = durNum?.doubleValue ?? durStr.flatMap(Double.init)
+        let rawDur = durNum?.doubleValue ?? durStr.flatMap(Double.init)
+        let durationSeconds: Double? = (rawDur?.isFinite == true && (rawDur ?? 0) > 0) ? rawDur : nil
 
         let playability = dict["playabilityStatus"] as? [String: Any]
         let status = playability?["status"] as? String
         let reason = playability?["reason"] as? String
+        let isPlayableStatus = (status == nil || status == "OK")
 
-        guard let streamingData = dict["streamingData"] as? [String: Any] else {
+        guard isPlayableStatus, let streamingData = dict["streamingData"] as? [String: Any] else {
             return YouTubeResolvedResult(
                 videoID: videoID,
                 title: title,
@@ -1708,7 +1738,8 @@ enum YouTubeStreamResolver {
         if let formats = streamingData["formats"] as? [[String: Any]] {
             let parsed = formats.compactMap { fmt -> (height: Int, bitrate: Int, url: URL, label: String)? in
                 guard let urlStr = fmt["url"] as? String,
-                      let streamURL = URL(string: urlStr) else {
+                      let streamURL = URL(string: urlStr),
+                      !WebMediaDownloader.isSABROrUMPURL(streamURL) else {
                     return nil
                 }
                 let height = (fmt["height"] as? NSNumber)?.intValue ?? 0
@@ -1744,7 +1775,8 @@ enum YouTubeStreamResolver {
 
         // HLS multi-quality manifest (may include separate #EXT-X-MEDIA audio groups)
         if let hlsStr = streamingData["hlsManifestUrl"] as? String,
-           let hlsURL = URL(string: hlsStr) {
+           let hlsURL = URL(string: hlsStr),
+           !WebMediaDownloader.isSABROrUMPURL(hlsURL) {
             hlsStreams.append(
                 DetectedBrowserMedia(
                     url: hlsURL,
@@ -1762,23 +1794,44 @@ enum YouTubeStreamResolver {
             )
         }
 
-        // Adaptive H.264/HEVC Video + Best AAC M4A Audio
+        // Adaptive H.264/HEVC Video + Best Original Stereo AAC-LC M4A Audio
         if let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] {
-            let sortedAudio = adaptive.compactMap { fmt -> (isAACLC: Bool, bitrate: Int, url: URL, ext: String, label: String)? in
+            let sortedAudio = adaptive.compactMap { fmt -> (isOriginalDefault: Bool, isStereo: Bool, isAACLC: Bool, isAAC: Bool, bitrate: Int, url: URL, ext: String, label: String)? in
                 guard let mime = (fmt["mimeType"] as? String)?.lowercased(),
                       mime.contains("audio/mp4"),
                       let urlStr = fmt["url"] as? String,
-                      let audioURL = URL(string: urlStr) else {
+                      let audioURL = URL(string: urlStr),
+                      !WebMediaDownloader.isSABROrUMPURL(audioURL) else {
                     return nil
                 }
-                // Prefer AAC-LC (mp4a.40.2, e.g. itag 140) over HE-AAC SBR (mp4a.40.5, e.g. itag 139)
-                // for full fidelity and native AVAudioFile frame-length accuracy.
-                let isAACLC = !mime.contains("mp4a.40.5")
+                // Check multi-language / auto-dubbed audioTrack metadata so we always pick the original song
+                // rather than an AI foreign dub or Audio Description track.
+                let audioTrack = fmt["audioTrack"] as? [String: Any]
+                let trackDisplay = (audioTrack?["displayName"] as? String)?.lowercased() ?? ""
+                let trackID = (audioTrack?["id"] as? String)?.lowercased() ?? ""
+                let isDescriptive = trackDisplay.contains("descriptive") || trackDisplay.contains("description") || trackID.contains(".2")
+                let isExplicitDefault = (audioTrack?["audioIsDefault"] as? Bool) == true
+                let isOriginalDefault: Bool = {
+                    if isDescriptive { return false }
+                    if audioTrack == nil { return true }
+                    return isExplicitDefault || trackDisplay.contains("original")
+                }()
+
+                let channels = (fmt["audioChannels"] as? NSNumber)?.intValue ?? 2
+                let isStereo = channels <= 2
+                let isDolby = mime.contains("ec-3") || mime.contains("ac-3")
+                let isAAC = !isDolby && (mime.contains("mp4a") || !mime.contains("codecs="))
+                // Prefer AAC-LC (mp4a.40.2, e.g. itag 140) over HE-AAC v1/v2 SBR (mp4a.40.5 / mp4a.40.29)
+                // and over 5.1 Dolby EC-3/AC-3 for full fidelity and native AVAudioFile accuracy.
+                let isAACLC = isAAC && !mime.contains("mp4a.40.5") && !mime.contains("mp4a.40.29")
                 let bitrate = (fmt["bitrate"] as? NSNumber)?.intValue ?? 0
                 let kbps = bitrate > 0 ? "\(bitrate / 1000)kbps" : ""
                 let label = kbps.isEmpty ? "Audio (.m4a)" : "Audio .m4a (\(kbps))"
-                return (isAACLC, bitrate, audioURL, "m4a", label)
+                return (isOriginalDefault, isStereo, isAACLC, isAAC, bitrate, audioURL, "m4a", label)
             }.sorted {
+                if $0.isOriginalDefault != $1.isOriginalDefault { return $0.isOriginalDefault && !$1.isOriginalDefault }
+                if $0.isAAC != $1.isAAC { return $0.isAAC && !$1.isAAC }
+                if $0.isStereo != $1.isStereo { return $0.isStereo && !$1.isStereo }
                 if $0.isAACLC != $1.isAACLC { return $0.isAACLC && !$1.isAACLC }
                 return $0.bitrate > $1.bitrate
             }
@@ -1787,8 +1840,13 @@ enum YouTubeStreamResolver {
             let adaptiveVideos = adaptive.compactMap { fmt -> (height: Int, isAVC: Bool, bitrate: Int, url: URL, label: String)? in
                 guard let mime = (fmt["mimeType"] as? String)?.lowercased(),
                       mime.contains("video/mp4"),
+                      !mime.contains("av01"),
+                      !mime.contains("vp09"),
+                      !mime.contains("vp9"),
+                      !mime.contains("vp08"),
                       let urlStr = fmt["url"] as? String,
-                      let videoURL = URL(string: urlStr) else {
+                      let videoURL = URL(string: urlStr),
+                      !WebMediaDownloader.isSABROrUMPURL(videoURL) else {
                     return nil
                 }
                 let height = (fmt["height"] as? NSNumber)?.intValue ?? 0
@@ -2003,7 +2061,7 @@ enum YouTubeStreamResolver {
                 videoID: videoID,
                 title: effectiveTitle,
                 author: effectiveAuthor ?? altYT.author,
-                durationSeconds: effectiveDuration ?? altYT.durationSeconds,
+                durationSeconds: altYT.durationSeconds ?? effectiveDuration,
                 streams: altYT.streams,
                 errorReason: nil
             )
@@ -2014,7 +2072,7 @@ enum YouTubeStreamResolver {
                 videoID: videoID,
                 title: effectiveTitle,
                 author: effectiveAuthor,
-                durationSeconds: effectiveDuration ?? scStreams.first?.durationSeconds,
+                durationSeconds: scStreams.first?.durationSeconds ?? effectiveDuration,
                 streams: scStreams,
                 errorReason: nil
             )
@@ -2277,6 +2335,10 @@ enum YouTubeStreamResolver {
                 let tol = max(12.0, targetDuration * 0.08)
                 return abs(candDur - targetDuration) <= tol
             }
+            // Never accept a 30s preview/clip when targetDuration is unknown.
+            if let candDur = candidateDuration, candDur > 0, candDur <= 35.0 {
+                return false
+            }
             return true
         } else {
             // Tier 2: cinematic Music Video (e.g. 7+ min film cut) matched to its exact unrestricted studio audio/lyrics upload.
@@ -2346,7 +2408,7 @@ enum YouTubeStreamResolver {
             for strictTier in [true, false] {
                 for hit in hits {
                     if Task.isCancelled { return nil }
-                    guard testedIDs.insert(hit.videoID).inserted else { continue }
+                    guard !testedIDs.contains(hit.videoID) else { continue }
                     guard !hasDisallowedNoiseTokens(targetTitle: targetTitle, candidateTitle: hit.title) else { continue }
                     guard artistMatchesTarget(
                         expectedTokens: targetArtistTokens,
@@ -2366,6 +2428,9 @@ enum YouTubeStreamResolver {
                     ) else {
                         continue
                     }
+                    // Only mark as tested AFTER passing duration-tier filter so Tier 2 can evaluate
+                    // studio audio alternatives whose length differed from a longer MV in Tier 1.
+                    testedIDs.insert(hit.videoID)
                     guard let altURL = URL(string: "https://www.youtube.com/watch?v=\(hit.videoID)"),
                           let resolvedAlt = await fetchPlayableYouTubeAlternative(videoID: hit.videoID, altURL: altURL) else {
                         continue
@@ -2414,11 +2479,15 @@ enum YouTubeStreamResolver {
         let transcodings: [(urlString: String, isHLS: Bool, isProgressive: Bool, isAAC: Bool)]
     }
 
-    private static func isPlayableSoundCloudTranscoding(urlString: String, protocolName: String, mimeType: String, snipped: Bool) -> Bool {
+    static func isPlayableSoundCloudTranscoding(urlString: String, protocolName: String, mimeType: String, snipped: Bool) -> Bool {
         if snipped { return false }
         let lowerURL = urlString.lowercased()
         let lowerProto = protocolName.lowercased()
         let lowerMime = mimeType.lowercased()
+        // Reject 30-second SoundCloud Go+ preview transcodings (`/preview/progressive`, `/preview/hls`, `/snip`).
+        if lowerURL.contains("/preview") || lowerURL.contains("/snip") || lowerURL.contains("preview_") || lowerURL.contains("preview-media") {
+            return false
+        }
         if lowerProto.contains("encrypted") || lowerURL.contains("encrypted-hls") || lowerURL.contains("/cbc-encrypted") || lowerURL.contains("/ctr-encrypted") {
             return false
         }
@@ -2426,6 +2495,21 @@ enum YouTubeStreamResolver {
             return false
         }
         return lowerProto == "progressive" || lowerProto == "hls" || lowerURL.contains("/progressive") || lowerURL.contains("/hls")
+    }
+
+    /// Sums `#EXTINF:` segment durations in an HLS playlist to catch 30-second preview manifests.
+    static func sumHLSExtInfDuration(_ m3uText: String) -> Double {
+        var total = 0.0
+        for rawLine in m3uText.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("#EXTINF:") {
+                let numPart = line.dropFirst("#EXTINF:".count).split(separator: ",").first.map(String.init) ?? ""
+                if let sec = Double(numPart), sec.isFinite, sec > 0 {
+                    total += sec
+                }
+            }
+        }
+        return total
     }
 
     private static func resolveSoundCloudStream(
@@ -2463,11 +2547,14 @@ enum YouTubeStreamResolver {
                 continue
             }
             let lowerStream = streamStr.lowercased()
-            if lowerStream.contains("/opus") { continue }
+            if lowerStream.contains("/opus") || lowerStream.contains("preview") || lowerStream.contains("/snip") {
+                continue
+            }
 
             let isHLS = trans.isHLS || lowerStream.contains(".m3u8")
+            var verifiedDuration = candidate.durationSeconds
             if isHLS {
-                // Verify the .m3u8 playlist is reachable AND free of FairPlay SAMPLE-AES DRM before accepting.
+                // Verify the .m3u8 playlist is reachable, DRM-free, AND not a 30s Go+ preview manifest.
                 var mReq = URLRequest(url: streamURL)
                 mReq.timeoutInterval = 4.5
                 hdrs.forEach { mReq.setValue($0.value, forHTTPHeaderField: $0.key) }
@@ -2478,6 +2565,17 @@ enum YouTubeStreamResolver {
                       !m3uText.contains("SAMPLE-AES"),
                       !m3uText.contains("skd://") else {
                     continue
+                }
+                let playlistDuration = Self.sumHLSExtInfDuration(m3uText)
+                if playlistDuration > 0 {
+                    let expectedDur = candidate.durationSeconds ?? targetDuration
+                    if let expectedDur, expectedDur > 55.0, (playlistDuration <= 35.0 || playlistDuration < expectedDur * 0.70) {
+                        continue
+                    }
+                    if expectedDur == nil && playlistDuration <= 35.0 {
+                        continue
+                    }
+                    verifiedDuration = playlistDuration
                 }
             } else {
                 guard await isURLReachable(streamURL, headers: hdrs) else {
@@ -2496,7 +2594,7 @@ enum YouTubeStreamResolver {
                 qualityLabel: isHLS ? "HLS Audio" : (isMP3 ? "MP3 Audio" : "M4A Audio"),
                 referer: candidate.permalinkURL.absoluteString,
                 customHeaders: hdrs,
-                durationSeconds: candidate.durationSeconds ?? targetDuration,
+                durationSeconds: verifiedDuration ?? targetDuration,
                 isActivelyPlaying: true
             )
             return [media]
@@ -2540,11 +2638,19 @@ enum YouTubeStreamResolver {
                    let collection = root["collection"] as? [[String: Any]] {
                     var parsedCandidates: [(cand: SoundCloudTrackCandidate, overlap: Double)] = []
                     for item in collection {
-                        if let policy = item["policy"] as? String, policy.uppercased() == "SNIP" { continue }
+                        if let policy = (item["policy"] as? String)?.uppercased(),
+                           !policy.isEmpty && policy != "ALLOW" {
+                            continue
+                        }
+                        if let monetization = (item["monetization_model"] as? String)?.uppercased(),
+                           monetization.contains("SUB_HIGH_TIER") {
+                            continue
+                        }
                         let fullMs = (item["full_duration"] as? NSNumber)?.doubleValue ?? 0
                         let durMs = (item["duration"] as? NSNumber)?.doubleValue ?? fullMs
                         let fullDur = fullMs > 0 ? fullMs / 1000.0 : nil
                         if fullMs > 0, durMs > 0, abs((durMs - fullMs) / 1000.0) > 5.0 { continue }
+                        if fullMs == 0 && durMs > 0 && durMs <= 35_000 { continue }
 
                         let title = ((item["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         let username = (((item["user"] as? [String: Any])?["username"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2567,6 +2673,10 @@ enum YouTubeStreamResolver {
                             let proto = (fmt?["protocol"] as? String) ?? ""
                             let mime = (fmt?["mime_type"] as? String) ?? ""
                             let snipped = (t["snipped"] as? Bool) ?? false
+                            if let transDurMs = (t["duration"] as? NSNumber)?.doubleValue, transDurMs > 0 {
+                                if fullMs > 0 && abs(transDurMs - fullMs) > 5_000 { return nil }
+                                if transDurMs <= 35_000 && ((targetDuration ?? fullDur ?? 60) > 45) { return nil }
+                            }
                             guard isPlayableSoundCloudTranscoding(urlString: u, protocolName: proto, mimeType: mime, snipped: snipped) else {
                                 return nil
                             }
@@ -2657,7 +2767,73 @@ enum YouTubeStreamResolver {
                       let tHTTP = tResp as? HTTPURLResponse,
                       (200...299).contains(tHTTP.statusCode),
                       let html = String(data: tData, encoding: .utf8),
-                      !html.contains("\"policy\":\"SNIP\"") else {
+                      !html.contains("\"policy\":\"SNIP\""),
+                      !html.contains("\"policy\":\"BLOCK\""),
+                      !html.contains("\"snipped\":true"),
+                      !html.contains("SUB_HIGH_TIER") else {
+                    continue
+                }
+
+                // Prefer parsing SoundCloud's exact hydrated `sound` object so we never accidentally grab
+                // Go+ preview transcodings or sidebar/related track URLs from raw page HTML.
+                var hydratedSound: [String: Any]?
+                if let hRange = html.range(of: "window.__sc_hydration = ") {
+                    let tail = html[hRange.upperBound...]
+                    if let endRange = tail.range(of: ";</script>") {
+                        let jsonStr = String(tail[..<endRange.lowerBound])
+                        if let arr = try? JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [[String: Any]],
+                           let soundBlock = arr.first(where: { ($0["hydratable"] as? String) == "sound" }),
+                           let soundData = soundBlock["data"] as? [String: Any] {
+                            hydratedSound = soundData
+                        }
+                    }
+                }
+                if let sound = hydratedSound {
+                    if let policy = (sound["policy"] as? String)?.uppercased(), !policy.isEmpty && policy != "ALLOW" {
+                        continue
+                    }
+                    let fullMs = (sound["full_duration"] as? NSNumber)?.doubleValue ?? 0
+                    let durMs = (sound["duration"] as? NSNumber)?.doubleValue ?? fullMs
+                    if fullMs > 0, durMs > 0, abs((durMs - fullMs) / 1000.0) > 5.0 { continue }
+                    if fullMs == 0 && durMs > 0 && durMs <= 35_000 { continue }
+                    let sTitle = ((sound["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let sArtist = (((sound["user"] as? [String: Any])?["username"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !sTitle.isEmpty,
+                          !hasDisallowedNoiseTokens(targetTitle: targetTitle, candidateTitle: sTitle),
+                          artistMatchesTarget(expectedTokens: targetArtistTokens, candidateTitle: sTitle, candidateArtist: sArtist) else {
+                        continue
+                    }
+                    let overlap = max(entry.slugScore, titleTokenOverlap(targetTitle, "\(sTitle) \(sArtist)"))
+                    guard overlap >= 0.55 else { continue }
+                    let rawTrans = ((sound["media"] as? [String: Any])?["transcodings"] as? [[String: Any]]) ?? []
+                    let trans: [(urlString: String, isHLS: Bool, isProgressive: Bool, isAAC: Bool)] = rawTrans.compactMap { t in
+                        guard let u = t["url"] as? String else { return nil }
+                        let fmt = t["format"] as? [String: Any]
+                        let proto = (fmt?["protocol"] as? String) ?? ""
+                        let mime = (fmt?["mime_type"] as? String) ?? ""
+                        let snipped = (t["snipped"] as? Bool) ?? false
+                        if let transDurMs = (t["duration"] as? NSNumber)?.doubleValue, transDurMs > 0 {
+                            if fullMs > 0 && abs(transDurMs - fullMs) > 5_000 { return nil }
+                            if transDurMs <= 35_000 { return nil }
+                        }
+                        guard isPlayableSoundCloudTranscoding(urlString: u, protocolName: proto, mimeType: mime, snipped: snipped) else {
+                            return nil
+                        }
+                        return (u, proto.lowercased() == "hls" || u.contains("/hls"), proto.lowercased() == "progressive" || u.contains("/progressive"), mime.lowercased().contains("mp4"))
+                    }
+                    guard !trans.isEmpty else { continue }
+                    if clientID == nil {
+                        clientID = await resolveSoundCloudClientID(fromHTML: html)
+                    }
+                    let trackAuth = (sound["track_authorization"] as? String) ?? ""
+                    fetchedTracks.append((SoundCloudTrackCandidate(
+                        title: sTitle,
+                        artist: sArtist,
+                        permalinkURL: entry.url,
+                        durationSeconds: fullMs > 0 ? fullMs / 1000.0 : (durMs > 0 ? durMs / 1000.0 : nil),
+                        trackAuth: trackAuth,
+                        transcodings: trans
+                    ), overlap))
                     continue
                 }
 

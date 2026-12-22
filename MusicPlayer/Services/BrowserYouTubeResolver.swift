@@ -324,9 +324,15 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 return nil
             }
             let cleanedMainURL = stream.isHLS ? stream.url : YouTubeStreamResolver.cleanGooglevideoURL(stream.url)
-            let cleanedPairedURL = stream.pairedAudioURL.flatMap { paired -> URL? in
-                guard !WebMediaDownloader.isSABROrUMPURL(paired) else { return nil }
-                return YouTubeStreamResolver.cleanGooglevideoURL(paired)
+            let cleanedPairedURL: URL?
+            if let paired = stream.pairedAudioURL {
+                guard !WebMediaDownloader.isSABROrUMPURL(paired) else {
+                    // Never keep an orphaned silent video-only stream when its paired audio URL was SABR/UMP.
+                    return nil
+                }
+                cleanedPairedURL = YouTubeStreamResolver.cleanGooglevideoURL(paired)
+            } else {
+                cleanedPairedURL = nil
             }
             let streamReferer = stream.referer.flatMap(URL.init(string:)) ?? resolvedContextURL
             lastStreamContextByURL[cleanedMainURL.absoluteString] = streamReferer
@@ -793,7 +799,20 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         guard activeResolveContinuation != nil else { return }
         let jsonMeta = pendingJSONResult
         if !fallbackStreamURLs.isEmpty, let vid = activeVideoID {
-            var enriched = fallbackStreamURLs.map { stream in
+            let expectedDur = jsonMeta?.durationSeconds
+            let filteredFallbacks = fallbackStreamURLs.filter { stream in
+                guard let expectedDur, expectedDur >= 45 else { return true }
+                if let comps = URLComponents(url: stream.url, resolvingAgainstBaseURL: false),
+                   let durStr = comps.queryItems?.first(where: { $0.name.lowercased() == "dur" })?.value,
+                   let urlDur = Double(durStr), urlDur.isFinite, urlDur > 0 {
+                    // Reject short pre-roll ad videoplayback streams (e.g. 5s/15s/30s ads on a 3+ min song).
+                    if urlDur <= 35 && expectedDur >= 60 { return false }
+                    if urlDur < expectedDur * 0.55 { return false }
+                }
+                return true
+            }
+            let usableFallbacks = filteredFallbacks.isEmpty ? fallbackStreamURLs : filteredFallbacks
+            var enriched = usableFallbacks.map { stream in
                 DetectedBrowserMedia(
                     url: stream.url,
                     pairedAudioURL: stream.pairedAudioURL,
@@ -1073,9 +1092,13 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                             await loadAndWait(url: embedURL, in: wv, timeoutSeconds: 6)
                             continue
                         }
-                        if let liveStream = self.fallbackStreamURLs.first(where: { !$0.isHLS && !$0.isAudio && !WebMediaDownloader.isSABROrUMPURL($0.url) })
-                            ?? self.fallbackStreamURLs.first(where: { !$0.isHLS && !WebMediaDownloader.isSABROrUMPURL($0.url) })
-                            ?? self.fallbackStreamURLs.first(where: { $0.isAudio && !$0.isHLS && !WebMediaDownloader.isSABROrUMPURL($0.url) }) {
+                        let wantsAudio = ["m4a", "mp3", "aac", "ogg", "opus", "wav", "flac"].contains(ext.lowercased())
+                        let matchedLiveStream: DetectedBrowserMedia? = wantsAudio
+                            ? (self.fallbackStreamURLs.first(where: { $0.isAudio && !$0.isHLS && !WebMediaDownloader.isSABROrUMPURL($0.url) })
+                                ?? self.fallbackStreamURLs.first(where: { !$0.isHLS && $0.pairedAudioURL == nil && !WebMediaDownloader.isSABROrUMPURL($0.url) }))
+                            : (self.fallbackStreamURLs.first(where: { !$0.isHLS && !$0.isAudio && !WebMediaDownloader.isSABROrUMPURL($0.url) })
+                                ?? self.fallbackStreamURLs.first(where: { !$0.isHLS && !WebMediaDownloader.isSABROrUMPURL($0.url) }))
+                        if let liveStream = matchedLiveStream {
                             activeURL = liveStream.url
                             expectedTotal = URLComponents(url: activeURL, resolvingAgainstBaseURL: false)?
                                 .queryItems?.first(where: { $0.name.lowercased() == "clen" })?.value
@@ -1111,7 +1134,35 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                     expectedTotal = totalParsed
                 }
             }
-            try? handle.write(contentsOf: chunkData)
+            if status == 200 && !useQueryRange {
+                if let clStr = dict["contentLength"] as? String, let cl = Int64(clStr), cl > 0, Int64(chunkData.count) < cl {
+                    return nil
+                }
+                if let expectedTotal, expectedTotal > 0, Int64(chunkData.count) < expectedTotal {
+                    return nil
+                }
+                if WebMediaDownloader.isInvalidMediaPayloadHeader(chunkData) {
+                    return nil
+                }
+                do {
+                    if offset > 0 {
+                        try handle.truncate(atOffset: 0)
+                        try handle.seek(toOffset: 0)
+                    }
+                    try handle.write(contentsOf: chunkData)
+                } catch {
+                    return nil
+                }
+                offset = Int64(chunkData.count)
+                onProgress?(0.99)
+                // Server ignored HTTP Range and returned the full payload in one response.
+                break
+            }
+            do {
+                try handle.write(contentsOf: chunkData)
+            } catch {
+                return nil
+            }
             offset += Int64(chunkData.count)
 
             if let expectedTotal, expectedTotal > 0 {
@@ -1121,10 +1172,6 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 onProgress?(min(0.92, mb / (mb + 8.0)))
             }
 
-            if status == 200 && !useQueryRange {
-                // Server ignored HTTP Range and returned the full payload in one response.
-                break
-            }
             let expectedSliceLen = endByte - (offset - Int64(chunkData.count)) + 1
             if expectedTotal == nil && Int64(chunkData.count) < expectedSliceLen {
                 break
@@ -1132,6 +1179,10 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         }
 
         guard offset > 0 else { return nil }
+        if let expectedTotal, expectedTotal > 0, offset < expectedTotal {
+            return nil
+        }
+        try? handle.synchronize()
         onProgress?(1.0)
         succeeded = true
         return dest

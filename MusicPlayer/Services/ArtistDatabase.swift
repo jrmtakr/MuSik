@@ -164,13 +164,19 @@ enum ArtistDatabase {
         if norm.isEmpty { return true }
         if customIgnoredChannels.contains(norm) { return true }
         if builtInKnownChannels.contains(norm) { return true }
+        if lookup(norm) != nil { return false }
         let tokens = norm.split(separator: " ").map(String.init)
-        if tokens.contains(where: { fanLeakOrGenericUploaderTokens.contains($0) }) { return true }
+        if tokens.contains(where: { fanLeakOrGenericUploaderTokens.contains($0) || $0 == "lover" || $0 == "idk" }) {
+            return true
+        }
         let compact = tokens.joined()
         for marker in ["fanpage", "fanclub", "leaks", "leak", "unreleased", "archive", "vault",
                        "lyrics", "promo", "promotions", "uploads", "uploader", "reupload",
-                       "unofficial", "lover", "unkn0wn", "idk", "typebeat"] {
+                       "unofficial", "unkn0wn", "typebeat"] {
             if compact.contains(marker) { return true }
+        }
+        if compact.hasPrefix("idk") && compact.count <= 14 {
+            return true
         }
         if compact.count >= 6 && (compact.hasSuffix("clips") || compact.hasSuffix("lyrics")) {
             return true
@@ -185,16 +191,26 @@ enum ArtistDatabase {
         if builtInKnownChannels.contains(norm) { return true }
         if lookup(norm) != nil { return false }
 
+        let tokens = norm.split(separator: " ").map(String.init)
         let padded = " \(norm) "
         for kw in channelKeywordTokens {
-            if padded.contains(" \(kw) ") || norm.hasSuffix(kw) || norm.hasPrefix(kw) {
+            if padded.contains(" \(kw) ") {
+                // Avoid flagging real artist names containing "news" or "tv" mid-name (e.g. "Huey Lewis & The News", "TV On The Radio")
+                if (kw == "news" || kw == "tv") && tokens.count >= 3 {
+                    continue
+                }
+                return true
+            }
+            if kw.count >= 4 && (norm.hasSuffix(kw) || norm.hasPrefix(kw)) {
                 return true
             }
         }
         if looksLikeFanOrGenericUploader(raw, customIgnoredChannels: customIgnoredChannels) {
             return true
         }
-        if norm.contains("yt") && norm.count <= 14 { return true }
+        if tokens.contains("yt") || (norm.hasSuffix("yt") && norm.count <= 12 && !tokens.contains(where: { $0.hasSuffix("yt") && $0.count >= 5 })) {
+            return true
+        }
         return false
     }
 
@@ -536,13 +552,29 @@ enum ArtistDatabase {
                 title = (hadSpaceBeforeParen && !lowInnerNoise) ? inner : outer
             } else if outerHasCJK && (!innerHasCJK || lowerInner.contains(" from ") || lowerInner.contains("ver")) {
                 title = outer
-            } else if lowerInner.hasPrefix("part") || lowerInner == "explicit" || lowerInner == "clean"
+            } else {
+                let isDistinguishingVersion = lowerInner.contains("karaoke")
+                    || lowerInner.contains("cover")
+                    || lowerInner.contains("tribute")
+                    || lowerInner.contains("live")
+                    || lowerInner.contains("acoustic")
+                    || lowerInner.contains("sped up")
+                    || lowerInner.contains("slowed")
+                    || lowerInner.contains("instrumental")
+                    || lowerInner.contains("remix")
+                    || lowerInner.contains("nightcore")
+                    || lowerInner.contains("8d")
+                    || lowerInner.range(of: #"(?:^|\b)(?:part|pt\.?)\s*(?:[2-9]|ii|iii|iv|v)\b"#, options: .regularExpression) != nil
+                if !isDistinguishingVersion && (
+                    lowerInner == "explicit" || lowerInner == "clean"
                         || lowerInner == "re-recorded" || lowerInner.hasPrefix("cap.")
                         || lowerInner.hasPrefix("como sempre") || lowerInner.contains("radio edit")
                         || lowerInner.contains("edition") || lowerInner.contains("version")
                         || lowerInner.contains("sample:") || lowerInner.contains("participação")
-                        || lowerInner.contains("ver.") {
-                if !outer.isEmpty { title = outer }
+                        || lowerInner.contains("ver.")
+                ) {
+                    if !outer.isEmpty { title = outer }
+                }
             }
         }
 
@@ -1287,8 +1319,9 @@ enum ArtistDatabase {
                     for prefixLen in stride(from: min(words.count - 1, 4), through: 1, by: -1) {
                         let prefix = words[..<prefixLen].joined(separator: " ")
                         let rest = words[prefixLen...].joined(separator: " ")
-                        if (prefixLen >= 2 || prefix.contains("-") || lookup(prefix) != nil),
-                           let hit = lookup(prefix),
+                        if let hit = lookup(prefix),
+                           !hit.requiresSeparatedContext,
+                           normalizeLookupKey(hit.canonicalName).count >= 4,
                            !rest.isEmpty {
                             resolvedArtist = hit.canonicalName
                             resolvedTitle = cleanDualScriptTitle(rest)
@@ -1757,11 +1790,29 @@ enum ArtistDatabase {
                         alt = (leftArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: left, artist: right) : nil
                     }
                 } else {
-                    resolvedSong = left
-                    resolvedArtist = right.contains("&") || right.contains(",")
-                        ? right
-                        : (rightArtists.first ?? canonicalizeYouTubeArtist(right))
-                    alt = (rightArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: right, artist: left) : nil
+                    let rightHasVersionTag = right.range(
+                        of: #"(?i)(?:\(|\b)(?:remaster|live|remix|acoustic|edit|version|feat\.?|ft\.?|demo|instrumental)\b"#,
+                        options: .regularExpression
+                    ) != nil
+                    if Self.looksReversedSongBeforeArtist(left: left, right: right) && !rightHasVersionTag {
+                        resolvedSong = left
+                        resolvedArtist = right.contains("&") || right.contains(",")
+                            ? right
+                            : (rightArtists.first ?? canonicalizeYouTubeArtist(right))
+                        alt = (rightArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: right, artist: left) : nil
+                    } else if rightHasVersionTag {
+                        resolvedSong = right
+                        resolvedArtist = left.contains("&") || left.contains(",")
+                            ? left
+                            : (leftArtists.first ?? canonicalizeYouTubeArtist(left))
+                        alt = (leftArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: left, artist: right) : nil
+                    } else {
+                        resolvedSong = left
+                        resolvedArtist = right.contains("&") || right.contains(",")
+                            ? right
+                            : (rightArtists.first ?? canonicalizeYouTubeArtist(right))
+                        alt = (rightArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: right, artist: left) : nil
+                    }
                 }
                 let pickedArtists = (resolvedSong == left) ? rightArtists : leftArtists
                 let all = mergeUniqueArtists(pickedArtists, featuredFromBrackets)
@@ -2374,9 +2425,16 @@ enum ArtistDatabase {
         (fileName as NSString).deletingPathExtension
     }
 
-    private static func stripLeadingTrackNumber(_ raw: String) -> String {
+    static func stripLeadingTrackNumber(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let regex = try? NSRegularExpression(pattern: #"^(?:\d{1,3}[\.\)\-\s]+)"#) else {
+        guard !trimmed.isEmpty else { return trimmed }
+        // Never mangle numbered artist names ("50 Cent", "21 Savage", "2 Chainz", "3 Doors Down", "100 gecs").
+        if lookup(trimmed) != nil {
+            return trimmed
+        }
+        // Require explicit track-number punctuation (`01. `, `02) `, `03 - `) so numbered song titles
+        // like "7 Rings", "99 Problems", "21 Guns", and "24K Magic" are never stripped.
+        guard let regex = try? NSRegularExpression(pattern: #"^(?:\d{1,3}\s*[\.\)]\s+|\d{1,2}\s*[-–—]\s+)"#) else {
             return trimmed
         }
         let range = NSRange(trimmed.startIndex..., in: trimmed)
@@ -2558,6 +2616,89 @@ enum ArtistDatabase {
         return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Strict collaborator-aware artist compatibility check with ZERO substring collisions
+    /// (e.g., `"Ye"` never matches `"Yes"`, `"Li"` never matches `"Linkin Park"`, `"Adele"` never matches `"Lionel Richie"`).
+    static func areArtistsCompatible(_ lhs: String, _ rhs: String) -> Bool {
+        let normA = normalizeLookupKey(lhs)
+        let normB = normalizeLookupKey(rhs)
+        guard !normA.isEmpty, !normB.isEmpty else { return false }
+        if normA == normB { return true }
+
+        func strippedThe(_ s: String) -> String {
+            s.hasPrefix("the ") ? String(s.dropFirst(4)) : s
+        }
+        if strippedThe(normA) == strippedThe(normB) && !strippedThe(normA).isEmpty {
+            return true
+        }
+
+        let setA = Set(splitAndCanonicalize(lhs).map { strippedThe(normalizeLookupKey($0)) }.filter { !$0.isEmpty })
+        let setB = Set(splitAndCanonicalize(rhs).map { strippedThe(normalizeLookupKey($0)) }.filter { !$0.isEmpty })
+        if !setA.isDisjoint(with: setB) {
+            return true
+        }
+        if let canonA = lookup(lhs)?.canonicalName, let canonB = lookup(rhs)?.canonicalName,
+           normalizeLookupKey(canonA) == normalizeLookupKey(canonB) {
+            return true
+        }
+        return false
+    }
+
+    /// Normalizes a song title for strict offline matching while preserving sequel numbers (`2`, `II`, `Pt. 2`)
+    /// and distinguishing version tags (`remix`, `live`, `acoustic`, `sped up`, `slowed`, `instrumental`, `karaoke`).
+    static func normalizedMatchCoreTitle(_ raw: String) -> String {
+        var s = raw
+            .replacingOccurrences(of: #"(?i)[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s+[^\)\]]+[\)\]]"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)\s+(?:feat\.?|ft\.?|featuring)\s+[^-\|\(\)\[\]]+$"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)[\(\[]\s*(?:official(?:\s+(?:music|lyric|audio|hd|4k))?(?:\s+(?:video|audio|mv|visualizer))?|audio|music\s+video|lyric\s+video|lyrics|visualizer|hd|4k|hq|explicit|clean|remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s+remaster(?:ed)?|album\s+version|single\s+version|radio\s+edit)\s*[\)\]]"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)\s*[-–—]\s*(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?\s*$"#, with: "", options: .regularExpression)
+        s = normalizeLookupKey(s)
+        return s
+    }
+
+    /// Strictly checks whether a local library item matches a catalog track (`targetTitle`, `targetArtist`),
+    /// preventing substring hijacks (`"Time"` vs `"Time to Make History"`) and cross-artist title collisions
+    /// (`"Hello"` by Adele vs `"Hello"` by Lionel Richie).
+    static func matchesOfflineCatalogTrack(
+        itemTitle: String,
+        itemArtist: String?,
+        itemFileName: String,
+        targetTitle: String,
+        targetArtist: String?
+    ) -> Bool {
+        let wantedCore = normalizedMatchCoreTitle(targetTitle)
+        guard !wantedCore.isEmpty else { return false }
+
+        let localTitleCore = normalizedMatchCoreTitle(itemTitle)
+        let localFileCore = normalizedMatchCoreTitle(itemFileName)
+        let cleanTargetArtist = targetArtist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanLocalArtist = itemArtist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let titleExactMatch = (localTitleCore == wantedCore) || (localFileCore == wantedCore)
+        if titleExactMatch {
+            if cleanTargetArtist.isEmpty { return true }
+            if !cleanLocalArtist.isEmpty {
+                return areArtistsCompatible(cleanLocalArtist, cleanTargetArtist)
+            }
+            // Local file has no artist tag: check if filename encodes "<Artist> - <Title>" or "<Title> - <Artist>".
+            let parsed = sanitizeLocalFileTrackDetails(rawTitle: itemFileName, rawArtistTag: nil, fileName: itemFileName)
+            if let parsedArtist = parsed.artist, !parsedArtist.isEmpty {
+                return areArtistsCompatible(parsedArtist, cleanTargetArtist)
+            }
+            return false
+        }
+
+        // Also handle unsplit filenames like "C418 - Moog City" when itemTitle was not split yet.
+        if !cleanTargetArtist.isEmpty {
+            let parsed = sanitizeLocalFileTrackDetails(rawTitle: itemFileName, rawArtistTag: cleanLocalArtist.isEmpty ? nil : cleanLocalArtist, fileName: itemFileName)
+            if normalizedMatchCoreTitle(parsed.title) == wantedCore,
+               let parsedArtist = parsed.artist, !parsedArtist.isEmpty,
+               areArtistsCompatible(parsedArtist, cleanTargetArtist) {
+                return true
+            }
+        }
+        return false
+    }
+
     // MARK: - Indexed Store
 
     private struct SearchTerm {
@@ -2578,6 +2719,8 @@ enum ArtistDatabase {
             var protectedNames: [String] = []
             var scanTerms: [SearchTerm] = []
 
+            // Pass 1: parse all entries and claim EVERY canonical artist key first so no earlier artist's
+            // alias can ever shadow another distinct canonical artist in the catalog.
             for line in raw.components(separatedBy: .newlines) {
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
@@ -2606,16 +2749,7 @@ enum ArtistDatabase {
                     requiresSeparatedContext: requiresSeparated
                 )
                 parsedEntries.append(entry)
-
-                if lookupMap[canonicalKey] == nil {
-                    lookupMap[canonicalKey] = entry
-                }
-                for alias in aliases {
-                    let aliasKey = ArtistDatabase.normalizeLookupKey(alias)
-                    if !aliasKey.isEmpty, lookupMap[aliasKey] == nil {
-                        lookupMap[aliasKey] = entry
-                    }
-                }
+                lookupMap[canonicalKey] = entry
 
                 if name.contains(",") || name.contains("&") || name.contains("+") || name.contains("/") {
                     protectedNames.append(name)
@@ -2623,6 +2757,16 @@ enum ArtistDatabase {
 
                 if !requiresSeparated && canonicalKey.count >= 4 {
                     scanTerms.append(SearchTerm(normalizedKey: canonicalKey, canonicalName: name))
+                }
+            }
+
+            // Pass 2: register aliases ONLY for keys not already claimed by a canonical artist entry.
+            for entry in parsedEntries {
+                for alias in entry.aliases {
+                    let aliasKey = ArtistDatabase.normalizeLookupKey(alias)
+                    if !aliasKey.isEmpty, lookupMap[aliasKey] == nil {
+                        lookupMap[aliasKey] = entry
+                    }
                 }
             }
 
@@ -2736,7 +2880,7 @@ Wiz Khalifa|Hip-Hop & Rap||
 Mac DeMarco|Rock & Alternative||
 Steve Lacy|R&B & Soul||
 Daniel Caesar|R&B & Soul||
-Brent Faiyaz|R&B & Soul||sonder
+Brent Faiyaz|R&B & Soul||
 Summer Walker|R&B & Soul||
 Bryson Tiller|R&B & Soul||
 PARTYNEXTDOOR|R&B & Soul||partynextdoor;pnd
@@ -2810,7 +2954,7 @@ Conan Gray|Pop||
 beabadoobee|Rock & Alternative||
 clairo|Rock & Alternative||
 Mitski|Rock & Alternative||
-Phoebe Bridgers|Rock & Alternative||boygenius
+Phoebe Bridgers|Rock & Alternative||
 FKA twigs|Electronic & Dance||
 Caroline Polachek|Pop||
 Carly Rae Jepsen|Pop||
@@ -2824,8 +2968,8 @@ Kylie Minogue|Pop||
 Ellie Goulding|Pop||
 Kesha|Pop||ke$ha
 Avril Lavigne|Pop||
-Gwen Stefani|Pop||no doubt
-Fergie|Pop||black eyed peas
+Gwen Stefani|Pop||
+Fergie|Pop||
 The Black Eyed Peas|Pop||black eyed peas
 Maroon 5|Pop||
 Imagine Dragons|Pop||
@@ -2912,7 +3056,7 @@ Pulp|Rock & Alternative|S|
 The Smiths|Rock & Alternative||morrissey
 The Cure|Rock & Alternative||robert smith
 Depeche Mode|Electronic & Dance||
-New Order|Rock & Alternative||joy division
+New Order|Rock & Alternative||
 Joy Division|Rock & Alternative||
 Talking Heads|Rock & Alternative||
 Tears For Fears|Pop||
@@ -2968,7 +3112,7 @@ The Chainsmokers|Electronic & Dance||chainsmokers
 Kygo|Electronic & Dance||
 Alan Walker|Electronic & Dance||
 Skrillex|Electronic & Dance||sonny moore
-Diplo|Electronic & Dance||major lazer
+Diplo|Electronic & Dance||
 Major Lazer|Electronic & Dance||
 DJ Snake|Electronic & Dance||
 Fred again..|Electronic & Dance||fred again
@@ -2995,7 +3139,7 @@ Aphex Twin|Electronic & Dance||richard d james
 Boards of Canada|Electronic & Dance||
 Four Tet|Electronic & Dance||
 Caribou|Electronic & Dance|S|
-Jamie xx|Electronic & Dance||the xx
+Jamie xx|Electronic & Dance||
 The xx|Rock & Alternative||
 Bonobo|Electronic & Dance|S|
 RÜFÜS DU SOL|Electronic & Dance||rufus du sol
@@ -3049,7 +3193,7 @@ TOMORROW X TOGETHER|K-Pop & J-Pop||txt
 ATEEZ|K-Pop & J-Pop||
 KATSEYE|K-Pop & J-Pop||
 BABYMONSTER|K-Pop & J-Pop||
-BIGBANG|K-Pop & J-Pop||g-dragon;빅뱅
+BIGBANG|K-Pop & J-Pop||빅뱅
 G-DRAGON|K-Pop & J-Pop||g dragon
 IU|K-Pop & J-Pop|S|lee jieun;아이유
 PSY|K-Pop & J-Pop|S|싸이
@@ -3139,7 +3283,7 @@ Donna Summer|Pop||
 Diana Ross|R&B & Soul||the supremes
 Whitney Houston|Pop||
 Celine Dion|Pop||céline dion
-George Michael|Pop||wham!
+George Michael|Pop||
 Wham!|Pop||wham
 Cyndi Lauper|Pop||
 Cher|Pop|S|
@@ -3167,7 +3311,7 @@ Boyz II Men|R&B & Soul||
 Aaliyah|R&B & Soul||
 Missy Elliott|Hip-Hop & Rap||missy misdemeanor elliott
 Timbaland|Hip-Hop & Rap||
-Pharrell Williams|Hip-Hop & Rap||n.e.r.d;pharrell
+Pharrell Williams|Hip-Hop & Rap||pharrell
 N.E.R.D|Hip-Hop & Rap||nerd
 Busta Rhymes|Hip-Hop & Rap||
 Wu-Tang Clan|Hip-Hop & Rap||
@@ -3271,9 +3415,9 @@ Lupe Fiasco|Hip-Hop & Rap||
 Kid Ink|Hip-Hop & Rap||
 G-Eazy|Hip-Hop & Rap||geazy
 Ty Dolla $ign|R&B & Soul||ty dolla sign
-Swae Lee|Hip-Hop & Rap||rae sremmurd
+Swae Lee|Hip-Hop & Rap||
 Rae Sremmurd|Hip-Hop & Rap||
-Migos|Hip-Hop & Rap||quavo;offset;takeoff
+Migos|Hip-Hop & Rap||
 Quavo|Hip-Hop & Rap||
 Offset|Hip-Hop & Rap|S|
 Takeoff|Hip-Hop & Rap|S|
@@ -3411,7 +3555,7 @@ Men I Trust|Rock & Alternative||
 TV Girl|Rock & Alternative||
 Alex G|Rock & Alternative||sandy alex g
 Rex Orange County|Rock & Alternative||
-Boygenius|Rock & Alternative||phoebe bridgers;julien baker;lucy dacus
+Boygenius|Rock & Alternative||
 Laufey|Jazz & Acoustic||
 wave to earth|Rock & Alternative||wavetoearth
 Malcolm Todd|Pop||
@@ -3590,7 +3734,7 @@ Lush|Rock & Alternative|S|
 Ride|Rock & Alternative|S|
 Julien Baker|Rock & Alternative||
 Lucy Dacus|Rock & Alternative||
-Adrianne Lenker|Rock & Alternative||big thief
+Adrianne Lenker|Rock & Alternative||
 Big Thief|Rock & Alternative||
 Japanese Breakfast|Rock & Alternative||michelle zauner
 Soccer Mommy|Rock & Alternative||

@@ -66,6 +66,10 @@ final class MediaManager {
         var uploaderName: String?
         /// Small UI badges extracted from video title, e.g. "(unreleased)", "(leak)", "[V1]".
         var releaseTags: [String]?
+        /// True when title & artist came directly from a verified music catalog (Lookup, iTunes, Spotify/Apple playlist).
+        var metadataVerifiedByCatalog: Bool?
+        /// Timestamp recorded whenever the user manually edits a track's title/artist/album.
+        var userEditedAt: Date?
     }
 
     private struct LibraryPersistedState: Codable, Sendable {
@@ -79,6 +83,7 @@ final class MediaManager {
         var lastPlayedRelativePath: String? = nil
         var lastPlayedTimestamp: Double? = nil
         var listeningHistory: [ListeningHistoryEntry]? = nil
+        var lastPlayedAtByPath: [String: Date]? = nil
     }
 
     enum OfflinePlaybackScope: Equatable, Sendable {
@@ -125,6 +130,7 @@ final class MediaManager {
     var upNextPaths: [String] = []
     var manualQueuePaths: [String] = []
     var customMetadataByPath: [String: CustomTrackMetadata] = [:]
+    @ObservationIgnored private var lastPlayedAtByPath: [String: Date] = [:]
     @ObservationIgnored private var didUserClearQueueThisSession = false
 
     var currentItem: MediaItem? {
@@ -1727,9 +1733,26 @@ final class MediaManager {
             if conflictAction == .overwrite, FileManager.default.fileExists(atPath: destURL.path) {
                 try FileManager.default.removeItem(at: destURL)
             }
+            let srcExt = sourceURL.pathExtension.lowercased()
+            if Self.supportedExtensions.contains(srcExt) && !["m3u8", "movpkg"].contains(srcExt) {
+                let srcSize = (try? FileManager.default.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                guard srcSize > 0 else {
+                    errorMessage = "Cannot import an empty media file."
+                    return nil
+                }
+                if let fh = try? FileHandle(forReadingFrom: sourceURL),
+                   let head = try? fh.read(upToCount: 512) {
+                    try? fh.close()
+                    if WebMediaDownloader.isInvalidMediaPayloadHeader(head) {
+                        errorMessage = "File appears to be corrupted or not valid media."
+                        return nil
+                    }
+                }
+            }
             try FileManager.default.copyItem(at: sourceURL, to: destURL)
             Self.ensureLockScreenReadableProtection(at: destURL)
             let rel = folderPath.isEmpty ? destURL.lastPathComponent : "\(folderPath)/\(destURL.lastPathComponent)"
+            lastPlayedAtByPath[rel] = Date()
             if conflictAction == .overwrite {
                 durationsByPath.removeValue(forKey: rel)
                 metadataLoadedPaths.remove(rel)
@@ -2487,14 +2510,26 @@ final class MediaManager {
                       let (data, _) = try? await URLSession.shared.data(from: artworkURL),
                       let img = UIImage(data: data) else { return }
                 self.cacheThumbnail(img, forPath: capturedPath, maxDimension: 600)
-                if let activePath = self.currentItem?.relativePath,
-                   activePath.hasPrefix("__remote__/"),
-                   self.remoteTrackSourceVideoID == sourceVideoID || activePath == capturedPath {
-                    if self.thumbnails[activePath] == nil {
-                        self.cacheThumbnail(img, forPath: activePath, maxDimension: 600)
-                    }
-                    if let currentItem = self.currentItem {
-                        self.updateNowPlayingInfo(for: currentItem)
+                if let activeItem = self.currentItem {
+                    let activePath = activeItem.relativePath
+                    let matchesRemote = activePath.hasPrefix("__remote__/")
+                        && (self.remoteTrackSourceVideoID == sourceVideoID || activePath == capturedPath)
+                    let matchesAdopted = !activePath.hasPrefix("__remote__/")
+                        && sourceVideoID != nil
+                        && !(sourceVideoID?.isEmpty ?? true)
+                        && self.customMetadataByPath[activePath]?.sourceVideoID == sourceVideoID
+                    if matchesRemote {
+                        if self.thumbnails[activePath] == nil {
+                            self.cacheThumbnail(img, forPath: activePath, maxDimension: 600)
+                        }
+                        self.updateNowPlayingInfo(for: activeItem)
+                    } else if matchesAdopted {
+                        if self.customMetadataByPath[activePath]?.coverFileName == nil {
+                            self.persistCoverImage(img, forPath: activePath, maxDimension: 600)
+                        } else if self.thumbnails[activePath] == nil {
+                            self.cacheThumbnail(img, forPath: activePath, maxDimension: 600)
+                        }
+                        self.updateNowPlayingInfo(for: activeItem)
                     }
                 }
             }
@@ -2660,6 +2695,7 @@ final class MediaManager {
     /// saved file, so a different version (a music video with a longer intro) would put every line off.
     @MainActor
     func adoptSavedCopy(_ saved: MediaItem, forRemotePath remotePath: String, sourceVideoID: String? = nil) async {
+        guard isPlayableCachedMediaItem(saved) else { return }
         let isSameRemoteTrack: Bool = {
             guard let activePath = currentItem?.relativePath, activePath.hasPrefix("__remote__/") else { return false }
             if activePath == remotePath { return true }
@@ -2672,7 +2708,11 @@ final class MediaManager {
         guard isSameRemoteTrack, let activePath = currentItem?.relativePath else { return }
         let playing = duration
         let savedSeconds: Double
-        if let known = saved.durationSeconds, known > 0 {
+        if let probed = await Task.detached(priority: .utility, operation: {
+            FFmpegMediaService.probeMetadata(for: saved.fileURL)?.durationSeconds
+        }).value, probed.isFinite, probed > 0 {
+            savedSeconds = probed
+        } else if let known = saved.durationSeconds, known > 0 {
             savedSeconds = known
         } else {
             savedSeconds = (try? await AVURLAsset(url: saved.fileURL).load(.duration).seconds) ?? 0
@@ -2691,17 +2731,52 @@ final class MediaManager {
             likedPaths.insert(saved.relativePath)
             saveLibraryState()
         }
-        DebugLogBuffer.shared.append(String(format: "MJRM saved copy adopted %.1fs file=%@", savedSeconds, saved.fileName))
-        if let art = thumbnails[activePath] ?? thumbnails[remotePath] {
-            if customMetadataByPath[saved.relativePath]?.coverFileName == nil {
-                persistCoverImage(art, forPath: saved.relativePath, maxDimension: 600)
-            } else if thumbnails[saved.relativePath] == nil {
-                cacheThumbnail(art, forPath: saved.relativePath, maxDimension: 600)
+        // Preserve cleaner streaming title/artist onto the saved copy if the saved file didn't have verified metadata.
+        var adoptedItem = saved
+        if savedSeconds.isFinite, savedSeconds > 0 {
+            durationsByPath[saved.relativePath] = savedSeconds
+            adoptedItem.durationSeconds = savedSeconds
+        }
+        if customMetadataByPath[saved.relativePath]?.metadataVerifiedByCatalog != true,
+           customMetadataByPath[saved.relativePath]?.userEditedAt == nil {
+            var entry = customMetadataByPath[saved.relativePath] ?? CustomTrackMetadata()
+            var changedMeta = false
+            if (entry.artist?.isEmpty ?? true),
+               let streamArtist = remoteTrackArtist?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !streamArtist.isEmpty,
+               !ArtistDatabase.isUnknownArtistPlaceholder(streamArtist),
+               !ArtistDatabase.looksLikeUploaderChannel(streamArtist) {
+                entry.artist = ArtistDatabase.canonicalizeYouTubeArtist(streamArtist)
+                adoptedItem.artist = entry.artist
+                changedMeta = true
             }
-        } else if customMetadataByPath[saved.relativePath]?.coverFileName == nil {
-            let vid = sourceVideoID ?? customMetadataByPath[saved.relativePath]?.sourceVideoID
+            if (entry.title?.isEmpty ?? true),
+               let streamTitle = remoteTrackTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !streamTitle.isEmpty {
+                entry.title = streamTitle
+                adoptedItem.metadataTitle = streamTitle
+                changedMeta = true
+            }
+            if changedMeta {
+                customMetadataByPath[saved.relativePath] = entry
+                if let idx = items.firstIndex(where: { $0.relativePath == saved.relativePath }) {
+                    items[idx] = adoptedItem
+                }
+                itemsByPath[saved.relativePath] = adoptedItem
+                saveLibraryState()
+            }
+        }
+        DebugLogBuffer.shared.append(String(format: "MJRM saved copy adopted %.1fs file=%@", savedSeconds, adoptedItem.fileName))
+        if let art = thumbnails[activePath] ?? thumbnails[remotePath] {
+            if customMetadataByPath[adoptedItem.relativePath]?.coverFileName == nil {
+                persistCoverImage(art, forPath: adoptedItem.relativePath, maxDimension: 600)
+            } else if thumbnails[adoptedItem.relativePath] == nil {
+                cacheThumbnail(art, forPath: adoptedItem.relativePath, maxDimension: 600)
+            }
+        } else if customMetadataByPath[adoptedItem.relativePath]?.coverFileName == nil {
+            let vid = sourceVideoID ?? customMetadataByPath[adoptedItem.relativePath]?.sourceVideoID
             if let vid, !vid.isEmpty {
-                let targetPath = saved.relativePath
+                let targetPath = adoptedItem.relativePath
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.customMetadataByPath[targetPath]?.coverFileName == nil,
@@ -2710,10 +2785,10 @@ final class MediaManager {
                 }
             }
         }
-        currentItem = saved
-        updateNowPlayingInfo(for: saved)
+        currentItem = adoptedItem
+        updateNowPlayingInfo(for: adoptedItem)
         // The saved song is analyzed before library songs waiting in the background.
-        SongIdentificationService.shared.prioritize(saved)
+        SongIdentificationService.shared.prioritize(adoptedItem)
     }
 
     private func playWithFFmpegEngine(
@@ -3954,6 +4029,22 @@ final class MediaManager {
         }
     }
 
+    /// Clears a transient `/pending/` loading placeholder without setting `userDidPause = true`
+    /// or tearing down Discover Queue / external queue handlers.
+    func clearPendingRemotePlaceholder() {
+        guard currentItem?.relativePath.contains("/pending/") == true else { return }
+        stopCurrentEngines()
+        clearRemoteFallbackChain()
+        remoteStreamSourceURL = nil
+        remoteStreamProxiedPort = nil
+        currentItem = nil
+        isPlaying = false
+        currentTime = 0
+        duration = 0
+        NowPlayingManager.clear()
+        Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+    }
+
     func stop() {
         playbackIntentGeneration &+= 1
         userDidPause = true
@@ -4076,7 +4167,8 @@ final class MediaManager {
         if isUsingEqualizerBackend {
             seekSettlingUntil = .distantPast
             seekStartedAt = nil
-            let wantPlay = (isPlaying || resumeAfterSeek) && !userDidPause && !isAudioInterrupted
+            let isAtEOF = duration > 0 && clamped >= duration - 0.05
+            let wantPlay = (isPlaying || resumeAfterSeek) && !userDidPause && !isAudioInterrupted && !isAtEOF
             if wantPlay {
                 _ = tryActivatePlaybackAudioSession()
             }
@@ -4478,16 +4570,35 @@ final class MediaManager {
         return nil
     }
 
+    private func popNextManualQueuedItem() -> MediaItem? {
+        let byPath = Dictionary(items.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+        var didMutate = false
+        while !manualQueuePaths.isEmpty {
+            let nextPath = manualQueuePaths.removeFirst()
+            upNextPaths.removeAll { $0 == nextPath }
+            didMutate = true
+            if let match = byPath[nextPath] {
+                saveLibraryState()
+                return match
+            }
+        }
+        if didMutate { saveLibraryState() }
+        return nil
+    }
+
     func playNext(fromQueueOnly: Bool = false) {
         holdLockScreenTransitionAssertion()
         AppHaptics.light()
-        // Always honor manually queued "Play Next" / "Add to Queue" tracks first, even while Discover Queue is active.
-        if !manualQueuePaths.isEmpty, let queued = popNextQueuedItem() {
+        // Always honor manually queued "Play Next" / "Add to Queue" tracks first, even while Discover Queue or an external queue is active,
+        // without tearing down the active Discover Queue or external Jam/Collab queue behind them.
+        if !manualQueuePaths.isEmpty, let queued = popNextManualQueuedItem() {
             play(
                 queued,
                 inPlaylist: activePlaylistID,
                 offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
-                resetExhaustedShuffle: false
+                resetExhaustedShuffle: false,
+                keepExternalQueue: true,
+                fromDiscoverQueue: DiscoverQueueService.isPlayingFromDiscoverQueueSync
             )
             return
         }
@@ -4688,8 +4799,11 @@ final class MediaManager {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         var entry = customMetadataByPath[item.relativePath] ?? CustomTrackMetadata()
-        // A manual edit clears autoIdentifiedSource; AI matches pass their source name so user provenance stays accurate.
+        // A manual edit clears autoIdentifiedSource and stamps userEditedAt so background AI never overwrites it.
         entry.autoIdentifiedSource = autoIdentifiedSource
+        if autoIdentifiedSource == nil {
+            entry.userEditedAt = Date()
+        }
 
         entry.title = cleanTitle.isEmpty ? nil : cleanTitle
         if cleanArtist.isEmpty {
@@ -4725,7 +4839,9 @@ final class MediaManager {
             }
             let coverName = "\(UUID().uuidString).jpg"
             try? FileManager.default.createDirectory(at: coversDirectoryURL, withIntermediateDirectories: true)
-            try? jpeg.write(to: coversDirectoryURL.appendingPathComponent(coverName), options: [.atomic])
+            let coverURL = coversDirectoryURL.appendingPathComponent(coverName)
+            try? jpeg.write(to: coverURL, options: [.atomic])
+            Self.ensureLockScreenReadableProtection(at: coverURL)
             entry.coverFileName = coverName
             cacheThumbnail(coverImage, forPath: item.relativePath, maxDimension: 600)
         }
@@ -4802,11 +4918,11 @@ final class MediaManager {
         forceOverwriteVerified: Bool = false
     ) -> Bool {
         var entry = customMetadataByPath[relativePath] ?? CustomTrackMetadata()
-        if !forceOverwriteVerified && entry.isArtistVerified == true {
+        if !forceOverwriteVerified && (entry.isArtistVerified == true || entry.metadataVerifiedByCatalog == true || entry.userEditedAt != nil) {
             let existingArtist = entry.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let existingTitle = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let hasRealArtist = !ArtistDatabase.isUnknownArtistPlaceholder(existingArtist)
-            if entry.autoIdentifiedSource == nil || (hasRealArtist && !existingTitle.isEmpty) {
+            if entry.userEditedAt != nil || entry.metadataVerifiedByCatalog == true || entry.autoIdentifiedSource == nil || (hasRealArtist && !existingTitle.isEmpty) {
                 if let coverImage, entry.coverFileName == nil {
                     persistCoverImage(coverImage, forPath: relativePath, maxDimension: 420)
                 }
@@ -4848,7 +4964,9 @@ final class MediaManager {
             }
             let coverName = "\(UUID().uuidString).jpg"
             try? FileManager.default.createDirectory(at: coversDirectoryURL, withIntermediateDirectories: true)
-            try? jpeg.write(to: coversDirectoryURL.appendingPathComponent(coverName), options: [.atomic])
+            let coverURL = coversDirectoryURL.appendingPathComponent(coverName)
+            try? jpeg.write(to: coverURL, options: [.atomic])
+            Self.ensureLockScreenReadableProtection(at: coverURL)
             entry.coverFileName = coverName
             cacheThumbnail(coverImage, forPath: relativePath, maxDimension: 420)
         }
@@ -4860,6 +4978,7 @@ final class MediaManager {
             if let album, !album.isEmpty { items[idx].album = album }
             items[idx].uploaderName = entry.uploaderName
             items[idx].releaseTags = entry.releaseTags
+            itemsByPath[relativePath] = items[idx]
             if currentItem?.relativePath == relativePath {
                 currentItem = items[idx]
                 updateNowPlayingInfo(for: items[idx])
@@ -5448,13 +5567,67 @@ final class MediaManager {
         videoIDIndexValid = true
     }
 
-    private func isPlayableCachedMediaItem(_ match: MediaItem) -> Bool {
-        let size = (try? match.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? Int(match.fileSize)
-        guard size > 0, size < 512 else { return true }
+    func isPlayableCachedMediaItem(_ match: MediaItem) -> Bool {
+        let ext = match.fileExtension.lowercased()
+        if ext == "movpkg" {
+            return FileManager.default.fileExists(atPath: match.fileURL.path)
+        }
+        guard FileManager.default.fileExists(atPath: match.fileURL.path) else { return false }
+        let size = (try? FileManager.default.attributesOfItem(atPath: match.fileURL.path)[.size] as? NSNumber)?.int64Value ?? match.fileSize
+        guard size > 0 else { return false }
         guard let fh = try? FileHandle(forReadingFrom: match.fileURL),
-              let head = try? fh.read(upToCount: 512) else { return true }
+              let head = try? fh.read(upToCount: 512),
+              !head.isEmpty else {
+            return false
+        }
         try? fh.close()
-        return !WebMediaDownloader.isInvalidMediaPayloadHeader(head)
+        if WebMediaDownloader.isInvalidMediaPayloadHeader(head) {
+            return false
+        }
+        // For real ISO-BMFF containers (beginning with an `ftyp` atom), verify top-level MP4 boxes aren't truncated.
+        if ["m4a", "m4b", "mp4", "m4v", "mov"].contains(ext),
+           head.count >= 8,
+           head[4] == 0x66, head[5] == 0x74, head[6] == 0x79, head[7] == 0x70 {
+            return FFmpegMediaService.isMP4BoxStructureComplete(at: match.fileURL)
+        }
+        return true
+    }
+
+    /// Strict offline library lookup matching by verified `videoID` first, then exact core title + compatible artist
+    /// + duration sanity + on-disk playability check (never substring or title-only collisions).
+    func findVerifiedLocalMatch(
+        title: String,
+        artist: String?,
+        expectedDuration: Double? = nil,
+        videoID: String? = nil
+    ) -> MediaItem? {
+        if let vid = videoID?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty,
+           let byVID = existingMediaItem(forVideoID: vid) {
+            return byVID
+        }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return nil }
+        for candidate in items {
+            guard ArtistDatabase.matchesOfflineCatalogTrack(
+                itemTitle: candidate.displayTitle,
+                itemArtist: candidate.artist,
+                itemFileName: candidate.name,
+                targetTitle: cleanTitle,
+                targetArtist: artist
+            ) else {
+                continue
+            }
+            guard isPlayableCachedMediaItem(candidate) else { continue }
+            if let expected = expectedDuration, expected > 45.0,
+               let localDur = candidate.durationSeconds ?? durationsByPath[candidate.relativePath],
+               localDur > 0 {
+                if expected >= 60.0 && localDur <= 35.0 { continue }
+                if expected < 420.0 && localDur < expected * 0.65 { continue }
+                if localDur > expected * 1.50 && (localDur - expected) > 25.0 { continue }
+            }
+            return candidate
+        }
+        return nil
     }
 
     func existingMediaItem(forVideoID videoID: String) -> MediaItem? {
@@ -5531,22 +5704,34 @@ final class MediaManager {
         recordRecentOnSuccess: Bool = false,
         autoAddTargetPlaylist: Bool = false,
         enqueueSongID: Bool = false,
-        flushState: Bool = false
+        flushState: Bool = false,
+        isVerifiedCatalogMetadata: Bool = false
     ) -> MediaItem? {
         let cleanBase = sanitizeName((preferredFileName as NSString).deletingPathExtension)
         let ext = (preferredFileName as NSString).pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowerExt = ext.lowercased()
         let nonErrorCheckExts: Set<String> = ["m3u8", "movpkg", "jpg", "jpeg", "png", "heic", "webp", "gif"]
+        var isRealMP4Container = false
         if !nonErrorCheckExts.contains(lowerExt) {
-            let srcSize = (try? tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let srcSize = (try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? NSNumber)?.int64Value ?? 0
             let looksLikeErrorPayload: Bool = {
                 guard srcSize > 0 else { return true }
                 guard let fh = try? FileHandle(forReadingFrom: tempURL),
-                      let head = try? fh.read(upToCount: 512) else { return false }
+                      let head = try? fh.read(upToCount: 512),
+                      !head.isEmpty else { return true }
                 try? fh.close()
+                if ["m4a", "m4b", "mp4", "m4v", "mov"].contains(lowerExt),
+                   head.count >= 8,
+                   head[4] == 0x66, head[5] == 0x74, head[6] == 0x79, head[7] == 0x70 {
+                    isRealMP4Container = true
+                }
                 return WebMediaDownloader.isInvalidMediaPayloadHeader(head)
             }()
             if looksLikeErrorPayload {
+                try? FileManager.default.removeItem(at: tempURL)
+                return nil
+            }
+            if isRealMP4Container && !FFmpegMediaService.isMP4BoxStructureComplete(at: tempURL) {
                 try? FileManager.default.removeItem(at: tempURL)
                 return nil
             }
@@ -5564,9 +5749,24 @@ final class MediaManager {
             return nil
         }
 
+        // Probe real on-disk duration and auto-repair inflated 2x AAC .m4a headers on import so
+        // bad remote hints or HE-AAC container headers never persist into library metadata.
+        var effectiveDuration: Double? = (durationSeconds?.isFinite == true && (durationSeconds ?? 0) > 0) ? durationSeconds : nil
+        if !nonErrorCheckExts.contains(lowerExt),
+           let probed = FFmpegMediaService.probeMetadata(for: destURL) {
+            if probed.hasInflatedDurationHeader, ["m4a", "m4b"].contains(lowerExt),
+               let repaired = FFmpegMediaService.repairInflatedM4ADurationInPlace(url: destURL),
+               repaired.isFinite, repaired > 0 {
+                effectiveDuration = repaired
+            } else if let actualDur = probed.durationSeconds, actualDur.isFinite, actualDur > 0 {
+                effectiveDuration = actualDur
+            }
+        }
+
         let fileName = destURL.lastPathComponent
         let relPath = folderPath.isEmpty ? fileName : "\(folderPath)/\(fileName)"
         let fileSize = (try? destURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        lastPlayedAtByPath[relPath] = Date()
 
         let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTitle = rawTitle.map {
@@ -5577,7 +5777,7 @@ final class MediaManager {
             .replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let artistWasChannel: Bool = {
-            guard let a = cleanedArtistCandidate, !a.isEmpty else { return false }
+            guard !isVerifiedCatalogMetadata, let a = cleanedArtistCandidate, !a.isEmpty else { return false }
             return ArtistDatabase.looksLikeUploaderChannel(a)
         }()
         let cleanArtist: String? = {
@@ -5601,15 +5801,23 @@ final class MediaManager {
         if let resolvedUploader { entry.uploaderName = resolvedUploader }
         if let resolvedTags { entry.releaseTags = resolvedTags }
         if let cleanVID, !cleanVID.isEmpty { entry.sourceVideoID = cleanVID }
+        if isVerifiedCatalogMetadata {
+            entry.metadataVerifiedByCatalog = true
+            if let cleanArtist, !cleanArtist.isEmpty {
+                entry.isArtistVerified = true
+                entry.verifiedArtist = cleanArtist
+            }
+            entry.aiAnalysisCompleted = true
+        }
         let autoIDEnabled = (UserDefaults.standard.object(forKey: SongIdentificationService.enabledDefaultsKey) as? Bool) ?? true
         let isHLSExt = ["m3u8", "movpkg"].contains(ext.lowercased())
-        if autoIDEnabled && !isHLSExt && entry.aiAnalysisCompleted != true {
+        if !isVerifiedCatalogMetadata && autoIDEnabled && !isHLSExt && entry.aiAnalysisCompleted != true {
             entry.aiAnalysisCompleted = false
         }
         customMetadataByPath[relPath] = entry
 
-        if let durationSeconds, durationSeconds.isFinite, durationSeconds > 0 {
-            durationsByPath[relPath] = durationSeconds
+        if let effectiveDuration, effectiveDuration.isFinite, effectiveDuration > 0 {
+            durationsByPath[relPath] = effectiveDuration
         }
 
         let newItem = MediaItem(
@@ -5619,7 +5827,7 @@ final class MediaManager {
             relativePath: relPath,
             fileSize: fileSize,
             dateAdded: .now,
-            durationSeconds: (durationSeconds?.isFinite == true && (durationSeconds ?? 0) > 0) ? durationSeconds : nil,
+            durationSeconds: effectiveDuration,
             metadataTitle: (cleanTitle?.isEmpty == false ? cleanTitle : nil),
             artist: (cleanArtist?.isEmpty == false ? cleanArtist : nil),
             uploaderName: resolvedUploader,
@@ -6260,6 +6468,26 @@ final class MediaManager {
         loadLocalFiles()
     }
 
+    @discardableResult
+    func deleteItems(_ targetItems: [MediaItem]) -> (removedCount: Int, freedBytes: Int64) {
+        guard !targetItems.isEmpty else { return (0, 0) }
+        var removedPaths = Set<String>()
+        var freed: Int64 = 0
+        for item in targetItems {
+            if currentItem?.relativePath == item.relativePath {
+                stop()
+            }
+            if removeFileAtURL(item.fileURL, displayName: item.name) {
+                removedPaths.insert(item.relativePath)
+                freed += item.fileSize
+            }
+        }
+        guard !removedPaths.isEmpty else { return (0, 0) }
+        removeTrackedPaths { removedPaths.contains($0) }
+        loadLocalFiles()
+        return (removedPaths.count, freed)
+    }
+
     func deleteOtherFile(_ file: LocalFile) {
         guard removeFileAtURL(file.fileURL, displayName: file.name) else { return }
         existingOtherIDsByPath.removeValue(forKey: file.relativePath)
@@ -6346,12 +6574,14 @@ final class MediaManager {
         currentlyPlayingPath: String?,
         maxAgeDays: Int,
         maxCacheBytes: Int64,
-        now: Date = .now
+        now: Date = .now,
+        protectedPaths: Set<String> = []
     ) -> [String] {
         let eligible = items
             .filter { item in
                 !likedPaths.contains(item.relativePath)
                     && !playlistPaths.contains(item.relativePath)
+                    && !protectedPaths.contains(item.relativePath)
                     && item.relativePath != currentlyPlayingPath
             }
             .sorted { $0.modifiedDate < $1.modifiedDate }
@@ -6389,8 +6619,21 @@ final class MediaManager {
             for path in pl.itemFileNames {
                 set.insert(path)
             }
+            for resolved in items(in: pl) {
+                set.insert(resolved.relativePath)
+            }
         }
         return set
+    }
+
+    private var activeProtectedStoragePaths: Set<String> {
+        var protected = Set<String>()
+        if let cur = currentItem?.relativePath { protected.insert(cur) }
+        if let restore = pendingRestoreRelativePath { protected.insert(restore) }
+        if let idActive = SongIdentificationService.shared.activePath { protected.insert(idActive) }
+        for path in upNextPaths { protected.insert(path) }
+        for path in manualQueuePaths { protected.insert(path) }
+        return protected
     }
 
     func storageBreakdown() -> StorageBreakdown {
@@ -6438,18 +6681,33 @@ final class MediaManager {
     }
 
     /// Deletes un-liked, non-playlist tracks matching the age/cap limits (or all un-liked non-playlist tracks if both are 0).
-    /// Liked songs and playlist songs are NEVER deleted.
+    /// Liked songs, playlist songs, queued tracks, and active/identifying tracks are NEVER deleted.
     @discardableResult
-    func cleanUnlikedStorage(olderThanDays: Int? = nil, maxBytes: Int64? = nil, deleteAllUnliked: Bool = false) -> (removedCount: Int, freedBytes: Int64) {
+    func cleanUnlikedStorage(
+        olderThanDays: Int? = nil,
+        maxBytes: Int64? = nil,
+        deleteAllUnliked: Bool = false,
+        automaticOnly: Bool = false
+    ) -> (removedCount: Int, freedBytes: Int64) {
         let playlistSet = allPlaylistMemberPaths
+        let protectedSet = activeProtectedStoragePaths
         let activePath = currentItem?.relativePath
-        let candidates: [StorageCandidateInfo] = items.map { item in
-            let mod = (try? item.fileURL.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey]))
-            let date = mod?.contentModificationDate ?? mod?.creationDate ?? item.dateAdded
+        let candidates: [StorageCandidateInfo] = items.compactMap { item in
+            // During automatic background launch cleanup, never silently delete user-imported local files
+            // (files with no remote sourceVideoID); only auto-evict cached online downloads.
+            if automaticOnly {
+                let vid = customMetadataByPath[item.relativePath]?.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if vid.isEmpty { return nil }
+            }
+            let vals = try? item.fileURL.resourceValues(forKeys: [.creationDateKey])
+            let activityDate = max(
+                lastPlayedAtByPath[item.relativePath] ?? .distantPast,
+                max(item.dateAdded, vals?.creationDate ?? .distantPast)
+            )
             return StorageCandidateInfo(
                 relativePath: item.relativePath,
                 fileSize: item.fileSize,
-                modifiedDate: date,
+                modifiedDate: activityDate,
                 isVideo: item.isVideo
             )
         }
@@ -6457,7 +6715,12 @@ final class MediaManager {
         let pathsToRemove: [String]
         if deleteAllUnliked {
             pathsToRemove = candidates
-                .filter { !likedPaths.contains($0.relativePath) && !playlistSet.contains($0.relativePath) && $0.relativePath != activePath }
+                .filter {
+                    !likedPaths.contains($0.relativePath)
+                        && !playlistSet.contains($0.relativePath)
+                        && !protectedSet.contains($0.relativePath)
+                        && $0.relativePath != activePath
+                }
                 .map(\.relativePath)
         } else {
             pathsToRemove = Self.selectAutoCleanupCandidates(
@@ -6466,23 +6729,21 @@ final class MediaManager {
                 playlistPaths: playlistSet,
                 currentlyPlayingPath: activePath,
                 maxAgeDays: olderThanDays ?? AppSettings.autoCleanUnlikedAgeDaysValue,
-                maxCacheBytes: maxBytes ?? AppSettings.autoCleanUnlikedMaxBytes
+                maxCacheBytes: maxBytes ?? AppSettings.autoCleanUnlikedMaxBytes,
+                protectedPaths: protectedSet
             )
         }
 
         guard !pathsToRemove.isEmpty else { return (0, 0) }
         let removeSet = Set(pathsToRemove)
-        let matchingItems = items.filter { removeSet.contains($0.relativePath) }
-        var freed: Int64 = 0
-        for item in matchingItems {
-            // Double-guard: never touch a liked song, playlist song, or playing track.
-            guard !likedPaths.contains(item.relativePath),
-                  !playlistSet.contains(item.relativePath),
-                  item.relativePath != currentItem?.relativePath else { continue }
-            freed += item.fileSize
-            delete(item)
+        let safeToDelete = items.filter { item in
+            removeSet.contains(item.relativePath)
+                && !likedPaths.contains(item.relativePath)
+                && !playlistSet.contains(item.relativePath)
+                && !protectedSet.contains(item.relativePath)
+                && item.relativePath != currentItem?.relativePath
         }
-        return (matchingItems.count, freed)
+        return deleteItems(safeToDelete)
     }
 
     func runAutoStorageCleanupIfNeeded() {
@@ -6493,7 +6754,7 @@ final class MediaManager {
             return
         }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastKey)
-        let result = cleanUnlikedStorage()
+        let result = cleanUnlikedStorage(automaticOnly: true)
         if result.removedCount > 0 {
             let freedStr = ByteCountFormatter.string(fromByteCount: result.freedBytes, countStyle: .file)
             DebugLogBuffer.shared.append("MJRM storage auto-clean: removed \(result.removedCount) un-liked tracks, freed \(freedStr)")
@@ -6508,10 +6769,29 @@ final class MediaManager {
         let tempM4A = FileManager.default.temporaryDirectory
             .appendingPathComponent("shrink_\(UUID().uuidString).m4a")
         let sourceURL = item.fileURL
-        let ok = await Task.detached(priority: .userInitiated) {
-            FFmpegMediaService.remuxAudioTrackToM4A(inputURL: sourceURL, outputURL: tempM4A)
+        let expectedDur = item.durationSeconds ?? durationsByPath[item.relativePath]
+        let validated: FFmpegMediaService.ValidatedMediaResult? = await Task.detached(priority: .userInitiated) {
+            guard FFmpegMediaService.remuxAudioTrackToM4A(inputURL: sourceURL, outputURL: tempM4A),
+                  FileManager.default.fileExists(atPath: tempM4A.path) else {
+                return nil
+            }
+            guard let res = FFmpegMediaService.validateDownloadedMedia(
+                at: tempM4A,
+                expectedDurationSeconds: expectedDur,
+                requireAudio: true,
+                autoRepairInflatedAAC: true
+            ) else {
+                return nil
+            }
+            if let expectedDur, expectedDur > 5.0 {
+                let diff = abs(res.durationSeconds - expectedDur)
+                if diff > max(5.0, expectedDur * 0.10) {
+                    return nil
+                }
+            }
+            return res
         }.value
-        guard ok, FileManager.default.fileExists(atPath: tempM4A.path) else {
+        guard let validated else {
             try? FileManager.default.removeItem(at: tempM4A)
             return nil
         }
@@ -6520,6 +6800,11 @@ final class MediaManager {
         guard currentItem?.relativePath != item.relativePath else {
             try? FileManager.default.removeItem(at: tempM4A)
             return nil
+        }
+        // Persist existing video cover thumbnail BEFORE deleting the original video file so artwork isn't lost.
+        if customMetadataByPath[item.relativePath]?.coverFileName == nil,
+           let thumb = thumbnails[item.relativePath] {
+            persistCoverImage(thumb, forPath: item.relativePath, maxDimension: 480, saveState: false)
         }
 
         let destURL = uniqueDestinationURL(for: "\(item.name).m4a", inFolder: item.folderRelativePath)
@@ -6535,6 +6820,9 @@ final class MediaManager {
             ? destURL.lastPathComponent
             : "\(item.folderRelativePath)/\(destURL.lastPathComponent)"
         rekeyTrackedPath(from: item.relativePath, to: newRelPath)
+        if validated.durationSeconds > 0 {
+            durationsByPath[newRelPath] = validated.durationSeconds
+        }
         try? FileManager.default.removeItem(at: item.fileURL)
         loadLocalFiles()
         return items.first(where: { $0.relativePath == newRelPath })
@@ -7012,6 +7300,7 @@ final class MediaManager {
         pendingRestoreRelativePath = state.lastPlayedRelativePath
         pendingRestoreTimestamp = state.lastPlayedTimestamp ?? 0
         listeningHistory = state.listeningHistory ?? []
+        lastPlayedAtByPath = state.lastPlayedAtByPath ?? [:]
         videoIDIndexValid = false
         capturedImportPlaylistBaselines.removeAll()
     }
@@ -7085,7 +7374,8 @@ final class MediaManager {
             repeatMode: repeatMode,
             lastPlayedRelativePath: savedRelPath,
             lastPlayedTimestamp: savedTime,
-            listeningHistory: Array(listeningHistory.prefix(35))
+            listeningHistory: Array(listeningHistory.prefix(35)),
+            lastPlayedAtByPath: lastPlayedAtByPath
         )
     }
 
@@ -7147,6 +7437,7 @@ final class MediaManager {
     }
 
     private func recordRecent(_ relativePath: String) {
+        lastPlayedAtByPath[relativePath] = Date()
         recentPaths.removeAll { $0 == relativePath }
         recentPaths.insert(relativePath, at: 0)
         if recentPaths.count > 2000 {
@@ -7168,6 +7459,9 @@ final class MediaManager {
     private func rekeyTrackedPath(from oldPath: String, to newPath: String) {
         if let id = existingIDsByPath.removeValue(forKey: oldPath) {
             existingIDsByPath[newPath] = id
+        }
+        if let playedAt = lastPlayedAtByPath.removeValue(forKey: oldPath) {
+            lastPlayedAtByPath[newPath] = playedAt
         }
         if let dur = durationsByPath.removeValue(forKey: oldPath) {
             durationsByPath[newPath] = dur
@@ -7204,11 +7498,12 @@ final class MediaManager {
         }
 
         let oldBasename = URL(fileURLWithPath: oldPath).lastPathComponent
+        let hasOtherRootFileWithSameBasename = oldPath.contains("/") && items.contains(where: { $0.relativePath == oldBasename })
         var playlistsChanged = false
         for idx in playlists.indices {
             for itemIdx in playlists[idx].itemFileNames.indices {
                 let entry = playlists[idx].itemFileNames[itemIdx]
-                if entry == oldPath || (!entry.contains("/") && entry == oldBasename) {
+                if entry == oldPath || (!entry.contains("/") && entry == oldBasename && !hasOtherRootFileWithSameBasename) {
                     playlists[idx].itemFileNames[itemIdx] = newPath
                     playlistsChanged = true
                 }
@@ -7242,6 +7537,7 @@ final class MediaManager {
         for key in artistsByPath.keys where predicate(key) { artistsByPath.removeValue(forKey: key) }
         for key in albumsByPath.keys where predicate(key) { albumsByPath.removeValue(forKey: key) }
         for key in thumbnails.keys where predicate(key) { thumbnails.removeValue(forKey: key) }
+        for key in lastPlayedAtByPath.keys where predicate(key) { lastPlayedAtByPath.removeValue(forKey: key) }
         metadataLoadedPaths = metadataLoadedPaths.filter { !predicate($0) }
 
         let metadataSnapshotBeforeDelete = customMetadataByPath
@@ -7686,13 +7982,16 @@ final class MediaManager {
             return
         }
 
-        // Always honor manually queued "Play Next" / "Add to Queue" tracks first, even while Discover Queue is active.
-        if !manualQueuePaths.isEmpty, let queued = popNextQueuedItem() {
+        // Always honor manually queued "Play Next" / "Add to Queue" tracks first, even while Discover Queue or an external queue is active,
+        // without tearing down the active Discover Queue or external queue behind them.
+        if !manualQueuePaths.isEmpty, let queued = popNextManualQueuedItem() {
             play(
                 queued,
                 inPlaylist: activePlaylistID,
                 offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
-                resetExhaustedShuffle: false
+                resetExhaustedShuffle: false,
+                keepExternalQueue: true,
+                fromDiscoverQueue: DiscoverQueueService.isPlayingFromDiscoverQueueSync
             )
             return
         }
@@ -7933,8 +8232,17 @@ final class MediaManager {
         let nextItem = candidate.item
         guard !nextItem.isVideo,
               !nextItem.prefersFFmpegEngine,
-              FileManager.default.fileExists(atPath: nextItem.fileURL.path) else {
+              isPlayableCachedMediaItem(nextItem) else {
             return
+        }
+
+        Self.ensureLockScreenReadableProtection(at: nextItem.fileURL)
+        if ["m4a", "m4b"].contains(nextItem.fileExtension.lowercased()),
+           let probe = FFmpegMediaService.probeMetadata(for: nextItem.fileURL),
+           probe.hasInflatedDurationHeader,
+           let repaired = FFmpegMediaService.repairInflatedM4ADurationInPlace(url: nextItem.fileURL),
+           repaired > 0 {
+            durationsByPath[nextItem.relativePath] = repaired
         }
 
         do {
@@ -7950,6 +8258,9 @@ final class MediaManager {
             remoteStreamSourceURL = nil
             remoteStreamProxiedPort = nil
             currentItem = nextItem
+            if activePlaylistID != nil {
+                resumePlaylistTrackPath = nextItem.relativePath
+            }
             if isShuffleEnabled && !candidate.fromUserQueue {
                 shuffleBag.sync(
                     queue: activeQueue.map(\.relativePath),
@@ -8071,19 +8382,20 @@ final class MediaManager {
 
             if needsDuration {
                 var resolvedSec: Double?
-                if !item.prefersFFmpegEngine, let loadedDuration = try? await asset.load(.duration) {
-                    let sec = CMTimeGetSeconds(loadedDuration)
-                    if sec.isFinite, sec > 0 { resolvedSec = sec }
-                }
-                if resolvedSec == nil {
+                if !item.isHLS {
                     resolvedSec = await Task.detached(priority: .utility) {
                         FFmpegMediaService.probeMetadata(for: item.fileURL)?.durationSeconds
                     }.value
+                }
+                if resolvedSec == nil, !item.prefersFFmpegEngine, let loadedDuration = try? await asset.load(.duration) {
+                    let sec = CMTimeGetSeconds(loadedDuration)
+                    if sec.isFinite, sec > 0 { resolvedSec = sec }
                 }
                 if let seconds = resolvedSec, seconds > 0 {
                     durationsByPath[path] = seconds
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {
                         items[idx].durationSeconds = seconds
+                        itemsByPath[path] = items[idx]
                     }
                     if currentItem?.relativePath == path {
                         duration = seconds
@@ -8162,6 +8474,7 @@ final class MediaManager {
                     titlesByPath[path] = effectiveMetaTitle
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {
                         items[idx].metadataTitle = effectiveMetaTitle
+                        itemsByPath[path] = items[idx]
                     }
                     if currentItem?.relativePath == path {
                         currentItem?.metadataTitle = effectiveMetaTitle
@@ -8187,6 +8500,7 @@ final class MediaManager {
                     artistsByPath[path] = cleanMetaArtist
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {
                         items[idx].artist = cleanMetaArtist
+                        itemsByPath[path] = items[idx]
                     }
                     if currentItem?.relativePath == path {
                         currentItem?.artist = cleanMetaArtist
@@ -8201,6 +8515,7 @@ final class MediaManager {
                     albumsByPath[path] = metaAlbum
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {
                         items[idx].album = metaAlbum
+                        itemsByPath[path] = items[idx]
                     }
                     if currentItem?.relativePath == path {
                         currentItem?.album = metaAlbum

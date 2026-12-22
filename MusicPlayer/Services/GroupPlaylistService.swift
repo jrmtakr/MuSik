@@ -505,7 +505,8 @@ final class GroupPlaylistService {
             if existingVID == nil {
                 if let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
                     title: track.title,
-                    artist: track.artist
+                    artist: track.artist,
+                    expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(track.durationSeconds)
                 ) {
                     MediaManager.shared.setSourceVideoID(resolvedVID, for: item)
                     let updateEvt = GroupPlaylistEventPayload(
@@ -594,7 +595,8 @@ final class GroupPlaylistService {
             if cleanVID == nil,
                let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
                    title: cleanTitle,
-                   artist: cleanArtist
+                   artist: cleanArtist,
+                   expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(durationSeconds)
                ) {
                 let updateEvt = GroupPlaylistEventPayload(
                     id: UUID(),
@@ -967,17 +969,12 @@ final class GroupPlaylistService {
     // MARK: - Playback & Local Matching
 
     func matchingLocalItem(for track: GroupPlaylistTrack) -> MediaItem? {
-        let items = MediaManager.shared.items
-        if let vid = track.youtubeVideoID, !vid.isEmpty {
-            if let exactByVID = items.first(where: { MediaManager.shared.sourceVideoID(for: $0) == vid }) {
-                return exactByVID
-            }
-        }
-        let targetTitle = normalizedComparable(track.title)
-        guard !targetTitle.isEmpty else { return nil }
-        return items.first { item in
-            normalizedComparable(item.displayTitle) == targetTitle
-        }
+        MediaManager.shared.findVerifiedLocalMatch(
+            title: track.title,
+            artist: track.artist.isEmpty ? nil : track.artist,
+            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(track.durationSeconds),
+            videoID: track.youtubeVideoID
+        )
     }
 
     @ObservationIgnored private var groupPlayGeneration: UInt64 = 0
@@ -1019,8 +1016,13 @@ final class GroupPlaylistService {
         }
 
         var videoID = track.youtubeVideoID
+        let safeExpectedDur = TrendingArtistsService.trustworthyExpectedTrackDuration(track.durationSeconds)
         if videoID == nil {
-            videoID = await PlaylistURLImporter.findBestYouTubeVideoID(title: track.title, artist: track.artist)
+            videoID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                title: track.title,
+                artist: track.artist,
+                expectedDurationSeconds: safeExpectedDur
+            )
             if !saveOfflineOnly && (groupPlayGeneration != playGen || Task.isCancelled) { return false }
             if let videoID,
                let idx = groups.firstIndex(where: { $0.id == groupID }),
@@ -1041,6 +1043,12 @@ final class GroupPlaylistService {
         }
 
         if !saveOfflineOnly && (groupPlayGeneration != playGen || Task.isCancelled) { return false }
+        if let vid = videoID, !vid.isEmpty,
+           let localByVID = MediaManager.shared.existingMediaItem(forVideoID: vid) {
+            if saveOfflineOnly { return true }
+            if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
+            return MediaManager.shared.play(localByVID, inPlaylist: nil, keepExternalQueue: true)
+        }
         guard let vid = videoID,
               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)"),
               let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
@@ -1048,7 +1056,7 @@ final class GroupPlaylistService {
                   videoID: vid,
                   titleHint: track.title,
                   authorHint: track.artist,
-                  durationHint: track.durationSeconds
+                  durationHint: safeExpectedDur
               ),
               !resolved.streams.isEmpty else {
             MediaManager.shared.errorMessage = "Could not load stream for \"\(track.title)\"."
@@ -1070,6 +1078,9 @@ final class GroupPlaylistService {
             return false
         }
 
+        let verifiedDur = (resolved.durationSeconds ?? 0) > 10 ? resolved.durationSeconds : safeExpectedDur
+        let resolvedArtwork = track.artworkURLString.flatMap(URL.init(string:))
+            ?? URL(string: "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg")
         let taggedPrimary = DetectedBrowserMedia(
             url: primary.url,
             pairedAudioURL: primary.pairedAudioURL,
@@ -1080,17 +1091,22 @@ final class GroupPlaylistService {
             qualityLabel: primary.qualityLabel,
             referer: primary.referer,
             customHeaders: primary.customHeaders,
-            durationSeconds: resolved.durationSeconds ?? primary.durationSeconds,
+            durationSeconds: verifiedDur ?? primary.durationSeconds,
             isActivelyPlaying: !saveOfflineOnly
         )
 
         if saveOfflineOnly || autoSaveIncomingTracks {
-            var localOrSaved: MediaItem? = matchingLocalItem(for: track)
-            if localOrSaved == nil {
+            var localOrSaved: MediaItem? = MediaManager.shared.existingMediaItem(forVideoID: vid)
+                ?? matchingLocalItem(for: track)
+            if localOrSaved == nil,
+               !downloader.isDownloadAlreadyActive(url: taggedPrimary.url, videoID: vid, title: track.title) {
+                let audioOnlyPreferred = AppSettings.shouldCacheAudioOnly(isOnCellular: NetworkStatus.shared.isOnCellular)
                 localOrSaved = await downloader.downloadGroupTrackOffline(
                     taggedPrimary,
                     fallbackStreams: Array(orderedRemote.dropFirst()),
-                    sourceVideoID: vid
+                    sourceVideoID: vid,
+                    preferAudioOnly: audioOnlyPreferred,
+                    isVerifiedCatalogMetadata: !track.artist.isEmpty
                 )
             }
             if !saveOfflineOnly, let savedItem = localOrSaved {
@@ -1119,6 +1135,8 @@ final class GroupPlaylistService {
             isVideo: DiscoverQueueService.candidateIsVideo(primaryRemote, preferVideo: false),
             keepExternalQueue: true,
             sourceVideoID: vid,
+            artworkURL: resolvedArtwork,
+            durationSeconds: verifiedDur,
             fallbackCandidates: remoteFallbacks,
             onRetryResolve: {
                 guard let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
@@ -1126,7 +1144,7 @@ final class GroupPlaylistService {
                     videoID: vid,
                     titleHint: track.title,
                     authorHint: track.artist,
-                    durationHint: track.durationSeconds,
+                    durationHint: verifiedDur,
                     bypassCache: true,
                     interactiveFast: true,
                     preferAudio: true,

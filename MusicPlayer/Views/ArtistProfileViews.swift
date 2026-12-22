@@ -169,7 +169,11 @@ struct ArtistProfileView: View {
                 ForEach(Array(songs.prefix(12).enumerated()), id: \.element.id) { idx, song in
                     let isDownloading = downloadingKeys.contains(song.id)
                     let isPlayingThis = busyStreamKey == song.id
-                    let localMatch = offlineMatch(title: song.title)
+                    let localMatch = offlineMatch(
+                        title: song.title,
+                        artist: profile?.canonicalName ?? song.artistName,
+                        expectedDuration: song.durationSeconds
+                    )
 
                     HStack(spacing: 12) {
                         AsyncImage(url: song.artworkURL) { img in
@@ -262,14 +266,12 @@ struct ArtistProfileView: View {
         }
     }
 
-    private func offlineMatch(title: String) -> MediaItem? {
-        let target = ArtistDatabase.normalizeLookupKey(ArtistDatabase.cleanSongTitleForSearch(rawTitle: title).songOnly)
-        return offlineArtistTracks.first { item in
-            let cand = ArtistDatabase.normalizeLookupKey(
-                ArtistDatabase.cleanSongTitleForSearch(rawTitle: item.displayTitle, rawArtistTag: item.artist).songOnly
-            )
-            return cand == target || (!target.isEmpty && cand.contains(target))
-        }
+    private func offlineMatch(title: String, artist: String?, expectedDuration: Double?) -> MediaItem? {
+        mediaManager.findVerifiedLocalMatch(
+            title: title,
+            artist: artist,
+            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(expectedDuration)
+        )
     }
 
     private func playArtistHero(profile: ArtistProfileBundle, shuffled: Bool) async {
@@ -323,7 +325,9 @@ struct ArtistProfileView: View {
         let played = await trendingService.playArtistTrackAdFree(
             title: video.title,
             artist: profile?.canonicalName ?? video.artistName,
-            isVideo: true
+            isVideo: true,
+            artworkURL: video.artworkURL,
+            expectedDurationSeconds: video.durationSeconds
         )
         busyStreamKey = nil
         if played {
@@ -336,7 +340,8 @@ struct ArtistProfileView: View {
         _ = await trendingService.downloadArtistTrackOffline(
             title: song.title,
             artist: profile?.canonicalName ?? song.artistName,
-            downloader: downloader
+            downloader: downloader,
+            expectedDurationSeconds: song.durationSeconds
         )
         downloadingKeys.remove(song.id)
     }
@@ -484,7 +489,11 @@ private struct LatestReleaseBannerView: View {
                             .font(.headline.weight(.bold))
                             .foregroundStyle(.primary)
                             .lineLimit(2)
-                        Text("\(release.isSingleOrEP ? "Single / EP" : "Album") • \(release.trackCount) \(release.trackCount == 1 ? "song" : "songs")")
+                        let kindLabel = release.isSingleOrEP ? "Single / EP" : "Album"
+                        let countLabel = release.trackCount > 0
+                            ? " • \(release.trackCount) \(release.trackCount == 1 ? "song" : "songs")"
+                            : ""
+                        Text("\(kindLabel)\(countLabel)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -542,13 +551,15 @@ private struct ArtistReleasesShelfView: View {
                                     .foregroundStyle(.primary)
                                     .lineLimit(2)
 
-                                Text(
-                                    rel.releaseYearText.isEmpty
-                                        ? "\(rel.trackCount) tracks"
-                                        : "\(rel.releaseYearText) • \(rel.trackCount) tracks"
-                                )
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                let metaParts = [
+                                    rel.releaseYearText.isEmpty ? nil : rel.releaseYearText,
+                                    rel.trackCount > 0 ? "\(rel.trackCount) \(rel.trackCount == 1 ? "track" : "tracks")" : nil
+                                ].compactMap { $0 }
+                                if !metaParts.isEmpty {
+                                    Text(metaParts.joined(separator: " • "))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             .frame(width: 146, alignment: .leading)
                         }
@@ -720,8 +731,13 @@ struct ArtistReleaseDetailView: View {
                     }
                     .buttonStyle(.plain)
 
-                    if let genre = release.genre {
-                        Text("\(genre) • \(release.trackCount) \(release.trackCount == 1 ? "Track" : "Tracks")")
+                    let displayedTrackCount = tracks.isEmpty ? release.trackCount : tracks.count
+                    let detailMeta = [
+                        release.genre,
+                        displayedTrackCount > 0 ? "\(displayedTrackCount) \(displayedTrackCount == 1 ? "Track" : "Tracks")" : nil
+                    ].compactMap { $0 }
+                    if !detailMeta.isEmpty {
+                        Text(detailMeta.joined(separator: " • "))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -812,7 +828,7 @@ struct ArtistReleaseDetailView: View {
                                                 .foregroundStyle(.green)
                                         }
                                     }
-                                    if let d = track.durationSeconds {
+                                    if let d = track.durationSeconds, d > 0 {
                                         Text(MediaTimeFormatter.format(d))
                                             .font(.caption2.monospacedDigit())
                                             .foregroundStyle(.secondary)
@@ -852,7 +868,8 @@ struct ArtistReleaseDetailView: View {
                                         _ = await trendingService.downloadArtistTrackOffline(
                                             title: track.title,
                                             artist: resolvedTrackArtist,
-                                            downloader: downloader
+                                            downloader: downloader,
+                                            expectedDurationSeconds: track.durationSeconds
                                         )
                                         busyTrackKey = nil
                                     }
@@ -879,13 +896,12 @@ struct ArtistReleaseDetailView: View {
     }
 
     private func offlineTrackMatch(for track: ArtistReleaseTrackItem) -> MediaItem? {
-        let targetTitle = ArtistDatabase.normalizeLookupKey(track.title)
-        guard !targetTitle.isEmpty else { return nil }
-        return mediaManager.items.first { item in
-            guard !item.relativePath.hasPrefix("__remote__/") else { return false }
-            let itemKey = ArtistDatabase.normalizeLookupKey(item.displayTitle)
-            return itemKey == targetTitle || itemKey.contains(targetTitle)
-        }
+        let trackArtist = track.artistName.isEmpty ? release.artistName : track.artistName
+        return mediaManager.findVerifiedLocalMatch(
+            title: track.title,
+            artist: trackArtist,
+            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(track.durationSeconds)
+        )
     }
 
     private func saveEntireReleaseOffline() async {
@@ -900,7 +916,8 @@ struct ArtistReleaseDetailView: View {
                 title: tr.title,
                 artist: tr.artistName.isEmpty ? release.artistName : tr.artistName,
                 downloader: downloader,
-                targetPlaylistID: targetPlaylist?.id
+                targetPlaylistID: targetPlaylist?.id,
+                expectedDurationSeconds: tr.durationSeconds
             )
             if item != nil { saved += 1 }
         }
@@ -1496,7 +1513,7 @@ struct LookupTabView: View {
 
                 VStack(spacing: 0) {
                     ForEach(Array(results.songs.enumerated()), id: \.element.id) { idx, song in
-                        let localMatch = offlineSongMatch(title: song.title, artist: song.artistName)
+                        let localMatch = offlineSongMatch(title: song.title, artist: song.artistName, expectedDuration: song.durationSeconds)
                         HStack(spacing: 8) {
                             Button {
                                 if let localMatch {
@@ -1554,7 +1571,7 @@ struct LookupTabView: View {
                                                     .foregroundStyle(.green)
                                             }
                                         }
-                                        let durText = song.durationSeconds.map { MediaTimeFormatter.format($0) }
+                                        let durText = song.durationSeconds.flatMap { $0 > 0 ? MediaTimeFormatter.format($0) : nil }
                                         let sub = [song.artistName, durText].compactMap { $0 }.joined(separator: " • ")
                                         Text(sub)
                                             .font(.caption)
@@ -1599,7 +1616,8 @@ struct LookupTabView: View {
                                         _ = await trendingService.downloadArtistTrackOffline(
                                             title: song.title,
                                             artist: song.artistName,
-                                            downloader: downloader
+                                            downloader: downloader,
+                                            expectedDurationSeconds: song.durationSeconds
                                         )
                                         if busySongID == song.id {
                                             busySongID = nil
@@ -1754,7 +1772,7 @@ struct LookupTabView: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(previewTracks.enumerated()), id: \.element.id) { idx, song in
-                    let localMatch = offlineSongMatch(title: song.title, artist: song.artistName)
+                    let localMatch = offlineSongMatch(title: song.title, artist: song.artistName, expectedDuration: song.durationSeconds)
                     HStack(spacing: 8) {
                         Button {
                             AppHaptics.selection()
@@ -1802,7 +1820,7 @@ struct LookupTabView: View {
                                                 .foregroundStyle(.green)
                                         }
                                     }
-                                    let durText = song.durationSeconds.map { MediaTimeFormatter.format($0) }
+                                    let durText = song.durationSeconds.flatMap { $0 > 0 ? MediaTimeFormatter.format($0) : nil }
                                     let sub = [song.artistName, durText].compactMap { $0 }.joined(separator: " • ")
                                     Text(sub)
                                         .font(.caption)
@@ -1845,7 +1863,8 @@ struct LookupTabView: View {
                                     _ = await trendingService.downloadArtistTrackOffline(
                                         title: song.title,
                                         artist: song.artistName,
-                                        downloader: downloader
+                                        downloader: downloader,
+                                        expectedDurationSeconds: song.durationSeconds
                                     )
                                     busySongID = nil
                                 }
@@ -1880,24 +1899,12 @@ struct LookupTabView: View {
         .clipShape(Circle())
     }
 
-    private func offlineSongMatch(title: String, artist: String? = nil) -> MediaItem? {
-        let key = ArtistDatabase.normalizeLookupKey(title)
-        guard !key.isEmpty else { return nil }
-        let targetArtistKey = ArtistDatabase.normalizeLookupKey(artist ?? "")
-        return mediaManager.items.first { item in
-            guard !item.relativePath.hasPrefix("__remote__/") else { return false }
-            let itemKey = ArtistDatabase.normalizeLookupKey(item.displayTitle)
-            let titleMatches = (itemKey == key) || (key.count >= 5 && itemKey.contains(key))
-            guard titleMatches else { return false }
-            if !targetArtistKey.isEmpty,
-               let rawItemArtist = item.artist, !rawItemArtist.isEmpty {
-                let itemArtistKey = ArtistDatabase.normalizeLookupKey(rawItemArtist)
-                if !itemArtistKey.isEmpty && !itemArtistKey.contains(targetArtistKey) && !targetArtistKey.contains(itemArtistKey) {
-                    return false
-                }
-            }
-            return true
-        }
+    private func offlineSongMatch(title: String, artist: String? = nil, expectedDuration: Double? = nil) -> MediaItem? {
+        mediaManager.findVerifiedLocalMatch(
+            title: title,
+            artist: artist,
+            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(expectedDuration)
+        )
     }
 
     private func scheduleSearch(for text: String, immediate: Bool = false) {
@@ -1958,7 +1965,8 @@ struct CatalogSongMenuButton: View {
                         title: title,
                         artist: artist,
                         playNext: true,
-                        downloader: downloader
+                        downloader: downloader,
+                        expectedDurationSeconds: durationSeconds
                     )
                 } label: {
                     Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
@@ -1970,7 +1978,8 @@ struct CatalogSongMenuButton: View {
                         title: title,
                         artist: artist,
                         playNext: false,
-                        downloader: downloader
+                        downloader: downloader,
+                        expectedDurationSeconds: durationSeconds
                     )
                 } label: {
                     Label("Add to Queue", systemImage: "text.append")
@@ -2014,7 +2023,8 @@ struct CatalogSongMenuButton: View {
                                             title: title,
                                             artist: artist,
                                             downloader: downloader,
-                                            targetPlaylistID: playlist.id
+                                            targetPlaylistID: playlist.id,
+                                            expectedDurationSeconds: durationSeconds
                                         )
                                     }
                                 }

@@ -685,6 +685,14 @@ final class SongIdentificationService {
             }
         }
         guard FileManager.default.fileExists(atPath: request.fileURL.path) else { return .finished(nil) }
+        let initialCustomMeta = MediaManager.shared.customMetadata(forRelativePath: request.relativePath)
+        let initialUserEditedAt = initialCustomMeta?.userEditedAt
+        // If this file was downloaded from a verified catalog (Lookup / Spotify / Apple Music) and the user
+        // did NOT explicitly trigger manual Identify Song, never rename it — keep its verified metadata intact.
+        if !allowOverwriteVerified, initialCustomMeta?.metadataVerifiedByCatalog == true {
+            progressByPath[request.relativePath] = 1.0
+            return .finished(nil)
+        }
         updateTrackStep(path: request.relativePath, progress: 0.08, label: "Reading track tags & metadata...")
         lastStatus = "Analyzing \"\(request.hintTitle)\"..."
 
@@ -1329,11 +1337,17 @@ final class SongIdentificationService {
                 frameCover = existingThumb
             }
 
-            if !ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist)
-                || fallbackTitle != request.hintTitle
-                || frameCover != nil
-                || !fallbackAlbum.isEmpty
-                || earlyApplied {
+            let userEditedDuringAnalysis = MediaManager.shared.customMetadata(forRelativePath: request.relativePath)?.userEditedAt != initialUserEditedAt
+            let existingMetaNow = MediaManager.shared.customMetadata(forRelativePath: request.relativePath)
+            let wouldDegradeArtist = ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist)
+                && !(existingMetaNow?.artist?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if !userEditedDuringAnalysis && !wouldDegradeArtist && (
+                !ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist)
+                    || fallbackTitle != request.hintTitle
+                    || frameCover != nil
+                    || !fallbackAlbum.isEmpty
+                    || earlyApplied
+            ) {
                 _ = MediaManager.shared.applyAutoIdentifiedMetadata(
                     relativePath: request.relativePath,
                     title: fallbackTitle,
@@ -1343,7 +1357,7 @@ final class SongIdentificationService {
                     isrc: nil,
                     coverImage: frameCover,
                     source: "On-File Audio Match",
-                    forceOverwriteVerified: allowOverwriteVerified || earlyApplied
+                    forceOverwriteVerified: allowOverwriteVerified || (earlyApplied && !userEditedDuringAnalysis)
                 )
             }
 
@@ -1406,8 +1420,9 @@ final class SongIdentificationService {
             || finalSong.artist.caseInsensitiveCompare(prefetchSeedSong?.artist ?? "") != .orderedSame
             || (finalSong.album ?? "").caseInsensitiveCompare(prefetchSeedSong?.album ?? "") != .orderedSame
 
+        let userEditedDuringAnalysis = MediaManager.shared.customMetadata(forRelativePath: request.relativePath)?.userEditedAt != initialUserEditedAt
         let applied: Bool = {
-            guard needsMetadataUpdate else { return true }
+            guard needsMetadataUpdate && !userEditedDuringAnalysis else { return !userEditedDuringAnalysis }
             return MediaManager.shared.applyAutoIdentifiedMetadata(
                 relativePath: request.relativePath,
                 title: finalSong.title,
@@ -1417,7 +1432,7 @@ final class SongIdentificationService {
                 isrc: finalSong.isrc,
                 coverImage: cover,
                 source: finalSong.source,
-                forceOverwriteVerified: allowOverwriteVerified || earlyApplied
+                forceOverwriteVerified: allowOverwriteVerified || (earlyApplied && !userEditedDuringAnalysis)
             )
         }()
         if applied && !earlyApplied {
@@ -1597,14 +1612,17 @@ final class SongIdentificationService {
     }
 
     private static func probeFileDuration(from url: URL) async -> Double? {
+        if let ffDur = await Task.detached(priority: .utility, operation: {
+            FFmpegMediaService.probeMetadata(for: url)?.durationSeconds
+        }).value, ffDur.isFinite, ffDur > 0 {
+            return ffDur
+        }
         let asset = AVURLAsset(url: url)
         if let cmDur = try? await asset.load(.duration) {
             let secs = CMTimeGetSeconds(cmDur)
             if secs.isFinite, secs > 0 { return secs }
         }
-        return await Task.detached(priority: .utility) {
-            FFmpegMediaService.probeMetadata(for: url)?.durationSeconds
-        }.value
+        return nil
     }
 
     private static func readEmbeddedMetadata(from url: URL) async -> (title: String?, artist: String?, album: String?) {
@@ -2002,9 +2020,10 @@ final class SongIdentificationService {
                 && cleanSeedA.lowercased() != "various artists"
                 && !ArtistDatabase.isJunkArtistString(cleanSeedA)
                 && !ArtistDatabase.looksLikeUploaderChannel(cleanSeedA, customIgnoredChannels: ignoredChannels)
-            if !isAuthoritativeYTOrPlaylist,
+            let isLRCLIBOrYTCard = lowerAcceptSrc.contains("lrclib") || lowerAcceptSrc.contains("youtube music info")
+            if (!isAuthoritativeYTOrPlaylist || isLRCLIBOrYTCard),
                seedHasExplicitArtist,
-               (isLocalFileImport || ArtistDatabase.lookup(cleanSeedA) != nil),
+               (isLocalFileImport || isLRCLIBOrYTCard || ArtistDatabase.lookup(cleanSeedA) != nil),
                !Self.artistsAgree(cleanSeedA, candidateArtist) {
                 return false
             }

@@ -961,15 +961,16 @@ struct ListeningHistorySheetView: View {
 
     private func localMatch(for entry: ListeningHistoryEntry) -> MediaItem? {
         if let rel = entry.relativePath,
-           let direct = mediaManager.items.first(where: { $0.relativePath == rel }) {
+           let direct = mediaManager.items.first(where: { $0.relativePath == rel }),
+           mediaManager.isPlayableCachedMediaItem(direct) {
             return direct
         }
-        let targetTitle = ArtistDatabase.normalizeLookupKey(entry.title)
-        guard !targetTitle.isEmpty else { return nil }
-        return mediaManager.items.first { item in
-            !item.relativePath.hasPrefix("__remote__/")
-                && ArtistDatabase.normalizeLookupKey(item.displayTitle) == targetTitle
-        }
+        return mediaManager.findVerifiedLocalMatch(
+            title: entry.title,
+            artist: entry.artist.isEmpty ? nil : entry.artist,
+            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(entry.durationSeconds),
+            videoID: entry.sourceVideoID
+        )
     }
 
     var body: some View {

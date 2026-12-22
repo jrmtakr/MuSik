@@ -306,16 +306,15 @@ final class DiscoverQueueService {
         seedArtist = genre.displayName
         usedSeedVideoIDs.removeAll()
 
-        let localItems = mm.items
         let queueItems: [DiscoverQueueItem] = remaining.map { song in
-            let normTitle = ArtistDatabase.normalizeLookupKey(song.title)
-            let normArtist = ArtistDatabase.normalizeLookupKey(song.artistName)
-            let localPath = localItems.first(where: {
-                !$0.relativePath.hasPrefix("__remote__/")
-                && ArtistDatabase.normalizeLookupKey($0.displayTitle) == normTitle
-                && (normArtist.isEmpty || ArtistDatabase.normalizeLookupKey($0.artist ?? "") == normArtist)
-            })?.relativePath
-            let durText: String? = song.durationSeconds.map { secs in
+            let safeDur = TrendingArtistsService.trustworthyExpectedTrackDuration(song.durationSeconds)
+            let localPath = mm.findVerifiedLocalMatch(
+                title: song.title,
+                artist: song.artistName,
+                expectedDuration: safeDur
+            )?.relativePath
+            let durText: String? = song.durationSeconds.flatMap { secs -> String? in
+                guard secs.isFinite, secs > 0 else { return nil }
                 let total = max(0, Int(secs.rounded()))
                 return String(format: "%d:%02d", total / 60, total % 60)
             }
@@ -339,13 +338,12 @@ final class DiscoverQueueService {
         enterDiscoverPlaybackMode(preservingPlaylistID: mm.activePlaylistID)
         mm.statusMessage = "\(genre.displayName) Radio: \(queueItems.count + 1) tracks queued"
 
-        let firstNormTitle = ArtistDatabase.normalizeLookupKey(first.title)
-        let firstNormArtist = ArtistDatabase.normalizeLookupKey(first.artistName)
-        if let local = localItems.first(where: {
-            !$0.relativePath.hasPrefix("__remote__/")
-            && ArtistDatabase.normalizeLookupKey($0.displayTitle) == firstNormTitle
-            && (firstNormArtist.isEmpty || ArtistDatabase.normalizeLookupKey($0.artist ?? "") == firstNormArtist)
-        }) {
+        let firstSafeDur = TrendingArtistsService.trustworthyExpectedTrackDuration(first.durationSeconds)
+        if let local = mm.findVerifiedLocalMatch(
+            title: first.title,
+            artist: first.artistName,
+            expectedDuration: firstSafeDur
+        ) {
             return mm.play(local, inPlaylist: nil, fromDiscoverQueue: true)
         }
 
@@ -370,6 +368,9 @@ final class DiscoverQueueService {
                 return true
             }
         )
+        if !started && !Task.isCancelled && !mm.isUserPaused && !items.isEmpty {
+            return await playNextAutoDiscover(after: nil, forceAdvance: true)
+        }
         // Speculatively pre-warm the next 2 Genre Radio tracks so skipping/advancing is instant on 5G.
         let upcomingForWarm = remaining.prefix(2).map { ($0.title, $0.artistName, $0.durationSeconds) }
         TrendingArtistsService.shared.prewarmTopTracks(upcomingForWarm)
@@ -666,6 +667,7 @@ final class DiscoverQueueService {
                     return false
                 }
             )
+            guard generation == playRequestGeneration, !Task.isCancelled else { return false }
             lastPlayAttemptStartedPlayback = started
             if started {
                 let nextToWarm = visibleItems.prefix(2).map { ($0.title, $0.artist, $0.durationSeconds) }
@@ -749,6 +751,9 @@ final class DiscoverQueueService {
         let capturedPreferVideo = preferVideo
         let capturedItem = discoverItem
         let capturedIndex = removedIndex
+        let resolvedDur = (resolved?.durationSeconds ?? 0) > 10 ? resolved?.durationSeconds : nil
+        let safeItemDur = TrendingArtistsService.trustworthyExpectedTrackDuration(discoverItem.durationSeconds)
+        let effectiveDuration = resolvedDur ?? safeItemDur
         lastPlayAttemptStartedPlayback = true
         mm.playRemoteStream(
             url: stream.url,
@@ -758,7 +763,7 @@ final class DiscoverQueueService {
             isVideo: primaryIsVideo,
             sourceVideoID: videoID,
             artworkURL: discoverItem.artworkURL,
-            durationSeconds: discoverItem.durationSeconds ?? resolved?.durationSeconds,
+            durationSeconds: effectiveDuration,
             fromDiscoverQueue: !shouldReseed,
             fallbackCandidates: fallbackCandidates,
             onRetryResolve: {
@@ -767,7 +772,7 @@ final class DiscoverQueueService {
                     videoID: videoID,
                     titleHint: capturedItem.title,
                     authorHint: capturedItem.artist,
-                    durationHint: capturedItem.durationSeconds,
+                    durationHint: effectiveDuration,
                     bypassCache: true,
                     interactiveFast: true,
                     preferAudio: !capturedPreferVideo,
@@ -824,6 +829,7 @@ final class DiscoverQueueService {
         scheduleDeferredPrefetch()
 
         let capturedID = discoverItem.id
+        let hasCleanCatalogMeta = (discoverItem.kind == .song && !Self.isPlaceholderArtist(discoverItem.artist))
         Task { @MainActor in
             // Always give active playback a head start on cellular so background saving never starves 5G streaming.
             if NetworkStatus.shared.isOnCellular {
@@ -833,49 +839,106 @@ final class DiscoverQueueService {
             }
             guard !Task.isCancelled else { return }
 
+            if let alreadySaved = MediaManager.shared.existingMediaItem(forVideoID: videoID) {
+                await MediaManager.shared.adoptSavedCopy(alreadySaved, forRemotePath: remotePath, sourceVideoID: videoID)
+                return
+            }
+
             if !primaryIsVideo,
                let cached = LocalMediaCacheProxy.cachedMetadata(for: stream.url) {
                 let mimeLower = cached.mimeType?.lowercased() ?? ""
-                let ext = mimeLower.contains("mpeg") ? "mp3" : "m4a"
+                let ext: String
+                if mimeLower.contains("mpeg") || mimeLower.contains("mp3") {
+                    ext = "mp3"
+                } else if mimeLower.contains("webm") {
+                    ext = "webm"
+                } else if mimeLower.contains("ogg") || mimeLower.contains("opus") {
+                    ext = "ogg"
+                } else if mimeLower.contains("aac") {
+                    ext = "aac"
+                } else if mimeLower.contains("flac") {
+                    ext = "flac"
+                } else if mimeLower.contains("wav") {
+                    ext = "wav"
+                } else {
+                    ext = "m4a"
+                }
                 let tempCopy = FileManager.default.temporaryDirectory
                     .appendingPathComponent("discover_cached_\(UUID().uuidString).\(ext)")
                 if (try? FileManager.default.copyItem(at: cached.dataURL, to: tempCopy)) != nil {
-                    if let saved = MediaManager.shared.fastImportDownloadedFile(
-                        from: tempCopy,
-                        preferredFileName: "\(discoverItem.title).\(ext)",
-                        title: discoverItem.title,
-                        artist: discoverItem.artist,
-                        durationSeconds: discoverItem.durationSeconds ?? resolved?.durationSeconds,
-                        sourceVideoID: videoID,
-                        playlistID: nil,
-                        appendToPlaylist: false,
-                        recordRecentOnSuccess: true,
-                        enqueueSongID: true,
-                        flushState: true
-                    ) {
+                    let validation = await Task.detached(priority: .utility) {
+                        FFmpegMediaService.validateDownloadedMedia(
+                            at: tempCopy,
+                            expectedDurationSeconds: effectiveDuration,
+                            requireAudio: true
+                        )
+                    }.value
+                    if let validated = validation,
+                       let saved = MediaManager.shared.fastImportDownloadedFile(
+                           from: tempCopy,
+                           preferredFileName: "\(discoverItem.title).\(ext)",
+                           title: discoverItem.title,
+                           artist: discoverItem.artist,
+                           durationSeconds: validated.durationSeconds > 1 ? validated.durationSeconds : effectiveDuration,
+                           sourceVideoID: videoID,
+                           playlistID: nil,
+                           appendToPlaylist: false,
+                           recordRecentOnSuccess: true,
+                           enqueueSongID: true,
+                           flushState: true,
+                           isVerifiedCatalogMetadata: hasCleanCatalogMeta
+                       ) {
                         await MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath, sourceVideoID: videoID)
                         return
                     }
                     try? FileManager.default.removeItem(at: tempCopy)
+                    if validation == nil {
+                        LocalMediaCacheProxy.removeCachedEntry(for: stream.url)
+                    }
                 }
             }
 
             guard DiscoverQueueService.shared.activePlayingID == capturedID || MediaManager.shared.currentItem?.relativePath == remotePath else {
                 return
             }
+            if let alreadySaved = MediaManager.shared.existingMediaItem(forVideoID: videoID) {
+                await MediaManager.shared.adoptSavedCopy(alreadySaved, forRemotePath: remotePath, sourceVideoID: videoID)
+                return
+            }
             let cellular = NetworkStatus.shared.isOnCellular
+            let audioOnlyPreferred = AppSettings.shouldCacheAudioOnly(isOnCellular: cellular)
             let order = NetworkStatus.saveOrder(
                 orderedCandidates,
                 playing: orderedCandidates.firstIndex { $0.url == stream.url },
                 isAudio: { $0.isAudio && !$0.isHLS },
-                cellular: cellular
+                cellular: audioOnlyPreferred
             )
             guard let first = order.first,
-                  let saved = await WebMediaDownloader.shared.downloadGroupTrackOffline(
-                      first,
-                      fallbackStreams: Array(order.dropFirst()),
-                      sourceVideoID: videoID
-                  ) else { return }
+                  !WebMediaDownloader.shared.isDownloadAlreadyActive(url: first.url, videoID: videoID, title: discoverItem.title) else {
+                return
+            }
+            let taggedFirst = DetectedBrowserMedia(
+                url: first.url,
+                pairedAudioURL: first.pairedAudioURL,
+                isHLS: first.isHLS,
+                isAudio: first.isAudio,
+                title: discoverItem.title,
+                author: Self.isPlaceholderArtist(discoverItem.artist) ? first.author : discoverItem.artist,
+                uploader: first.uploader,
+                releaseTags: first.releaseTags,
+                qualityLabel: first.qualityLabel,
+                referer: first.referer,
+                customHeaders: first.customHeaders,
+                durationSeconds: effectiveDuration ?? first.durationSeconds,
+                isActivelyPlaying: true
+            )
+            guard let saved = await WebMediaDownloader.shared.downloadGroupTrackOffline(
+                taggedFirst,
+                fallbackStreams: Array(order.dropFirst()),
+                sourceVideoID: videoID,
+                preferAudioOnly: audioOnlyPreferred,
+                isVerifiedCatalogMetadata: hasCleanCatalogMeta
+            ) else { return }
             await MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath, sourceVideoID: videoID)
         }
         return true
@@ -1253,20 +1316,55 @@ final class DiscoverQueueService {
         playNextWhenSaved: Bool = false,
         addToQueueWhenSaved: Bool = false
     ) {
-        guard let videoID = discoverItem.videoID,
-              let watchURL = URL(string: "https://www.youtube.com/watch?v=\(videoID)") else {
-            return
-        }
         let seq = playNextWhenSaved ? nextPlayNextSequence() : 0
         let preferAudioOnly = (discoverItem.kind != .video)
+            || AppSettings.shouldCacheAudioOnly(isOnCellular: NetworkStatus.shared.isOnCellular)
+        let safeExpected = TrendingArtistsService.trustworthyExpectedTrackDuration(discoverItem.durationSeconds)
+        let hasCleanCatalogMeta = (discoverItem.kind == .song && !Self.isPlaceholderArtist(discoverItem.artist))
         statusMessage = "Caching \(discoverItem.title)..."
         Task { @MainActor in
+            var resolvedVideoID = discoverItem.videoID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if resolvedVideoID == nil || resolvedVideoID?.isEmpty == true {
+                if AppSettings.prefersOfficialAudio,
+                   let official = await PlaylistURLImporter.findOfficialAudio(
+                       title: discoverItem.title,
+                       artist: discoverItem.artist,
+                       expectedDurationSeconds: safeExpected
+                   ) {
+                    resolvedVideoID = official.videoID
+                }
+                if resolvedVideoID == nil || resolvedVideoID?.isEmpty == true {
+                    resolvedVideoID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                        title: discoverItem.title,
+                        artist: discoverItem.artist,
+                        expectedDurationSeconds: safeExpected
+                    )
+                }
+            }
+            guard let videoID = resolvedVideoID,
+                  !videoID.isEmpty,
+                  let watchURL = URL(string: "https://www.youtube.com/watch?v=\(videoID)") else {
+                MediaManager.shared.errorMessage = "Could not cache \"\(discoverItem.title)\"."
+                statusMessage = nil
+                return
+            }
+            if let existing = MediaManager.shared.existingMediaItem(forVideoID: videoID) {
+                statusMessage = nil
+                if playNextWhenSaved {
+                    insertPlayNextPreservingTapOrder(existing, sequence: seq)
+                } else if addToQueueWhenSaved {
+                    MediaManager.shared.addToQueue(existing)
+                } else {
+                    MediaManager.shared.statusMessage = "Already saved offline: \(existing.displayTitle)"
+                }
+                return
+            }
             var resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
                 for: watchURL,
                 videoID: videoID,
                 titleHint: discoverItem.title,
                 authorHint: discoverItem.artist,
-                durationHint: discoverItem.durationSeconds
+                durationHint: safeExpected
             )
             if resolved == nil || (resolved?.streams.isEmpty ?? true) {
                 resolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(videoID: videoID)?.result
@@ -1285,11 +1383,28 @@ final class DiscoverQueueService {
                 statusMessage = nil
                 return
             }
+            let resolvedDur = (resolved.durationSeconds ?? 0) > 10 ? resolved.durationSeconds : nil
+            let taggedPrimary = DetectedBrowserMedia(
+                url: primary.url,
+                pairedAudioURL: primary.pairedAudioURL,
+                isHLS: primary.isHLS,
+                isAudio: primary.isAudio,
+                title: discoverItem.title,
+                author: Self.isPlaceholderArtist(discoverItem.artist) ? primary.author : discoverItem.artist,
+                uploader: primary.uploader,
+                releaseTags: primary.releaseTags,
+                qualityLabel: primary.qualityLabel,
+                referer: primary.referer,
+                customHeaders: primary.customHeaders,
+                durationSeconds: resolvedDur ?? safeExpected ?? primary.durationSeconds,
+                isActivelyPlaying: false
+            )
             let saved = await downloader.downloadGroupTrackOffline(
-                primary,
+                taggedPrimary,
                 fallbackStreams: Array(prioritized.dropFirst()),
                 sourceVideoID: videoID,
-                preferAudioOnly: preferAudioOnly
+                preferAudioOnly: preferAudioOnly,
+                isVerifiedCatalogMetadata: hasCleanCatalogMeta
             )
             statusMessage = nil
             if let saved {
@@ -1553,20 +1668,18 @@ final class DiscoverQueueService {
     }
 
     private func findCachedLocalMatch(for discoverItem: DiscoverQueueItem, in library: [MediaItem]) -> MediaItem? {
+        let mm = MediaManager.shared
         if let rel = discoverItem.localRelativePath,
-           let direct = library.first(where: { $0.relativePath == rel }) {
+           let direct = library.first(where: { $0.relativePath == rel }),
+           mm.isPlayableCachedMediaItem(direct) {
             return direct
         }
-        if let vid = discoverItem.videoID,
-           let byVid = MediaManager.shared.existingMediaItem(forVideoID: vid) {
-            return byVid
-        }
-        let targetKey = Self.normalizedTrackKey(title: discoverItem.title, artist: discoverItem.artist)
-        guard !targetKey.isEmpty else { return nil }
-        return library.first { cand in
-            let clean = cleanedMetadata(for: cand)
-            return Self.normalizedTrackKey(title: clean.song, artist: clean.artist) == targetKey
-        }
+        return mm.findVerifiedLocalMatch(
+            title: discoverItem.title,
+            artist: Self.isPlaceholderArtist(discoverItem.artist) ? nil : discoverItem.artist,
+            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(discoverItem.durationSeconds),
+            videoID: discoverItem.videoID
+        )
     }
 
     private func buildLocalRelatedItems(for seed: MediaItem, cleanArtist: String, cleanTitle: String) -> [DiscoverQueueItem] {
@@ -1958,6 +2071,7 @@ final class DiscoverQueueService {
     ) async -> (resolvedSeedVideoID: String?, items: [DiscoverQueueItem]) {
         let cacheKey = normalizedTrackKey(title: cleanSong, artist: cleanArtist)
         var workingVideoID = seedVideoID ?? videoCache[cacheKey]
+        var seedMatchVerified = (workingVideoID != nil && !(workingVideoID?.isEmpty ?? true))
 
         if workingVideoID == nil || workingVideoID?.isEmpty == true {
             let query = [cleanArtist, cleanSong]
@@ -1965,8 +2079,24 @@ final class DiscoverQueueService {
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
             if !query.isEmpty {
-                let hits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 3)
-                workingVideoID = hits.first?.videoID
+                let hits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 6)
+                if let best = TrendingArtistsService.pickBestYouTubeHit(
+                    hits,
+                    title: cleanSong,
+                    artist: cleanArtist,
+                    expectedDurationSeconds: seedItem.durationSeconds
+                ) {
+                    workingVideoID = best.videoID
+                    let normBestTitle = ArtistDatabase.normalizedMatchCoreTitle(best.title)
+                    let normSeedTitle = ArtistDatabase.normalizedMatchCoreTitle(cleanSong)
+                    let titleCompatible = !normSeedTitle.isEmpty && (normBestTitle == normSeedTitle || normBestTitle.contains(normSeedTitle))
+                    let durationCompatible: Bool = {
+                        guard let expected = TrendingArtistsService.trustworthyExpectedTrackDuration(seedItem.durationSeconds),
+                              let actual = best.durationSeconds, actual > 10 else { return true }
+                        return abs(actual - expected) <= max(45, expected * 0.25)
+                    }()
+                    seedMatchVerified = titleCompatible && durationCompatible
+                }
             }
         }
 
@@ -2018,7 +2148,7 @@ final class DiscoverQueueService {
             combined.append(contentsOf: mvItems.dropFirst(3))
         }
 
-        return (activeVideoID, combined)
+        return (seedMatchVerified ? activeVideoID : nil, combined)
     }
 
     nonisolated private static func fetchYouTubeMusicRadioMix(
@@ -2083,6 +2213,7 @@ final class DiscoverQueueService {
             if excludedNorms.contains(norm) { continue }
 
             let durText = extractText(from: panel["lengthText"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if durText.lowercased().contains("live") || title.lowercased().contains("#shorts") { continue }
             let durSec = parseDurationText(durText)
             if let durSec, (durSec < 45 || durSec > 900) { continue }
 
@@ -2141,8 +2272,7 @@ final class DiscoverQueueService {
             let vid = hit.videoID
             guard !vid.isEmpty else { continue }
             if excludedSet.contains(vid) { continue }
-            let durSec = hit.durationSeconds
-            if let durSec, (durSec < 50 || durSec > 720) { continue }
+            guard let durSec = hit.durationSeconds, durSec >= 45 && durSec <= 720 else { continue }
 
             let sanitized = ArtistDatabase.sanitizeYouTubeTrackDetails(
                 rawTitle: hit.title,

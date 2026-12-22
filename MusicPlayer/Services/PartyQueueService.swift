@@ -588,7 +588,11 @@ final class PartyQueueService {
         Task {
             await publishEvent(evt, topic: topic)
             if existingVID == nil,
-               let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(title: entry.title, artist: entry.artist) {
+               let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                   title: entry.title,
+                   artist: entry.artist,
+                   expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(entry.durationSeconds)
+               ) {
                 MediaManager.shared.setSourceVideoID(resolvedVID, for: item)
                 let vidEvt = PartyQueueEventPayload(
                     id: UUID(),
@@ -652,7 +656,11 @@ final class PartyQueueService {
         Task {
             await publishEvent(evt, topic: topic)
             if effectiveVID == nil,
-               let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(title: cleanTitle, artist: cleanArtist) {
+               let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                   title: cleanTitle,
+                   artist: cleanArtist,
+                   expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(durationSeconds)
+               ) {
                 let vidEvt = PartyQueueEventPayload(
                     id: UUID(),
                     senderID: deviceSenderID,
@@ -958,8 +966,13 @@ final class PartyQueueService {
         }
 
         var videoID = targetEntry.youtubeVideoID
+        let safeExpectedDur = TrendingArtistsService.trustworthyExpectedTrackDuration(targetEntry.durationSeconds)
         if videoID == nil {
-            videoID = await PlaylistURLImporter.findBestYouTubeVideoID(title: targetEntry.title, artist: targetEntry.artist)
+            videoID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                title: targetEntry.title,
+                artist: targetEntry.artist,
+                expectedDurationSeconds: safeExpectedDur
+            )
             guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
             if let videoID {
                 let updateEvt = PartyQueueEventPayload(
@@ -979,6 +992,16 @@ final class PartyQueueService {
         }
 
         guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
+        if let vid = videoID, !vid.isEmpty,
+           let localByVID = MediaManager.shared.existingMediaItem(forVideoID: vid) {
+            if respectUserPause && MediaManager.shared.isUserPaused { return false }
+            let started = MediaManager.shared.play(localByVID, inPlaylist: nil, keepExternalQueue: true)
+            if started && initialSeekTime > 1.5 {
+                MediaManager.shared.seek(to: initialSeekTime, resumeAfterSeek: true)
+            }
+            lastGuestSyncedTrackID = targetEntry.id
+            return started
+        }
         guard let vid = videoID,
               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)"),
               let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
@@ -986,7 +1009,7 @@ final class PartyQueueService {
                   videoID: vid,
                   titleHint: targetEntry.title,
                   authorHint: targetEntry.artist,
-                  durationHint: targetEntry.durationSeconds
+                  durationHint: safeExpectedDur
               ),
               !resolved.streams.isEmpty else {
             MediaManager.shared.errorMessage = "Could not load \"\(targetEntry.title)\"."
@@ -1003,6 +1026,9 @@ final class PartyQueueService {
         )
         guard let primary = orderedRemote.first else { return false }
 
+        let verifiedDur = (resolved.durationSeconds ?? 0) > 10 ? resolved.durationSeconds : safeExpectedDur
+        let resolvedArtwork = targetEntry.artworkURLString.flatMap(URL.init(string:))
+            ?? URL(string: "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg")
         let taggedPrimary = DetectedBrowserMedia(
             url: primary.url,
             pairedAudioURL: primary.pairedAudioURL,
@@ -1013,15 +1039,19 @@ final class PartyQueueService {
             qualityLabel: primary.qualityLabel,
             referer: primary.referer,
             customHeaders: primary.customHeaders,
-            durationSeconds: resolved.durationSeconds ?? primary.durationSeconds,
+            durationSeconds: verifiedDur ?? primary.durationSeconds,
             isActivelyPlaying: true
         )
 
+        let audioOnlyPreferred = AppSettings.shouldCacheAudioOnly(isOnCellular: NetworkStatus.shared.isOnCellular)
         if autoSavePartyTracks,
+           !downloader.isDownloadAlreadyActive(url: taggedPrimary.url, videoID: vid, title: targetEntry.title),
            let saved = await downloader.downloadGroupTrackOffline(
                taggedPrimary,
                fallbackStreams: Array(orderedRemote.dropFirst()),
-               sourceVideoID: vid
+               sourceVideoID: vid,
+               preferAudioOnly: audioOnlyPreferred,
+               isVerifiedCatalogMetadata: !targetEntry.artist.isEmpty
            ) {
             guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
             if respectUserPause && MediaManager.shared.isUserPaused { return false }
@@ -1049,6 +1079,8 @@ final class PartyQueueService {
             isVideo: DiscoverQueueService.candidateIsVideo(primaryRemote, preferVideo: false),
             keepExternalQueue: true,
             sourceVideoID: vid,
+            artworkURL: resolvedArtwork,
+            durationSeconds: verifiedDur,
             fallbackCandidates: remoteFallbacks,
             onRetryResolve: {
                 guard let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
@@ -1056,7 +1088,7 @@ final class PartyQueueService {
                     videoID: vid,
                     titleHint: targetEntry.title,
                     authorHint: targetEntry.artist,
-                    durationHint: targetEntry.durationSeconds,
+                    durationHint: verifiedDur,
                     bypassCache: true,
                     interactiveFast: true,
                     preferAudio: true,
@@ -1091,14 +1123,12 @@ final class PartyQueueService {
     }
 
     func matchingLocalItem(for entry: PartyQueueEntry) -> MediaItem? {
-        let items = MediaManager.shared.items
-        if let vid = entry.youtubeVideoID, !vid.isEmpty,
-           let match = items.first(where: { MediaManager.shared.sourceVideoID(for: $0) == vid }) {
-            return match
-        }
-        let target = normalizedComparable(entry.title)
-        guard !target.isEmpty else { return nil }
-        return items.first { normalizedComparable($0.displayTitle) == target }
+        MediaManager.shared.findVerifiedLocalMatch(
+            title: entry.title,
+            artist: entry.artist.isEmpty ? nil : entry.artist,
+            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(entry.durationSeconds),
+            videoID: entry.youtubeVideoID
+        )
     }
 
     // MARK: - Host Sync Heartbeat & Guest Playback Alignment
@@ -1222,17 +1252,25 @@ final class PartyQueueService {
 
         if !isSameTrack {
             // Respect guest's local pause if host is also paused; otherwise load new track seeking once ready.
-            let entry = party.nowPlayingEntry ?? PartyQueueEntry(
-                id: state.entryID ?? UUID(),
-                title: state.title,
-                artist: state.artist,
-                youtubeVideoID: state.youtubeVideoID,
-                durationSeconds: state.durationSeconds,
-                queuedBy: party.hostName ?? "Host",
-                queuedBySenderID: party.hostSenderID ?? "",
-                localQueuedAt: state.updatedAt,
-                serverQueuedAt: nil
-            )
+            // Only reuse `party.nowPlayingEntry` when its ID matches `state.entryID` so stale metadata never wins.
+            let entry: PartyQueueEntry = {
+                if let existing = party.nowPlayingEntry,
+                   let stateEntryID = state.entryID,
+                   existing.id == stateEntryID {
+                    return existing
+                }
+                return PartyQueueEntry(
+                    id: state.entryID ?? UUID(),
+                    title: state.title,
+                    artist: state.artist,
+                    youtubeVideoID: state.youtubeVideoID,
+                    durationSeconds: state.durationSeconds,
+                    queuedBy: party.hostName ?? "Host",
+                    queuedBySenderID: party.hostSenderID ?? "",
+                    localQueuedAt: state.updatedAt,
+                    serverQueuedAt: nil
+                )
+            }()
             let ok = await loadAndPlayEntryLocally(
                 entry,
                 in: party.id,

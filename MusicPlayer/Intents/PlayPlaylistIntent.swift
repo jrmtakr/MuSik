@@ -263,7 +263,8 @@ struct SongEntityQuery: EntityStringQuery {
         }
     }
 
-    /// Splits spoken queries like "Flashing Lights by Kanye West" into (title, artist).
+    /// Splits spoken queries like "Flashing Lights by Kanye West" into (title, artist),
+    /// while refusing to split song title prepositions ("Stand by Me", "Step by Step", "Down by the River").
     static func parseSpokenQuery(_ spoken: String) -> (title: String, artist: String) {
         let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return ("", "") }
@@ -271,7 +272,20 @@ struct SongEntityQuery: EntityStringQuery {
             let left = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             let right = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !left.isEmpty && !right.isEmpty {
-                return (left, right)
+                let lowRight = right.lowercased()
+                let lowLeft = left.lowercased()
+                let prepositionPronouns: Set<String> = [
+                    "me", "you", "us", "him", "her", "them", "it", "myself", "yourself", "ourselves",
+                    "night", "day", "fire", "water", "heart", "hand", "chance", "design", "mistake", "default"
+                ]
+                let startsWithArticle = lowRight.hasPrefix("the ") || lowRight.hasPrefix("a ")
+                    || lowRight.hasPrefix("an ") || lowRight.hasPrefix("my ") || lowRight.hasPrefix("your ")
+                let isSymmetricIdiom = (lowLeft == lowRight) && ArtistDatabase.lookup(right) == nil
+                let isPrepositionTitle = (prepositionPronouns.contains(lowRight) || startsWithArticle || isSymmetricIdiom)
+                    && ArtistDatabase.lookup(right) == nil
+                if !isPrepositionTitle {
+                    return (left, right)
+                }
             }
         }
         return (trimmed, "")
@@ -299,15 +313,26 @@ struct SongEntityQuery: EntityStringQuery {
             let bothExact = songs.filter {
                 let t = PlaylistEntityQuery.normalized($0.title)
                 let a = PlaylistEntityQuery.normalized($0.artist)
-                return t == titleQuery && !a.isEmpty && (a == artistQuery || a.contains(artistQuery) || artistQuery.contains(a))
+                let artistOK = !a.isEmpty && (
+                    ArtistDatabase.areArtistsCompatible($0.artist, parsed.artist)
+                        || a == artistQuery
+                        || (artistQuery.count >= 3 && a.contains(artistQuery))
+                        || (a.count >= 3 && artistQuery.contains(a))
+                )
+                return t == titleQuery && artistOK
             }
             if !bothExact.isEmpty { return bothExact }
 
             let bothLoose = songs.filter {
                 let t = PlaylistEntityQuery.normalized($0.title)
                 let a = PlaylistEntityQuery.normalized($0.artist)
-                let titleOK = !t.isEmpty && (t.contains(titleQuery) || titleQuery.contains(t))
-                let artistOK = !a.isEmpty && (a.contains(artistQuery) || artistQuery.contains(a))
+                let titleOK = !t.isEmpty && (t.contains(titleQuery) || (t.count >= 3 && titleQuery.count >= 3 && titleQuery.contains(t)))
+                let artistOK = !a.isEmpty && (
+                    ArtistDatabase.areArtistsCompatible($0.artist, parsed.artist)
+                        || a == artistQuery
+                        || (artistQuery.count >= 3 && a.contains(artistQuery))
+                        || (a.count >= 3 && artistQuery.contains(a))
+                )
                 return titleOK && artistOK
             }
             return bothLoose
@@ -319,12 +344,12 @@ struct SongEntityQuery: EntityStringQuery {
         if !prefix.isEmpty { return prefix }
         let titleContains = songs.filter {
             let t = PlaylistEntityQuery.normalized($0.title)
-            return !t.isEmpty && (t.contains(titleQuery) || titleQuery.contains(t))
+            return !t.isEmpty && (t.contains(titleQuery) || (t.count >= 3 && titleQuery.count >= 3 && titleQuery.contains(t)))
         }
         if !titleContains.isEmpty { return titleContains }
         return songs.filter {
             let combined = PlaylistEntityQuery.normalized("\($0.title) \($0.artist)")
-            return !combined.isEmpty && (combined.contains(titleQuery) || titleQuery.contains(combined))
+            return !combined.isEmpty && (combined.contains(titleQuery) || (combined.count >= 3 && titleQuery.count >= 3 && titleQuery.contains(combined)))
         }
     }
 }
@@ -573,13 +598,14 @@ struct PlaySongIntent: AudioPlaybackIntent {
                     let fallbackLabel = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) by \(parsed.artist)"
                     return "Couldn't play \"\(fallbackLabel)\" right now. Check your connection and try again."
                 }
-                let newTrackPlaying: Bool = await MainActor.run {
+                let playingLabel: String? = await MainActor.run {
                     let mm = MediaManager.shared
-                    guard let cur = mm.currentItem, cur.id != previousItemID else { return false }
-                    return mm.currentTime > 0.1
+                    guard let cur = mm.currentItem, cur.id != previousItemID, mm.currentTime > 0.1 else { return nil }
+                    let art = cur.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    return art.isEmpty ? cur.displayTitle : "\(cur.displayTitle) by \(art)"
                 }
-                if newTrackPlaying {
-                    return "Playing \(candidateItems[0].spokenLabel)."
+                if let playingLabel {
+                    return "Playing \(playingLabel)."
                 }
                 try? await Task.sleep(nanoseconds: 150_000_000)
             }
@@ -599,6 +625,107 @@ struct PlaySongIntent: AudioPlaybackIntent {
         return "Couldn't play \"\(label)\" right now. Check your connection and try again."
     }
 
+    private static let unwantedSearchTags = [
+        "slowed", "reverb", "sped up", "nightcore", "8d", "1 hour", "10 hours",
+        "extended", "loop", "cover", "karaoke", "reaction", "remix", "mashup",
+        "tutorial", "piano", "ambient", "live", "acoustic", "instrumental",
+        "tribute", "acapella", "lullaby", "chopped", "screwed", "bass boosted",
+        "demo", "interview"
+    ]
+
+    private static let clipSearchTags = [
+        "snippet", "clip", "shorts", "short", "teaser", "preview", "trailer", "tiktok"
+    ]
+
+    /// Word-boundary phrase match inside normalized text so "eclipse" never triggers "clip",
+    /// "shorty" never triggers "short", and "discover"/"recovery" never trigger "cover".
+    private static func containsTagWord(_ normText: String, tag: String) -> Bool {
+        " \(normText) ".contains(" \(tag) ")
+    }
+
+    /// Computes a relevance score for a single YouTube search hit against the requested `(parsedTitle, parsedArtist)`.
+    static func scoreSearchHit(
+        _ hit: YouTubeSearchHit,
+        parsedTitle: String,
+        parsedArtist: String,
+        hasFullLengthCandidate: Bool
+    ) -> Int {
+        let normQueryTitle = PlaylistEntityQuery.normalized(parsedTitle)
+        let normQueryArtist = PlaylistEntityQuery.normalized(parsedArtist)
+        let queryWantsLong = containsTagWord(normQueryTitle, tag: "extended")
+            || containsTagWord(normQueryTitle, tag: "hour")
+            || containsTagWord(normQueryTitle, tag: "mix")
+            || containsTagWord(normQueryTitle, tag: "album")
+
+        let normHitTitle = PlaylistEntityQuery.normalized(hit.title)
+        let normHitArtist = PlaylistEntityQuery.normalized(hit.artist)
+        var score = 0
+
+        if normHitTitle == normQueryTitle {
+            score += 60
+        } else if !normHitTitle.isEmpty && (normHitTitle.contains(normQueryTitle) || normQueryTitle.contains(normHitTitle)) {
+            score += 25
+            // Penalize sequels like "moog city 2" when the user asked for "moog city".
+            if normHitTitle.hasPrefix(normQueryTitle + " ") {
+                let suffix = String(normHitTitle.dropFirst(normQueryTitle.count + 1))
+                if let firstTok = suffix.split(separator: " ").first,
+                   firstTok.allSatisfy(\.isNumber) {
+                    score -= 40
+                }
+            }
+        }
+
+        if !normQueryArtist.isEmpty {
+            if normHitArtist == normQueryArtist {
+                score += 35
+            } else if !normHitArtist.isEmpty && (
+                ArtistDatabase.areArtistsCompatible(hit.artist, parsedArtist)
+                    || (normQueryArtist.count >= 3 && normHitArtist.contains(normQueryArtist))
+                    || (normHitArtist.count >= 3 && normQueryArtist.contains(normHitArtist))
+            ) {
+                score += 25
+            } else if !normHitArtist.isEmpty {
+                score -= 75
+            }
+        }
+
+        for tag in unwantedSearchTags {
+            if containsTagWord(normHitTitle, tag: tag) && !containsTagWord(normQueryTitle, tag: tag) {
+                score -= 45
+            }
+        }
+        for tag in clipSearchTags {
+            if containsTagWord(normHitTitle, tag: tag) && !containsTagWord(normQueryTitle, tag: tag) {
+                score -= 95
+            }
+        }
+
+        if let dur = hit.durationSeconds {
+            if dur > 1800 && !queryWantsLong {
+                score -= 45
+            } else if dur < 25 {
+                score -= 130
+            } else if hasFullLengthCandidate {
+                if dur < 65 {
+                    score -= 130
+                } else if dur < 95 {
+                    score -= 55
+                } else if dur >= 105 && dur <= 1800 {
+                    score += 45
+                }
+            } else {
+                if dur < 40 {
+                    score -= 95
+                } else if dur >= 45 && dur <= 1800 {
+                    // Legitimately short song (e.g. ~1 minute track with no longer full version).
+                    score += 25
+                }
+            }
+        }
+
+        return score
+    }
+
     /// Ranks YouTube search hits for a spoken Siri request so exact song/artist matches win over
     /// sequels ("Moog City 2"), ambient/slowed edits, covers, or 1-hour loops.
     static func rankSearchHits(
@@ -607,88 +734,31 @@ struct PlaySongIntent: AudioPlaybackIntent {
         parsedArtist: String
     ) -> [YouTubeSearchHit] {
         let normQueryTitle = PlaylistEntityQuery.normalized(parsedTitle)
-        let normQueryArtist = PlaylistEntityQuery.normalized(parsedArtist)
         guard !normQueryTitle.isEmpty, hits.count > 1 else { return hits }
 
-        let unwantedTags = [
-            "slowed", "reverb", "sped up", "nightcore", "8d", "1 hour", "10 hours",
-            "extended", "loop", "cover", "karaoke", "reaction", "remix", "mashup",
-            "tutorial", "piano", "ambient"
-        ]
-        let clipTags = [
-            "snippet", "clip", "shorts", "short", "teaser", "preview", "trailer", "tiktok"
-        ]
-        let queryWantsLong = normQueryTitle.contains("extended") || normQueryTitle.contains("hour")
-            || normQueryTitle.contains("mix") || normQueryTitle.contains("album")
-
-        // Check if at least one full-length song (>= 105s) exists in the results.
-        // If so, heavily penalize short clips (< 95s) so YouTube Shorts / snippets NEVER beat a real full song.
-        // If NO full-length version exists (e.g. a genuine 1-minute interlude/track), allow 45-95s tracks cleanly!
+        // Only count a hit as a full-length studio candidate if it matches the requested title and isn't a
+        // reaction/clip/remix/hour-loop, so genuine 45s-90s tracks (e.g. "Fertilizer", "I Love Kanye") stay protected.
         let hasFullLengthCandidate = hits.contains { hit in
-            guard let dur = hit.durationSeconds, dur >= 105, dur <= 900 else { return false }
+            guard let dur = hit.durationSeconds, dur >= 105, dur <= 1800 else { return false }
             let normT = PlaylistEntityQuery.normalized(hit.title)
-            return !clipTags.contains(where: { normT.contains($0) })
+            let titleMatches = normT == normQueryTitle || normT.contains(normQueryTitle) || normQueryTitle.contains(normT)
+            guard titleMatches else { return false }
+            if clipSearchTags.contains(where: { containsTagWord(normT, tag: $0) && !containsTagWord(normQueryTitle, tag: $0) }) {
+                return false
+            }
+            if unwantedSearchTags.contains(where: { containsTagWord(normT, tag: $0) && !containsTagWord(normQueryTitle, tag: $0) }) {
+                return false
+            }
+            return true
         }
 
         let scored = hits.enumerated().map { index, hit -> (score: Int, index: Int, hit: YouTubeSearchHit) in
-            let normHitTitle = PlaylistEntityQuery.normalized(hit.title)
-            let normHitArtist = PlaylistEntityQuery.normalized(hit.artist)
-            var score = 0
-
-            if normHitTitle == normQueryTitle {
-                score += 60
-            } else if !normHitTitle.isEmpty && (normHitTitle.contains(normQueryTitle) || normQueryTitle.contains(normHitTitle)) {
-                score += 25
-                // Penalize sequels like "moog city 2" when the user asked for "moog city".
-                if normHitTitle.hasPrefix(normQueryTitle + " ") {
-                    let suffix = String(normHitTitle.dropFirst(normQueryTitle.count + 1))
-                    if let firstTok = suffix.split(separator: " ").first,
-                       firstTok.allSatisfy(\.isNumber) {
-                        score -= 40
-                    }
-                }
-            }
-
-            if !normQueryArtist.isEmpty {
-                if normHitArtist == normQueryArtist {
-                    score += 35
-                } else if !normHitArtist.isEmpty && (normHitArtist.contains(normQueryArtist) || normQueryArtist.contains(normHitArtist)) {
-                    score += 20
-                } else if !normHitArtist.isEmpty {
-                    score -= 10
-                }
-            }
-
-            for tag in unwantedTags {
-                if normHitTitle.contains(tag) && !normQueryTitle.contains(tag) {
-                    score -= 40
-                }
-            }
-            for tag in clipTags {
-                if normHitTitle.contains(tag) && !normQueryTitle.contains(tag) {
-                    score -= 90
-                }
-            }
-
-            if let dur = hit.durationSeconds {
-                if dur > 900 && !queryWantsLong {
-                    score -= 35
-                } else if dur < 25 {
-                    score -= 120
-                } else if hasFullLengthCandidate {
-                    if dur < 65 {
-                        score -= 130
-                    } else if dur < 95 {
-                        score -= 55
-                    } else if dur >= 105 && dur <= 900 {
-                        score += 45
-                    }
-                } else if dur >= 45 && dur <= 900 {
-                    // Legitimately short song (e.g. ~1 minute track with no longer full version).
-                    score += 25
-                }
-            }
-
+            let score = scoreSearchHit(
+                hit,
+                parsedTitle: parsedTitle,
+                parsedArtist: parsedArtist,
+                hasFullLengthCandidate: hasFullLengthCandidate
+            )
             return (score, index, hit)
         }
 

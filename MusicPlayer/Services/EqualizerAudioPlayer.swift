@@ -304,8 +304,9 @@ final class EqualizerAudioPlayer {
         formatID == kAudioFormatMPEG4AAC_HE || formatID == kAudioFormatMPEG4AAC_HE_V2
     }
 
-    /// Detects CoreAudio `AVAudioFile` / `ExtAudioFile` implicit-SBR frame-count mismatches where
-    /// `Double(file.length) / processingFormat.sampleRate` reports ~2x the true MP4 container duration.
+    /// Detects CoreAudio `AVAudioFile` / `ExtAudioFile` frame-count mismatches in BOTH directions:
+    /// - Over-reported (>1.15x, e.g. HE-AAC implicit-SBR 2x duration with half trailing silence)
+    /// - Under-reported (<0.85x, e.g. headerless VBR MP3 cutting off the end of a song early)
     nonisolated static func hasMismatchedFrameDuration(
         audioFileDuration: Double,
         containerDuration: Double?
@@ -314,7 +315,8 @@ final class EqualizerAudioPlayer {
               let containerDuration, containerDuration.isFinite, containerDuration > 1.0 else {
             return false
         }
-        return audioFileDuration > containerDuration * 1.15 && (audioFileDuration - containerDuration) > 2.0
+        guard abs(audioFileDuration - containerDuration) > 2.0 else { return false }
+        return audioFileDuration > containerDuration * 1.15 || audioFileDuration < containerDuration * 0.85
     }
 
     private func validateAudioFileForEngine(_ file: AVAudioFile, url: URL) throws {
@@ -326,10 +328,25 @@ final class EqualizerAudioPlayer {
                 userInfo: [NSLocalizedDescriptionKey: "HE-AAC SBR stream uses AVPlayer for accurate duration and SBR decoding"]
             )
         }
+        let channels = file.processingFormat.channelCount
         let sampleRate = file.processingFormat.sampleRate
         let eqDuration = sampleRate > 0 ? Double(file.length) / sampleRate : 0
+        guard sampleRate > 0, file.length > 0, eqDuration >= 0.1 else {
+            throw NSError(
+                domain: "EqualizerAudioPlayer",
+                code: -5,
+                userInfo: [NSLocalizedDescriptionKey: "Audio file has 0 playable frames in AVAudioFile; falling back to AVPlayer"]
+            )
+        }
+        guard channels > 0 && channels <= 2 else {
+            throw NSError(
+                domain: "EqualizerAudioPlayer",
+                code: -6,
+                userInfo: [NSLocalizedDescriptionKey: "Multichannel audio (\(channels)ch) uses AVPlayer downmix safely"]
+            )
+        }
         let ext = url.pathExtension.lowercased()
-        let shouldCheckContainer = ["m4a", "mp4", "m4b", "aac", "mov", "3gp"].contains(ext)
+        let shouldCheckContainer = ["m4a", "mp4", "m4b", "aac", "mov", "3gp", "mp3"].contains(ext)
             || file.fileFormat.sampleRate <= 24_000
         if shouldCheckContainer,
            let containerDur = FFmpegMediaService.probeMetadata(for: url)?.durationSeconds,
@@ -385,7 +402,7 @@ final class EqualizerAudioPlayer {
         guard scheduleSegment(fromSeconds: 0) else {
             isPlaying = false
             stopProgressTimer()
-            return
+            throw NSError(domain: "EqualizerAudioPlayer", code: -7, userInfo: [NSLocalizedDescriptionKey: "Failed to schedule initial audio segment"])
         }
 
         if fadeInDuration > 0.1 {
@@ -401,6 +418,7 @@ final class EqualizerAudioPlayer {
             startProgressTimer()
         } else {
             stopProgressTimer()
+            throw NSError(domain: "EqualizerAudioPlayer", code: -8, userInfo: [NSLocalizedDescriptionKey: "AVAudioEngine failed to enter playing state"])
         }
     }
 
@@ -419,13 +437,12 @@ final class EqualizerAudioPlayer {
 
         let incomingDeckIsA = !activeDeckIsA
         let fadingInNode = incomingDeckIsA ? deckA : deckB
-        if engine.isRunning,
-           let existingFmt = deckFormat(isDeckA: incomingDeckIsA),
-           existingFmt != format {
-            // Reconnecting a mismatched channel layout or sample rate on a live running AVAudioEngine
-            // can trigger AVAudioEngineConfigurationChange and pause playback. Fall back cleanly so
-            // handlePlaybackEnded() performs a glitch-free non-overlapping handoff.
-            if existingFmt.channelCount != format.channelCount || existingFmt.sampleRate != format.sampleRate {
+        if engine.isRunning {
+            // Never disconnect/reconnect an audio deck while AVAudioEngine is live running (including when
+            // existingFmt == nil after a route/config change) — let handlePlaybackEnded do a clean handoff.
+            guard let existingFmt = deckFormat(isDeckA: incomingDeckIsA),
+                  existingFmt.channelCount == format.channelCount,
+                  existingFmt.sampleRate == format.sampleRate else {
                 throw NSError(domain: "EqualizerAudioPlayer", code: -2, userInfo: [NSLocalizedDescriptionKey: "Crossfade format mismatch; using clean track transition"])
             }
         }
@@ -433,9 +450,6 @@ final class EqualizerAudioPlayer {
         fadingInNode.stop()
         fadingInNode.volume = 0.0
         if deckFormat(isDeckA: incomingDeckIsA) != format {
-            if engine.isRunning {
-                engine.disconnectNodeOutput(fadingInNode)
-            }
             try connectDeck(isDeckA: incomingDeckIsA, format: format, forceReconnect: true)
         }
 
@@ -446,6 +460,9 @@ final class EqualizerAudioPlayer {
         }
 
         // Only flip active deck state once the incoming node and engine are ready.
+        let prevDeckIsA = activeDeckIsA
+        let prevFile = currentFile
+        let prevDuration = duration
         scheduleGeneration &+= 1
         crossfadeTimer?.invalidate()
         crossfadeTimer = nil
@@ -462,17 +479,21 @@ final class EqualizerAudioPlayer {
         lastRenderAdvanceUptime = ProcessInfo.processInfo.systemUptime
 
         guard scheduleSegment(fromSeconds: 0) else {
-            isPlaying = false
-            stopProgressTimer()
-            return
+            activeDeckIsA = prevDeckIsA
+            currentFile = prevFile
+            duration = prevDuration
+            throw NSError(domain: "EqualizerAudioPlayer", code: -7, userInfo: [NSLocalizedDescriptionKey: "Failed to schedule crossfade segment"])
         }
         fadingInNode.play()
         isPlaying = engine.isRunning && fadingInNode.isPlaying
         if isPlaying {
             startProgressTimer()
         } else {
-            stopProgressTimer()
-            return
+            fadingInNode.stop()
+            activeDeckIsA = prevDeckIsA
+            currentFile = prevFile
+            duration = prevDuration
+            throw NSError(domain: "EqualizerAudioPlayer", code: -8, userInfo: [NSLocalizedDescriptionKey: "Incoming crossfade deck did not start"])
         }
 
         let startDate = Date()

@@ -128,11 +128,26 @@ struct ArtistMusicVideoItem: Identifiable, Hashable {
 }
 
 struct ArtistReleaseTrackItem: Identifiable, Hashable {
-    var id: String { "\(trackNumber)-\(title)" }
+    var id: String { "\(discNumber)-\(trackNumber)-\(title)" }
+    let discNumber: Int
     let trackNumber: Int
     let title: String
     let artistName: String
     let durationSeconds: Double?
+
+    init(
+        discNumber: Int = 1,
+        trackNumber: Int,
+        title: String,
+        artistName: String,
+        durationSeconds: Double?
+    ) {
+        self.discNumber = discNumber
+        self.trackNumber = trackNumber
+        self.title = title
+        self.artistName = artistName
+        self.durationSeconds = durationSeconds
+    }
 }
 
 struct SimilarArtistItem: Identifiable, Hashable {
@@ -931,20 +946,52 @@ final class TrendingArtistsService {
                   let title = row["trackName"] as? String else {
                 return nil
             }
+            if let kind = (row["kind"] as? String)?.lowercased(),
+               !kind.isEmpty,
+               kind != "song" {
+                return nil
+            }
             let artist = (row["artistName"] as? String) ?? ""
+            let discNum = (row["discNumber"] as? Int) ?? 1
             let trackNum = (row["trackNumber"] as? Int) ?? 0
-            let ms = row["trackTimeMillis"] as? Double
+            let dur = Self.validITunesMillisDuration(from: row["trackTimeMillis"])
             return ArtistReleaseTrackItem(
+                discNumber: discNum,
                 trackNumber: trackNum,
                 title: title,
                 artistName: artist,
-                durationSeconds: ms.map { $0 / 1000.0 }
+                durationSeconds: dur
             )
         }
-        .sorted { $0.trackNumber < $1.trackNumber }
+        .sorted { lhs, rhs in
+            if lhs.discNumber != rhs.discNumber {
+                return lhs.discNumber < rhs.discNumber
+            }
+            return lhs.trackNumber < rhs.trackNumber
+        }
     }
 
     // MARK: - Play & Save Offline Helpers
+
+    /// Parses iTunes `trackTimeMillis` into valid seconds, rejecting 0/negative/sub-10s bogus values.
+    nonisolated static func validITunesMillisDuration(from raw: Any?) -> Double? {
+        guard let ms = (raw as? NSNumber)?.doubleValue, ms.isFinite, ms > 10_000 else { return nil }
+        return ms / 1000.0
+    }
+
+    /// Parses Deezer `duration` into valid full-track seconds, rejecting `<= 0` and 30s preview-only tracks
+    /// (`readable == false` with `duration == 30`).
+    nonisolated static func validDeezerDuration(from row: [String: Any]) -> Double? {
+        guard let rawDur = (row["duration"] as? NSNumber)?.doubleValue,
+              rawDur.isFinite, rawDur > 0 else {
+            return nil
+        }
+        let isReadable = (row["readable"] as? Bool) ?? true
+        if !isReadable && abs(rawDur - 30.0) < 1.0 {
+            return nil
+        }
+        return rawDur
+    }
 
     /// Returns `expected` only when it represents a trustworthy full-track duration (> 45s),
     /// filtering out 30-second store preview clip lengths so they never cause YouTube stream matching
@@ -954,8 +1001,8 @@ final class TrendingArtistsService {
         return expected
     }
 
-    /// Picks the best YouTube hit for a song, enforcing duration matching when iTunes provides the real track
-    /// length so 25-minute silent/padded uploads or 1-hour loops never beat the real song.
+    /// Picks the best YouTube hit for a song, combining full title/artist relevance scoring with
+    /// duration-fit scoring so neither wrong songs nor 25-minute padded uploads / 30s clips can win.
     nonisolated static func pickBestYouTubeHit(
         _ hits: [(videoID: String, title: String, artist: String, durationSeconds: Double?)],
         title: String,
@@ -967,22 +1014,36 @@ final class TrendingArtistsService {
         guard let expected = trustworthyExpectedTrackDuration(expectedDurationSeconds) else {
             return ranked.first
         }
+        let hasFullLength = expected >= 90
         return ranked.enumerated().max { lhs, rhs in
-            let lScore = durationFitScore(hitDuration: lhs.element.durationSeconds, expected: expected) - (lhs.offset * 8)
-            let rScore = durationFitScore(hitDuration: rhs.element.durationSeconds, expected: expected) - (rhs.offset * 8)
+            let lRelevance = PlaySongIntent.scoreSearchHit(
+                lhs.element,
+                parsedTitle: title,
+                parsedArtist: artist,
+                hasFullLengthCandidate: hasFullLength
+            )
+            let rRelevance = PlaySongIntent.scoreSearchHit(
+                rhs.element,
+                parsedTitle: title,
+                parsedArtist: artist,
+                hasFullLengthCandidate: hasFullLength
+            )
+            let lScore = lRelevance + durationFitScore(hitDuration: lhs.element.durationSeconds, expected: expected) - (lhs.offset * 2)
+            let rScore = rRelevance + durationFitScore(hitDuration: rhs.element.durationSeconds, expected: expected) - (rhs.offset * 2)
             return lScore < rScore
         }?.element
     }
 
     private nonisolated static func durationFitScore(hitDuration: Double?, expected: Double) -> Int {
         guard let d = hitDuration, d > 10 else { return 0 }
+        if d <= 35 && expected >= 60 { return -220 }
         let diff = abs(d - expected)
         if diff <= 15 { return 100 }
         if diff <= 40 { return 65 }
         if diff <= 90 { return 20 }
         // Heavily penalize padded/silent uploads (e.g. 25 min video for a 12m40s song) or truncated clips.
         if d > expected * 1.45 || d > expected + 120 { return -180 }
-        if d < expected * 0.55 { return -140 }
+        if d < expected * 0.65 { return -160 }
         return -40
     }
 
@@ -1021,10 +1082,11 @@ final class TrendingArtistsService {
                     continue
                 }
                 // Skip if already downloaded offline (already 0ms).
-                let normTitle = ArtistDatabase.normalizeLookupKey(track.title)
-                let alreadyLocal = MediaManager.shared.items.contains {
-                    !$0.relativePath.hasPrefix("__remote__/") && ArtistDatabase.normalizeLookupKey($0.displayTitle) == normTitle
-                }
+                let alreadyLocal = MediaManager.shared.findVerifiedLocalMatch(
+                    title: track.title,
+                    artist: track.artist,
+                    expectedDuration: Self.trustworthyExpectedTrackDuration(track.durationSeconds)
+                ) != nil
                 if alreadyLocal { continue }
 
                 if let resolved = await self.resolveFastTrackStream(
@@ -1052,8 +1114,13 @@ final class TrendingArtistsService {
         expectedDurationSeconds: Double?
     ) async -> YouTubeResolvedResult? {
         if !isVideo {
+            let safeExpectedDuration = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
             async let officialHitTask: (videoID: String, durationSeconds: Double?)? = AppSettings.prefersOfficialAudio
-                ? PlaylistURLImporter.findOfficialAudio(title: title, artist: artist)
+                ? PlaylistURLImporter.findOfficialAudio(
+                    title: title,
+                    artist: artist,
+                    expectedDurationSeconds: safeExpectedDuration
+                )
                 : nil
             async let ytHitsTask = PlaylistURLImporter.searchYouTubeTracks(
                 query: "\(artist) \(title) official audio",
@@ -1062,14 +1129,13 @@ final class TrendingArtistsService {
             let (officialHit, ytHits) = await (officialHitTask, ytHitsTask)
 
             // Prefer official audio if duration matches; otherwise immediately use the already-fetched YouTube search hit.
-            let safeExpectedDuration = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
             var chosenVideoID: String?
             var chosenDuration: Double?
             if let official = officialHit {
                 let durMismatch: Bool = {
                     guard let expected = safeExpectedDuration,
                           let officialDur = official.durationSeconds, officialDur > 10 else { return false }
-                    return officialDur > expected * 1.45 || officialDur > expected + 120 || officialDur < expected * 0.55
+                    return officialDur > expected * 1.45 || officialDur > expected + 120 || officialDur < expected * 0.65
                 }()
                 if !durMismatch {
                     chosenVideoID = official.videoID
@@ -1185,7 +1251,7 @@ final class TrendingArtistsService {
         }
         guard let resolved = found, !resolved.streams.isEmpty else {
             if MediaManager.shared.currentItem?.relativePath.contains("/pending/") == true {
-                MediaManager.shared.stop()
+                MediaManager.shared.clearPendingRemotePlaceholder()
             }
             MediaManager.shared.errorMessage = "Could not find an ad-free stream for \"\(title)\"."
             return false
@@ -1194,7 +1260,7 @@ final class TrendingArtistsService {
         let ordered = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: isVideo)
         guard let stream = ordered.first else {
             if MediaManager.shared.currentItem?.relativePath.contains("/pending/") == true {
-                MediaManager.shared.stop()
+                MediaManager.shared.clearPendingRemotePlaceholder()
             }
             return false
         }
@@ -1246,12 +1312,12 @@ final class TrendingArtistsService {
         )
         // Automatically cache the Lookup / Artist track in the background AFTER AVPlayer has a healthy head start
         // so the background download never competes with 5G initial playback buffering.
-        let alreadyOffline = MediaManager.shared.items.contains { item in
-            guard !item.relativePath.hasPrefix("__remote__/") else { return false }
-            let itemKey = ArtistDatabase.normalizeLookupKey(item.displayTitle)
-            let targetKey = ArtistDatabase.normalizeLookupKey(title)
-            return !targetKey.isEmpty && (itemKey == targetKey || itemKey.contains(targetKey))
-        }
+        let alreadyOffline = MediaManager.shared.findVerifiedLocalMatch(
+            title: title,
+            artist: artist,
+            expectedDuration: safeExpectedDuration,
+            videoID: resolvedVID
+        ) != nil
         if !alreadyOffline {
             let cacheMedia = DetectedBrowserMedia(
                 url: stream.url,
@@ -1277,16 +1343,12 @@ final class TrendingArtistsService {
                     }
                 }
                 // Re-check offline & in-flight download status after the head-start delay so duplicate taps never re-cache.
-                let nowOffline = MediaManager.shared.items.contains { item in
-                    guard !item.relativePath.hasPrefix("__remote__/") else { return false }
-                    if let vid = MediaManager.shared.customMetadataByPath[item.relativePath]?.sourceVideoID,
-                       !vid.isEmpty, vid == resolvedVID {
-                        return true
-                    }
-                    let itemKey = ArtistDatabase.normalizeLookupKey(item.displayTitle)
-                    let targetKey = ArtistDatabase.normalizeLookupKey(title)
-                    return !targetKey.isEmpty && itemKey == targetKey
-                }
+                let nowOffline = MediaManager.shared.findVerifiedLocalMatch(
+                    title: title,
+                    artist: artist,
+                    expectedDuration: safeExpectedDuration,
+                    videoID: resolvedVID
+                ) != nil
                 guard !nowOffline,
                       !WebMediaDownloader.shared.isDownloadAlreadyActive(url: cacheMedia.url, videoID: resolvedVID, title: title) else {
                     return
@@ -1294,7 +1356,8 @@ final class TrendingArtistsService {
                 WebMediaDownloader.shared.cacheMediaStream(
                     cacheMedia,
                     fallbackStreams: cacheFallbacks,
-                    youTubeVideoID: resolvedVID
+                    youTubeVideoID: resolvedVID,
+                    isVerifiedCatalogMetadata: true
                 )
             }
         }
@@ -1308,16 +1371,16 @@ final class TrendingArtistsService {
         title: String,
         artist: String,
         playNext: Bool,
-        downloader: WebMediaDownloader
+        downloader: WebMediaDownloader,
+        expectedDurationSeconds: Double? = nil
     ) {
         let mm = MediaManager.shared
-        let normTitle = ArtistDatabase.normalizeLookupKey(title)
-        let normArtist = ArtistDatabase.normalizeLookupKey(artist)
-        if let local = mm.items.first(where: {
-            !$0.relativePath.hasPrefix("__remote__/")
-            && ArtistDatabase.normalizeLookupKey($0.displayTitle) == normTitle
-            && (normArtist.isEmpty || ArtistDatabase.normalizeLookupKey($0.artist ?? "") == normArtist)
-        }) {
+        let safeExpected = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
+        if let local = mm.findVerifiedLocalMatch(
+            title: title,
+            artist: artist,
+            expectedDuration: safeExpected
+        ) {
             if playNext {
                 mm.addToNextPlay(local)
             } else {
@@ -1328,7 +1391,12 @@ final class TrendingArtistsService {
 
         mm.statusMessage = playNext ? "Playing Next: \(title)" : "Added to Queue: \(title)"
         Task { @MainActor in
-            if let saved = await downloadArtistTrackOffline(title: title, artist: artist, downloader: downloader) {
+            if let saved = await downloadArtistTrackOffline(
+                title: title,
+                artist: artist,
+                downloader: downloader,
+                expectedDurationSeconds: safeExpected
+            ) {
                 if playNext {
                     mm.addToNextPlay(saved)
                 } else {
@@ -1381,19 +1449,25 @@ final class TrendingArtistsService {
         title: String,
         artist: String,
         downloader: WebMediaDownloader,
-        targetPlaylistID: UUID? = nil
+        targetPlaylistID: UUID? = nil,
+        expectedDurationSeconds: Double? = nil
     ) async -> MediaItem? {
-        var found = await resolveOfficialAudioStream(title: title, artist: artist)
+        let safeExpected = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
+        var found = await resolveOfficialAudioStream(
+            title: title,
+            artist: artist,
+            expectedDurationSeconds: safeExpected
+        )
         if found == nil {
-            let hits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 5)
-            if let best = hits.first,
+            let hits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 8)
+            if let best = Self.pickBestYouTubeHit(hits, title: title, artist: artist, expectedDurationSeconds: safeExpected),
                let watchURL = URL(string: "https://www.youtube.com/watch?v=\(best.videoID)") {
                 found = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
                     for: watchURL,
                     videoID: best.videoID,
                     titleHint: title,
                     authorHint: artist,
-                    durationHint: best.durationSeconds
+                    durationHint: best.durationSeconds ?? safeExpected
                 )
             }
         }
@@ -1402,11 +1476,13 @@ final class TrendingArtistsService {
             return nil
         }
 
+        let audioOnlyPreferred = AppSettings.shouldCacheAudioOnly(isOnCellular: NetworkStatus.shared.isOnCellular)
         let audioOnly = resolved.streams.filter { $0.isAudio }
         let videoDirect = resolved.streams.filter { !$0.isHLS && !$0.isAudio }
         let ordered = audioOnly.isEmpty ? videoDirect : (audioOnly + videoDirect)
         guard let primary = ordered.first else { return nil }
 
+        let resolvedDur = (resolved.durationSeconds ?? 0) > 10 ? resolved.durationSeconds : nil
         let media = DetectedBrowserMedia(
             url: primary.url,
             pairedAudioURL: primary.pairedAudioURL,
@@ -1417,7 +1493,7 @@ final class TrendingArtistsService {
             qualityLabel: primary.qualityLabel,
             referer: primary.referer,
             customHeaders: primary.customHeaders,
-            durationSeconds: resolved.durationSeconds ?? primary.durationSeconds,
+            durationSeconds: resolvedDur ?? safeExpected ?? primary.durationSeconds,
             isActivelyPlaying: false
         )
 
@@ -1426,13 +1502,17 @@ final class TrendingArtistsService {
                 media,
                 fallbackStreams: Array(ordered.dropFirst()),
                 targetPlaylistID: targetPlaylistID,
-                sourceVideoID: resolved.videoID
+                sourceVideoID: resolved.videoID,
+                preferAudioOnly: audioOnlyPreferred,
+                isVerifiedCatalogMetadata: true
             )
         } else {
             return await downloader.downloadGroupTrackOffline(
                 media,
                 fallbackStreams: Array(ordered.dropFirst()),
-                sourceVideoID: resolved.videoID
+                sourceVideoID: resolved.videoID,
+                preferAudioOnly: audioOnlyPreferred,
+                isVerifiedCatalogMetadata: true
             )
         }
     }
@@ -1619,9 +1699,16 @@ final class TrendingArtistsService {
         }
 
         let targetNorm = ArtistDatabase.normalizeLookupKey(name)
-        let match = rows.first {
+        guard let match = rows.first(where: {
             ArtistDatabase.normalizeLookupKey(($0["artistName"] as? String) ?? "") == targetNorm
-        } ?? rows[0]
+        }) ?? rows.first(where: {
+            let cand = ($0["artistName"] as? String) ?? ""
+            if ArtistDatabase.areArtistsCompatible(cand, name) { return true }
+            let candNorm = ArtistDatabase.normalizeLookupKey(cand)
+            return targetNorm.count >= 4 && !candNorm.isEmpty && (candNorm.hasPrefix(targetNorm) || targetNorm.hasPrefix(candNorm))
+        }) else {
+            return (nil, knownID, nil, nil)
+        }
 
         return (
             match["artistName"] as? String,
@@ -1652,9 +1739,16 @@ final class TrendingArtistsService {
         }
 
         let targetNorm = ArtistDatabase.normalizeLookupKey(name)
-        let match = rows.first {
+        guard let match = rows.first(where: {
             ArtistDatabase.normalizeLookupKey(($0["name"] as? String) ?? "") == targetNorm
-        } ?? rows[0]
+        }) ?? rows.first(where: {
+            let cand = ($0["name"] as? String) ?? ""
+            if ArtistDatabase.areArtistsCompatible(cand, name) { return true }
+            let candNorm = ArtistDatabase.normalizeLookupKey(cand)
+            return targetNorm.count >= 4 && !candNorm.isEmpty && (candNorm.hasPrefix(targetNorm) || targetNorm.hasPrefix(candNorm))
+        }) else {
+            return (knownID, nil, nil, nil)
+        }
         let imgStr = (match["picture_xl"] as? String) ?? (match["picture_big"] as? String)
         return (
             match["id"] as? Int,
@@ -1676,25 +1770,35 @@ final class TrendingArtistsService {
         let lowerTitle = title.lowercased()
         let lowerArtist = artist.lowercased()
         let lowerAlbum = (album ?? "").lowercased()
+        let (_, suffix) = splitCoreTitleAndSuffix(title)
+        let lowerSuffix = suffix.lowercased()
 
         if !queryAllowsCover {
-            let coverMarkers = [
-                "karaoke", "tribute", "in the style of", "made famous by",
+            let phraseMarkers = [
+                "karaoke", "in the style of", "made famous by",
                 "originally performed by", "piano cover", "acoustic cover",
                 "guitar cover", "vocal cover", "drum cover", "cover version",
                 "lullaby rendition", "8-bit tribute", "instrumental tribute",
+                "tribute to", "tribute band", "tribute album",
                 "(cover)", "[cover]", "- cover"
             ]
-            for marker in coverMarkers {
+            for marker in phraseMarkers {
                 if lowerTitle.contains(marker) || lowerArtist.contains(marker) || lowerAlbum.contains(marker) {
                     return true
                 }
             }
-            // Catch "... cover" at word boundary in title or artist (e.g. "Locked Out of Heaven (Bruno Mars Cover)").
-            let words = (lowerTitle + " " + lowerArtist)
+            // Check standalone cover/tribute/karaoke words in artist, album, and version suffix so real studio
+            // song titles like "Tribute" (Tenacious D) or "Cover Me Up" (Jason Isbell) are never rejected.
+            let titleWords = lowerTitle
                 .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
                 .map(String.init)
-            if words.contains("cover") || words.contains("covers") || words.contains("karaoke") || words.contains("tribute") {
+            if titleWords.contains("karaoke") {
+                return true
+            }
+            let nonCoreWords = (lowerSuffix + " " + lowerArtist + " " + lowerAlbum)
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .map(String.init)
+            if nonCoreWords.contains("cover") || nonCoreWords.contains("covers") || nonCoreWords.contains("karaoke") || nonCoreWords.contains("tribute") {
                 return true
             }
         }
@@ -1706,10 +1810,7 @@ final class TrendingArtistsService {
             let normExpected = ArtistDatabase.normalizeLookupKey(expectedArtist)
             let normActual = ArtistDatabase.normalizeLookupKey(artist)
             if !normExpected.isEmpty && !normActual.isEmpty {
-                let matches = normActual == normExpected
-                    || normActual.contains(normExpected)
-                    || normExpected.contains(normActual)
-                if !matches {
+                if !ArtistDatabase.areArtistsCompatible(artist, expectedArtist) {
                     return true
                 }
             }
@@ -1802,7 +1903,7 @@ final class TrendingArtistsService {
             if isUnofficialCoverOrTribute(title: title, artist: art, album: album, expectedArtist: fallbackName) {
                 return nil
             }
-            let ms = row["trackTimeMillis"] as? Double
+            let dur = validITunesMillisDuration(from: row["trackTimeMillis"])
             let artURL = ((row["artworkUrl100"] as? String)?
                 .replacingOccurrences(of: "100x100bb", with: "600x600bb"))
                 .flatMap { URL(string: $0) }
@@ -1811,7 +1912,7 @@ final class TrendingArtistsService {
                 title: title,
                 artistName: art,
                 albumTitle: album,
-                durationSeconds: ms.map { $0 / 1000.0 },
+                durationSeconds: dur,
                 artworkURL: artURL,
                 previewURL: prev
             )
@@ -1833,7 +1934,7 @@ final class TrendingArtistsService {
                 return nil
             }
             let artist = (row["artistName"] as? String) ?? ""
-            let ms = row["trackTimeMillis"] as? Double
+            let dur = validITunesMillisDuration(from: row["trackTimeMillis"])
             let rel = (row["releaseDate"] as? String).flatMap { parseISODate($0) }
             let artURL = ((row["artworkUrl100"] as? String)?
                 .replacingOccurrences(of: "100x100bb", with: "600x600bb"))
@@ -1842,7 +1943,7 @@ final class TrendingArtistsService {
                 trackId: tid,
                 title: title,
                 artistName: artist,
-                durationSeconds: ms.map { $0 / 1000.0 },
+                durationSeconds: dur,
                 artworkURL: artURL,
                 releaseDate: rel
             )
@@ -1868,7 +1969,7 @@ final class TrendingArtistsService {
             }
             let artURL = ((albumDict?["cover_big"] as? String) ?? (albumDict?["cover_medium"] as? String))
                 .flatMap { URL(string: $0) }
-            let dur = row["duration"] as? Double
+            let dur = validDeezerDuration(from: row)
             let prev = (row["preview"] as? String).flatMap { URL(string: $0) }
             return ArtistTopSongItem(
                 title: title,
@@ -1907,10 +2008,28 @@ final class TrendingArtistsService {
         defaultArtist: String
     ) -> [ArtistTopSongItem] {
         var out: [ArtistTopSongItem] = []
-        var seen = Set<String>()
+        var indexByKey: [String: Int] = [:]
         for song in deezerSongs + iTunesSongs {
             let key = ArtistDatabase.normalizeLookupKey(ArtistDatabase.cleanSongTitleForSearch(rawTitle: song.title).songOnly)
-            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            guard !key.isEmpty else { continue }
+            if let existingIdx = indexByKey[key] {
+                let prev = out[existingIdx]
+                let upgradedDur = (prev.durationSeconds ?? 0) > 10 ? prev.durationSeconds : song.durationSeconds
+                let upgradedArt = prev.artworkURL ?? song.artworkURL
+                let upgradedAlbum = prev.albumTitle ?? song.albumTitle
+                let upgradedPreview = prev.previewURL ?? song.previewURL
+                out[existingIdx] = ArtistTopSongItem(
+                    title: prev.title,
+                    artistName: prev.artistName,
+                    albumTitle: upgradedAlbum,
+                    durationSeconds: upgradedDur,
+                    artworkURL: upgradedArt,
+                    previewURL: upgradedPreview
+                )
+                continue
+            }
+            guard out.count < 20 else { continue }
+            indexByKey[key] = out.count
             out.append(
                 ArtistTopSongItem(
                     title: song.title,
@@ -1921,7 +2040,6 @@ final class TrendingArtistsService {
                     previewURL: song.previewURL
                 )
             )
-            if out.count >= 20 { break }
         }
         return out
     }
@@ -1999,17 +2117,13 @@ final class TrendingArtistsService {
     @discardableResult
     func playTrendingSong(_ song: TrendingSongItem, isVideo: Bool = true) async -> Bool {
         let mm = MediaManager.shared
-        if let vid = song.videoID,
-           let local = mm.existingMediaItem(forVideoID: vid) {
-            _ = mm.play(local)
-            return true
-        }
-        let normTarget = ArtistDatabase.normalizeLookupKey(ArtistDatabase.cleanSongTitleForSearch(rawTitle: song.title).songOnly)
-        if !normTarget.isEmpty,
-           let localMatch = mm.items.first(where: { item in
-               let itemTitle = ArtistDatabase.normalizeLookupKey(ArtistDatabase.cleanSongTitleForSearch(rawTitle: item.displayTitle).songOnly)
-               return itemTitle == normTarget
-           }) {
+        let safeSongDuration = Self.trustworthyExpectedTrackDuration(song.durationSeconds)
+        if let localMatch = mm.findVerifiedLocalMatch(
+            title: song.title,
+            artist: song.artist,
+            expectedDuration: safeSongDuration,
+            videoID: song.videoID
+        ) {
             _ = mm.play(localMatch)
             return true
         }
@@ -2056,6 +2170,8 @@ final class TrendingArtistsService {
         }
         let resolvedVID = resolved.videoID
         let watchURL = URL(string: "https://www.youtube.com/watch?v=\(resolvedVID)")
+        let verifiedResolvedDuration = (resolved.durationSeconds ?? 0) > 10 ? resolved.durationSeconds : nil
+        let playbackDuration = verifiedResolvedDuration ?? safeSongDuration
         mm.playRemoteStream(
             url: primaryStream.url,
             title: song.title,
@@ -2064,9 +2180,7 @@ final class TrendingArtistsService {
             isVideo: (usesListedVideo && !primaryStream.isAudio),
             sourceVideoID: resolvedVID,
             artworkURL: song.artworkURL,
-            durationSeconds: usesListedVideo
-                ? (song.durationSeconds ?? resolved.durationSeconds)
-                : (resolved.durationSeconds ?? song.durationSeconds),
+            durationSeconds: playbackDuration,
             fallbackCandidates: fallbacks,
             onRetryResolve: {
                 guard let watchURL,
@@ -2075,7 +2189,7 @@ final class TrendingArtistsService {
                           videoID: resolvedVID,
                           titleHint: song.title,
                           authorHint: song.artist,
-                          durationHint: song.durationSeconds,
+                          durationHint: playbackDuration,
                           bypassCache: true,
                           interactiveFast: true,
                           preferAudio: !(isVideo && usesListedVideo),
@@ -2107,7 +2221,7 @@ final class TrendingArtistsService {
                 song, downloader: WebMediaDownloader.shared, showsProgress: false,
                 alreadyResolved: resolved, cellular: cellular
             ) else { return }
-            await MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath)
+            await MediaManager.shared.adoptSavedCopy(saved, forRemotePath: remotePath, sourceVideoID: resolvedVID)
         }
         return true
     }
@@ -2133,18 +2247,21 @@ final class TrendingArtistsService {
             if showsProgress { MediaManager.shared.errorMessage = "Could not cache \"\(song.title)\"." }
             return nil
         }
+        let audioOnlyPreferred = AppSettings.shouldCacheAudioOnly(isOnCellular: cellular || NetworkStatus.shared.isOnCellular)
         let videoStreams = resolved.streams.filter { !$0.isAudio }
         let usesListedVideo = song.videoID != nil && resolved.videoID == song.videoID
-        let preferred = (usesListedVideo && !videoStreams.isEmpty)
+        let preferred = (!audioOnlyPreferred && usesListedVideo && !videoStreams.isEmpty)
             ? videoStreams + resolved.streams.filter(\.isAudio)
             : resolved.streams
         let ordered = NetworkStatus.saveOrder(
             preferred,
             playing: nil,
             isAudio: { $0.isAudio && !$0.isHLS },
-            cellular: cellular
+            cellular: audioOnlyPreferred
         )
         guard let primary = ordered.first else { return nil }
+        let verifiedResolvedDuration = (resolved.durationSeconds ?? 0) > 10 ? resolved.durationSeconds : nil
+        let safeSongDuration = Self.trustworthyExpectedTrackDuration(song.durationSeconds)
         let media = DetectedBrowserMedia(
             url: primary.url,
             pairedAudioURL: primary.pairedAudioURL,
@@ -2155,15 +2272,15 @@ final class TrendingArtistsService {
             qualityLabel: primary.qualityLabel,
             referer: primary.referer,
             customHeaders: primary.customHeaders,
-            durationSeconds: usesListedVideo
-                ? (song.durationSeconds ?? resolved.durationSeconds ?? primary.durationSeconds)
-                : (resolved.durationSeconds ?? song.durationSeconds ?? primary.durationSeconds),
+            durationSeconds: verifiedResolvedDuration ?? safeSongDuration ?? primary.durationSeconds,
             isActivelyPlaying: false
         )
         return await downloader.downloadGroupTrackOffline(
             media,
             fallbackStreams: Array(ordered.dropFirst()),
-            sourceVideoID: resolved.videoID
+            sourceVideoID: resolved.videoID,
+            preferAudioOnly: audioOnlyPreferred,
+            isVerifiedCatalogMetadata: true
         )
     }
 
@@ -2174,14 +2291,18 @@ final class TrendingArtistsService {
         artist: String,
         expectedDurationSeconds: Double? = nil
     ) async -> YouTubeResolvedResult? {
+        let safeExpected = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
         guard AppSettings.prefersOfficialAudio,
-              let official = await PlaylistURLImporter.findOfficialAudio(title: title, artist: artist) else {
+              let official = await PlaylistURLImporter.findOfficialAudio(
+                title: title,
+                artist: artist,
+                expectedDurationSeconds: safeExpected
+              ) else {
             return nil
         }
-        let safeExpected = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
         if let expected = safeExpected,
            let officialDur = official.durationSeconds, officialDur > 10,
-           (officialDur > expected * 1.45 || officialDur > expected + 120 || officialDur < expected * 0.55) {
+           (officialDur > expected * 1.45 || officialDur > expected + 120 || officialDur < expected * 0.65) {
             // Skip mismatched official-audio durations (e.g. padded 25-min video vs 12m40s track).
             return nil
         }
@@ -2200,7 +2321,12 @@ final class TrendingArtistsService {
     }
 
     private func resolvePlayableTrendingStream(for song: TrendingSongItem) async -> YouTubeResolvedResult? {
-        if let official = await resolveOfficialAudioStream(title: song.title, artist: song.artist) {
+        let safeExpected = Self.trustworthyExpectedTrackDuration(song.durationSeconds)
+        if let official = await resolveOfficialAudioStream(
+            title: song.title,
+            artist: song.artist,
+            expectedDurationSeconds: safeExpected
+        ) {
             return official
         }
         var targetVideoID = song.videoID
@@ -2210,8 +2336,13 @@ final class TrendingArtistsService {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
                 .joined(separator: " ")
-            let hits = await PlaylistURLImporter.searchYouTubeTracks(query: q, limit: 5)
-            targetVideoID = hits.first?.videoID
+            let hits = await PlaylistURLImporter.searchYouTubeTracks(query: q, limit: 8)
+            targetVideoID = Self.pickBestYouTubeHit(
+                hits,
+                title: song.title,
+                artist: song.artist,
+                expectedDurationSeconds: safeExpected
+            )?.videoID
         }
 
         guard let vid = targetVideoID,
@@ -2225,7 +2356,7 @@ final class TrendingArtistsService {
             videoID: vid,
             titleHint: song.title,
             authorHint: song.artist,
-            durationHint: song.durationSeconds
+            durationHint: safeExpected
         )
     }
 
@@ -2282,6 +2413,19 @@ final class TrendingArtistsService {
             return ""
         }
 
+        func extractArtistFromMetadataText(_ text: String) -> String {
+            let ignoredChips: Set<String> = ["song", "video", "ep", "album", "single", "playlist", "podcast", "episode"]
+            for segment in text.components(separatedBy: " • ") {
+                let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = trimmed.lowercased()
+                if trimmed.isEmpty || ignoredChips.contains(lower) { continue }
+                if lower.hasSuffix(" plays") || lower.hasSuffix(" views") || lower.hasSuffix(" monthly listeners") { continue }
+                if PlaylistURLImporter.parseDurationSeconds(trimmed) != nil { continue }
+                return trimmed
+            }
+            return ""
+        }
+
         var out: [TrendingSongItem] = []
         var seenVID = Set<String>()
 
@@ -2318,9 +2462,7 @@ final class TrendingArtistsService {
                 if let vid, !vid.isEmpty, seenVID.insert(vid).inserted {
                     let cols = flexCols.map { runsText(($0["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any])?["text"]) }
                     let rawTitle = (cols.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let artistPart = cols.count > 1
-                        ? cols[1].components(separatedBy: " • ").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        : ""
+                    let artistPart = cols.count > 1 ? extractArtistFromMetadataText(cols[1]) : ""
                     if !rawTitle.isEmpty, !isBlockedCompilationTitle(rawTitle) {
                         out.append(TrendingSongItem(
                             id: "yt:\(vid)",
@@ -2347,7 +2489,7 @@ final class TrendingArtistsService {
                 }
                 if let vid, !vid.isEmpty, seenVID.insert(vid).inserted {
                     let rawTitle = runsText(two["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let artistPart = runsText(two["subtitle"]).components(separatedBy: " • ").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let artistPart = extractArtistFromMetadataText(runsText(two["subtitle"]))
                     if !rawTitle.isEmpty, !isBlockedCompilationTitle(rawTitle) {
                         out.append(TrendingSongItem(
                             id: "yt:\(vid)",
@@ -2453,7 +2595,7 @@ final class TrendingArtistsService {
                     guard seenKeys.insert(key).inserted else { continue }
                     let albumDict = row["album"] as? [String: Any]
                     let artStr = (albumDict?["cover_big"] as? String) ?? (albumDict?["cover_medium"] as? String)
-                    let dur = row["duration"] as? Double
+                    let dur = validDeezerDuration(from: row)
                     let idNum = (row["id"] as? Int).map(String.init) ?? key
                     collected.append(TrendingSongItem(
                         id: "tt:\(idNum)",
@@ -2482,7 +2624,7 @@ final class TrendingArtistsService {
             guard !artist.isEmpty else { return nil }
             let albumDict = row["album"] as? [String: Any]
             let artStr = (albumDict?["cover_big"] as? String) ?? (albumDict?["cover_medium"] as? String)
-            let dur = row["duration"] as? Double
+            let dur = validDeezerDuration(from: row)
             let idNum = (row["id"] as? Int).map(String.init) ?? title
             return TrendingSongItem(
                 id: "ttchart:\(idNum)",
@@ -2514,7 +2656,7 @@ final class TrendingArtistsService {
         let ttKeys = Set(ttPool.map(songKey))
 
         var out: [TrendingSongItem] = []
-        var seen = Set<String>()
+        var indexByKey: [String: Int] = [:]
         var seenVID = Set<String>()
 
         func appendIfNew(_ item: TrendingSongItem) {
@@ -2526,7 +2668,25 @@ final class TrendingArtistsService {
                 return
             }
             let k = songKey(item)
-            guard !k.isEmpty, seen.insert(k).inserted else { return }
+            guard !k.isEmpty else { return }
+            if let existingIdx = indexByKey[k] {
+                let prev = out[existingIdx]
+                let upgradedDur = (prev.durationSeconds ?? 0) > 10 ? prev.durationSeconds : item.durationSeconds
+                let upgradedArt = prev.artworkURLString ?? item.artworkURLString
+                let upgradedVID = prev.videoID ?? item.videoID
+                let upgradedPlatform: TrendingSongPlatform = (prev.platform != item.platform) ? .combined : prev.platform
+                out[existingIdx] = TrendingSongItem(
+                    id: prev.id,
+                    title: prev.title,
+                    artist: prev.artist,
+                    videoID: upgradedVID,
+                    artworkURLString: upgradedArt,
+                    platform: upgradedPlatform,
+                    durationSeconds: upgradedDur
+                )
+                return
+            }
+            indexByKey[k] = out.count
             if item.platform == .youtube && ttKeys.contains(k) {
                 out.append(TrendingSongItem(
                     id: item.id,
@@ -2970,10 +3130,23 @@ final class TrendingArtistsService {
         return (cleanCore.isEmpty ? trimmed : cleanCore, combinedSuffix)
     }
 
+    private nonisolated static func isExplicitLiveAlbumName(_ albumLower: String) -> Bool {
+        guard !albumLower.isEmpty else { return false }
+        let markers = [
+            "live at ", "live from ", "live in ", "live on ",
+            "(live", "[live", " - live", ": live",
+            "live album", "live concert", "in concert", "live sessions", "live session", "mtv unplugged"
+        ]
+        return albumLower == "live"
+            || albumLower.hasSuffix(" live")
+            || markers.contains(where: { albumLower.contains($0) })
+    }
+
     /// Returns true if a song is a non-studio alternate version (live, remix, rough mix, video,
     /// instrumental, acoustic, induction, vs. mashup, etc.) that wasn't explicitly asked for in `query`.
-    /// Checks ONLY the version suffix, album name, and artist collaboration credit — NEVER penalizing
-    /// genuine song titles like "Live Forever" or "Video Games". Official remasters always pass.
+    /// Checks ONLY the version suffix, explicit live-album titles, and artist collaboration credit —
+    /// NEVER penalizing genuine studio titles/albums like "Live Forever", "LONG.LIVE.A$AP", or "Video Games".
+    /// Official remasters always pass.
     nonisolated static func hasDisallowedAlternateVersion(
         title: String,
         artist: String,
@@ -2997,8 +3170,15 @@ final class TrendingArtistsService {
             return true
         }
 
+        // Check live albums via explicit live-album phrasing so studio albums like "LONG.LIVE.A$AP"
+        // or "Live Through This" are never rejected.
+        let userRequestedLive = ["live", "concert", "tour", "unplugged", "apollo", "mtv"].contains { qWords.contains($0) }
+        if !userRequestedLive && isExplicitLiveAlbumName(albumLower) {
+            return true
+        }
+
         let conditionalMarkers: [(marker: String, queryTokens: [String], checkAlbum: Bool)] = [
-            ("live", ["live", "concert", "tour", "unplugged", "apollo", "mtv"], true),
+            ("live", ["live", "concert", "tour", "unplugged", "apollo", "mtv"], false),
             ("concert", ["live", "concert"], true),
             ("unplugged", ["unplugged", "acoustic", "live"], true),
             ("induction", ["induction", "live", "hall"], true),
@@ -3011,8 +3191,8 @@ final class TrendingArtistsService {
             ("extended", ["extended", "mix", "remix"], false),
             ("dub", ["dub", "remix", "mix"], false),
             ("radio edit", ["radio", "edit"], false),
-            ("acoustic", ["acoustic", "unplugged"], true),
-            ("instrumental", ["instrumental", "karaoke", "backing"], true),
+            ("acoustic", ["acoustic", "unplugged", "folk", "country", "classical", "jazz", "lofi"], true),
+            ("instrumental", ["instrumental", "karaoke", "backing", "classical", "soundtrack", "ost", "lofi", "lo-fi", "jazz", "ambient", "piano", "scores", "chill"], true),
             ("backing track", ["backing", "instrumental", "karaoke"], true),
             ("demo", ["demo", "rough", "early"], false),
             ("rough mix", ["rough", "demo", "early"], false),
@@ -3028,8 +3208,8 @@ final class TrendingArtistsService {
             ("interview", ["interview", "commentary"], true),
             ("re-recorded", ["rerecorded", "recorded"], false),
             ("video", ["video"], false),
-            ("orchestral", ["orchestral", "symphonic", "orchestra"], false),
-            ("symphonic", ["symphonic", "orchestral"], false),
+            ("orchestral", ["orchestral", "symphonic", "orchestra", "classical", "soundtrack", "ost", "scores"], false),
+            ("symphonic", ["symphonic", "orchestral", "classical", "soundtrack", "ost", "scores"], false),
             ("lullaby", ["lullaby"], true),
             ("8-bit", ["8bit", "chiptune"], true),
             ("ringtone", ["ringtone"], true),
@@ -3038,7 +3218,9 @@ final class TrendingArtistsService {
         ]
 
         for rule in conditionalMarkers {
-            let userRequested = rule.queryTokens.contains { qWords.contains($0) || qLower.contains($0) }
+            let userRequested = rule.queryTokens.contains { tok in
+                tok.contains(" ") || tok.contains("-") ? qLower.contains(tok) : qWords.contains(tok)
+            }
             if userRequested { continue }
 
             if rule.marker.contains(" ") {
@@ -3054,8 +3236,9 @@ final class TrendingArtistsService {
 
     /// Keeps only official studio songs & official remasters unless the user explicitly searched
     /// for an alternate version (e.g. "live", "remix", "acoustic", "instrumental", "cover").
-    /// Uses suffix-aware checks (so "Live Forever" passes!), collapses duplicate compilation copies,
-    /// and suppresses obscure unmarked indie covers when a dominant official artist owns that song title.
+    /// Uses suffix-aware checks (so "Live Forever" passes!), collapses duplicate compilation copies
+    /// while upgrading missing duration/artwork metadata, and suppresses obscure unmarked indie covers
+    /// when a dominant official artist owns that song title.
     nonisolated static func filterOfficialSongs(
         _ songs: [LookupSongMatch],
         query: String,
@@ -3066,7 +3249,7 @@ final class TrendingArtistsService {
         let allowCovers = qWords.contains("cover") || qWords.contains("covers") || qWords.contains("karaoke") || qWords.contains("tribute")
 
         var stage1: [(song: LookupSongMatch, normCore: String, normArtist: String)] = []
-        var seenOfficialKey = Set<String>()
+        var indexByOfficialKey: [String: Int] = [:]
 
         for song in songs {
             if isUnofficialCoverOrTribute(
@@ -3095,7 +3278,7 @@ final class TrendingArtistsService {
             let versionBucket: String
             if suffixLower.contains("remaster") || song.title.lowercased().contains("remaster") {
                 versionBucket = "remaster"
-            } else if suffixLower.contains("live") || albumLower.contains("live") {
+            } else if suffixLower.contains("live") || isExplicitLiveAlbumName(albumLower) {
                 versionBucket = "live"
             } else if suffixLower.contains("remix") || suffixLower.contains("mix") {
                 versionBucket = "remix"
@@ -3107,8 +3290,24 @@ final class TrendingArtistsService {
                 versionBucket = "studio"
             }
             let dedupeKey = "\(normCore)|\(normArtist)|\(versionBucket)"
-            guard !normCore.isEmpty, seenOfficialKey.insert(dedupeKey).inserted else { continue }
+            guard !normCore.isEmpty else { continue }
+            if let existingIdx = indexByOfficialKey[dedupeKey] {
+                let prev = stage1[existingIdx].song
+                let upgradedDur = (prev.durationSeconds ?? 0) > 10 ? prev.durationSeconds : song.durationSeconds
+                let upgradedArt = prev.artworkURL ?? song.artworkURL
+                let upgradedAlbum = prev.albumName ?? song.albumName
+                stage1[existingIdx].song = LookupSongMatch(
+                    id: prev.id,
+                    title: prev.title,
+                    artistName: prev.artistName,
+                    albumName: upgradedAlbum,
+                    durationSeconds: upgradedDur,
+                    artworkURL: upgradedArt
+                )
+                continue
+            }
 
+            indexByOfficialKey[dedupeKey] = stage1.count
             stage1.append((song, normCore, normArtist))
         }
 
@@ -3120,25 +3319,43 @@ final class TrendingArtistsService {
             return stage1.map(\.song)
         }
 
+        func bestPopularityRank(normCore: String, normArtist: String, rawArtist: String) -> Int {
+            let direct = popularityRanks["\(normCore)|\(normArtist)"] ?? 0
+            if direct > 0 { return direct }
+            var best = 0
+            for primary in ArtistDatabase.splitAndCanonicalize(rawArtist) {
+                let pk = ArtistDatabase.normalizeLookupKey(primary)
+                let r = popularityRanks["\(normCore)|\(pk)"] ?? 0
+                if r > best { best = r }
+            }
+            return best
+        }
+
         var topRankByCoreTitle: [String: Int] = [:]
         for item in stage1 {
-            let key = "\(item.normCore)|\(item.normArtist)"
-            let rank = popularityRanks[key] ?? 0
+            let rank = bestPopularityRank(normCore: item.normCore, normArtist: item.normArtist, rawArtist: item.song.artistName)
             if rank > (topRankByCoreTitle[item.normCore] ?? 0) {
                 topRankByCoreTitle[item.normCore] = rank
             }
         }
 
+        let artistStopWords: Set<String> = [
+            "the", "and", "of", "in", "a", "an", "to", "for", "on", "at", "by", "with", "from", "my", "your", "our", "is", "it", "be"
+        ]
         return stage1.compactMap { item in
             let dominantRank = topRankByCoreTitle[item.normCore] ?? 0
             guard dominantRank >= 120_000 else { return item.song }
 
-            let key = "\(item.normCore)|\(item.normArtist)"
-            let rank = popularityRanks[key] ?? 0
+            let rank = bestPopularityRank(normCore: item.normCore, normArtist: item.normArtist, rawArtist: item.song.artistName)
 
-            // Always keep if this artist was explicitly typed in the query.
-            let artistTokens = Set(item.song.artistName.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
-            if !artistTokens.isEmpty && !artistTokens.intersection(qWords).isEmpty {
+            // Always keep if a non-stopword token of this artist was explicitly typed in the query.
+            let artistTokens = Set(
+                ArtistDatabase.normalizeLookupKey(item.song.artistName)
+                    .split(separator: " ")
+                    .map(String.init)
+            ).subtracting(artistStopWords)
+            let significantQWords = qWords.subtracting(artistStopWords)
+            if !artistTokens.isEmpty && !artistTokens.intersection(significantQWords).isEmpty {
                 return item.song
             }
 
@@ -3261,11 +3478,10 @@ final class TrendingArtistsService {
         var durationsByID: [String: Double] = [:]
         for row in rows {
             guard let tidNum = row["trackId"] as? NSNumber,
-                  let ms = (row["trackTimeMillis"] as? NSNumber)?.doubleValue,
-                  ms.isFinite, ms > 10_000 else {
+                  let dur = validITunesMillisDuration(from: row["trackTimeMillis"]) else {
                 continue
             }
-            durationsByID[tidNum.stringValue] = ms / 1000.0
+            durationsByID[tidNum.stringValue] = dur
         }
         return durationsByID
     }
@@ -3325,14 +3541,7 @@ final class TrendingArtistsService {
             let artStr = (albumDict?["cover_xl"] as? String)
                 ?? (albumDict?["cover_big"] as? String)
                 ?? (albumDict?["cover_medium"] as? String)
-            let rawDur = (row["duration"] as? NSNumber)?.doubleValue
-            let isReadable = (row["readable"] as? Bool) ?? true
-            // Drop Deezer preview-only 30s durations (`readable == false` + `duration == 30`) or invalid <= 0 durations.
-            let dur: Double? = {
-                guard let rawDur, rawDur.isFinite, rawDur > 0 else { return nil }
-                if !isReadable && abs(rawDur - 30.0) < 1.0 { return nil }
-                return rawDur
-            }()
+            let dur = validDeezerDuration(from: row)
             let rowID = (row["id"] as? NSNumber)?.stringValue ?? "\(title)|\(artist)"
             out.append(LookupSongMatch(
                 id: "dz-genre-\(rowID)",
@@ -3353,12 +3562,10 @@ final class TrendingArtistsService {
         query: String,
         popularityRanks: [String: Int] = [:]
     ) -> [LookupSongMatch] {
-        let queryTokens = Set(
-            query.lowercased()
-                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                .map(String.init)
-                .filter { $0.count >= 2 }
-        )
+        let normQuery = ArtistDatabase.normalizeLookupKey(query)
+        let rawTokens = normQuery.split(separator: " ").map(String.init)
+        let filteredTokens = rawTokens.filter { $0.count >= 2 }
+        let queryTokens = Set(filteredTokens.isEmpty ? rawTokens : filteredTokens)
         guard !queryTokens.isEmpty, songs.count > 1 else { return songs }
 
         return songs.enumerated().sorted { lhs, rhs in
@@ -3366,24 +3573,22 @@ final class TrendingArtistsService {
             let rCore = splitCoreTitleAndSuffix(rhs.element.title).core
             let lPop = popularityRanks["\(ArtistDatabase.normalizeLookupKey(lCore))|\(ArtistDatabase.normalizeLookupKey(lhs.element.artistName))"] ?? 0
             let rPop = popularityRanks["\(ArtistDatabase.normalizeLookupKey(rCore))|\(ArtistDatabase.normalizeLookupKey(rhs.element.artistName))"] ?? 0
-            let lScore = lookupItemScore(title: lhs.element.title, artist: lhs.element.artistName, queryTokens: queryTokens, originalIndex: lhs.offset) + min(120, lPop / 8_000)
-            let rScore = lookupItemScore(title: rhs.element.title, artist: rhs.element.artistName, queryTokens: queryTokens, originalIndex: rhs.offset) + min(120, rPop / 8_000)
+            let lScore = lookupItemScore(title: lhs.element.title, artist: lhs.element.artistName, normQuery: normQuery, queryTokens: queryTokens, originalIndex: lhs.offset) + min(120, lPop / 8_000)
+            let rScore = lookupItemScore(title: rhs.element.title, artist: rhs.element.artistName, normQuery: normQuery, queryTokens: queryTokens, originalIndex: rhs.offset) + min(120, rPop / 8_000)
             return lScore > rScore
         }.map(\.element)
     }
 
     nonisolated static func rankLookupAlbums(_ albums: [ArtistReleaseItem], query: String) -> [ArtistReleaseItem] {
-        let queryTokens = Set(
-            query.lowercased()
-                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                .map(String.init)
-                .filter { $0.count >= 2 }
-        )
+        let normQuery = ArtistDatabase.normalizeLookupKey(query)
+        let rawTokens = normQuery.split(separator: " ").map(String.init)
+        let filteredTokens = rawTokens.filter { $0.count >= 2 }
+        let queryTokens = Set(filteredTokens.isEmpty ? rawTokens : filteredTokens)
         guard !queryTokens.isEmpty, albums.count > 1 else { return albums }
 
         return albums.enumerated().sorted { lhs, rhs in
-            let lScore = lookupItemScore(title: lhs.element.title, artist: lhs.element.artistName, queryTokens: queryTokens, originalIndex: lhs.offset)
-            let rScore = lookupItemScore(title: rhs.element.title, artist: rhs.element.artistName, queryTokens: queryTokens, originalIndex: rhs.offset)
+            let lScore = lookupItemScore(title: lhs.element.title, artist: lhs.element.artistName, normQuery: normQuery, queryTokens: queryTokens, originalIndex: lhs.offset)
+            let rScore = lookupItemScore(title: rhs.element.title, artist: rhs.element.artistName, normQuery: normQuery, queryTokens: queryTokens, originalIndex: rhs.offset)
             return lScore > rScore
         }.map(\.element)
     }
@@ -3391,14 +3596,21 @@ final class TrendingArtistsService {
     private nonisolated static func lookupItemScore(
         title: String,
         artist: String,
+        normQuery: String,
         queryTokens: Set<String>,
         originalIndex: Int
     ) -> Int {
-        let titleTokens = Set(title.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
-        let artistTokens = Set(artist.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        let normCore = ArtistDatabase.normalizeLookupKey(splitCoreTitleAndSuffix(title).core)
+        let normTitle = ArtistDatabase.normalizeLookupKey(title)
+        let normArtist = ArtistDatabase.normalizeLookupKey(artist)
+        let titleTokens = Set(normTitle.split(separator: " ").map(String.init))
+        let artistTokens = Set(normArtist.split(separator: " ").map(String.init))
         let titleHits = queryTokens.intersection(titleTokens).count
         let artistHits = queryTokens.intersection(artistTokens).count
         var score = (titleHits * 25) + (artistHits * 45)
+        if !normCore.isEmpty && (normCore == normQuery || normTitle == normQuery) {
+            score += 40
+        }
         // Huge bonus when BOTH song/album title AND artist match tokens from the user's query!
         if titleHits > 0 && artistHits > 0 {
             score += 100
@@ -3492,18 +3704,19 @@ final class TrendingArtistsService {
               let results = root["results"] as? [[String: Any]] else {
             return []
         }
-        var seen = Set<String>()
+        var seenTrackIDs = Set<String>()
         return results.compactMap { row in
             guard let title = (row["trackName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !title.isEmpty,
                   let artist = (row["artistName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !artist.isEmpty else { return nil }
-            let dedupeKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))"
-            guard seen.insert(dedupeKey).inserted else { return nil }
-            let tid = (row["trackId"] as? Int).map(String.init) ?? dedupeKey
             let album = row["collectionName"] as? String
-            let millis = row["trackTimeMillis"] as? Double
-            let dur = millis.map { $0 / 1000.0 }
+            let fallbackKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))|\(ArtistDatabase.normalizeLookupKey(album ?? ""))"
+            let tid = (row["trackId"] as? Int).map(String.init) ?? fallbackKey
+            // Dedup only by trackId (or exact title+artist+album) so filterOfficialSongs sees studio rows
+            // even when a live/compilation/karaoke row of the same title/artist appeared earlier in results.
+            guard seenTrackIDs.insert(tid).inserted else { return nil }
+            let dur = validITunesMillisDuration(from: row["trackTimeMillis"])
             let art = (row["artworkUrl100"] as? String)?.replacingOccurrences(of: "100x100", with: "600x600")
             return LookupSongMatch(
                 id: tid,

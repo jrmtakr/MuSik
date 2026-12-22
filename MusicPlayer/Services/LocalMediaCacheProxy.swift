@@ -229,11 +229,19 @@ final class LocalMediaCacheProxy {
             let (tmpDownloadURL, response) = try await prefetchSession.download(for: request)
             defer { try? FileManager.default.removeItem(at: tmpDownloadURL) }
             guard let httpResp = response as? HTTPURLResponse,
-                  (200...299).contains(httpResp.statusCode) else {
+                  httpResp.statusCode == 200 || isCompleteRangeFromZero(
+                      statusCode: httpResp.statusCode,
+                      contentRange: httpResp.value(forHTTPHeaderField: "Content-Range")
+                  ) else {
+                return false
+            }
+            let lowerURL = remoteURL.absoluteString.lowercased()
+            if lowerURL.contains("range=") || lowerURL.contains("bytestart=") || lowerURL.contains("byteend=") {
                 return false
             }
             let mime = (httpResp.mimeType ?? inferredMIME(for: remoteURL)).lowercased()
-            if mime.hasPrefix("text/") || mime.contains("html") || mime.contains("mpegurl") {
+            if mime.hasPrefix("text/") || mime.contains("html") || mime.contains("json")
+                || mime.contains("xml") || mime.contains("mpegurl") || mime.contains("yt-ump") || mime.contains("sabr") {
                 return false
             }
             let attrs = try? FileManager.default.attributesOfItem(atPath: tmpDownloadURL.path)
@@ -241,22 +249,34 @@ final class LocalMediaCacheProxy {
             guard size >= 2048, size <= maxBytes else {
                 return false
             }
+            if httpResp.expectedContentLength > 0 && size != httpResp.expectedContentLength {
+                return false
+            }
+            if let clen = WebMediaDownloader.queryContentLength(from: remoteURL), clen > 0, size != clen {
+                return false
+            }
             if let readFH = try? FileHandle(forReadingFrom: tmpDownloadURL),
-               let head = try? readFH.read(upToCount: 256) {
+               let head = try? readFH.read(upToCount: 512) {
                 try? readFH.close()
-                let headLower = String(decoding: head, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if headLower.hasPrefix("<!doctype html") || headLower.hasPrefix("<html") || headLower.hasPrefix("{\"error\"") {
+                if WebMediaDownloader.isInvalidMediaPayloadHeader(head) {
                     return false
                 }
+            } else {
+                return false
+            }
+            if (mime.contains("mp4") || mime.contains("m4a") || mime.contains("quicktime"))
+                && !FFmpegMediaService.isMP4BoxStructureComplete(at: tmpDownloadURL) {
+                return false
             }
 
             try? FileManager.default.createDirectory(at: proxyCacheDirectory, withIntermediateDirectories: true)
             let binURL = proxyCacheDirectory.appendingPathComponent("\(key).bin")
             let metaURL = proxyCacheDirectory.appendingPathComponent("\(key).meta")
             if !FileManager.default.fileExists(atPath: binURL.path) {
+                // Write .meta BEFORE moving .bin into place so concurrent readers never see nil MIME.
+                try? mime.write(to: metaURL, atomically: true, encoding: .utf8)
                 try FileManager.default.moveItem(at: tmpDownloadURL, to: binURL)
                 MediaManager.ensureLockScreenReadableProtection(at: binURL)
-                try? mime.write(to: metaURL, atomically: true, encoding: .utf8)
                 enforceDiskCacheCap()
                 Task { @MainActor in
                     LocalMediaCacheProxy.shared.refreshCacheSize()
@@ -457,6 +477,14 @@ final class LocalMediaCacheProxy {
         runtimeState.recordUpstreamFailure(statusCode: statusCode, forKey: key)
     }
 
+    nonisolated static func removeCachedEntry(for remoteURL: URL) {
+        let key = cacheKey(for: remoteURL.absoluteString)
+        let bin = proxyCacheDirectory.appendingPathComponent("\(key).bin")
+        let meta = proxyCacheDirectory.appendingPathComponent("\(key).meta")
+        try? FileManager.default.removeItem(at: bin)
+        try? FileManager.default.removeItem(at: meta)
+    }
+
     nonisolated static func cachedMetadata(for remoteURL: URL) -> (dataURL: URL, mimeType: String?)? {
         let key = cacheKey(for: remoteURL.absoluteString)
         let bin = proxyCacheDirectory.appendingPathComponent("\(key).bin")
@@ -471,8 +499,18 @@ final class LocalMediaCacheProxy {
             }
             return nil
         }
+        if let fh = try? FileHandle(forReadingFrom: bin),
+           let head = try? fh.read(upToCount: 512) {
+            try? fh.close()
+            if WebMediaDownloader.isInvalidMediaPayloadHeader(head) {
+                try? FileManager.default.removeItem(at: bin)
+                try? FileManager.default.removeItem(at: meta)
+                return nil
+            }
+        }
         let savedMime = (try? String(contentsOf: meta, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let lowerMime = savedMime?.lowercased(), lowerMime.hasPrefix("text/") || lowerMime.contains("html") {
+        if let lowerMime = savedMime?.lowercased(),
+           lowerMime.hasPrefix("text/") || lowerMime.contains("html") || lowerMime.contains("json") || lowerMime.contains("xml") || lowerMime.contains("mpegurl") || lowerMime.contains("sabr") || lowerMime.contains("yt-ump") {
             try? FileManager.default.removeItem(at: bin)
             try? FileManager.default.removeItem(at: meta)
             return nil
@@ -961,9 +999,18 @@ private final class ProxyStreamContext: @unchecked Sendable {
                 LocalMediaCacheProxy.recordUpstreamFailure(statusCode: httpResp.statusCode, forKey: self.cacheKey)
             } else if (200...299).contains(httpResp.statusCode) {
                 LocalMediaCacheProxy.clearUpstreamFailure(for: self.targetURL)
+                let lowerURL = self.targetURL.absoluteString.lowercased()
+                let isRangeFragmentURL = lowerURL.contains("range=") || lowerURL.contains("bytestart=") || lowerURL.contains("byteend=")
+                let isBlockedCacheMIME = lowerMime.hasPrefix("text/")
+                    || lowerMime.contains("html")
+                    || lowerMime.contains("json")
+                    || lowerMime.contains("xml")
+                    || lowerMime.contains("mpegurl")
+                    || lowerMime.contains("yt-ump")
+                    || lowerMime.contains("sabr")
                 if (httpResp.statusCode == 200 || isCompleteZero),
-                   !lowerMime.hasPrefix("text/"),
-                   !lowerMime.contains("html"),
+                   !isRangeFragmentURL,
+                   !isBlockedCacheMIME,
                    expected <= Self.maxCacheBytes,
                    !FileManager.default.fileExists(atPath: self.cacheBin.path) {
                     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("proxy_\(UUID().uuidString).tmp")
@@ -1017,20 +1064,45 @@ private final class ProxyStreamContext: @unchecked Sendable {
     func handleCompletion(error: Error?) {
         queue.async {
             let tmp = self.tempCacheURL
-            let lengthMatches = self.expectedLength <= 0 || self.writtenBytes >= self.expectedLength
+            let expectedFromQuery = WebMediaDownloader.queryContentLength(from: self.targetURL)
+            let lengthMatches: Bool = {
+                if let clen = expectedFromQuery, clen > 0, self.writtenBytes != clen {
+                    return false
+                }
+                if self.expectedLength > 0 {
+                    return self.writtenBytes == self.expectedLength
+                }
+                // Unknown/chunked upstream Content-Length: only allow commit if container validates cleanly below.
+                return self.writtenBytes >= 2048
+            }()
             var canCommit = self.canCache && error == nil && self.writtenBytes >= 2048 && lengthMatches
             try? self.tempHandle?.close()
             self.tempHandle = nil
             self.tempCacheURL = nil
             self.canCache = false
 
-            if canCommit, let tmp,
-               let readFH = try? FileHandle(forReadingFrom: tmp),
-               let head = try? readFH.read(upToCount: 256) {
-                try? readFH.close()
-                let headLower = String(decoding: head, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if headLower.hasPrefix("<!doctype html") || headLower.hasPrefix("<html") || headLower.hasPrefix("{\"error\"") {
+            if canCommit, let tmp {
+                if let readFH = try? FileHandle(forReadingFrom: tmp),
+                   let head = try? readFH.read(upToCount: 512) {
+                    try? readFH.close()
+                    if WebMediaDownloader.isInvalidMediaPayloadHeader(head) {
+                        canCommit = false
+                    }
+                } else {
                     canCommit = false
+                }
+            }
+            if canCommit, let tmp {
+                let lowerMime = self.mime.lowercased()
+                if lowerMime.contains("mp4") || lowerMime.contains("m4a") || lowerMime.contains("quicktime") {
+                    if !FFmpegMediaService.isMP4BoxStructureComplete(at: tmp) {
+                        canCommit = false
+                    }
+                } else if self.expectedLength <= 0 {
+                    // Chunked/unknown-length non-MP4 stream: verify FFmpeg sees valid complete packets before committing.
+                    if FFmpegMediaService.validateDownloadedMedia(at: tmp, expectedDurationSeconds: nil, requireAudio: false, autoRepairInflatedAAC: false) == nil {
+                        canCommit = false
+                    }
                 }
             }
 
@@ -1038,9 +1110,10 @@ private final class ProxyStreamContext: @unchecked Sendable {
                 try? FileManager.default.createDirectory(at: LocalMediaCacheProxy.proxyCacheDirectory, withIntermediateDirectories: true)
                 if !FileManager.default.fileExists(atPath: self.cacheBin.path) {
                     do {
+                        // Write .meta BEFORE moving .bin into place so concurrent readers never observe missing MIME.
+                        try? self.mime.write(to: self.cacheMeta, atomically: true, encoding: .utf8)
                         try FileManager.default.moveItem(at: tmp, to: self.cacheBin)
                         MediaManager.ensureLockScreenReadableProtection(at: self.cacheBin)
-                        try? self.mime.write(to: self.cacheMeta, atomically: true, encoding: .utf8)
                         DispatchQueue.global(qos: .utility).async {
                             LocalMediaCacheProxy.enforceDiskCacheCap()
                         }

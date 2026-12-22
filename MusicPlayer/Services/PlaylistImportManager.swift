@@ -1252,10 +1252,15 @@ final class PlaylistImportManager {
         // Step 1: Ensure YouTube Video ID
         var videoID = track.youtubeVideoID
         var usedBrowser = false
+        let expectedTrackDuration: Double? = track.durationText.flatMap { PlaylistURLImporter.parseDurationSeconds($0) }
 
         if videoID == nil || videoID?.isEmpty == true {
             if !job.alwaysUseBrowserResolver {
-                videoID = await PlaylistURLImporter.findBestYouTubeVideoID(title: track.title, artist: track.artist)
+                videoID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                    title: track.title,
+                    artist: track.artist,
+                    expectedDurationSeconds: expectedTrackDuration
+                )
                 guard stillValid() else { return }
             }
             if videoID == nil || videoID?.isEmpty == true {
@@ -1446,7 +1451,8 @@ final class PlaylistImportManager {
                     sourceVideoID: resolvedVideoID,
                     preferAudioOnly: effectiveFormat == .audioOnly,
                     flushState: false,
-                    publishToActiveDownloads: false
+                    publishToActiveDownloads: false,
+                    isVerifiedCatalogMetadata: isCatalogPlaylist
                 ) {
                     guard stillValid() else { return }
                     recordImportedTrackSuccess(
@@ -1495,7 +1501,8 @@ final class PlaylistImportManager {
                     sourceVideoID: resolvedVideoID,
                     preferAudioOnly: effectiveFormat == .audioOnly,
                     flushState: false,
-                    publishToActiveDownloads: false
+                    publishToActiveDownloads: false,
+                    isVerifiedCatalogMetadata: isCatalogPlaylist
                 ) {
                     guard stillValid() else { return }
                     recordImportedTrackSuccess(
@@ -1684,6 +1691,7 @@ final class PlaylistImportManager {
         stagedFileURL: URL,
         metadata: BackgroundDownloadTaskMetadata,
         httpStatusCode: Int?,
+        expectedContentLength: Int64 = -1,
         taskIdentifier: Int
     ) async {
         guard isCurrentDownload(trackID: metadata.trackID, jobID: metadata.jobID, taskIdentifier: taskIdentifier) else {
@@ -1695,16 +1703,16 @@ final class PlaylistImportManager {
         lastDownloadProgressAtByTrackID.removeValue(forKey: metadata.trackID)
         downloadStageByTrackID.removeValue(forKey: metadata.trackID)
 
-        let fileSize = (try? stagedFileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: stagedFileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
         let hasBadHTTPStatus = httpStatusCode.map { !(200...299).contains($0) } ?? false
-        let looksLikeHTMLPayload: Bool = {
+        let isTruncated = expectedContentLength > 0 && fileSize < expectedContentLength
+        let looksLikeBadPayload: Bool = {
             guard let fh = try? FileHandle(forReadingFrom: stagedFileURL),
-                  let headData = try? fh.read(upToCount: 256) else { return false }
+                  let headData = try? fh.read(upToCount: 512) else { return true }
             try? fh.close()
-            let lower = String(decoding: headData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return lower.hasPrefix("<!doctype html") || lower.hasPrefix("<html") || lower.hasPrefix("{\"error\"")
+            return WebMediaDownloader.isInvalidMediaPayloadHeader(headData)
         }()
-        if hasBadHTTPStatus || fileSize < 2048 || looksLikeHTMLPayload {
+        if hasBadHTTPStatus || fileSize < 2048 || isTruncated || looksLikeBadPayload {
             try? FileManager.default.removeItem(at: stagedFileURL)
             removePairedVideoURL(forTrackID: metadata.trackID)
             let reason: PlaylistImportFailureReason
@@ -1712,9 +1720,12 @@ final class PlaylistImportManager {
             if let code = httpStatusCode, hasBadHTTPStatus {
                 reason = (code == 403 || code == 429) ? .blockedByYouTube : (code == 404 || code == 410 ? .videoUnavailable : .other)
                 message = "Server returned HTTP \(code)\(code == 403 ? " (forbidden — stream link expired or blocked)" : code == 429 ? " (too many requests)" : "")"
+            } else if isTruncated {
+                reason = .networkError
+                message = "Download cut off early (\(fileSize) of \(expectedContentLength) bytes)"
             } else {
                 reason = .emptyDownload
-                message = "Downloaded file was empty (\(fileSize) bytes)"
+                message = "Downloaded file was empty or invalid (\(fileSize) bytes)"
             }
             handleDownloadFailureOrRetry(metadata: metadata, message: message, reason: reason)
             return
@@ -1728,6 +1739,20 @@ final class PlaylistImportManager {
 
         switch metadata.stage {
         case .pairedAudio:
+            let audioValid = await Task.detached(priority: .utility) {
+                FFmpegMediaService.validateDownloadedMedia(
+                    at: stagedFileURL,
+                    expectedDurationSeconds: metadata.durationSeconds,
+                    requireAudio: true,
+                    autoRepairInflatedAAC: true
+                ) != nil
+            }.value
+            guard audioValid else {
+                try? FileManager.default.removeItem(at: stagedFileURL)
+                removePairedVideoURL(forTrackID: metadata.trackID)
+                handleDownloadFailureOrRetry(metadata: metadata, message: "Downloaded audio track failed integrity verification", reason: .emptyDownload)
+                return
+            }
             if let paired = loadPairedVideoURL(forTrackID: metadata.trackID),
                let track = job.tracks.first(where: { $0.id == metadata.trackID }) {
                 removePairedVideoURL(forTrackID: metadata.trackID)
@@ -1773,27 +1798,78 @@ final class PlaylistImportManager {
                 muxSuccess = false
             }
 
-            let importSource = muxSuccess ? finalURL : stagedFileURL
-            if muxSuccess {
-                try? FileManager.default.removeItem(at: stagedFileURL)
+            try? FileManager.default.removeItem(at: stagedFileURL)
+            guard muxSuccess else {
+                // NEVER import an unmuxed video-only track (silent playback!). Retry or fail cleanly instead.
+                try? FileManager.default.removeItem(at: finalURL)
+                handleDownloadFailureOrRetry(
+                    metadata: metadata,
+                    message: "Could not combine downloaded video and audio tracks",
+                    reason: .conversionFailed
+                )
+                return
             }
-            importStagedMediaAndAdvance(importSource, ext: "mp4", metadata: metadata)
+            let validated = await Task.detached(priority: .utility) {
+                FFmpegMediaService.validateDownloadedMedia(
+                    at: finalURL,
+                    expectedDurationSeconds: metadata.durationSeconds,
+                    requireAudio: true,
+                    autoRepairInflatedAAC: true
+                )
+            }.value
+            guard let validated else {
+                try? FileManager.default.removeItem(at: finalURL)
+                handleDownloadFailureOrRetry(metadata: metadata, message: "Muxed video failed integrity verification", reason: .conversionFailed)
+                return
+            }
+            importStagedMediaAndAdvance(finalURL, ext: "mp4", metadata: metadata, verifiedDuration: validated.durationSeconds)
 
         case .audioExtractFromMP4:
             let m4aURL = Self.stagingDirectoryURL.appendingPathComponent("\(UUID().uuidString)_audio.m4a")
             let remuxed = await Task.detached(priority: .utility) {
                 FFmpegMediaService.remuxAudioTrackToM4A(inputURL: stagedFileURL, outputURL: m4aURL)
             }.value
+            let chosenURL: URL
+            let chosenExt: String
             if remuxed {
                 try? FileManager.default.removeItem(at: stagedFileURL)
-                importStagedMediaAndAdvance(m4aURL, ext: "m4a", metadata: metadata)
+                chosenURL = m4aURL
+                chosenExt = "m4a"
             } else {
                 try? FileManager.default.removeItem(at: m4aURL)
-                importStagedMediaAndAdvance(stagedFileURL, ext: "mp4", metadata: metadata)
+                chosenURL = stagedFileURL
+                chosenExt = "mp4"
             }
+            let validated = await Task.detached(priority: .utility) {
+                FFmpegMediaService.validateDownloadedMedia(
+                    at: chosenURL,
+                    expectedDurationSeconds: metadata.durationSeconds,
+                    requireAudio: true,
+                    autoRepairInflatedAAC: true
+                )
+            }.value
+            guard let validated else {
+                try? FileManager.default.removeItem(at: chosenURL)
+                handleDownloadFailureOrRetry(metadata: metadata, message: "Extracted audio failed integrity verification", reason: .conversionFailed)
+                return
+            }
+            importStagedMediaAndAdvance(chosenURL, ext: chosenExt, metadata: metadata, verifiedDuration: validated.durationSeconds)
 
         case .singleDirect:
-            importStagedMediaAndAdvance(stagedFileURL, ext: metadata.fileExtension, metadata: metadata)
+            let validated = await Task.detached(priority: .utility) {
+                FFmpegMediaService.validateDownloadedMedia(
+                    at: stagedFileURL,
+                    expectedDurationSeconds: metadata.durationSeconds,
+                    requireAudio: true,
+                    autoRepairInflatedAAC: true
+                )
+            }.value
+            guard let validated else {
+                try? FileManager.default.removeItem(at: stagedFileURL)
+                handleDownloadFailureOrRetry(metadata: metadata, message: "Downloaded track failed integrity verification", reason: .emptyDownload)
+                return
+            }
+            importStagedMediaAndAdvance(stagedFileURL, ext: metadata.fileExtension, metadata: metadata, verifiedDuration: validated.durationSeconds)
         }
     }
 
@@ -1841,10 +1917,13 @@ final class PlaylistImportManager {
     private func importStagedMediaAndAdvance(
         _ fileURL: URL,
         ext: String,
-        metadata: BackgroundDownloadTaskMetadata
+        metadata: BackgroundDownloadTaskMetadata,
+        verifiedDuration: Double? = nil
     ) {
         let baseTitle = metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let preferredName = (baseTitle.isEmpty ? metadata.videoID : baseTitle) + ".\(ext)"
+        let platform = sourcePlatform(forJobID: metadata.jobID)
+        let isCatalog = Self.shouldAllowAlternateUploadFallback(for: platform)
 
         let imported = MediaManager.shared.fastImportDownloadedFile(
             from: fileURL,
@@ -1853,10 +1932,11 @@ final class PlaylistImportManager {
             artist: metadata.artist.isEmpty ? nil : metadata.artist,
             uploaderName: metadata.uploader,
             releaseTags: metadata.smallLabels,
-            durationSeconds: metadata.durationSeconds,
+            durationSeconds: (verifiedDuration ?? 0) > 0 ? verifiedDuration : metadata.durationSeconds,
             sourceVideoID: metadata.videoID,
             playlistID: jobs.first(where: { $0.id == metadata.jobID })?.targetPlaylistID,
-            flushState: false
+            flushState: false,
+            isVerifiedCatalogMetadata: isCatalog
         )
 
         if let imported {
@@ -2488,12 +2568,14 @@ final class PlaylistImportManager {
             }
 
             let httpStatus = (downloadTask.response as? HTTPURLResponse)?.statusCode
+            let expectedLen = downloadTask.response?.expectedContentLength ?? -1
             let taskID = downloadTask.taskIdentifier
             Task { @MainActor [weak self] in
                 await self?.manager?.handleBackgroundDownloadFinished(
                     stagedFileURL: stagedURL,
                     metadata: meta,
                     httpStatusCode: httpStatus,
+                    expectedContentLength: expectedLen,
                     taskIdentifier: taskID
                 )
             }
