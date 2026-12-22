@@ -2750,8 +2750,8 @@ final class MediaManager {
                 adoptedItem.artist = entry.artist
                 changedMeta = true
             }
+            let streamTitle = remoteTrackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             if (entry.title?.isEmpty ?? true),
-               let streamTitle = remoteTrackTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
                !streamTitle.isEmpty {
                 entry.title = streamTitle
                 adoptedItem.metadataTitle = streamTitle
@@ -6630,7 +6630,10 @@ final class MediaManager {
         var protected = Set<String>()
         if let cur = currentItem?.relativePath { protected.insert(cur) }
         if let restore = pendingRestoreRelativePath { protected.insert(restore) }
-        if let idActive = SongIdentificationService.shared.activePath { protected.insert(idActive) }
+        if Thread.isMainThread,
+           let idActive = MainActor.assumeIsolated({ SongIdentificationService.shared.activePath }) {
+            protected.insert(idActive)
+        }
         for path in upNextPaths { protected.insert(path) }
         for path in manualQueuePaths { protected.insert(path) }
         return protected
