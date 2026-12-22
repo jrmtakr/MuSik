@@ -2284,7 +2284,7 @@ final class DiscoverQueueService {
             if excludedNorms.contains(norm) { continue }
 
             let artURL = URL(string: "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg")
-            let durText = durSec.map { formatDurationText($0) }
+            let durText = formatDurationText(durSec)
             out.append(DiscoverQueueItem(
                 id: vid,
                 videoID: vid,
