@@ -5278,4 +5278,160 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(PartyQueueService.isStaleTransientEvent(eventTimestamp: now - 2, serverTime: now - 25, now: now))
         XCTAssertFalse(PartyQueueService.isStaleTransientEvent(eventTimestamp: now - 5, serverTime: now - 4, now: now))
     }
+
+    func testEqualizerHEAACAndDoubleDurationGuard() {
+        // Explicit HE-AAC v1/v2 SBR formats MUST be rejected by EqualizerAudioPlayer so MediaManager
+        // seamlessly plays them via AVPlayer with accurate duration and full SBR high frequencies.
+        XCTAssertTrue(EqualizerAudioPlayer.isHEAACFormatID(kAudioFormatMPEG4AAC_HE))
+        XCTAssertTrue(EqualizerAudioPlayer.isHEAACFormatID(kAudioFormatMPEG4AAC_HE_V2))
+        XCTAssertFalse(EqualizerAudioPlayer.isHEAACFormatID(kAudioFormatMPEG4AAC))
+
+        // Implicit-SBR 2x duration mismatches (e.g. Get Em High 9:38 vs 4:49, Last Call 25:20 vs 12:40) MUST trip guard.
+        XCTAssertTrue(EqualizerAudioPlayer.hasMismatchedFrameDuration(audioFileDuration: 578.0, containerDuration: 289.0))
+        XCTAssertTrue(EqualizerAudioPlayer.hasMismatchedFrameDuration(audioFileDuration: 1520.0, containerDuration: 760.0))
+
+        // Normal AAC-LC files match container duration closely and continue playing through EqualizerAudioPlayer.
+        XCTAssertFalse(EqualizerAudioPlayer.hasMismatchedFrameDuration(audioFileDuration: 289.2, containerDuration: 289.0))
+        XCTAssertFalse(EqualizerAudioPlayer.hasMismatchedFrameDuration(audioFileDuration: 180.0, containerDuration: nil))
+
+        // ISO 14496-3 AudioSpecificConfig parsing & inflated 2x .m4a duration header detection:
+        // AAC-LC 44100 Hz stereo -> AOT=2 (00010), freqIdx=4 (0100), ch=2 (0010) -> [0x12, 0x10]
+        let aacLC44k = FFmpegMediaService.parseAACAudioSpecificConfig([0x12, 0x10])
+        XCTAssertEqual(aacLC44k?.coreSampleRate, 44100)
+        XCTAssertEqual(aacLC44k?.coreSamplesPerFrame, 1024)
+        XCTAssertEqual(aacLC44k?.isExplicitSBR, false)
+
+        // Implicit-SBR HE-AAC 22050 Hz core / 44100 Hz SBR -> AOT=2 (00010), freqIdx=7 (0111), ch=2 -> [0x13, 0x90]
+        let heAAC22k = FFmpegMediaService.parseAACAudioSpecificConfig([0x13, 0x90])
+        XCTAssertEqual(heAAC22k?.coreSampleRate, 22050)
+        XCTAssertEqual(heAAC22k?.coreSamplesPerFrame, 1024)
+        XCTAssertEqual(heAAC22k?.isExplicitSBR, false)
+
+        // Get Em High (4:49 = 289s -> 6223 HE-AAC packets) claiming 9:38 (578s) MUST be detected & return ~289s.
+        let repairedGetEmHigh = FFmpegMediaService.detectInflatedAACDuration(
+            claimedDuration: 578.0,
+            packetCount: 6223,
+            coreSampleRate: 22050,
+            coreSamplesPerFrame: 1024
+        )
+        XCTAssertNotNil(repairedGetEmHigh)
+        XCTAssertEqual(repairedGetEmHigh ?? 0, 289.0, accuracy: 0.2)
+
+        // Last Call (12:40 = 760s -> 16365 HE-AAC packets) claiming 25:20 (1520s) MUST be detected & return ~760s.
+        let repairedLastCall = FFmpegMediaService.detectInflatedAACDuration(
+            claimedDuration: 1520.0,
+            packetCount: 16365,
+            coreSampleRate: 22050,
+            coreSamplesPerFrame: 1024
+        )
+        XCTAssertNotNil(repairedLastCall)
+        XCTAssertEqual(repairedLastCall ?? 0, 760.0, accuracy: 0.2)
+
+        // Healthy AAC-LC 4:49 (12446 packets at 44100 Hz) claiming 4:49 MUST NOT be flagged.
+        XCTAssertNil(
+            FFmpegMediaService.detectInflatedAACDuration(
+                claimedDuration: 289.0,
+                packetCount: 12446,
+                coreSampleRate: 44100,
+                coreSamplesPerFrame: 1024
+            )
+        )
+    }
+
+    func testYouTubeHLSMasterManifestPrefersAACLCGroup234OverHEAACGroup233() throws {
+        // Real YouTube VISIONOS HLS master playlists emit the SAME 1080p video URL twice:
+        // first with HE-AAC group 233 (mp4a.40.5, 48kbps) and second with AAC-LC group 234 (mp4a.40.2, 128kbps).
+        let manifest = """
+        #EXTM3U
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="233",NAME="English original (default)",DEFAULT=YES,URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/233/index.m3u8"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="234",NAME="English original (default)",DEFAULT=YES,URI="https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=2400000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.5",AUDIO="233"
+        https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/270/index.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="234"
+        https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/270/index.m3u8
+        """
+        let baseURL = try XCTUnwrap(URL(string: "https://manifest.googlevideo.com/api/manifest/hls_variant/index.m3u8"))
+
+        let audioOnlySelection = WebMediaDownloader.resolveMasterHLSAudioSelection(
+            manifestText: manifest,
+            baseURL: baseURL,
+            audioOnly: true
+        )
+        XCTAssertEqual(audioOnlySelection.variant?.audioGroupID, "234")
+        XCTAssertEqual(audioOnlySelection.audioURL?.absoluteString, "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8")
+
+        let videoSelection = WebMediaDownloader.resolveMasterHLSAudioSelection(
+            manifestText: manifest,
+            baseURL: baseURL,
+            audioOnly: false
+        )
+        XCTAssertEqual(videoSelection.variant?.audioGroupID, "234")
+        XCTAssertEqual(videoSelection.audioURL?.absoluteString, "https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/index.m3u8")
+    }
+
+    func testSmartLookupSectionOrderingAdaptsToArtistSongAndAlbumIntent() {
+        let kanyeArtist = LookupArtistMatch(name: "Kanye West", genre: "Hip-Hop/Rap", iTunesArtistID: 2715720, artworkURL: nil)
+        let brunoArtist = LookupArtistMatch(name: "Bruno Mars", genre: "Pop", iTunesArtistID: 278873078, artworkURL: nil)
+        let yesArtist = LookupArtistMatch(name: "Yes", genre: "Rock", iTunesArtistID: 155913, artworkURL: nil)
+
+        let collegeDropoutAlbum = ArtistReleaseItem(
+            collectionId: 1,
+            title: "The College Dropout",
+            artistName: "Kanye West",
+            releaseDate: nil,
+            releaseYearText: "2004",
+            artworkURL: nil,
+            trackCount: 21,
+            genre: "Hip-Hop/Rap",
+            isSingleOrEP: false
+        )
+        let roundaboutSingle = ArtistReleaseItem(
+            collectionId: 2,
+            title: "Roundabout - Single",
+            artistName: "Done Again",
+            releaseDate: nil,
+            releaseYearText: "2012",
+            artworkURL: nil,
+            trackCount: 1,
+            genre: "Rock",
+            isSingleOrEP: true
+        )
+
+        let getEmHigh = LookupSongMatch(id: "s1", title: "Get Em High (feat. Talib Kweli & Common)", artistName: "Kanye West", albumName: "The College Dropout", durationSeconds: 289, artworkURL: nil)
+        let lastCall = LookupSongMatch(id: "s2", title: "Last Call", artistName: "Kanye West", albumName: "The College Dropout", durationSeconds: 760, artworkURL: nil)
+        let stronger = LookupSongMatch(id: "s3", title: "Stronger", artistName: "Kanye West", albumName: "Graduation", durationSeconds: 312, artworkURL: nil)
+        let roundabout = LookupSongMatch(id: "s4", title: "Roundabout", artistName: "Yes", albumName: "Fragile", durationSeconds: 515, artworkURL: nil)
+        let lonelyHeart = LookupSongMatch(id: "s5", title: "Owner of a Lonely Heart", artistName: "Yes", albumName: "90125", durationSeconds: 268, artworkURL: nil)
+        let yesSong = LookupSongMatch(id: "s6", title: "Yes", artistName: "Shekinah Glory Ministry", albumName: "Yes", durationSeconds: 240, artworkURL: nil)
+
+        // 1. Artist queries put Artists at the top.
+        let kanyeResults = LookupCatalogResults(artists: [kanyeArtist], albums: [collegeDropoutAlbum], songs: [stronger, getEmHigh])
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "Kanye West", results: kanyeResults).first, .artists)
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "kanye", results: kanyeResults).first, .artists)
+
+        let brunoResults = LookupCatalogResults(artists: [brunoArtist], albums: [], songs: [LookupSongMatch(id: "b1", title: "Locked Out of Heaven", artistName: "Bruno Mars", albumName: nil, durationSeconds: 233, artworkURL: nil)])
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "Bruno Mars", results: brunoResults).first, .artists)
+
+        // Known artist name that also equals a song title still prioritizes Artists.
+        let yesResults = LookupCatalogResults(artists: [yesArtist], albums: [roundaboutSingle], songs: [yesSong, roundabout])
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "Yes", results: yesResults).first, .artists)
+
+        // 2. Song queries & "song + artist" queries put Songs at the top.
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "Get Em High", results: kanyeResults).first, .songs)
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "Get Em High Kanye", results: kanyeResults).first, .songs)
+
+        let lastCallResults = LookupCatalogResults(artists: [kanyeArtist], albums: [collegeDropoutAlbum], songs: [lastCall])
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "Last Call Kanye West", results: lastCallResults).first, .songs)
+
+        let roundaboutResults = LookupCatalogResults(artists: [yesArtist], albums: [roundaboutSingle], songs: [roundabout])
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "Roundabout Yes", results: roundaboutResults).first, .songs)
+
+        let lonelyResults = LookupCatalogResults(artists: [yesArtist], albums: [], songs: [lonelyHeart])
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "Owner of a Lonely Heart", results: lonelyResults).first, .songs)
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "Stronger by Kanye", results: kanyeResults).first, .songs)
+
+        // 3. Full album queries put Albums at the top.
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "The College Dropout", results: kanyeResults).first, .albums)
+        XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "College Dropout Kanye", results: kanyeResults).first, .albums)
+    }
 }

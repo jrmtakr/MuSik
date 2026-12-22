@@ -178,6 +178,43 @@ final class WebMediaDownloader {
     @ObservationIgnored private var activeURLTasks: [UUID: URLSessionTask] = [:]
     @ObservationIgnored private var activeAsyncTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var youtubeFallbackContextByURL: [URL: YouTubeFallbackContext] = [:]
+    @ObservationIgnored private var activeVideoIDByDownloadID: [UUID: String] = [:]
+    @ObservationIgnored private var activeTrackKeyByDownloadID: [UUID: String] = [:]
+
+    func isDownloadAlreadyActive(url: URL, videoID: String? = nil, title: String? = nil) -> Bool {
+        let cleanURL = cleanedStreamURLIfRangeFragment(url)
+        if activeDownloads.contains(where: { $0.sourceURL == url || $0.sourceURL == cleanURL }) {
+            return true
+        }
+        if let vid = videoID?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty,
+           activeVideoIDByDownloadID.values.contains(vid) {
+            return true
+        }
+        if let title, !title.isEmpty {
+            let trackKey = ArtistDatabase.normalizeLookupKey(title)
+            if trackKey.count >= 3, activeTrackKeyByDownloadID.values.contains(trackKey) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func registerActiveDownloadTracking(id: UUID, videoID: String?, title: String?) {
+        if let vid = videoID?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+            activeVideoIDByDownloadID[id] = vid
+        }
+        if let title, !title.isEmpty {
+            let trackKey = ArtistDatabase.normalizeLookupKey(title)
+            if trackKey.count >= 3 {
+                activeTrackKeyByDownloadID[id] = trackKey
+            }
+        }
+    }
+
+    private func clearActiveDownloadTracking(id: UUID) {
+        activeVideoIDByDownloadID.removeValue(forKey: id)
+        activeTrackKeyByDownloadID.removeValue(forKey: id)
+    }
 
     @ObservationIgnored private lazy var delegateProxy = DownloadDelegateProxy(owner: self)
 
@@ -372,7 +409,8 @@ final class WebMediaDownloader {
         maxDurationMinutes: Int = 0,
         destinationFolder: String = "",
         youTubeVideoID: String? = nil,
-        allowAlternateFallback: Bool = false
+        allowAlternateFallback: Bool = false,
+        isFallbackAttempt: Bool = false
     ) {
         let preferAudioOnly = AppSettings.shouldCacheAudioOnly(isOnCellular: NetworkStatus.shared.isOnCellular)
         let resolvedChoice = Self.preferredStreamForCaching(
@@ -387,6 +425,9 @@ final class WebMediaDownloader {
         let cleanMainURL = cleanedStreamURLIfRangeFragment(media.url)
         let extractedID = youTubeVideoID
             ?? media.referer.flatMap(URL.init(string:)).flatMap { YouTubeStreamResolver.extractVideoID(from: $0) }
+        if !isFallbackAttempt && isDownloadAlreadyActive(url: media.url, videoID: extractedID, title: media.title) {
+            return
+        }
         if let vid = extractedID, !vid.isEmpty {
             var ctx = youtubeFallbackContextByURL[media.url]
                 ?? youtubeFallbackContextByURL[cleanMainURL]
@@ -479,6 +520,8 @@ final class WebMediaDownloader {
         let maxSec = maxDurationMinutes > 0 ? Double(maxDurationMinutes * 60) : nil
 
         activeDownloads.append(BrowserDownloadItem(id: downloadID, title: cleanTitle, sourceURL: url, progress: 0, isHLS: true))
+        let hlsVID = youtubeFallbackContextByURL[url]?.videoID ?? youtubeFallbackContextByURL[targetURL]?.videoID
+        registerActiveDownloadTracking(id: downloadID, videoID: hlsVID, title: title ?? cleanTitle)
         MediaManager.shared.statusMessage = "Downloading \(cleanTitle)..."
 
         let asyncTask = Task {
@@ -496,6 +539,7 @@ final class WebMediaDownloader {
                 audioOnly: audioOnly
             )
             activeAsyncTasks.removeValue(forKey: downloadID)
+            clearActiveDownloadTracking(id: downloadID)
 
             if !handledBySegmentPipeline && !Task.isCancelled {
                 // Keep finalization active while handing off placeholder to AVAssetDownloadURLSession fallback
@@ -554,6 +598,8 @@ final class WebMediaDownloader {
         let downloadID = UUID()
         let mergedHeaders = enrichedHeaders(headers, for: cleanVideo)
         activeDownloads.append(BrowserDownloadItem(id: downloadID, title: cleanTitle, sourceURL: cleanVideo, progress: 0.02, isHLS: false))
+        let muxVID = youtubeFallbackContextByURL[cleanVideo]?.videoID ?? youtubeFallbackContextByURL[videoURL]?.videoID
+        registerActiveDownloadTracking(id: downloadID, videoID: muxVID, title: title ?? cleanTitle)
         MediaManager.shared.statusMessage = "Downloading HD \(cleanTitle)..."
 
         let session = ephemeralDataSession
@@ -562,6 +608,7 @@ final class WebMediaDownloader {
                 beginFinalization()
                 activeAsyncTasks.removeValue(forKey: downloadID)
                 activeDownloads.removeAll { $0.id == downloadID }
+                clearActiveDownloadTracking(id: downloadID)
                 endFinalization()
             }
 
@@ -1198,6 +1245,20 @@ final class WebMediaDownloader {
                             expectedTotal = parsedTotal
                         }
                     }
+                    // If the server ignored our Range header and returned a full 200 OK payload from byte 0
+                    // (not YouTube's `?range=` query slices, which always return HTTP 200 for a requested slice),
+                    // replace the file cleanly from byte 0 and mark EOF so it can never append the track twice.
+                    if http.statusCode == 200 && !useQueryRange {
+                        try handle.truncate(atOffset: 0)
+                        try handle.seek(toOffset: 0)
+                        try handle.write(contentsOf: data)
+                        offset = Int64(data.count)
+                        chunkWritten = true
+                        hitEOF = true
+                        onProgress?(0.99)
+                        break
+                    }
+                    let requestedLen = endByte - offset + 1
                     try handle.write(contentsOf: data)
                     offset += Int64(data.count)
                     chunkWritten = true
@@ -1207,7 +1268,7 @@ final class WebMediaDownloader {
                         let mb = Double(offset) / (1024.0 * 1024.0)
                         onProgress?(min(0.92, mb / (mb + 8.0)))
                     }
-                    if Int64(data.count) < (endByte - (offset - Int64(data.count)) + 1), expectedTotal == nil {
+                    if Int64(data.count) < requestedLen, expectedTotal == nil {
                         hitEOF = true
                     }
                     break
@@ -1298,11 +1359,13 @@ final class WebMediaDownloader {
             if (try? FileManager.default.copyItem(at: cachedProxy.dataURL, to: tempCopy)) != nil {
                 activeDownloads.append(BrowserDownloadItem(id: downloadID, title: cleanTitle, sourceURL: normalizedURL, progress: 0.9, isHLS: false))
                 let cleanVID = youtubeFallbackContextByURL[normalizedURL]?.videoID ?? youtubeFallbackContextByURL[url]?.videoID
+                registerActiveDownloadTracking(id: downloadID, videoID: cleanVID, title: title ?? cleanTitle)
                 let asyncTask = Task {
                     defer {
                         beginFinalization()
                         activeAsyncTasks.removeValue(forKey: downloadID)
                         activeDownloads.removeAll { $0.id == downloadID }
+                        clearActiveDownloadTracking(id: downloadID)
                         endFinalization()
                     }
                     if let maxSec, knownDurationSeconds == nil,
@@ -1344,6 +1407,8 @@ final class WebMediaDownloader {
             let lowerQ = normalizedURL.absoluteString.lowercased()
             let inferredExt = (lowerQ.contains("mime=audio") || lowerQ.contains("mime%3daudio")) ? "m4a" : "mp4"
             activeDownloads.append(BrowserDownloadItem(id: downloadID, title: cleanTitle, sourceURL: normalizedURL, progress: 0.02, isHLS: false))
+            let directVID = youtubeFallbackContextByURL[normalizedURL]?.videoID ?? youtubeFallbackContextByURL[url]?.videoID
+            registerActiveDownloadTracking(id: downloadID, videoID: directVID, title: title ?? cleanTitle)
             MediaManager.shared.statusMessage = "Downloading \(cleanTitle)..."
             let session = ephemeralDataSession
             let asyncTask = Task {
@@ -1351,6 +1416,7 @@ final class WebMediaDownloader {
                     beginFinalization()
                     activeAsyncTasks.removeValue(forKey: downloadID)
                     activeDownloads.removeAll { $0.id == downloadID }
+                    clearActiveDownloadTracking(id: downloadID)
                     endFinalization()
                 }
                 let pageRef = pageURL ?? headers?["Referer"].flatMap(URL.init(string:))
@@ -1725,6 +1791,7 @@ final class WebMediaDownloader {
         activeURLTasks.removeValue(forKey: id)
         downloadMeta.removeValue(forKey: id)
         activeDownloads.removeAll { $0.id == id }
+        clearActiveDownloadTracking(id: id)
     }
 
     // MARK: - Private HLS Segment Downloader + FFmpeg Remuxer
@@ -1807,16 +1874,18 @@ final class WebMediaDownloader {
         if initialParsed.isMaster {
             guard let chosenVariant = Self.selectPreferredHLSVariant(
                 from: initialParsed.variants,
-                minimumBitrate: minimumBitrate
+                minimumBitrate: minimumBitrate,
+                preferAudioOnly: audioOnly
             ) else { return nil }
             guard let chosenURL = chosenVariant.variantURL else { return nil }
             guard let subText = await fetchText(from: chosenURL, headers: headers) else { return nil }
             parsedVideo = parseM3U8(text: subText, baseURL: chosenURL)
-            if let groupID = chosenVariant.audioGroupID {
-                separateAudioURL = initialParsed.audioGroupURLs[groupID]
-            } else {
-                separateAudioURL = initialParsed.audioGroupURLs.values.first
-            }
+            separateAudioURL = Self.preferredHLSAudioGroupURL(
+                for: chosenVariant,
+                variants: initialParsed.variants,
+                audioGroupURLs: initialParsed.audioGroupURLs,
+                audioOnly: audioOnly
+            )
         }
 
         if parsedVideo.hasUnsupportedEncryption || parsedVideo.isLiveWithoutEndList || parsedVideo.segments.isEmpty {
@@ -2271,13 +2340,17 @@ final class WebMediaDownloader {
     }
 
     private func parseM3U8(text: String, baseURL: URL) -> ParsedHLSMedia {
+        Self.parseM3U8Static(text: text, baseURL: baseURL)
+    }
+
+    nonisolated private static func parseM3U8Static(text: String, baseURL: URL) -> ParsedHLSMedia {
         let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
 
         if lines.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF") }) {
             var audioGroupURLs: [String: URL] = [:]
             var audioGroupDefaults: Set<String> = []
             for line in lines where line.hasPrefix("#EXT-X-MEDIA:") {
-                let attrs = parseM3U8Attributes(String(line.dropFirst("#EXT-X-MEDIA:".count)))
+                let attrs = Self.parseM3U8Attributes(String(line.dropFirst("#EXT-X-MEDIA:".count)))
                 guard attrs["TYPE"]?.uppercased() == "AUDIO",
                       let groupID = attrs["GROUP-ID"], !groupID.isEmpty,
                       let rawURI = attrs["URI"],
@@ -2299,7 +2372,7 @@ final class WebMediaDownloader {
             while idx < lines.count {
                 let line = lines[idx]
                 if line.hasPrefix("#EXT-X-STREAM-INF:") {
-                    let attrs = parseM3U8Attributes(String(line.dropFirst("#EXT-X-STREAM-INF:".count)))
+                    let attrs = Self.parseM3U8Attributes(String(line.dropFirst("#EXT-X-STREAM-INF:".count)))
                     var j = idx + 1
                     while j < lines.count && (lines[j].isEmpty || lines[j].hasPrefix("#")) {
                         j += 1
@@ -2319,7 +2392,13 @@ final class WebMediaDownloader {
                         let resLabel = h > 0 ? "\(h)p" : (attrs["NAME"] ?? "Quality \(variants.count + 1)")
                         let label = mbps.isEmpty ? resLabel : "\(resLabel) • \(mbps)"
                         let audioGroupID = attrs["AUDIO"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if seen.insert(resolved.absoluteString).inserted {
+                        let codecsAttr = attrs["CODECS"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        // Include audioGroupID and codecs in the dedup key: YouTube's HLS master playlist emits
+                        // the SAME video URL twice — first paired with HE-AAC (group 233, mp4a.40.5, 48kbps)
+                        // and second paired with AAC-LC (group 234, mp4a.40.2, 128kbps). Deduping by URL alone
+                        // silently dropped every AAC-LC variant and forced HE-AAC SBR downloads!
+                        let dedupKey = "\(resolved.absoluteString)|\(audioGroupID ?? "")|\(codecsAttr.lowercased())"
+                        if seen.insert(dedupKey).inserted {
                             variants.append(
                                 HLSQualityVariant(
                                     id: "m\(variants.count)",
@@ -2329,7 +2408,7 @@ final class WebMediaDownloader {
                                     peakBitrate: bandwidth,
                                     variantURL: resolved,
                                     audioGroupID: audioGroupID?.isEmpty == false ? audioGroupID : nil,
-                                    codecs: attrs["CODECS"]
+                                    codecs: codecsAttr.isEmpty ? nil : codecsAttr
                                 )
                             )
                         }
@@ -2374,12 +2453,12 @@ final class WebMediaDownloader {
             } else if line == "#EXT-X-ENDLIST" {
                 hasEndList = true
             } else if line.hasPrefix("#EXT-X-MAP:") {
-                let attrs = parseM3U8Attributes(String(line.dropFirst("#EXT-X-MAP:".count)))
+                let attrs = Self.parseM3U8Attributes(String(line.dropFirst("#EXT-X-MAP:".count)))
                 if let rawURI = attrs["URI"], let url = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL {
                     mapURL = url
                 }
             } else if line.hasPrefix("#EXT-X-KEY:") {
-                let attrs = parseM3U8Attributes(String(line.dropFirst("#EXT-X-KEY:".count)))
+                let attrs = Self.parseM3U8Attributes(String(line.dropFirst("#EXT-X-KEY:".count)))
                 let method = attrs["METHOD"]?.uppercased() ?? "NONE"
                 if method == "NONE" {
                     currentKeyMethod = nil
@@ -2442,7 +2521,8 @@ final class WebMediaDownloader {
 
     nonisolated static func selectPreferredHLSVariant(
         from variants: [HLSQualityVariant],
-        minimumBitrate: Double? = nil
+        minimumBitrate: Double? = nil,
+        preferAudioOnly: Bool = false
     ) -> HLSQualityVariant? {
         guard !variants.isEmpty else { return nil }
         if let minimumBitrate, minimumBitrate > 0 {
@@ -2453,11 +2533,14 @@ final class WebMediaDownloader {
         let compatible = basePool.filter { isMP4CompatibleHLSVideoVariant($0) }
         let pool = compatible.isEmpty ? basePool : compatible
         return pool.max { lhs, rhs in
+            let lhsAACLC = !(lhs.codecs?.lowercased().contains("mp4a.40.5") ?? false)
+            let rhsAACLC = !(rhs.codecs?.lowercased().contains("mp4a.40.5") ?? false)
+            if preferAudioOnly && lhsAACLC != rhsAACLC {
+                return !lhsAACLC && rhsAACLC
+            }
             if lhs.height != rhs.height {
                 return lhs.height < rhs.height
             }
-            let lhsAACLC = !(lhs.codecs?.lowercased().contains("mp4a.40.5") ?? false)
-            let rhsAACLC = !(rhs.codecs?.lowercased().contains("mp4a.40.5") ?? false)
             if lhsAACLC != rhsAACLC {
                 return !lhsAACLC && rhsAACLC
             }
@@ -2465,7 +2548,63 @@ final class WebMediaDownloader {
         }
     }
 
-    private func parseM3U8Attributes(_ input: String) -> [String: String] {
+    /// Selects the highest-compatibility AAC-LC separate audio group URL from a master HLS manifest,
+    /// avoiding HE-AAC SBR (group 233 / mp4a.40.5) whenever an AAC-LC group (e.g. group 234 / mp4a.40.2) exists.
+    nonisolated static func preferredHLSAudioGroupURL(
+        for chosenVariant: HLSQualityVariant,
+        variants: [HLSQualityVariant],
+        audioGroupURLs: [String: URL],
+        audioOnly: Bool
+    ) -> URL? {
+        guard !audioGroupURLs.isEmpty else { return nil }
+        let chosenIsHEAAC = chosenVariant.codecs?.lowercased().contains("mp4a.40.5") == true
+        if !chosenIsHEAAC, let groupID = chosenVariant.audioGroupID, let url = audioGroupURLs[groupID] {
+            return url
+        }
+        // If chosen variant uses HE-AAC (mp4a.40.5) or has no audioGroupID, look for an AAC-LC variant's group.
+        if let aacLCVariant = variants.first(where: { variant in
+            guard let gid = variant.audioGroupID, audioGroupURLs[gid] != nil else { return false }
+            let codecs = variant.codecs?.lowercased() ?? ""
+            return codecs.contains("mp4a.40.2") || (!codecs.isEmpty && !codecs.contains("mp4a.40.5"))
+        }), let gid = aacLCVariant.audioGroupID, let url = audioGroupURLs[gid] {
+            if audioOnly || chosenVariant.audioGroupID == nil || chosenIsHEAAC {
+                return url
+            }
+        }
+        if let groupID = chosenVariant.audioGroupID, let url = audioGroupURLs[groupID] {
+            return url
+        }
+        // Deterministic fallback: prefer non-233 / higher group IDs (e.g. "234" over "233").
+        let sortedKeys = audioGroupURLs.keys.sorted { lhs, rhs in
+            let lIs233 = lhs == "233" || lhs.hasPrefix("233")
+            let rIs233 = rhs == "233" || rhs.hasPrefix("233")
+            if lIs233 != rIs233 { return !lIs233 }
+            return lhs > rhs
+        }
+        return sortedKeys.first.flatMap { audioGroupURLs[$0] }
+    }
+
+    /// Testable helper that parses a master M3U8 manifest and returns the chosen variant + separate audio URL.
+    nonisolated static func resolveMasterHLSAudioSelection(
+        manifestText: String,
+        baseURL: URL,
+        audioOnly: Bool
+    ) -> (variant: HLSQualityVariant?, audioURL: URL?) {
+        let parsed = parseM3U8Static(text: manifestText, baseURL: baseURL)
+        guard parsed.isMaster,
+              let chosen = selectPreferredHLSVariant(from: parsed.variants, preferAudioOnly: audioOnly) else {
+            return (nil, nil)
+        }
+        let audioURL = preferredHLSAudioGroupURL(
+            for: chosen,
+            variants: parsed.variants,
+            audioGroupURLs: parsed.audioGroupURLs,
+            audioOnly: audioOnly
+        )
+        return (chosen, audioURL)
+    }
+
+    nonisolated private static func parseM3U8Attributes(_ input: String) -> [String: String] {
         var dict: [String: String] = [:]
         let pattern = #"([A-Z0-9-]+)=("[^"]*"|[^,]+)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return dict }
@@ -2492,7 +2631,7 @@ final class WebMediaDownloader {
         return iv
     }
 
-    private static func parseHexData(_ raw: String) -> Data? {
+    nonisolated private static func parseHexData(_ raw: String) -> Data? {
         var hex = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if hex.lowercased().hasPrefix("0x") { hex = String(hex.dropFirst(2)) }
         if hex.count < 32 { hex = String(repeating: "0", count: 32 - hex.count) + hex }
@@ -2697,7 +2836,8 @@ final class WebMediaDownloader {
                 maxDurationMinutes: maxDurationMinutes,
                 destinationFolder: destinationFolder,
                 youTubeVideoID: ctx?.videoID,
-                allowAlternateFallback: ctx?.allowAlternateFallback ?? false
+                allowAlternateFallback: ctx?.allowAlternateFallback ?? false,
+                isFallbackAttempt: true
             )
             return
         }
@@ -2803,7 +2943,8 @@ final class WebMediaDownloader {
                             maxDurationMinutes: maxDurationMinutes,
                             destinationFolder: destinationFolder,
                             youTubeVideoID: ctx.videoID,
-                            allowAlternateFallback: ctx.allowAlternateFallback
+                            allowAlternateFallback: ctx.allowAlternateFallback,
+                            isFallbackAttempt: true
                         )
                         return
                     }

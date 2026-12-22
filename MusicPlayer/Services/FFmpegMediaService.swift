@@ -16,6 +16,7 @@ struct FFmpegMediaInfo {
     let hasAudio: Bool
     let videoWidth: Int
     let videoHeight: Int
+    let hasInflatedDurationHeader: Bool
 }
 
 enum FFmpegMediaService {
@@ -73,6 +74,8 @@ enum FFmpegMediaService {
         var hasAudio = false
         var width = 0
         var height = 0
+        var audioAACPacketCount: Int64 = 0
+        var audioAACASC: (coreSampleRate: Int, coreSamplesPerFrame: Int, isExplicitSBR: Bool)?
 
         for i in 0 ..< Int(ctx.pointee.nb_streams) {
             guard let stream = ctx.pointee.streams[i],
@@ -86,19 +89,129 @@ enum FFmpegMediaService {
                 }
             } else if codecpar.pointee.codec_type == AVMEDIA_TYPE_AUDIO {
                 hasAudio = true
+                if codecpar.pointee.codec_id == AV_CODEC_ID_AAC,
+                   audioAACASC == nil,
+                   let extraPtr = codecpar.pointee.extradata,
+                   codecpar.pointee.extradata_size >= 2 {
+                    let bytes = Array(UnsafeBufferPointer(start: extraPtr, count: Int(codecpar.pointee.extradata_size)))
+                    audioAACASC = Self.parseAACAudioSpecificConfig(bytes)
+                    audioAACPacketCount = stream.pointee.nb_frames
+                }
             }
         }
 
+        var finalDuration = duration
+        var hasInflatedDurationHeader = false
+        if hasAudio && !hasVideo,
+           let asc = audioAACASC,
+           let trueDur = Self.detectInflatedAACDuration(
+               claimedDuration: duration,
+               packetCount: audioAACPacketCount,
+               coreSampleRate: asc.coreSampleRate,
+               coreSamplesPerFrame: asc.coreSamplesPerFrame
+           ) {
+            finalDuration = trueDur
+            hasInflatedDurationHeader = true
+        }
+
         return FFmpegMediaInfo(
-            durationSeconds: duration,
+            durationSeconds: finalDuration,
             title: title?.isEmpty == false ? title : nil,
             artist: artist?.isEmpty == false ? artist : nil,
             album: album?.isEmpty == false ? album : nil,
             hasVideo: hasVideo,
             hasAudio: hasAudio,
             videoWidth: width,
-            videoHeight: height
+            videoHeight: height,
+            hasInflatedDurationHeader: hasInflatedDurationHeader
         )
+    }
+
+    /// Parses core sample rate and samples-per-frame from an ISO 14496-3 AAC `AudioSpecificConfig`.
+    static func parseAACAudioSpecificConfig(
+        _ extradata: [UInt8]
+    ) -> (coreSampleRate: Int, coreSamplesPerFrame: Int, isExplicitSBR: Bool)? {
+        guard extradata.count >= 2 else { return nil }
+        let b0 = extradata[0]
+        let b1 = extradata[1]
+        let audioObjectType = Int((b0 >> 3) & 0x1F)
+        let freqIdx = Int(((b0 & 0x07) << 1) | ((b1 >> 7) & 0x01))
+        let table = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+        let coreSampleRate: Int
+        if freqIdx < table.count {
+            coreSampleRate = table[freqIdx]
+        } else if freqIdx == 15, extradata.count >= 5 {
+            // 24-bit explicit frequency following the 9-bit header (bits 9..32).
+            let r0 = Int(b1 & 0x7F) << 17
+            let r1 = Int(extradata[2]) << 9
+            let r2 = Int(extradata[3]) << 1
+            let r3 = Int((extradata[4] >> 7) & 0x01)
+            coreSampleRate = r0 | r1 | r2 | r3
+        } else {
+            return nil
+        }
+        guard coreSampleRate > 0 else { return nil }
+        let frameLengthFlag = (audioObjectType == 2 && freqIdx != 15) ? ((b1 >> 2) & 0x01) == 1 : false
+        let coreSamplesPerFrame = frameLengthFlag ? 960 : 1024
+        let isExplicitSBR = (audioObjectType == 5 || audioObjectType == 29 || extradata.count >= 5)
+        return (coreSampleRate, coreSamplesPerFrame, isExplicitSBR)
+    }
+
+    /// Detects `.m4a` files whose MP4 container header claims ~2x the actual decodable AAC packet length
+    /// (typically from HE-AAC SBR timescale/duration doubling, which produces a full track's worth of silence).
+    /// Returns the true packet-computed duration in seconds when inflated, or `nil` when healthy.
+    static func detectInflatedAACDuration(
+        claimedDuration: Double?,
+        packetCount: Int64,
+        coreSampleRate: Int,
+        coreSamplesPerFrame: Int = 1024
+    ) -> Double? {
+        guard let claimedDuration, claimedDuration.isFinite, claimedDuration > 5.0,
+              packetCount > 10, coreSampleRate > 0, coreSamplesPerFrame > 0 else {
+            return nil
+        }
+        let packetDuration = Double(packetCount) * Double(coreSamplesPerFrame) / Double(coreSampleRate)
+        guard packetDuration.isFinite, packetDuration > 2.0 else { return nil }
+        if claimedDuration > packetDuration * 1.35 && (claimedDuration - packetDuration) > 2.0 {
+            return packetDuration
+        }
+        return nil
+    }
+
+    /// Repairs an already-cached `.m4a` file whose MP4 duration header was inflated (e.g. 2x length with half silence)
+    /// by losslessly remuxing it in-place with exact AAC frame timing. Fast no-op (<1ms) on healthy files.
+    @discardableResult
+    static func repairInflatedM4ADurationInPlace(url: URL) -> Double? {
+        guard url.isFileURL else { return nil }
+        let ext = url.pathExtension.lowercased()
+        guard ["m4a", "m4b", "aac"].contains(ext) else { return nil }
+        guard let info = probeMetadata(for: url),
+              info.hasInflatedDurationHeader,
+              let expectedTrueDuration = info.durationSeconds,
+              expectedTrueDuration > 2.0 else {
+            return nil
+        }
+
+        let tempOut = FileManager.default.temporaryDirectory
+            .appendingPathComponent("repair_\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: tempOut) }
+
+        guard remuxAudioTrackToM4A(inputURL: url, outputURL: tempOut),
+              let repairedInfo = probeMetadata(for: tempOut),
+              !repairedInfo.hasInflatedDurationHeader,
+              let repairedDur = repairedInfo.durationSeconds,
+              repairedDur > 1.0,
+              abs(repairedDur - expectedTrueDuration) <= max(3.0, expectedTrueDuration * 0.05) else {
+            return nil
+        }
+
+        do {
+            _ = try FileManager.default.replaceItemAt(url, withItemAt: tempOut)
+            MediaManager.ensureLockScreenReadableProtection(at: url)
+            return repairedDur
+        } catch {
+            return nil
+        }
     }
 
     private static func extractEmbeddedArtwork(from ctx: UnsafeMutablePointer<AVFormatContext>) -> UIImage? {
@@ -868,6 +981,23 @@ enum FFmpegMediaService {
             }
         }
 
+        // Normalize implicit-SBR HE-AAC sample_rate to match the 2-byte AudioSpecificConfig core rate
+        // BEFORE writing the MP4 header so mdhd.timescale matches esds and never produces a 2x duration header.
+        var parsedOutAAC: (coreSampleRate: Int, coreSamplesPerFrame: Int, isExplicitSBR: Bool)?
+        if let outPar = outStream.pointee.codecpar,
+           outPar.pointee.codec_id == AV_CODEC_ID_AAC,
+           let extraPtr = outPar.pointee.extradata,
+           outPar.pointee.extradata_size >= 2 {
+            let bytes = Array(UnsafeBufferPointer(start: extraPtr, count: Int(outPar.pointee.extradata_size)))
+            if let asc = Self.parseAACAudioSpecificConfig(bytes) {
+                parsedOutAAC = asc
+                if !asc.isExplicitSBR && Int(outPar.pointee.sample_rate) == asc.coreSampleRate * 2 {
+                    outPar.pointee.sample_rate = Int32(asc.coreSampleRate)
+                    outPar.pointee.frame_size = Int32(asc.coreSamplesPerFrame)
+                }
+            }
+        }
+
         if let flags = outputFmtCtx.pointee.oformat?.pointee.flags, (flags & AVFMT_NOFILE) == 0 {
             var pb: UnsafeMutablePointer<AVIOContext>?
             guard avio_open(&pb, outputURL.path, AVIO_FLAG_WRITE) >= 0 else { return false }
@@ -886,6 +1016,15 @@ enum FFmpegMediaService {
         var lastDts = [Int32: Int64]()
         var nextDts = [Int32: Int64]()
         let audioFallbackStep = Self.fallbackPacketDuration(for: outStream)
+        let expectedAACStep: Int64? = parsedOutAAC.map { asc in
+            max(1, av_rescale_q(
+                Int64(asc.coreSamplesPerFrame),
+                AVRational(num: 1, den: Int32(asc.coreSampleRate)),
+                outStream.pointee.time_base
+            ))
+        }
+        var aacPacketIndex: Int64 = 0
+        var audioDtsOffset: Int64?
 
         while av_read_frame(inputFmtCtx, pkt) >= 0 {
             if pkt.pointee.stream_index == audioStreamIndex {
@@ -893,32 +1032,62 @@ enum FFmpegMediaService {
                     if av_bsf_send_packet(audioBSF, pkt) >= 0 {
                         av_packet_unref(pkt)
                         while av_bsf_receive_packet(audioBSF, pkt) >= 0 {
-                            writeRescaledPacket(
-                                pkt,
-                                inTimeBase: audioBSF.pointee.time_base_out,
-                                outTimeBase: outStream.pointee.time_base,
-                                outIndex: 0,
-                                outCtx: outputFmtCtx,
-                                lastDtsByOutStream: &lastDts,
-                                nextDtsByOutStream: &nextDts,
-                                fallbackDuration: audioFallbackStep
-                            )
+                            if let step = expectedAACStep {
+                                pkt.pointee.stream_index = 0
+                                pkt.pointee.pos = -1
+                                pkt.pointee.dts = aacPacketIndex * step
+                                pkt.pointee.pts = pkt.pointee.dts
+                                pkt.pointee.duration = step
+                                aacPacketIndex += 1
+                                _ = av_interleaved_write_frame(outputFmtCtx, pkt)
+                            } else {
+                                if audioDtsOffset == nil && pkt.pointee.dts != Int64.min {
+                                    let scaledFirst = av_rescale_q(pkt.pointee.dts, audioBSF.pointee.time_base_out, outStream.pointee.time_base)
+                                    audioDtsOffset = scaledFirst > 0 ? scaledFirst : 0
+                                }
+                                writeRescaledPacket(
+                                    pkt,
+                                    inTimeBase: audioBSF.pointee.time_base_out,
+                                    outTimeBase: outStream.pointee.time_base,
+                                    outIndex: 0,
+                                    outCtx: outputFmtCtx,
+                                    lastDtsByOutStream: &lastDts,
+                                    nextDtsByOutStream: &nextDts,
+                                    fallbackDuration: audioFallbackStep,
+                                    dtsOffset: audioDtsOffset ?? 0
+                                )
+                            }
                             av_packet_unref(pkt)
                         }
                     } else {
                         av_packet_unref(pkt)
                     }
                 } else {
-                    writeRescaledPacket(
-                        pkt,
-                        inTimeBase: inStream.pointee.time_base,
-                        outTimeBase: outStream.pointee.time_base,
-                        outIndex: 0,
-                        outCtx: outputFmtCtx,
-                        lastDtsByOutStream: &lastDts,
-                        nextDtsByOutStream: &nextDts,
-                        fallbackDuration: audioFallbackStep
-                    )
+                    if let step = expectedAACStep {
+                        pkt.pointee.stream_index = 0
+                        pkt.pointee.pos = -1
+                        pkt.pointee.dts = aacPacketIndex * step
+                        pkt.pointee.pts = pkt.pointee.dts
+                        pkt.pointee.duration = step
+                        aacPacketIndex += 1
+                        _ = av_interleaved_write_frame(outputFmtCtx, pkt)
+                    } else {
+                        if audioDtsOffset == nil && pkt.pointee.dts != Int64.min {
+                            let scaledFirst = av_rescale_q(pkt.pointee.dts, inStream.pointee.time_base, outStream.pointee.time_base)
+                            audioDtsOffset = scaledFirst > 0 ? scaledFirst : 0
+                        }
+                        writeRescaledPacket(
+                            pkt,
+                            inTimeBase: inStream.pointee.time_base,
+                            outTimeBase: outStream.pointee.time_base,
+                            outIndex: 0,
+                            outCtx: outputFmtCtx,
+                            lastDtsByOutStream: &lastDts,
+                            nextDtsByOutStream: &nextDts,
+                            fallbackDuration: audioFallbackStep,
+                            dtsOffset: audioDtsOffset ?? 0
+                        )
+                    }
                     av_packet_unref(pkt)
                 }
             } else {
