@@ -55,13 +55,26 @@ struct LookupOtherUpload: Identifiable, Hashable, Sendable {
 
     /// Title and artist used for playback, saving and lyrics.
     var trackLabels: (title: String, artist: String) {
+        let cleanTitle = rawTitle.replacingOccurrences(
+            of: #"(?i)\s*\.(?:mp3|wav|m4a|flac)\s*$"#,
+            with: "",
+            options: .regularExpression
+        )
         let labels = ArtistDatabase.sanitizeYouTubeTrackLabels(
-            rawTitle: rawTitle,
+            rawTitle: cleanTitle,
             rawAuthor: uploader.isEmpty ? nil : uploader
         )
-        let title = labels.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var title = labels.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.isEmpty { title = cleanTitle }
+        // Name cleanup drops these tags, but a saved copy must never pass for the released song.
+        for edit in LookupOtherResultsService.speedEdits(in: rawTitle).subtracting(LookupOtherResultsService.speedEdits(in: title)) {
+            title += " (\(edit.tag))"
+        }
+        if LookupOtherResultsService.saysUnreleased(rawTitle), !LookupOtherResultsService.saysUnreleased(title) {
+            title += " (Unreleased)"
+        }
         let artist = (labels.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return (title.isEmpty ? rawTitle : title, artist.isEmpty ? uploader : artist)
+        return (title, artist.isEmpty ? uploader : artist)
     }
 }
 
@@ -110,7 +123,7 @@ enum LookupOtherResultsService {
                     let found: [LookupOtherUpload]
                     switch source {
                     case .youtube: found = await searchYouTube(query: trimmed)
-                    case .soundcloud: found = await YouTubeStreamResolver.searchSoundCloudUploads(query: trimmed)
+                    case .soundcloud: found = await searchSoundCloud(query: trimmed)
                     case .internetArchive: found = await searchInternetArchive(query: trimmed)
                     }
                     return (source, found)
@@ -159,25 +172,33 @@ enum LookupOtherResultsService {
         let isVersionSearch = Self.isVersionSearch(query)
         let wantedEdits = isVersionSearch ? speedEdits(in: query) : []
 
-        var kept: [(upload: LookupOtherUpload, isFullMatch: Bool, offset: Int)] = []
+        var kept: [(upload: LookupOtherUpload, rank: Int, offset: Int)] = []
         for (offset, upload) in uploads.enumerated() {
             if let duration = upload.durationSeconds, duration < 45 || duration > 20 * 60 { continue }
-            // Official uploads belong in Songs. They only fill in here when the catalogs found nothing at all.
-            if upload.isOfficial && !officialSongs.isEmpty && !isVersionSearch { continue }
             if hasUnwantedKind(title: upload.rawTitle, uploader: upload.uploader, query: query) { continue }
             // "blinding lights slowed" is asking for that edit, so the normal version isn't an answer.
             guard wantedEdits.isEmpty || !wantedEdits.isDisjoint(with: speedEdits(in: upload.rawTitle)) else { continue }
             let coverage = queryCoverage(query: query, text: "\(upload.uploader) \(upload.rawTitle)")
-            guard coverage >= 0.75 else { continue }
+            let rank: Int
+            if isVersionSearch {
+                guard let versionRank = versionMatchRank(upload, query: query, coverage: coverage) else { continue }
+                rank = versionRank
+            } else {
+                guard coverage >= 0.75 else { continue }
+                rank = coverage >= 0.999 ? 1 : 0
+            }
             if !wantsAlternateRelease,
                officialSongs.contains(where: { isReupload(upload, of: $0) }) {
                 continue
             }
-            kept.append((upload, coverage >= 0.999, offset))
+            kept.append((upload, rank, offset))
         }
 
         kept.sort { lhs, rhs in
-            if lhs.isFullMatch != rhs.isFullMatch { return lhs.isFullMatch }
+            if lhs.rank != rhs.rank { return lhs.rank > rhs.rank }
+            // The artist's own uploads that Songs is missing only fill leftover places, so that searching a big
+            // artist's name doesn't bury the unofficial uploads under music videos.
+            if !isVersionSearch, lhs.upload.isOfficial != rhs.upload.isOfficial { return rhs.upload.isOfficial }
             if lhs.upload.playCount != rhs.upload.playCount { return lhs.upload.playCount > rhs.upload.playCount }
             return lhs.offset < rhs.offset
         }
@@ -196,6 +217,21 @@ enum LookupOtherResultsService {
             if out.count >= limit { break }
         }
         return out
+    }
+
+    /// How well an upload answers "<song> slowed": 2 is that song, 1 names only the song and leaves out the artist
+    /// searched for, 0 is a mashup or medley that includes it. Nil is something else.
+    private static func versionMatchRank(_ upload: LookupOtherUpload, query: String, coverage: Double) -> Int? {
+        guard queryCoverage(query: query, text: upload.rawTitle) > 0 else { return nil }
+        let queryWords = words(removingSpeedEditWords(from: query)).filter { !fillerQueryWords.contains($0) }
+        let titleWords = words(removingSpeedEditWords(from: upload.rawTitle)).filter {
+            !fillerQueryWords.contains($0) && !uploadLabelWords.contains($0)
+        }
+        guard !titleWords.isEmpty else { return nil }
+        let extraWords = titleWords.filter { !queryWords.contains($0) }.count
+        if coverage >= 0.999 { return extraWords <= 2 ? 2 : 0 }
+        // Fan edits are often titled with just the song name, so the artist's name may be missing.
+        return extraWords == 0 ? 1 : (coverage >= 0.75 ? 0 : nil)
     }
 
     /// Share of the meaningful search words found in `text`, tolerating split or joined words
@@ -241,7 +277,10 @@ enum LookupOtherResultsService {
             .map { ArtistDatabase.normalizeLookupKey($0) }
             .filter { !$0.isEmpty }
         let haystack = " \(ArtistDatabase.normalizeLookupKey("\(upload.uploader) \(upload.rawTitle)")) "
-        guard artistKeys.contains(where: { haystack.contains(" \($0) ") }) else { return false }
+        guard artistKeys.contains(where: {
+            // Channel names often drop the space: "Destroylonely".
+            haystack.contains(" \($0) ") || haystack.contains(" \($0.replacingOccurrences(of: " ", with: "")) ")
+        }) else { return false }
 
         let officialTitle = comparableTitle(
             TrendingArtistsService.splitCoreTitleAndSuffix(song.title).core,
@@ -261,8 +300,9 @@ enum LookupOtherResultsService {
         )
         var padded = " \(ArtistDatabase.normalizeLookupKey(withoutCredits)) "
         let artistKey = ArtistDatabase.normalizeLookupKey(artist)
-        if !artistKey.isEmpty, padded != " \(artistKey) " {
-            padded = padded.replacingOccurrences(of: " \(artistKey) ", with: " ")
+        for name in [artistKey, artistKey.replacingOccurrences(of: " ", with: "")]
+        where !name.isEmpty && padded != " \(name) " {
+            padded = padded.replacingOccurrences(of: " \(name) ", with: " ")
         }
         let titleWords = padded.split(separator: " ").map(String.init)
         let core = titleWords.filter { !uploadLabelWords.contains($0) }
@@ -295,6 +335,10 @@ enum LookupOtherResultsService {
         return false
     }
 
+    static func saysUnreleased(_ title: String) -> Bool {
+        !Set(words(title)).isDisjoint(with: ["unreleased", "leak", "leaked", "snippet"])
+    }
+
     private static let unreleasedWords: Set<String> = [
         "unreleased", "leak", "leaked", "leaks", "snippet", "demo", "og", "alt", "alternate"
     ]
@@ -306,7 +350,7 @@ enum LookupOtherResultsService {
 
     private static let uploadLabelWords: Set<String> = [
         "official", "audio", "video", "music", "lyrics", "lyric", "visualizer", "visualiser", "hd", "hq", "4k",
-        "explicit", "clean", "unreleased", "leak", "leaked", "new", "full", "song", "with", "cdq"
+        "explicit", "clean", "unreleased", "leak", "leaked", "new", "full", "song", "with", "cdq", "wav", "mp3"
     ]
 
     private static let unwantedKinds: [String] = [
@@ -320,6 +364,8 @@ enum LookupOtherResultsService {
     enum SpeedEdit: CaseIterable {
         case slowed, spedUp
 
+        var tag: String { self == .slowed ? "Slowed" : "Sped Up" }
+
         /// The different names people use for the same edit, longest first.
         var names: [String] {
             switch self {
@@ -327,6 +373,11 @@ enum LookupOtherResultsService {
             case .spedUp: return ["sped up", "speed up", "speeded up", "night core", "nightcore", "spedup"]
             }
         }
+    }
+
+    /// False when only one of two titles is marked as a slowed or sped-up edit or as unreleased.
+    static func isSameRelease(_ lhs: String, _ rhs: String) -> Bool {
+        speedEdits(in: lhs) == speedEdits(in: rhs) && saysUnreleased(lhs) == saysUnreleased(rhs)
     }
 
     static func speedEdits(in text: String) -> Set<SpeedEdit> {
@@ -380,11 +431,24 @@ enum LookupOtherResultsService {
 
     // MARK: - YouTube
 
-    /// Also asks for "<query> unreleased", since a plain search for a known artist returns only official videos.
     private static func searchYouTube(query: String) async -> [LookupOtherUpload] {
-        let asksForSpecificVersion = !Set(words(query)).isDisjoint(with: unreleasedWords) || !speedEdits(in: query).isEmpty
-        async let plain = fetchYouTubeUploads(query: query)
-        async let unreleased = asksForSpecificVersion ? [] : fetchYouTubeUploads(query: "\(query) unreleased")
+        await searchIncludingUnreleased(query: query) { await fetchYouTubeUploads(query: $0) }
+    }
+
+    private static func searchSoundCloud(query: String) async -> [LookupOtherUpload] {
+        await searchIncludingUnreleased(query: query) { await YouTubeStreamResolver.searchSoundCloudUploads(query: $0) }
+    }
+
+    /// Also asks for "<query> unreleased", since a plain search for a known artist returns mostly official uploads.
+    private static func searchIncludingUnreleased(
+        query: String,
+        fetch: @escaping @Sendable (String) async -> [LookupOtherUpload]
+    ) async -> [LookupOtherUpload] {
+        guard Set(words(query)).isDisjoint(with: unreleasedWords), speedEdits(in: query).isEmpty else {
+            return await fetch(query)
+        }
+        async let plain = fetch(query)
+        async let unreleased = fetch("\(query) unreleased")
         var seen = Set<String>()
         let combined = await plain + unreleased
         return combined.filter { seen.insert($0.uploadID).inserted }
@@ -460,7 +524,9 @@ enum LookupOtherResultsService {
             artworkURL: URL(string: "https://i.ytimg.com/vi/\(videoID)/mqdefault.jpg"),
             pageURL: pageURL,
             directAudioURL: nil,
-            isOfficial: hasArtistBadge || lowerUploader.hasSuffix(" - topic") || lowerUploader.hasSuffix("vevo")
+            // Fan accounts can carry an artist badge too, so a title that says "unreleased" wins.
+            isOfficial: !saysUnreleased(title)
+                && (hasArtistBadge || lowerUploader.hasSuffix(" - topic") || lowerUploader.hasSuffix("vevo"))
         )
     }
 
@@ -481,12 +547,16 @@ enum LookupOtherResultsService {
             .map { $0.filter { $0.isLetter || $0.isNumber } }
             .filter { !$0.isEmpty }
         guard !terms.isEmpty,
-              let encoded = queryEncoded("(\(terms.joined(separator: " AND "))) AND mediatype:(audio)"),
-              let url = URL(string: "https://archive.org/advancedsearch.php?q=\(encoded)&fl%5B%5D=identifier&fl%5B%5D=downloads&sort%5B%5D=downloads+desc&rows=4&page=1&output=json") else {
+              let encoded = queryEncoded(
+                  // The default search also reads reviews and full text, which matches unrelated radio shows.
+                  terms.map { "(title:\($0) OR creator:\($0) OR description:\($0))" }.joined(separator: " AND ")
+                      + " AND mediatype:(audio)"
+              ),
+              let url = URL(string: "https://archive.org/advancedsearch.php?q=\(encoded)&fl%5B%5D=identifier&fl%5B%5D=downloads&sort%5B%5D=downloads+desc&rows=3&page=1&output=json") else {
             return []
         }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 6
+        request.timeoutInterval = 4
         guard let root = await fetchJSON(request) as? [String: Any],
               let docs = (root["response"] as? [String: Any])?["docs"] as? [[String: Any]] else {
             return []
@@ -499,7 +569,7 @@ enum LookupOtherResultsService {
                 let downloads = (doc["downloads"] as? NSNumber)?.intValue ?? 0
                 group.addTask {
                     var request = URLRequest(url: metadataURL)
-                    request.timeoutInterval = 6
+                    request.timeoutInterval = 4
                     guard let item = await fetchJSON(request) as? [String: Any] else { return [] }
                     return parseInternetArchiveItem(item, identifier: identifier, downloads: downloads, query: query)
                 }

@@ -69,6 +69,13 @@ final class LookupOtherResultsTests: XCTestCase {
         )
     }
 
+    func testReuploadIsRecognizedWhenChannelNameHasNoSpace() {
+        let released = song("NOSTYLIST", "Destroy Lonely")
+        XCTAssertTrue(LookupOtherResultsService.isReupload(upload("NOSTYLIST", by: "Destroylonely"), of: released))
+        XCTAssertTrue(LookupOtherResultsService.isReupload(upload("DestroyLonely - NOSTYLIST .wav", by: "x"), of: released))
+        XCTAssertFalse(LookupOtherResultsService.isReupload(upload("NOSTYLIST 2", by: "Destroylonely"), of: released))
+    }
+
     func testOfficialSongsAndTheirReuploadsStayOutOfOther() {
         let official = [song("NOSTYLIST", "Destroy Lonely")]
         let uploads = [
@@ -103,10 +110,23 @@ final class LookupOtherResultsTests: XCTestCase {
         ))
     }
 
-    func testOfficialUploadsFillInOnlyWhenCatalogsFoundNothing() {
-        let uploads = [upload("Loosie", by: "Small Artist", official: true)]
-        XCTAssertEqual(titles(uploads, query: "loosie small artist").count, 1)
-        XCTAssertTrue(titles(uploads, query: "loosie small artist", songs: [song("Other Song", "Small Artist")]).isEmpty)
+    func testArtistsOwnUploadsFillLeftoverPlacesUnlessSongsHasThem() {
+        let songs = [song("Big Hit", "Small Artist")]
+        let uploads = [
+            upload("Big Hit", by: "Small Artist - Topic", plays: 90_000, official: true),
+            upload("Loosie", by: "Small Artist", plays: 50_000, official: true),
+            upload("Small Artist - Leak (Unreleased)", plays: 10)
+        ]
+        XCTAssertEqual(
+            titles(uploads, query: "small artist", songs: songs),
+            ["Small Artist - Leak (Unreleased)", "Loosie"]
+        )
+    }
+
+    func testReadsSoundCloudKeyFromPage() {
+        let html = #"<script>window.__sc_hydration = [{"hydratable":"apiClient","data":{"id":"abcdefghijklmnopqrstuvwxyz012345","isExpiring":false}}];</script>"#
+        XCTAssertEqual(YouTubeStreamResolver.soundCloudPageClientID(in: html), "abcdefghijklmnopqrstuvwxyz012345")
+        XCTAssertNil(YouTubeStreamResolver.soundCloudPageClientID(in: "<html></html>"))
     }
 
     func testUnwantedKindsAreHiddenUnlessAskedFor() {
@@ -173,6 +193,49 @@ final class LookupOtherResultsTests: XCTestCase {
             uploads, query: "starboy slowed", officialSongs: [song("Starboy", "The Weeknd")], limit: 8
         )
         XCTAssertEqual(shown.map(\.playCount), [9, 7, 5])
+    }
+
+    func testVersionSearchPutsTheSongBeforeMedleysAndSkipsUnrelatedUploads() {
+        let uploads = [
+            upload("SZA - All the Stars + Heartless + One Kiss + Blinding Lights (Slowed)", plays: 4_000_000),
+            upload("Blinding Lights (slowed)", by: "Pablito", plays: 700_000),
+            upload("the weeknd - blinding lights (slowed + reverb)", by: "Xitoes", plays: 40_000),
+            upload("KillBurn - ppap slowed", by: "The Weeknd fan", plays: 9_000_000)
+        ]
+        let shown = LookupOtherResultsService.selectUploads(
+            uploads, query: "the weeknd blinding lights slowed", officialSongs: [], limit: 8
+        )
+        XCTAssertEqual(shown.map(\.uploader), ["Xitoes", "Pablito"])
+        XCTAssertEqual(
+            LookupOtherResultsService.selectUploads(
+                uploads, query: "blinding lights slowed", officialSongs: [], limit: 8
+            ).map(\.uploader),
+            ["Pablito", "Xitoes", "leakvault"]
+        )
+    }
+
+    /// A saved edit or leak must never play in place of the released song, or the other way round.
+    func testSavedEditsAndLeaksAreNotTakenForTheReleasedSong() {
+        func matches(_ saved: LookupOtherUpload, _ title: String, _ artist: String) -> Bool {
+            let labels = saved.trackLabels
+            return ArtistDatabase.matchesOfflineCatalogTrack(
+                itemTitle: labels.title,
+                itemArtist: labels.artist,
+                itemFileName: labels.title,
+                targetTitle: title,
+                targetArtist: artist
+            )
+        }
+        let slowed = upload("The Weeknd - Starboy (Slowed + Reverb).mp3")
+        XCTAssertEqual(slowed.trackLabels.artist, "The Weeknd")
+        XCTAssertTrue(LookupOtherResultsService.speedEdits(in: slowed.trackLabels.title) == [.slowed])
+        XCTAssertFalse(slowed.trackLabels.title.contains("mp3"))
+        XCTAssertFalse(matches(slowed, "Starboy", "The Weeknd"))
+        XCTAssertTrue(matches(slowed, slowed.trackLabels.title, "The Weeknd"))
+        XCTAssertFalse(matches(upload("The Weeknd - Starboy (Sped Up)"), "Starboy", "The Weeknd"))
+        XCTAssertFalse(matches(upload("The Weeknd - Starboy [Nightcore]"), "Starboy", "The Weeknd"))
+        XCTAssertFalse(matches(upload("Destroy Lonely - NOSTYLIST (Unreleased)"), "NOSTYLIST", "Destroy Lonely"))
+        XCTAssertTrue(matches(upload("The Weeknd - Starboy (Official Audio)"), "Starboy", "The Weeknd"))
     }
 
     func testPreviewsAndHourLongUploadsAreHidden() {
@@ -251,12 +314,13 @@ final class LookupOtherResultsTests: XCTestCase {
             video("aaa", "Turban (Unreleased)", owner: "leakvault", length: "3:05", views: "1,234,567 views"),
             video("bbb", "Turban", owner: "Destroy Lonely", length: "3:05", views: "10 views", badge: "BADGE_STYLE_TYPE_VERIFIED_ARTIST"),
             video("ccc", "Turban", owner: "DestroyLonelyVEVO", length: "3:05", views: "No views"),
+            video("eee", "Mission (Unreleased)", owner: "fan", length: "3:05", views: "10 views", badge: "BADGE_STYLE_TYPE_VERIFIED_ARTIST"),
             video("ddd", "24/7 Radio", owner: "stream", length: nil, views: "5 watching"),
             video("aaa", "Turban (Unreleased)", owner: "leakvault", length: "3:05", views: "1,234,567 views")
         ]]]]]]]
         let uploads = LookupOtherResultsService.parseYouTubeUploads(from: root)
-        XCTAssertEqual(uploads.map(\.uploadID), ["aaa", "bbb", "ccc"])
-        XCTAssertEqual(uploads.map(\.isOfficial), [false, true, true])
+        XCTAssertEqual(uploads.map(\.uploadID), ["aaa", "bbb", "ccc", "eee"])
+        XCTAssertEqual(uploads.map(\.isOfficial), [false, true, true, false])
         XCTAssertEqual(uploads.first?.playCount, 1_234_567)
         XCTAssertEqual(uploads.first?.durationSeconds, 185)
         XCTAssertEqual(uploads.first?.youTubeVideoID, "aaa")
@@ -286,10 +350,10 @@ final class LookupOtherResultsTests: XCTestCase {
     }
 
     func testParsesSoundCloudTrackAndRejectsPreviews() {
-        func track(policy: String = "ALLOW", snipped: Bool = false, isrc: String? = nil) -> [String: Any] {
+        func track(policy: String = "MONETIZE", snipped: Bool = false, isrc: String? = nil) -> [String: Any] {
             var track: [String: Any] = [
                 "id": 123_456,
-                "title": "Turban (Unreleased)",
+                "title": "Turban",
                 "permalink_url": "https://soundcloud.com/leakvault/turban",
                 "full_duration": 185_000,
                 "duration": 185_000,
@@ -316,6 +380,8 @@ final class LookupOtherResultsTests: XCTestCase {
         XCTAssertEqual(parsed?.isOfficial, false)
         XCTAssertNil(parsed?.youTubeVideoID)
         XCTAssertEqual(YouTubeStreamResolver.soundCloudUpload(from: track(isrc: "USUG12200001"))?.isOfficial, true)
+        XCTAssertNotNil(YouTubeStreamResolver.soundCloudUpload(from: track(policy: "ALLOW")))
+        XCTAssertNil(YouTubeStreamResolver.soundCloudUpload(from: track(policy: "BLOCK")))
         XCTAssertNil(YouTubeStreamResolver.soundCloudUpload(from: track(policy: "SNIP")))
         XCTAssertNil(YouTubeStreamResolver.soundCloudUpload(from: track(snipped: true)))
     }

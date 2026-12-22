@@ -3006,13 +3006,14 @@ extension YouTubeStreamResolver {
             pageURL: candidate.permalinkURL,
             directAudioURL: nil,
             // Only released recordings carry an ISRC.
-            isOfficial: !isrc.isEmpty
+            isOfficial: !isrc.isEmpty && !LookupOtherResultsService.saysUnreleased(candidate.title)
         )
     }
 
     /// Nil for paid, blocked and preview-only tracks, which would stop after 30 seconds.
     private static func playableSoundCloudCandidate(from track: [String: Any]) -> SoundCloudTrackCandidate? {
-        if let policy = (track["policy"] as? String)?.uppercased(), !policy.isEmpty, policy != "ALLOW" { return nil }
+        // MONETIZE is an ordinary full-length track with ads on the site; SNIP and BLOCK are the unplayable ones.
+        if let policy = (track["policy"] as? String)?.uppercased(), ["SNIP", "BLOCK"].contains(policy) { return nil }
         if let model = (track["monetization_model"] as? String)?.uppercased(), model.contains("SUB_HIGH_TIER") { return nil }
         let fullMs = (track["full_duration"] as? NSNumber)?.doubleValue ?? 0
         let durationMs = (track["duration"] as? NSNumber)?.doubleValue ?? fullMs
@@ -3092,6 +3093,22 @@ extension YouTubeStreamResolver {
               let html = String(data: data, encoding: .utf8) else {
             return nil
         }
+        // The page carries its own key; reading it saves downloading the site's scripts.
+        if let clientID = soundCloudPageClientID(in: html) {
+            await scClientCache.store(clientID)
+            return clientID
+        }
         return await resolveSoundCloudClientID(fromHTML: html)
+    }
+
+    static func soundCloudPageClientID(in html: String) -> String? {
+        guard let regex = try? NSRegularExpression(
+                  pattern: #""hydratable"\s*:\s*"apiClient"\s*,\s*"data"\s*:\s*\{\s*"id"\s*:\s*"([A-Za-z0-9]{20,40})""#
+              ),
+              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              let range = Range(match.range(at: 1), in: html) else {
+            return nil
+        }
+        return String(html[range])
     }
 }
