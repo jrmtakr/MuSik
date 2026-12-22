@@ -2061,9 +2061,13 @@ final class MediaManager {
         // Fast <1ms header check on healthy files; ~30ms lossless atomic remux on broken cached files.
         let item: MediaItem = {
             guard !item.isVideo,
-                  let repairedDur = FFmpegMediaService.repairInflatedM4ADurationInPlace(url: item.fileURL) else {
+                  let repairedDur = FFmpegMediaService.repairInflatedM4ADurationInPlace(
+                      url: item.fileURL,
+                      maxFragmentedBytes: Self.maxFragmentedBytesRepairedOnTap
+                  ) else {
                 return item
             }
+            LyricsLengthMigration.keepLyrics(for: item, trueDuration: repairedDur)
             var healed = item
             healed.durationSeconds = repairedDur
             durationsByPath[item.relativePath] = repairedDur
@@ -7697,7 +7701,29 @@ final class MediaManager {
         }
     }
 
+    /// Files up to this size are rewritten when tapped (a few dozen ms). Longer mixes wait for the background pass.
+    nonisolated static let maxFragmentedBytesRepairedOnTap: Int64 = 15_000_000
+
+    /// AVPlayer reports twice the real length for fragmented YouTube audio (see
+    /// `FFmpegMediaService.hasFragmentedMP4Layout`). Returns the real length when that happened, otherwise `nil`.
+    nonisolated static func trueDurationIfDoubled(reported: Double, known: Double?) -> Double? {
+        guard let known, known.isFinite, known > 5, reported.isFinite,
+              abs(reported - known * 2) <= max(1.5, known * 0.01) else { return nil }
+        return known
+    }
+
+    /// The exact length YouTube writes into its stream links (`dur=168.022`).
+    nonisolated static func streamLinkDuration(_ url: URL?) -> Double? {
+        guard let url, url.host?.lowercased().contains("googlevideo.com") == true,
+              let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                  .queryItems?.first(where: { $0.name == "dur" })?.value,
+              let seconds = Double(value), seconds.isFinite, seconds > 0 else { return nil }
+        return seconds
+    }
+
     private func attachTimeObserver(to player: AVPlayer, playerItem: AVPlayerItem) {
+        // Streams: only the link's own length is exact enough. Saved files: `duration` was just read by FFmpeg.
+        let knownDuration = remoteStreamSourceURL == nil ? duration : Self.streamLinkDuration(remoteStreamSourceURL)
         let interval = CMTime(seconds: 0.05, preferredTimescale: 600)
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak player] time in
             guard let self, let player, self.player === player else { return }
@@ -7733,7 +7759,14 @@ final class MediaManager {
                 }
             }
 
-            let itemDuration = CMTimeGetSeconds(playerItem.duration)
+            var itemDuration = CMTimeGetSeconds(playerItem.duration)
+            if let real = Self.trueDurationIfDoubled(reported: itemDuration, known: knownDuration) {
+                itemDuration = real
+                // Without this the player would sit through a second song's worth of silence before moving on.
+                if !playerItem.forwardPlaybackEndTime.isNumeric {
+                    playerItem.forwardPlaybackEndTime = CMTime(seconds: real, preferredTimescale: 44_100)
+                }
+            }
             if itemDuration.isFinite, itemDuration > 0, abs(self.duration - itemDuration) > 0.1 {
                 self.duration = itemDuration
                 if let path = self.currentItem?.relativePath {
@@ -8241,10 +8274,12 @@ final class MediaManager {
 
         Self.ensureLockScreenReadableProtection(at: nextItem.fileURL)
         if ["m4a", "m4b"].contains(nextItem.fileExtension.lowercased()),
-           let probe = FFmpegMediaService.probeMetadata(for: nextItem.fileURL),
-           probe.hasInflatedDurationHeader,
-           let repaired = FFmpegMediaService.repairInflatedM4ADurationInPlace(url: nextItem.fileURL),
+           let repaired = FFmpegMediaService.repairInflatedM4ADurationInPlace(
+               url: nextItem.fileURL,
+               maxFragmentedBytes: Self.maxFragmentedBytesRepairedOnTap
+           ),
            repaired > 0 {
+            LyricsLengthMigration.keepLyrics(for: nextItem, trueDuration: repaired)
             durationsByPath[nextItem.relativePath] = repaired
         }
 
@@ -8386,9 +8421,23 @@ final class MediaManager {
             if needsDuration {
                 var resolvedSec: Double?
                 if !item.isHLS {
-                    resolvedSec = await Task.detached(priority: .utility) {
-                        FFmpegMediaService.probeMetadata(for: item.fileURL)?.durationSeconds
-                    }.value
+                    // Rewrite songs saved by older builds in the form that shows double length, unless a player has it open.
+                    let isOpenInPlayer = currentItem?.relativePath == path
+                        && (player != nil || isUsingEqualizerBackend || isUsingFFmpegBackend)
+                    var repairedSec: Double?
+                    if !isOpenInPlayer && !item.isVideo {
+                        repairedSec = await Task.detached(priority: .utility) {
+                            FFmpegMediaService.repairInflatedM4ADurationInPlace(url: item.fileURL)
+                        }.value
+                    }
+                    if let repairedSec {
+                        LyricsLengthMigration.keepLyrics(for: item, trueDuration: repairedSec)
+                        resolvedSec = repairedSec
+                    } else {
+                        resolvedSec = await Task.detached(priority: .utility) {
+                            FFmpegMediaService.probeMetadata(for: item.fileURL)?.durationSeconds
+                        }.value
+                    }
                 }
                 if resolvedSec == nil, !item.prefersFFmpegEngine, let loadedDuration = try? await asset.load(.duration) {
                     let sec = CMTimeGetSeconds(loadedDuration)

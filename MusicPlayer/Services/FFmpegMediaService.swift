@@ -248,7 +248,14 @@ enum FFmpegMediaService {
 
         var didRepair = false
         guard var info = probeMetadata(for: url) else { return nil }
-        if autoRepairInflatedAAC && info.hasInflatedDurationHeader && ["m4a", "m4b"].contains(ext) {
+        if autoRepairInflatedAAC, !info.hasInflatedDurationHeader, ["m4a", "m4b"].contains(ext),
+           hasFragmentedMP4Layout(at: url) {
+            // The audio itself is fine, so a failed rewrite keeps the original instead of rejecting the download.
+            if repairInflatedM4ADurationInPlace(url: url) != nil, let fresh = probeMetadata(for: url) {
+                info = fresh
+                didRepair = true
+            }
+        } else if autoRepairInflatedAAC && info.hasInflatedDurationHeader && ["m4a", "m4b"].contains(ext) {
             if let repairedDur = repairInflatedM4ADurationInPlace(url: url),
                let fresh = probeMetadata(for: url),
                !fresh.hasInflatedDurationHeader {
@@ -412,18 +419,95 @@ enum FFmpegMediaService {
         return nil
     }
 
-    /// Repairs an already-cached `.m4a`/`.m4b` file whose MP4 duration header was inflated (e.g. 2x length with half silence)
-    /// by losslessly remuxing it in-place with exact AAC frame timing. Fast no-op (<1ms) on healthy files.
+    /// True for MP4 files stored as many small fragments (`moof` boxes), which is how YouTube serves its `.m4a` audio.
+    /// Their header already states the full length, and Apple's frameworks add the fragments on top of it, so
+    /// AVFoundation reports twice the real length. FFmpeg reads the same file correctly.
+    static func hasFragmentedMP4Layout(at url: URL) -> Bool {
+        guard url.isFileURL, let fh = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? fh.close() }
+        var offset: UInt64 = 0
+        // `moof` comes before the first `mdat`, so only the first few boxes matter.
+        for _ in 0 ..< 32 {
+            guard (try? fh.seek(toOffset: offset)) != nil,
+                  let header = try? fh.read(upToCount: 16), header.count >= 8 else { return false }
+            let type = String(bytes: header[4 ..< 8], encoding: .ascii) ?? ""
+            if type == "moof" { return true }
+            if type == "mdat" { return false }
+            var size = header[0 ..< 4].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            if size == 1 {
+                guard header.count == 16 else { return false }
+                size = header[8 ..< 16].reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+            }
+            guard size >= 8, size <= UInt64(Int64.max) - offset else { return false }
+            offset += size
+        }
+        return false
+    }
+
+    /// Number and total size of the audio packets in a file whose only stream is audio; `nil` for anything else.
+    private static func soleAudioStreamTally(at url: URL) -> (packets: Int, bytes: Int64)? {
+        _ = networkInitOnce
+        var fmtCtx: UnsafeMutablePointer<AVFormatContext>?
+        guard avformat_open_input(&fmtCtx, url.path, nil, nil) == 0, let ctx = fmtCtx else { return nil }
+        defer {
+            var mutableCtx: UnsafeMutablePointer<AVFormatContext>? = ctx
+            avformat_close_input(&mutableCtx)
+        }
+        guard ctx.pointee.nb_streams == 1,
+              ctx.pointee.streams[0]?.pointee.codecpar?.pointee.codec_type == AVMEDIA_TYPE_AUDIO else { return nil }
+        var pkt = av_packet_alloc()
+        defer { av_packet_free(&pkt) }
+        guard let pkt else { return nil }
+        var packets = 0
+        var bytes: Int64 = 0
+        while av_read_frame(ctx, pkt) >= 0 {
+            packets += 1
+            bytes += Int64(pkt.pointee.size)
+            av_packet_unref(pkt)
+        }
+        return packets > 0 ? (packets, bytes) : nil
+    }
+
+    private static let repairCondition = NSCondition()
+    private static var pathsBeingRepaired = Set<String>()
+
+    /// Repairs an already-cached `.m4a`/`.m4b` file that shows about twice its real length, by losslessly remuxing it
+    /// in-place. Covers inflated duration headers and fragmented files (see `hasFragmentedMP4Layout`).
+    /// Returns the true length when a repair was made. The original is untouched unless the copy is proven complete.
+    /// - Parameter maxFragmentedBytes: fragmented files above this size are left for a later background pass.
     @discardableResult
-    static func repairInflatedM4ADurationInPlace(url: URL) -> Double? {
+    static func repairInflatedM4ADurationInPlace(url: URL, maxFragmentedBytes: Int64 = .max) -> Double? {
         guard url.isFileURL else { return nil }
         let ext = url.pathExtension.lowercased()
         guard ["m4a", "m4b"].contains(ext) else { return nil }
+
+        // The library pass and a tap on the same song can meet here; the second one waits and finds a healthy file.
+        repairCondition.lock()
+        while pathsBeingRepaired.contains(url.path) { repairCondition.wait() }
+        pathsBeingRepaired.insert(url.path)
+        repairCondition.unlock()
+        defer {
+            repairCondition.lock()
+            pathsBeingRepaired.remove(url.path)
+            repairCondition.broadcast()
+            repairCondition.unlock()
+        }
+
         guard let info = probeMetadata(for: url),
-              info.hasInflatedDurationHeader,
               let expectedTrueDuration = info.durationSeconds,
               expectedTrueDuration > 2.0 else {
             return nil
+        }
+        let originalAttributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        var sourceTally: (packets: Int, bytes: Int64)?
+        if !info.hasInflatedDurationHeader {
+            guard hasFragmentedMP4Layout(at: url),
+                  let size = (originalAttributes?[.size] as? NSNumber)?.int64Value, size <= maxFragmentedBytes,
+                  isMP4BoxStructureComplete(at: url),
+                  let tally = soleAudioStreamTally(at: url) else {
+                return nil
+            }
+            sourceTally = tally
         }
 
         let tempOut = FileManager.default.temporaryDirectory
@@ -438,9 +522,22 @@ enum FFmpegMediaService {
               abs(repairedDur - expectedTrueDuration) <= max(3.0, expectedTrueDuration * 0.05) else {
             return nil
         }
+        if let sourceTally {
+            guard !hasFragmentedMP4Layout(at: tempOut),
+                  let newTally = soleAudioStreamTally(at: tempOut),
+                  newTally == sourceTally else {
+                return nil
+            }
+        }
+        // The song may have been deleted or renamed meanwhile; don't bring it back.
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
 
         do {
             _ = try FileManager.default.replaceItemAt(url, withItemAt: tempOut)
+            // The library sorts by this date, so a repaired song must not jump to the top as if newly added.
+            if let modified = originalAttributes?[.modificationDate] as? Date {
+                try? FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: url.path)
+            }
             MediaManager.ensureLockScreenReadableProtection(at: url)
             return repairedDur
         } catch {

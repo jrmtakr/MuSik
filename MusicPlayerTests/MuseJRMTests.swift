@@ -5338,6 +5338,173 @@ final class MuseJRMTests: XCTestCase {
         )
     }
 
+    /// One minute of silence laid out the way YouTube serves `.m4a` audio: a header that already states the full
+    /// length, followed by fragments (`moof` + `mdat`) that hold the audio.
+    private static func makeFragmentedM4A() -> Data {
+        func be32(_ values: Int...) -> Data {
+            values.reduce(into: Data()) { out, v in
+                withUnsafeBytes(of: UInt32(v).bigEndian) { out.append(contentsOf: $0) }
+            }
+        }
+        func be16(_ values: Int...) -> Data {
+            values.reduce(into: Data()) { out, v in
+                withUnsafeBytes(of: UInt16(v).bigEndian) { out.append(contentsOf: $0) }
+            }
+        }
+        func box(_ type: String, _ parts: [Data]) -> Data {
+            let body = parts.reduce(into: Data()) { $0.append($1) }
+            return be32(8 + body.count) + Data(type.utf8) + body
+        }
+        func fullBox(_ type: String, _ versionAndFlags: Int, _ parts: [Data]) -> Data {
+            box(type, [be32(versionAndFlags)] + parts)
+        }
+        func descriptor(_ tag: UInt8, _ body: Data) -> Data { Data([tag, UInt8(body.count)]) + body }
+
+        let frame = Data([0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c]) // one silent stereo AAC-LC packet
+        let rate = 44_100, packetCount = 2_584, packetsPerFragment = 430
+        let length = packetCount * 1_024
+        let matrix = be32(0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000)
+
+        let decoder = descriptor(4, Data([0x40, 0x15, 0, 0, 0]) + be32(128_000, 128_000) + descriptor(5, Data([0x12, 0x10])))
+        let esds = fullBox("esds", 0, [descriptor(3, Data([0, 1, 0]) + decoder + descriptor(6, Data([2])))])
+        let mp4a = box("mp4a", [be16(0, 0, 0, 1), be32(0, 0), be16(2, 16, 0, 0), be32(rate << 16), esds])
+        let stbl = box("stbl", [
+            fullBox("stsd", 0, [be32(1), mp4a]),
+            fullBox("stts", 0, [be32(0)]),
+            fullBox("stsc", 0, [be32(0)]),
+            fullBox("stsz", 0, [be32(0, 0)]),
+            fullBox("stco", 0, [be32(0)])
+        ])
+        let dinf = box("dinf", [fullBox("dref", 0, [be32(1), fullBox("url ", 1, [])])])
+        let minf = box("minf", [fullBox("smhd", 0, [be32(0)]), dinf, stbl])
+        let mdia = box("mdia", [
+            fullBox("mdhd", 0, [be32(0, 0, rate, length), be16(0x55c4, 0)]),
+            fullBox("hdlr", 0, [be32(0), Data("soun".utf8), be32(0, 0, 0), Data([0x53, 0])]),
+            minf
+        ])
+        let trak = box("trak", [
+            fullBox("tkhd", 7, [be32(0, 0, 1, 0, length, 0, 0), be16(0, 0, 0x100, 0), matrix, be32(0, 0)]),
+            mdia
+        ])
+        let mvhd = fullBox("mvhd", 0, [
+            be32(0, 0, rate, length, 0x10000), be16(0x100, 0), be32(0, 0), matrix, be32(0, 0, 0, 0, 0, 0, 2)
+        ])
+        let mvex = box("mvex", [fullBox("trex", 0, [be32(1, 1, 1_024, frame.count, 0)])])
+
+        var file = box("ftyp", [Data("dash".utf8), be32(0), Data("iso6mp41".utf8)]) + box("moov", [mvhd, mvex, trak])
+        var first = 0
+        var sequence = 1
+        while first < packetCount {
+            let count = min(packetsPerFragment, packetCount - first)
+            func moof(_ dataOffset: Int) -> Data {
+                box("moof", [
+                    fullBox("mfhd", 0, [be32(sequence)]),
+                    box("traf", [
+                        fullBox("tfhd", 0x20000, [be32(1)]),
+                        fullBox("tfdt", 0, [be32(first * 1_024)]),
+                        fullBox("trun", 1, [be32(count, dataOffset)])
+                    ])
+                ])
+            }
+            file.append(moof(moof(0).count + 8))
+            file.append(box("mdat", Array(repeating: frame, count: count)))
+            first += count
+            sequence += 1
+        }
+        return file
+    }
+
+    /// NOSTYLIST showed 5:59, Ride On 11:40, Paranoid 5:36: YouTube's fragmented files show twice their length in
+    /// Apple's player, while FFmpeg reads them correctly, so the older header repair never touched them.
+    @MainActor
+    func testFragmentedYouTubeM4AIsRewrittenToItsRealLength() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mjrm_fragmented_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let data = Self.makeFragmentedM4A()
+
+        // A new download is rewritten before it reaches the library.
+        let download = dir.appendingPathComponent("download.m4a")
+        try data.write(to: download)
+        XCTAssertTrue(FFmpegMediaService.hasFragmentedMP4Layout(at: download))
+        let result = try XCTUnwrap(FFmpegMediaService.validateDownloadedMedia(at: download, expectedDurationSeconds: 60))
+        XCTAssertTrue(result.didRepairInflatedHeader)
+        XCTAssertEqual(result.durationSeconds, 60, accuracy: 0.2)
+
+        // A song already on the phone is rewritten in place and keeps its date, which is what the library sorts by.
+        let saved = dir.appendingPathComponent("saved.m4a")
+        try data.write(to: saved)
+        let added = Date(timeIntervalSince1970: 1_750_000_000)
+        try FileManager.default.setAttributes([.modificationDate: added], ofItemAtPath: saved.path)
+        XCTAssertNil(FFmpegMediaService.repairInflatedM4ADurationInPlace(url: saved, maxFragmentedBytes: 100))
+        XCTAssertEqual(try Data(contentsOf: saved), data)
+        XCTAssertEqual(try XCTUnwrap(FFmpegMediaService.repairInflatedM4ADurationInPlace(url: saved)), 60, accuracy: 0.2)
+        let keptDate = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: saved.path)[.modificationDate] as? Date)
+        XCTAssertEqual(keptDate.timeIntervalSince1970, added.timeIntervalSince1970, accuracy: 1)
+
+        for url in [download, saved] {
+            XCTAssertFalse(FFmpegMediaService.hasFragmentedMP4Layout(at: url))
+            let appleLength = try await AVURLAsset(url: url).load(.duration).seconds
+            XCTAssertEqual(appleLength, 60, accuracy: 0.2)
+            let file = try AVAudioFile(forReading: url)
+            XCTAssertEqual(Double(file.length) / file.processingFormat.sampleRate, 60, accuracy: 0.2)
+            // A healthy file is left alone.
+            let before = try Data(contentsOf: url)
+            XCTAssertNil(FFmpegMediaService.repairInflatedM4ADurationInPlace(url: url))
+            XCTAssertEqual(try Data(contentsOf: url), before)
+        }
+
+        // A file cut off mid-download is never replaced.
+        let cut = dir.appendingPathComponent("cut.m4a")
+        let cutData = Data(data.prefix(data.count - 500))
+        try cutData.write(to: cut)
+        XCTAssertNil(FFmpegMediaService.repairInflatedM4ADurationInPlace(url: cut))
+        XCTAssertEqual(try Data(contentsOf: cut), cutData)
+    }
+
+    func testDoubledPlayerLengthIsCorrectedOnlyWhenItIsExactlyDoubled() {
+        XCTAssertEqual(MediaManager.trueDurationIfDoubled(reported: 336.04, known: 168.02), 168.02)
+        XCTAssertNil(MediaManager.trueDurationIfDoubled(reported: 168.04, known: 168.02))
+        XCTAssertNil(MediaManager.trueDurationIfDoubled(reported: 300, known: 168.02))
+        XCTAssertNil(MediaManager.trueDurationIfDoubled(reported: 336, known: nil))
+        XCTAssertNil(MediaManager.trueDurationIfDoubled(reported: .nan, known: 168))
+
+        XCTAssertEqual(
+            MediaManager.streamLinkDuration(URL(string: "https://rr1---sn.googlevideo.com/videoplayback?itag=140&dur=168.022")), 168.022
+        )
+        XCTAssertNil(MediaManager.streamLinkDuration(URL(string: "https://example.com/a.m4a?dur=168.022")))
+        XCTAssertNil(MediaManager.streamLinkDuration(URL(string: "https://rr1---sn.googlevideo.com/videoplayback?itag=140")))
+    }
+
+    func testLyricsFollowASongWhoseLengthWasCorrected() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mjrm_lyrics_move_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func save(_ key: String, source: String) throws {
+            try JSONSerialization.data(withJSONObject: ["cacheKey": key, "sourceLabel": source])
+                .write(to: dir.appendingPathComponent("\(key).json"))
+        }
+        func source(_ key: String) -> String? {
+            guard let data = try? Data(contentsOf: dir.appendingPathComponent("\(key).json")),
+                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  json["cacheKey"] as? String == key else { return nil }
+            return json["sourceLabel"] as? String
+        }
+        try save("a336", source: "LRCLIB")
+        LyricsLengthMigration.copyFirst(from: ["a336"], to: "a168", customOnly: true, in: dir)
+        XCTAssertNil(source("a168"))
+        try save("a336", source: "Custom .LRC Synced")
+        LyricsLengthMigration.copyFirst(from: ["a336"], to: "a168", customOnly: true, in: dir)
+        XCTAssertEqual(source("a168"), "Custom .LRC Synced")
+        // Lyrics already saved under the right length win.
+        LyricsLengthMigration.copyFirst(from: ["a336"], to: "a336", customOnly: false, in: dir)
+        try save("b", source: "LRCLIB")
+        LyricsLengthMigration.copyFirst(from: ["a336"], to: "b", customOnly: false, in: dir)
+        XCTAssertEqual(source("b"), "LRCLIB")
+    }
+
     func testYouTubeHLSMasterManifestPrefersAACLCGroup234OverHEAACGroup233() throws {
         // Real YouTube VISIONOS HLS master playlists emit the SAME 1080p video URL twice:
         // first with HE-AAC group 233 (mp4a.40.5, 48kbps) and second with AAC-LC group 234 (mp4a.40.2, 128kbps).
