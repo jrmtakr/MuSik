@@ -1,6 +1,6 @@
 """Moves models between Hugging Face and the cloud Mac. The access key comes from the HF_TOKEN environment variable.
 
-  publish.py needed lyrics|aligner           is it still to be converted? (written for the workflow)
+  publish.py needed                          which models are still to be converted? (written for the workflow)
   publish.py fetch lyrics|aligner <folder>   download the model named in request.json (private originals)
   publish.py put lyrics|aligner <folder>     upload the converted model (private too)
   publish.py park lyrics <folder>            keep a converted part privately until the Mac has checked it
@@ -51,12 +51,12 @@ def phone_files() -> dict:
 def main():
     action = sys.argv[1]
     if action == "needed":
-        kind = sys.argv[2]
-        wanted = {"lyrics": PASSED, "aligner": "mms_fa_aligner.mlpackage/Manifest.json"}[kind]
-        done = f"{target(kind)}/{wanted}" in phone_files()
-        print("Already converted." if done else "Needs converting.")
+        files = phone_files()
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            out.write(f"needed={str(not done).lower()}\n")
+            for kind, last in (("lyrics", PASSED), ("aligner", "mms_fa_aligner.mlpackage/Manifest.json")):
+                done = f"{target(kind)}/{last}" in files
+                print(target(kind), "is already converted." if done else "needs converting.")
+                out.write(f"{kind}={str(not done).lower()}\n")
         return
     if action == "fetch":
         kind, folder = sys.argv[2:4]

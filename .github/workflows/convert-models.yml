@@ -11,7 +11,22 @@ permissions:
 concurrency: convert-models-${{ github.ref_name }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      lyrics: ${{ steps.check.outputs.lyrics }}
+      aligner: ${{ steps.check.outputs.aligner }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - run: pip install -q huggingface-hub
+      - id: check
+        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
+        run: python tools/models/publish.py needed
+
   lyrics:
+    needs: plan
+    if: needs.plan.outputs.lyrics == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -23,11 +38,7 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
       - run: pip install -q huggingface-hub
-      - id: check
-        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
-        run: python tools/models/publish.py needed lyrics
       - name: Install the converter
-        if: steps.check.outputs.needed == 'true'
         run: |
           git clone -q https://github.com/argmaxinc/whisperkittools.git ../wkt
           git -C ../wkt checkout -q 84f77a8
@@ -35,14 +46,11 @@ jobs:
           pip install -q -e ../wkt
           sudo fallocate -l 8G /spare-memory && sudo chmod 600 /spare-memory && sudo mkswap /spare-memory && sudo swapon /spare-memory
       - name: Download the trained model
-        if: steps.check.outputs.needed == 'true'
         env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
         run: python tools/models/publish.py fetch lyrics lyrics-in
       - name: Convert
-        if: steps.check.outputs.needed == 'true'
         run: PYTHONPATH="$PWD/../wkt" python tools/models/convert_lyrics.py ${{ matrix.part }} lyrics-in lyrics-out
       - name: Keep the converted part
-        if: steps.check.outputs.needed == 'true'
         env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
         run: python tools/models/publish.py park lyrics lyrics-out
 
@@ -56,23 +64,17 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
       - run: pip install -q huggingface-hub
-      - id: check
-        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
-        run: python tools/models/publish.py needed lyrics
       - name: Download the converted parts and the trained model's settings
-        if: steps.check.outputs.needed == 'true'
         env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
         run: |
           python tools/models/publish.py unpark lyrics lyrics-parts
           python tools/models/publish.py settings lyrics lyrics-out
       - name: Check against the trained model and compile
-        if: steps.check.outputs.needed == 'true'
         run: |
           pip install -q coremltools "numpy<2.4"
           python tools/models/finish_lyrics.py lyrics-parts lyrics-out
           python tools/models/check_lyrics.py lyrics-out
       - name: Test on spoken words
-        if: steps.check.outputs.needed == 'true'
         run: |
           brew install -q whisperkit-cli
           say -o t.aiff "The quick brown fox jumps over the lazy dog, and then it runs back home again."
@@ -81,13 +83,14 @@ jobs:
             --audio-encoder-compute-units cpuOnly --text-decoder-compute-units cpuOnly | tee heard.txt
           grep -qi "brown fox" heard.txt && grep -qi "home again" heard.txt
       - name: Upload the finished model
-        if: steps.check.outputs.needed == 'true'
         env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
         run: |
           python tools/models/publish.py put lyrics lyrics-out
           python tools/models/publish.py passed lyrics
 
   aligner:
+    needs: plan
+    if: needs.plan.outputs.aligner == 'true'
     runs-on: macos-15
     timeout-minutes: 120
     steps:
@@ -96,29 +99,23 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: '3.11' }
       - run: pip install -q huggingface-hub
-      - id: check
-        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
-        run: python tools/models/publish.py needed aligner
-      - if: steps.check.outputs.needed == 'true'
-        run: pip install -q torch==2.5.0 torchaudio==2.5.0 coremltools==8.3.0 "numpy<2" huggingface-hub
+      - run: pip install -q torch==2.5.0 torchaudio==2.5.0 coremltools==8.3.0 "numpy<2" huggingface-hub
       - name: Download the trained model
-        if: steps.check.outputs.needed == 'true'
         env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
         run: python tools/models/publish.py fetch aligner aligner-in
       - name: Convert and compare with the original
-        if: steps.check.outputs.needed == 'true'
         run: |
           say -o t.aiff "The quick brown fox jumps over the lazy dog, and then it runs back home again."
           afconvert -f WAVE -d LEI16@16000 -c 1 t.aiff t.wav
           mkdir aligner-out
           python tools/models/export_aligner.py aligner-in/best_mms_fa.pt aligner-out/mms_fa_aligner.mlpackage t.wav
       - name: Upload the converted model
-        if: steps.check.outputs.needed == 'true'
         env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
         run: python tools/models/publish.py put aligner aligner-out
 
   switch:
     needs: [lyrics-test, aligner]
+    if: ${{ !failure() && !cancelled() }}   # also when a model was already converted and its jobs were skipped
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
