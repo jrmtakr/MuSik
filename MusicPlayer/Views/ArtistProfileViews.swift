@@ -1579,8 +1579,7 @@ struct LookupTabView: View {
                         if busySongID == upload.id { busySongID = nil }
                     }
                 },
-                // An uploader's channel name isn't an artist, so there is no profile to open for it.
-                onGoToArtist: labels.artist.isEmpty || labels.artist == upload.uploader ? nil : {
+                onGoToArtist: labels.artist.isEmpty ? nil : {
                     navigateToArtistName = labels.artist
                 },
                 onSaveOffline: {
