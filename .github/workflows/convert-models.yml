@@ -8,12 +8,14 @@ on:
 permissions:
   contents: read
 
-concurrency: convert-models
+concurrency: convert-models-${{ github.ref_name }}
 
 jobs:
   lyrics:
     runs-on: macos-15
-    timeout-minutes: 180
+    timeout-minutes: 150
+    strategy:
+      matrix: { part: [AudioEncoder, TextDecoder] }
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
@@ -22,7 +24,7 @@ jobs:
       - run: pip install -q huggingface-hub
       - id: check
         env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
-        run: python tools/models/publish.py needed lyrics
+        run: python tools/models/publish.py needed lyrics ${{ matrix.part }}
       - name: Install the converter
         if: steps.check.outputs.needed == 'true'
         run: |
@@ -35,7 +37,31 @@ jobs:
         run: python tools/models/publish.py fetch lyrics lyrics-in
       - name: Convert
         if: steps.check.outputs.needed == 'true'
-        run: bash tools/models/convert_lyrics.sh lyrics-in lyrics-out
+        run: PYTHONPATH="$PWD/../wkt" python tools/models/convert_lyrics.py ${{ matrix.part }} lyrics-in lyrics-out
+      - name: Upload the converted half
+        if: steps.check.outputs.needed == 'true'
+        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
+        run: python tools/models/publish.py put lyrics lyrics-out
+
+  lyrics-test:
+    needs: lyrics
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.11' }
+      - run: pip install -q huggingface-hub
+      - id: check
+        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
+        run: python tools/models/publish.py needed lyrics
+      - name: Download the converted model
+        if: steps.check.outputs.needed == 'true'
+        env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
+        run: |
+          python tools/models/publish.py get lyrics lyrics-out
+          python tools/models/check_lyrics.py lyrics-out
       - name: Test on spoken words
         if: steps.check.outputs.needed == 'true'
         run: |
@@ -45,10 +71,10 @@ jobs:
           whisperkit-cli transcribe --model-path lyrics-out --audio-path t.wav --language en \
             --audio-encoder-compute-units cpuOnly --text-decoder-compute-units cpuOnly | tee heard.txt
           grep -qi "brown fox" heard.txt && grep -qi "home again" heard.txt
-      - name: Upload the converted model
+      - name: Mark it as tested
         if: steps.check.outputs.needed == 'true'
         env: { HF_TOKEN: '${{ secrets.HF_TOKEN }}' }
-        run: python tools/models/publish.py put lyrics lyrics-out
+        run: python tools/models/publish.py passed lyrics
 
   aligner:
     runs-on: macos-15
@@ -81,7 +107,7 @@ jobs:
         run: python tools/models/publish.py put aligner aligner-out
 
   switch:
-    needs: [lyrics, aligner]
+    needs: [lyrics-test, aligner]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
