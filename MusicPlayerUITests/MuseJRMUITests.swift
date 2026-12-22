@@ -21,7 +21,13 @@ final class MuseJRMUITests: XCTestCase {
         for name in tabNames {
             let tabButton = tabBar.buttons[name]
             XCTAssertTrue(tabButton.waitForExistence(timeout: 5), "Tab '\(name)' must exist")
-            tabButton.tap()
+            if !tabButton.isSelected {
+                if tabButton.isHittable {
+                    tabButton.tap()
+                } else {
+                    tabButton.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                }
+            }
             // Brief settle pause to let SwiftUI views, async loads, and animations run.
             RunLoop.current.run(until: Date().addingTimeInterval(0.8))
             XCTAssertEqual(app.state, .runningForeground, "App must stay alive after opening '\(name)' tab")
@@ -40,7 +46,12 @@ final class MuseJRMUITests: XCTestCase {
         }
 
         // Return to Discovery tab cleanly.
-        tabBar.buttons["Discovery"].tap()
+        let discoveryTab = tabBar.buttons["Discovery"]
+        if discoveryTab.isHittable {
+            discoveryTab.tap()
+        } else {
+            discoveryTab.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
         RunLoop.current.run(until: Date().addingTimeInterval(0.5))
         XCTAssertEqual(app.state, .runningForeground)
     }
