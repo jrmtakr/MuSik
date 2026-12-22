@@ -1112,16 +1112,29 @@ final class TrendingArtistsService {
         artist: String,
         isVideo: Bool = false,
         artworkURL: URL? = nil,
-        expectedDurationSeconds: Double? = nil
+        expectedDurationSeconds: Double? = nil,
+        fromDiscoverQueue: Bool = false,
+        onTerminalFailure: (@MainActor () -> Bool)? = nil
     ) async -> Bool {
         var found: YouTubeResolvedResult?
         let cacheKey = Self.prewarmKey(title: title, artist: artist)
         if !isVideo,
            let cached = prewarmedStreamsByTrackKey.removeValue(forKey: cacheKey),
            cached.pathGen == NetworkStatus.shared.pathGeneration,
-           Date().timeIntervalSince(cached.at) < 15 * 60,
-           !cached.result.streams.isEmpty {
-            found = cached.result
+           Date().timeIntervalSince(cached.at) < 15 * 60 {
+            let liveStreams = cached.result.streams.filter { YouTubeStreamResolver.isStreamURLUnexpired($0.url) }
+            if !liveStreams.isEmpty {
+                found = YouTubeResolvedResult(
+                    videoID: cached.result.videoID,
+                    title: cached.result.title,
+                    author: cached.result.author,
+                    durationSeconds: cached.result.durationSeconds,
+                    streams: liveStreams,
+                    errorReason: cached.result.errorReason,
+                    shortDescription: cached.result.shortDescription,
+                    channelID: cached.result.channelID
+                )
+            }
         }
         if found == nil {
             found = await resolveFastTrackStream(
@@ -1132,12 +1145,20 @@ final class TrendingArtistsService {
             )
         }
         guard let resolved = found, !resolved.streams.isEmpty else {
+            if MediaManager.shared.currentItem?.relativePath.contains("/pending/") == true {
+                MediaManager.shared.stop()
+            }
             MediaManager.shared.errorMessage = "Could not find an ad-free stream for \"\(title)\"."
             return false
         }
 
         let ordered = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: isVideo)
-        guard let stream = ordered.first else { return false }
+        guard let stream = ordered.first else {
+            if MediaManager.shared.currentItem?.relativePath.contains("/pending/") == true {
+                MediaManager.shared.stop()
+            }
+            return false
+        }
         let fallbackCandidates = ordered.dropFirst().map {
             RemoteStreamCandidate(
                 url: $0.url,
@@ -1157,6 +1178,7 @@ final class TrendingArtistsService {
             sourceVideoID: resolvedVID,
             artworkURL: resolvedArtwork,
             durationSeconds: expectedDurationSeconds ?? resolved.durationSeconds,
+            fromDiscoverQueue: fromDiscoverQueue,
             fallbackCandidates: fallbackCandidates,
             onRetryResolve: {
                 guard let watchURL,
@@ -1178,9 +1200,10 @@ final class TrendingArtistsService {
                         isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: isVideo)
                     )
                 }
-            }
+            },
+            onTerminalFailure: onTerminalFailure
         )
-        // Automatically cache the Lookup / Artist track in the background AFTER AVPlayer has started audio
+        // Automatically cache the Lookup / Artist track in the background AFTER AVPlayer has a healthy head start
         // so the background download never competes with 5G initial playback buffering.
         let alreadyOffline = MediaManager.shared.items.contains { item in
             guard !item.relativePath.hasPrefix("__remote__/") else { return false }
@@ -1203,11 +1226,14 @@ final class TrendingArtistsService {
             )
             let cacheFallbacks = Array(ordered.dropFirst())
             Task(priority: .utility) { @MainActor in
-                // Give AVPlayer 1.8s (or until audio actually advances past 0.4s) of uncontested 5G bandwidth first.
-                let startDeadline = Date().addingTimeInterval(2.2)
-                while Date() < startDeadline {
-                    if MediaManager.shared.currentTime > 0.4 { break }
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                if NetworkStatus.shared.isOnCellular {
+                    await NetworkStatus.waitForPlaybackHeadStart()
+                } else {
+                    let startDeadline = Date().addingTimeInterval(2.2)
+                    while Date() < startDeadline {
+                        if MediaManager.shared.currentTime > 0.4 { break }
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                    }
                 }
                 WebMediaDownloader.shared.cacheMediaStream(
                     cacheMedia,
@@ -1276,7 +1302,15 @@ final class TrendingArtistsService {
             artist: artist,
             isVideo: false,
             artworkURL: artworkURL,
-            expectedDurationSeconds: durationSeconds
+            expectedDurationSeconds: durationSeconds,
+            fromDiscoverQueue: true,
+            onTerminalFailure: {
+                guard !MediaManager.shared.isUserPaused else { return true }
+                Task { @MainActor in
+                    _ = await DiscoverQueueService.shared.playNextAutoDiscover(after: nil, forceAdvance: true)
+                }
+                return true
+            }
         )
         if started, let current = mm.currentItem {
             DiscoverQueueService.shared.switchToDiscoverQueue(playNextNow: false)

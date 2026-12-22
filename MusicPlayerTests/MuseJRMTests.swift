@@ -5135,4 +5135,147 @@ final class MuseJRMTests: XCTestCase {
             )
         )
     }
+
+    func testInterruptionBeganPreservesResumeIntentAcrossDoubleBeganAndConfigRace() {
+        // Double `.began` (Siri + Maps / CallKit): 2nd `.began` arrives after 1st already paused (`isPlaying == false`).
+        XCTAssertTrue(
+            MediaManager.preserveResumeIntentOnInterruptionBegan(
+                userDidPause: false,
+                isPlaying: false,
+                playerIsRunning: false,
+                existingShouldResume: true,
+                isRecoveringFromConfigChange: false
+            )
+        )
+        // Config change (`AVAudioEngineConfigurationChange`) fires milliseconds before `.began` on BT A2DP -> HFP switch.
+        XCTAssertTrue(
+            MediaManager.preserveResumeIntentOnInterruptionBegan(
+                userDidPause: false,
+                isPlaying: false,
+                playerIsRunning: false,
+                existingShouldResume: false,
+                isRecoveringFromConfigChange: true
+            )
+        )
+        // Explicit user pause MUST NEVER be overridden under any combination of flags.
+        XCTAssertFalse(
+            MediaManager.preserveResumeIntentOnInterruptionBegan(
+                userDidPause: true,
+                isPlaying: true,
+                playerIsRunning: true,
+                existingShouldResume: true,
+                isRecoveringFromConfigChange: true
+            )
+        )
+    }
+
+    func testOldDeviceUnavailableAndBluetoothAutoPlayGuardrails() {
+        // Siri tearing down HFP while A2DP stays connected MUST NOT pause playback.
+        XCTAssertFalse(
+            MediaManager.shouldPauseOnOldDeviceUnavailable(
+                isAudioInterrupted: false,
+                currentRouteHasExternalOutput: true
+            )
+        )
+        // Unplugging wired headphones / turning off Bluetooth completely MUST pause playback.
+        XCTAssertTrue(
+            MediaManager.shouldPauseOnOldDeviceUnavailable(
+                isAudioInterrupted: false,
+                currentRouteHasExternalOutput: false
+            )
+        )
+
+        // Fresh Bluetooth connect after Bluetooth-disconnect pause MUST resume cleanly.
+        XCTAssertTrue(
+            MediaManager.shouldAutoPlayOnBluetoothRouteChange(
+                isEnabled: true,
+                isPlaying: false,
+                isAudioInterrupted: false,
+                userDidPause: true,
+                pausedByOutputDisconnect: true,
+                hasCurrentItem: true,
+                isOtherAudioPlaying: false,
+                previousRouteWasBluetooth: false,
+                currentRouteIsBluetooth: true
+            )
+        )
+        // HFP -> A2DP switch on ALREADY-connected AirPods after manual pause MUST NEVER auto-play.
+        XCTAssertFalse(
+            MediaManager.shouldAutoPlayOnBluetoothRouteChange(
+                isEnabled: true,
+                isPlaying: false,
+                isAudioInterrupted: false,
+                userDidPause: true,
+                pausedByOutputDisconnect: false,
+                hasCurrentItem: true,
+                isOtherAudioPlaying: false,
+                previousRouteWasBluetooth: true,
+                currentRouteIsBluetooth: true
+            )
+        )
+        // Connecting AirPods while user explicitly paused manually MUST NOT auto-play.
+        XCTAssertFalse(
+            MediaManager.shouldAutoPlayOnBluetoothRouteChange(
+                isEnabled: true,
+                isPlaying: false,
+                isAudioInterrupted: false,
+                userDidPause: true,
+                pausedByOutputDisconnect: false,
+                hasCurrentItem: true,
+                isOtherAudioPlaying: false,
+                previousRouteWasBluetooth: false,
+                currentRouteIsBluetooth: true
+            )
+        )
+        // Connecting AirPods while another app (YouTube/Instagram/Spotify) plays audio MUST NOT hijack it.
+        XCTAssertFalse(
+            MediaManager.shouldAutoPlayOnBluetoothRouteChange(
+                isEnabled: true,
+                isPlaying: false,
+                isAudioInterrupted: false,
+                userDidPause: false,
+                pausedByOutputDisconnect: true,
+                hasCurrentItem: true,
+                isOtherAudioPlaying: true,
+                previousRouteWasBluetooth: false,
+                currentRouteIsBluetooth: true
+            )
+        )
+        // Fresh Bluetooth connect with empty player starts random playlist when no other audio is playing.
+        XCTAssertTrue(
+            MediaManager.shouldAutoPlayOnBluetoothRouteChange(
+                isEnabled: true,
+                isPlaying: false,
+                isAudioInterrupted: false,
+                userDidPause: true,
+                pausedByOutputDisconnect: false,
+                hasCurrentItem: false,
+                isOtherAudioPlaying: false,
+                previousRouteWasBluetooth: false,
+                currentRouteIsBluetooth: true
+            )
+        )
+    }
+
+    func testImportKeepAliveRespectsOtherAudioAndJamStaleEventRejection() {
+        // When another app is playing audio, silent keep-alive MUST mixWithOthers (never steal AVAudioSession).
+        XCTAssertEqual(
+            ImportKeepAlive.audioSessionOptions(hasLoadedTrack: true, isOtherAudioPlaying: true),
+            [.mixWithOthers]
+        )
+        XCTAssertEqual(
+            ImportKeepAlive.audioSessionOptions(hasLoadedTrack: true, isOtherAudioPlaying: false),
+            []
+        )
+        XCTAssertEqual(
+            ImportKeepAlive.audioSessionOptions(hasLoadedTrack: false, isOtherAudioPlaying: false),
+            [.mixWithOthers]
+        )
+
+        // Jam transient commands older than 15s (e.g. replayed from ntfy `since=all`) MUST be rejected.
+        let now: TimeInterval = 1_800_000_000
+        XCTAssertTrue(PartyQueueService.isStaleTransientEvent(eventTimestamp: now - 30, serverTime: nil, now: now))
+        XCTAssertTrue(PartyQueueService.isStaleTransientEvent(eventTimestamp: now - 2, serverTime: now - 25, now: now))
+        XCTAssertFalse(PartyQueueService.isStaleTransientEvent(eventTimestamp: now - 5, serverTime: now - 4, now: now))
+    }
 }

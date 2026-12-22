@@ -400,6 +400,8 @@ final class GroupPlaylistService {
         if activeGroupID == id {
             activeGroupID = nil
             activeGroupTrackID = nil
+            MediaManager.shared.externalQueueNextHandler = nil
+            MediaManager.shared.externalQueuePreviousHandler = nil
         }
     }
 
@@ -978,13 +980,19 @@ final class GroupPlaylistService {
         }
     }
 
+    @ObservationIgnored private var groupPlayGeneration: UInt64 = 0
+
     func playTrack(
         _ track: GroupPlaylistTrack,
         in groupID: UUID,
         downloader: WebMediaDownloader,
-        saveOfflineOnly: Bool = false
+        saveOfflineOnly: Bool = false,
+        isAutoAdvance: Bool = false
     ) async -> Bool {
+        var playGen: UInt64 = 0
         if !saveOfflineOnly {
+            groupPlayGeneration &+= 1
+            playGen = groupPlayGeneration
             activeGroupID = groupID
             activeGroupTrackID = track.id
 
@@ -999,8 +1007,8 @@ final class GroupPlaylistService {
         }
 
         if !saveOfflineOnly, let localMatch = matchingLocalItem(for: track) {
-            MediaManager.shared.play(localMatch, inPlaylist: nil, keepExternalQueue: true)
-            return true
+            if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
+            return MediaManager.shared.play(localMatch, inPlaylist: nil, keepExternalQueue: true)
         }
 
         resolvingTrackID = track.id
@@ -1013,6 +1021,7 @@ final class GroupPlaylistService {
         var videoID = track.youtubeVideoID
         if videoID == nil {
             videoID = await PlaylistURLImporter.findBestYouTubeVideoID(title: track.title, artist: track.artist)
+            if !saveOfflineOnly && (groupPlayGeneration != playGen || Task.isCancelled) { return false }
             if let videoID,
                let idx = groups.firstIndex(where: { $0.id == groupID }),
                let tIdx = groups[idx].tracks.firstIndex(where: { $0.id == track.id }) {
@@ -1031,6 +1040,7 @@ final class GroupPlaylistService {
             }
         }
 
+        if !saveOfflineOnly && (groupPlayGeneration != playGen || Task.isCancelled) { return false }
         guard let vid = videoID,
               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)"),
               let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
@@ -1045,10 +1055,17 @@ final class GroupPlaylistService {
             return false
         }
 
-        let audioFirst = resolved.streams.filter { $0.isAudio }
-        let directFallback = resolved.streams.filter { !$0.isHLS && !$0.isAudio }
-        let preferred = audioFirst.isEmpty ? directFallback : (audioFirst + directFallback)
-        guard let primary = preferred.first else {
+        if !saveOfflineOnly {
+            guard groupPlayGeneration == playGen, !Task.isCancelled else { return false }
+            if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
+        }
+
+        // Preserve HLS streams as valid fallback on 5G instead of filtering them out.
+        let orderedRemote = DiscoverQueueService.prioritizedPlayableStreams(
+            from: resolved.streams,
+            preferVideo: false
+        )
+        guard let primary = orderedRemote.first else {
             MediaManager.shared.errorMessage = "No playable audio/video stream found for \"\(track.title)\"."
             return false
         }
@@ -1072,23 +1089,20 @@ final class GroupPlaylistService {
             if localOrSaved == nil {
                 localOrSaved = await downloader.downloadGroupTrackOffline(
                     taggedPrimary,
-                    fallbackStreams: Array(preferred.dropFirst()),
+                    fallbackStreams: Array(orderedRemote.dropFirst()),
                     sourceVideoID: vid
                 )
             }
             if !saveOfflineOnly, let savedItem = localOrSaved {
-                MediaManager.shared.play(savedItem, inPlaylist: nil, keepExternalQueue: true)
-                return true
+                guard groupPlayGeneration == playGen, !Task.isCancelled else { return false }
+                if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
+                return MediaManager.shared.play(savedItem, inPlaylist: nil, keepExternalQueue: true)
             }
             if saveOfflineOnly {
                 return localOrSaved != nil
             }
         }
 
-        let orderedRemote = DiscoverQueueService.prioritizedPlayableStreams(
-            from: preferred,
-            preferVideo: false
-        )
         let primaryRemote = orderedRemote.first ?? taggedPrimary
         let remoteFallbacks = orderedRemote.dropFirst().map {
             RemoteStreamCandidate(
@@ -1125,6 +1139,16 @@ final class GroupPlaylistService {
                         isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false)
                     )
                 }
+            },
+            onTerminalFailure: { [weak self] in
+                guard let self,
+                      !MediaManager.shared.isUserPaused,
+                      self.activeGroupID == groupID,
+                      let group = self.groups.first(where: { $0.id == groupID }),
+                      group.tracks.count > 1 else {
+                    return false
+                }
+                return self.stepGroupPlayback(offset: 1, downloader: downloader)
             }
         )
         return true
@@ -1142,8 +1166,12 @@ final class GroupPlaylistService {
         let nextIdx = ((currentIdx + offset) % count + count) % count
         let nextTrack = group.tracks[nextIdx]
 
-        Task { @MainActor in
-            _ = await self.playTrack(nextTrack, in: gid, downloader: downloader, saveOfflineOnly: false)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let ok = await self.playTrack(nextTrack, in: gid, downloader: downloader, saveOfflineOnly: false, isAutoAdvance: true)
+            if !ok && !MediaManager.shared.isUserPaused {
+                MediaManager.shared.pause()
+            }
         }
         return true
     }

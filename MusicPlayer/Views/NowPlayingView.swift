@@ -1370,10 +1370,11 @@ private struct TrackProgressSliderView: View {
                 value: $scrubPosition,
                 in: 0...total
             ) { editing in
-                isEditingScrubber = editing
                 if editing {
+                    isEditingScrubber = true
                     mediaManager.beginScrubbing()
-                } else {
+                } else if isEditingScrubber {
+                    isEditingScrubber = false
                     mediaManager.endScrubbing(at: scrubPosition)
                 }
             }
@@ -1394,11 +1395,17 @@ private struct TrackProgressSliderView: View {
             if isEditingScrubber {
                 isEditingScrubber = false
                 mediaManager.endScrubbing(at: scrubPosition)
+            } else {
+                mediaManager.cancelScrubbing()
             }
         }
-        .onChange(of: mediaManager.currentItem?.relativePath) { _, _ in
-            isEditingScrubber = false
-            scrubPosition = 0
+        .onChange(of: mediaManager.playbackIntentGeneration) { _, _ in
+            // Only reset scrubbing when a genuinely new track starts (never on same-track adoptSavedCopy!).
+            if isEditingScrubber {
+                isEditingScrubber = false
+                mediaManager.cancelScrubbing()
+            }
+            scrubPosition = min(max(mediaManager.currentTime, 0), max(mediaManager.duration, 1))
         }
         .onChange(of: mediaManager.currentTime) { _, newTime in
             if !isEditingScrubber {

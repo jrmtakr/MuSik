@@ -491,7 +491,10 @@ struct PartyQueueDetailView: View {
             Text("Code: \(party?.formattedCode ?? "")")
         }
         .onAppear {
-            partyService.activePartyID = partyID
+            if party?.isEnded != true,
+               partyService.activePartyID == nil || partyService.activePartyID == partyID {
+                partyService.activePartyID = partyID
+            }
             partyService.startObservingParty(id: partyID)
         }
         .onDisappear {

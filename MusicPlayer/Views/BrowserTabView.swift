@@ -296,7 +296,7 @@ struct WebViewWrapper: UIViewRepresentable {
         window.addEventListener('click', noteUserGesture, true);
 
         function shouldBlockYTWebPlayback(el) {
-            if (window.__mpPauseWebVideo) return true;
+            if (window.__mpPauseWebVideo || window.__mpAppMusicPlaying) return true;
             var vid = currentYTVideoId();
             if (vid) {
                 if (window.__mpAllowWebVideoID && window.__mpAllowWebVideoID === vid) return false;
@@ -307,7 +307,7 @@ struct WebViewWrapper: UIViewRepresentable {
                 var tag = el.tagName ? el.tagName.toLowerCase() : '';
                 if (tag === 'audio') return true;
                 if (isYTHost()) {
-                    return !el.muted;
+                    return true;
                 }
                 if (!(el.muted && el.loop && el.duration > 0 && el.duration < 3)) {
                     return true;
@@ -820,16 +820,24 @@ struct WebViewWrapper: UIViewRepresentable {
             setTimeout(scan, 50);
         });
 
-        window.addEventListener('DOMContentLoaded', function() {
-            scan();
-            if (document.documentElement) {
-                new MutationObserver(function() { scanNodeTree(document); }).observe(document.documentElement, {
+        function installImmediateMutationObserver() {
+            var root = document.documentElement || document;
+            if (!root || window.__mpMediaObserverInstalled) return;
+            window.__mpMediaObserverInstalled = true;
+            try {
+                new MutationObserver(function() { scanNodeTree(document); }).observe(root, {
                     childList: true,
                     subtree: true,
                     attributes: true,
-                    attributeFilter: ['src', 'data-src']
+                    attributeFilter: ['src', 'data-src', 'autoplay']
                 });
-            }
+            } catch (e) {}
+        }
+        installImmediateMutationObserver();
+
+        window.addEventListener('DOMContentLoaded', function() {
+            installImmediateMutationObserver();
+            scan();
             setInterval(scan, 1000);
         });
     })();
@@ -865,25 +873,35 @@ struct WebViewWrapper: UIViewRepresentable {
         )
     }
 
+    private final class WeakBrowserScriptProxy: NSObject, WKScriptMessageHandler {
+        weak var target: Coordinator?
+        init(_ target: Coordinator) { self.target = target }
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            target?.userContentController(userContentController, didReceive: message)
+        }
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let userController = WKUserContentController()
-        userController.add(context.coordinator, name: "mediaDetected")
-        userController.add(context.coordinator, name: "ytDetected")
-        userController.add(context.coordinator, name: "blobCaptured")
+        let proxy = WeakBrowserScriptProxy(context.coordinator)
+        userController.add(proxy, name: "mediaDetected")
+        userController.add(proxy, name: "ytDetected")
+        userController.add(proxy, name: "blobCaptured")
         Self.installUserScripts(
             on: userController,
             interceptYouTubePlayback: interceptYouTubePlayback,
-            adBlockEnabled: adBlockEnabled
+            adBlockEnabled: adBlockEnabled,
+            appMusicPlaying: MediaManager.shared.hasActiveOrInterruptedPlayback
         )
 
         let config = WKWebViewConfiguration()
         config.userContentController = userController
         config.websiteDataStore = isPrivate ? .nonPersistent() : .default()
-        // Always allow inline HTML5 playback so WebKit never steals the screen with Safari's fullscreen AVPlayerViewController;
-        // when auto-caching or Inline Player is off, we pause webpage media cleanly and open NowPlayingView instead.
+        // Require user gesture for web media playback so autoplaying webpage videos/ads NEVER hijack
+        // AVAudioSession and pause active MuseJRM music!
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
+        config.mediaTypesRequiringUserActionForPlayback = .all
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = WebMediaDownloader.browserUserAgent
@@ -916,13 +934,30 @@ struct WebViewWrapper: UIViewRepresentable {
         return webView
     }
 
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.invalidateObservations()
+        webView.evaluateJavaScript("document.querySelectorAll('video,audio').forEach(function(m){try{m.muted=true;m.pause();}catch(e){}});", completionHandler: nil)
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        let ucc = webView.configuration.userContentController
+        ucc.removeScriptMessageHandler(forName: "mediaDetected")
+        ucc.removeScriptMessageHandler(forName: "ytDetected")
+        ucc.removeScriptMessageHandler(forName: "blobCaptured")
+        if coordinator.controller?.webView === webView {
+            coordinator.controller?.webView = nil
+        }
+        webView.loadHTMLString("", baseURL: nil)
+    }
+
     private static func installUserScripts(
         on userController: WKUserContentController,
         interceptYouTubePlayback: Bool,
-        adBlockEnabled: Bool
+        adBlockEnabled: Bool,
+        appMusicPlaying: Bool
     ) {
         userController.removeAllUserScripts()
-        let configJS = "window.__mpInterceptYouTubePlayback = \(interceptYouTubePlayback ? "true" : "false");"
+        let configJS = "window.__mpInterceptYouTubePlayback = \(interceptYouTubePlayback ? "true" : "false"); window.__mpAppMusicPlaying = \(appMusicPlaying ? "true" : "false");"
         userController.addUserScript(
             WKUserScript(source: configJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         )
@@ -955,12 +990,22 @@ struct WebViewWrapper: UIViewRepresentable {
             controller?.webView = webView
         }
 
+        let appMusicPlaying = MediaManager.shared.hasActiveOrInterruptedPlayback
+        if context.coordinator.lastAppMusicPlaying != appMusicPlaying {
+            context.coordinator.lastAppMusicPlaying = appMusicPlaying
+            let pauseJS = appMusicPlaying
+                ? "document.querySelectorAll('video,audio').forEach(function(m){try{m.muted=true;m.pause();}catch(e){}});"
+                : ""
+            webView.evaluateJavaScript("window.__mpAppMusicPlaying = \(appMusicPlaying ? "true" : "false"); \(pauseJS)", completionHandler: nil)
+        }
+
         if context.coordinator.lastInterceptYouTubePlayback != interceptYouTubePlayback {
             context.coordinator.lastInterceptYouTubePlayback = interceptYouTubePlayback
             Self.installUserScripts(
                 on: webView.configuration.userContentController,
                 interceptYouTubePlayback: interceptYouTubePlayback,
-                adBlockEnabled: adBlockEnabled
+                adBlockEnabled: adBlockEnabled,
+                appMusicPlaying: appMusicPlaying
             )
             let jsFlag = interceptYouTubePlayback ? "true" : "false"
             let pauseIfBlocked = interceptYouTubePlayback
@@ -975,7 +1020,8 @@ struct WebViewWrapper: UIViewRepresentable {
             Self.installUserScripts(
                 on: webView.configuration.userContentController,
                 interceptYouTubePlayback: interceptYouTubePlayback,
-                adBlockEnabled: adBlockEnabled
+                adBlockEnabled: adBlockEnabled,
+                appMusicPlaying: appMusicPlaying
             )
             Task { @MainActor in
                 await contentBlocker.applyRules(to: webView.configuration)
@@ -1022,10 +1068,16 @@ struct WebViewWrapper: UIViewRepresentable {
         var lastTabID: UUID?
         var lastBlockingState: Bool?
         var lastInterceptYouTubePlayback = true
+        var lastAppMusicPlaying: Bool?
         var darkModeEnabled = false
 
         private var observations: [NSKeyValueObservation] = []
         private var activeDownloads: [ObjectIdentifier: (tempURL: URL, fileName: String)] = [:]
+
+        func invalidateObservations() {
+            observations.forEach { $0.invalidate() }
+            observations.removeAll()
+        }
 
         init(
             controller: BrowserController?,
@@ -1590,7 +1642,9 @@ struct BrowserTabView: View {
                 }
                 activeCacheVideoID = nil
                 cachingOverlayTitle = nil
-                if awaitingAutoOpenPlayer || settings.autoOpenPlayerAfterCache {
+                let shouldTakeOverPlayback = awaitingAutoOpenPlayer
+                    || (settings.autoOpenPlayerAfterCache && !mediaManager.isPlaying)
+                if shouldTakeOverPlayback {
                     awaitingAutoOpenPlayer = false
                     offlineReadyItem = nil
                     browser.pausePageMedia()
@@ -1603,6 +1657,7 @@ struct BrowserTabView: View {
                         showPlayerSheet = true
                     }
                 } else {
+                    awaitingAutoOpenPlayer = false
                     offlineReadyItem = cachedItem
                 }
             }
@@ -2500,17 +2555,19 @@ struct BrowserTabView: View {
             return
         }
 
-        if settings.autoCacheDetectedMedia || media.isActivelyPlaying {
+        if settings.autoCacheDetectedMedia || (media.isActivelyPlaying && !mediaManager.hasActiveOrInterruptedPlayback) {
             guard !autoCachedURLs.contains(key) else { return }
             if let dur = media.durationSeconds, dur > 0, dur < 3, !media.isActivelyPlaying {
                 return
             }
-            if media.isActivelyPlaying || settings.autoOpenPlayerAfterCache {
+            if !mediaManager.hasActiveOrInterruptedPlayback && (media.isActivelyPlaying || settings.autoOpenPlayerAfterCache) {
                 awaitingAutoOpenPlayer = settings.autoOpenPlayerAfterCache || media.isActivelyPlaying
                 cachingOverlayTitle = media.title ?? (browser.pageTitle.isEmpty ? "Caching Video..." : browser.pageTitle)
                 if media.isActivelyPlaying {
                     browser.pausePageMedia()
                 }
+            } else if media.isActivelyPlaying {
+                browser.pausePageMedia()
             }
             autoCachedURLs.insert(key)
             handleDetectedMedia(media, autoMode: true)

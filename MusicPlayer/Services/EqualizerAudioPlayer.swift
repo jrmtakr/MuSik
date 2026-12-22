@@ -34,12 +34,12 @@ enum EqualizerPreset: String, CaseIterable, Identifiable, Codable {
 
 @Observable
 final class EqualizerAudioPlayer {
-    private let engine = AVAudioEngine()
-    private let deckA = AVAudioPlayerNode()
-    private let deckB = AVAudioPlayerNode()
-    private let deckMixerNode = AVAudioMixerNode()
-    private let eqNode = AVAudioUnitEQ(numberOfBands: 5)
-    private let timePitchNode = AVAudioUnitTimePitch()
+    private var engine = AVAudioEngine()
+    private var deckA = AVAudioPlayerNode()
+    private var deckB = AVAudioPlayerNode()
+    private var deckMixerNode = AVAudioMixerNode()
+    private var eqNode = AVAudioUnitEQ(numberOfBands: 5)
+    private var timePitchNode = AVAudioUnitTimePitch()
 
     private var activeDeckIsA = true
     private var activeNode: AVAudioPlayerNode { activeDeckIsA ? deckA : deckB }
@@ -64,6 +64,7 @@ final class EqualizerAudioPlayer {
     var onPlaybackEnded: (() -> Void)?
     var onProgressUpdate: ((Double, Double) -> Void)?
     var onConfigurationPause: (() -> Void)?
+    var onPlaybackStalled: (() -> Void)?
 
     private var currentFile: AVAudioFile?
     private var deckAFormat: AVAudioFormat?
@@ -75,6 +76,9 @@ final class EqualizerAudioPlayer {
     private var configChangeObserver: NSObjectProtocol?
     private var hasCaptureTap = false
     private var needsGraphRebuild = false
+    private var lastObservedRenderTime: Double = 0
+    private var lastRenderAdvanceUptime: TimeInterval = 0
+    private var lastStallNotifyUptime: TimeInterval = 0
 
     private static let gainsDefaultsKey = "pocketmedia.eq.gains"
     private static let enabledDefaultsKey = "pocketmedia.eq.enabled"
@@ -83,21 +87,34 @@ final class EqualizerAudioPlayer {
     init() {
         setupEQ()
         loadSavedSettings()
+        attachNodesToEngine()
+        connectEngineGraph()
+        registerConfigChangeObserver()
+    }
 
+    private func attachNodesToEngine() {
         engine.attach(deckA)
         engine.attach(deckB)
         engine.attach(deckMixerNode)
         engine.attach(eqNode)
         engine.attach(timePitchNode)
+    }
 
-        connectEngineGraph()
-
+    private func registerConfigChangeObserver() {
+        if let configChangeObserver {
+            NotificationCenter.default.removeObserver(configChangeObserver)
+            self.configChangeObserver = nil
+        }
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
+            // Invalidate any pending scheduleSegment completion BEFORE stopping/resetting so
+            // flushed buffers can never falsely fire onPlaybackEnded() (which skips mid-song or
+            // auto-plays the next song while userDidPause == true!).
+            self.scheduleGeneration &+= 1
             self.removeAudioCaptureTap()
             self.deckAFormat = nil
             self.deckBFormat = nil
@@ -105,6 +122,9 @@ final class EqualizerAudioPlayer {
             let wasPlaying = self.isPlaying
             if wasPlaying {
                 self.pause()
+            } else {
+                self.deckA.stop()
+                self.deckB.stop()
             }
             self.engine.stop()
             self.engine.reset()
@@ -115,12 +135,27 @@ final class EqualizerAudioPlayer {
         }
     }
 
+    private func applyEQAndRateToNodes() {
+        for (index, freq) in frequencies.enumerated() where index < eqNode.bands.count {
+            let band = eqNode.bands[index]
+            band.filterType = .parametric
+            band.frequency = freq
+            band.bandwidth = 1.0
+            band.gain = index < bandGains.count ? bandGains[index] : 0
+            band.bypass = !isEnabled
+        }
+        timePitchNode.rate = playbackRate
+        deckA.volume = 1.0
+        deckB.volume = 1.0
+    }
+
     private func connectEngineGraph() {
         engine.connect(deckA, to: deckMixerNode, fromBus: 0, toBus: 0, format: nil)
         engine.connect(deckB, to: deckMixerNode, fromBus: 0, toBus: 1, format: nil)
         engine.connect(deckMixerNode, to: eqNode, format: nil)
         engine.connect(eqNode, to: timePitchNode, format: nil)
         engine.connect(timePitchNode, to: engine.mainMixerNode, format: nil)
+        applyEQAndRateToNodes()
         deckAFormat = nil
         deckBFormat = nil
         needsGraphRebuild = false
@@ -128,12 +163,45 @@ final class EqualizerAudioPlayer {
 
     private func rebuildGraphIfNeeded() {
         guard needsGraphRebuild else { return }
+        scheduleGeneration &+= 1
+        abortCrossfade()
         removeAudioCaptureTap()
         deckA.stop()
         deckB.stop()
         engine.stop()
         engine.reset()
         connectEngineGraph()
+    }
+
+    /// Destroys and recreates the AVAudioEngine and all attached AudioUnits from scratch.
+    /// Used after `mediaserverd` resets or when a Bluetooth HFP->A2DP route switch leaves the HAL render thread wedged.
+    func recreateEngine() {
+        scheduleGeneration &+= 1
+        stopProgressTimer()
+        abortCrossfade()
+        removeAudioCaptureTap()
+        if let configChangeObserver {
+            NotificationCenter.default.removeObserver(configChangeObserver)
+            self.configChangeObserver = nil
+        }
+        deckA.stop()
+        deckB.stop()
+        engine.stop()
+        engine.reset()
+
+        engine = AVAudioEngine()
+        deckA = AVAudioPlayerNode()
+        deckB = AVAudioPlayerNode()
+        deckMixerNode = AVAudioMixerNode()
+        eqNode = AVAudioUnitEQ(numberOfBands: 5)
+        timePitchNode = AVAudioUnitTimePitch()
+        activeDeckIsA = true
+        isPlaying = false
+
+        setupEQ()
+        attachNodesToEngine()
+        connectEngineGraph()
+        registerConfigChangeObserver()
     }
 
     deinit {
@@ -230,19 +298,12 @@ final class EqualizerAudioPlayer {
         activeNode.volume = 1.0
     }
 
-    func play(url: URL, fadeInDuration: Double = 0) throws {
+    func play(url: URL, fadeInDuration: Double = 0, startImmediately: Bool = true) throws {
         abortCrossfade()
         rebuildGraphIfNeeded()
         let file = try AVAudioFile(forReading: url)
         let format = file.processingFormat
         let sampleRate = format.sampleRate
-
-        try connectActiveDeck(format: format)
-
-        currentFile = file
-        duration = sampleRate > 0 ? Double(file.length) / sampleRate : 0
-        currentTime = 0
-        seekOffsetSeconds = 0
 
         scheduleGeneration &+= 1
         deckA.stop()
@@ -250,13 +311,37 @@ final class EqualizerAudioPlayer {
         deckA.volume = 1.0
         deckB.volume = 1.0
 
-        timePitchNode.rate = playbackRate
+        try connectActiveDeck(format: format)
+        // Pre-connect the idle alternate deck while stopped so same-format crossfades never
+        // call engine.connect() on a live running AVAudioEngine graph.
+        if !engine.isRunning {
+            try? connectDeck(isDeckA: !activeDeckIsA, format: format)
+        }
+
+        currentFile = file
+        duration = sampleRate > 0 ? Double(file.length) / sampleRate : 0
+        currentTime = 0
+        seekOffsetSeconds = 0
+        lastObservedRenderTime = 0
+        lastRenderAdvanceUptime = ProcessInfo.processInfo.systemUptime
+
+        applyEQAndRateToNodes()
+        guard startImmediately else {
+            isPlaying = false
+            stopProgressTimer()
+            return
+        }
+
         engine.prepare()
         if !engine.isRunning {
             try engine.start()
         }
 
-        scheduleSegment(fromSeconds: 0)
+        guard scheduleSegment(fromSeconds: 0) else {
+            isPlaying = false
+            stopProgressTimer()
+            return
+        }
 
         if fadeInDuration > 0.1 {
             activeNode.volume = 0.0
@@ -266,8 +351,12 @@ final class EqualizerAudioPlayer {
             activeNode.volume = 1.0
             activeNode.play()
         }
-        isPlaying = true
-        startProgressTimer()
+        isPlaying = engine.isRunning && activeNode.isPlaying
+        if isPlaying {
+            startProgressTimer()
+        } else {
+            stopProgressTimer()
+        }
     }
 
     /// Seamlessly crossfades out the outgoing song while fading in the next song on the alternate deck
@@ -284,9 +373,25 @@ final class EqualizerAudioPlayer {
 
         let incomingDeckIsA = !activeDeckIsA
         let fadingInNode = incomingDeckIsA ? deckA : deckB
+        if engine.isRunning,
+           let existingFmt = deckFormat(isDeckA: incomingDeckIsA),
+           existingFmt != format {
+            // Reconnecting a mismatched channel layout or sample rate on a live running AVAudioEngine
+            // can trigger AVAudioEngineConfigurationChange and pause playback. Fall back cleanly so
+            // handlePlaybackEnded() performs a glitch-free non-overlapping handoff.
+            if existingFmt.channelCount != format.channelCount || existingFmt.sampleRate != format.sampleRate {
+                throw NSError(domain: "EqualizerAudioPlayer", code: -2, userInfo: [NSLocalizedDescriptionKey: "Crossfade format mismatch; using clean track transition"])
+            }
+        }
+
         fadingInNode.stop()
         fadingInNode.volume = 0.0
-        try connectDeck(isDeckA: incomingDeckIsA, format: format, forceReconnect: false)
+        if deckFormat(isDeckA: incomingDeckIsA) != format {
+            if engine.isRunning {
+                engine.disconnectNodeOutput(fadingInNode)
+            }
+            try connectDeck(isDeckA: incomingDeckIsA, format: format, forceReconnect: true)
+        }
 
         timePitchNode.rate = playbackRate
         if !engine.isRunning {
@@ -307,11 +412,22 @@ final class EqualizerAudioPlayer {
         duration = sampleRate > 0 ? Double(newFile.length) / sampleRate : 0
         currentTime = 0
         seekOffsetSeconds = 0
+        lastObservedRenderTime = 0
+        lastRenderAdvanceUptime = ProcessInfo.processInfo.systemUptime
 
-        scheduleSegment(fromSeconds: 0)
+        guard scheduleSegment(fromSeconds: 0) else {
+            isPlaying = false
+            stopProgressTimer()
+            return
+        }
         fadingInNode.play()
-        isPlaying = true
-        startProgressTimer()
+        isPlaying = engine.isRunning && fadingInNode.isPlaying
+        if isPlaying {
+            startProgressTimer()
+        } else {
+            stopProgressTimer()
+            return
+        }
 
         let startDate = Date()
         let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self, weak fadingOutNode, weak fadingInNode] timer in
@@ -360,12 +476,16 @@ final class EqualizerAudioPlayer {
         abortCrossfade()
         updateElapsedTime()
         activeNode.pause()
+        if engine.isRunning {
+            engine.pause()
+        }
         isPlaying = false
         stopProgressTimer()
     }
 
     func resume(forceReschedule: Bool = false) {
         guard let file = currentFile else { return }
+        abortCrossfade()
         let resumeFrom = (currentTime >= duration && duration > 0) ? 0 : max(0, currentTime)
         do {
             let engineWasStopped = !engine.isRunning
@@ -373,13 +493,21 @@ final class EqualizerAudioPlayer {
             if deckFormat(isDeckA: activeDeckIsA) == nil {
                 let format = file.processingFormat
                 try connectActiveDeck(format: format, forceReconnect: true)
-                timePitchNode.rate = playbackRate
+                if !engine.isRunning {
+                    try? connectDeck(isDeckA: !activeDeckIsA, format: format)
+                }
+                applyEQAndRateToNodes()
                 engine.prepare()
                 try engine.start()
-                _ = scheduleSegment(fromSeconds: resumeFrom)
+                guard scheduleSegment(fromSeconds: resumeFrom) else {
+                    isPlaying = false
+                    stopProgressTimer()
+                    return
+                }
                 activeNode.volume = 1.0
                 activeNode.play()
             } else {
+                applyEQAndRateToNodes()
                 if !engine.isRunning {
                     engine.prepare()
                     try engine.start()
@@ -391,12 +519,18 @@ final class EqualizerAudioPlayer {
                 // or `forceReschedule` was requested.
                 if engineWasStopped || forceReschedule || !activeNode.isPlaying {
                     if engineWasStopped || forceReschedule || (currentTime >= duration && duration > 0) {
-                        _ = scheduleSegment(fromSeconds: resumeFrom)
+                        guard scheduleSegment(fromSeconds: resumeFrom) else {
+                            isPlaying = false
+                            stopProgressTimer()
+                            return
+                        }
                     }
                     activeNode.volume = 1.0
                     activeNode.play()
                 }
             }
+            lastObservedRenderTime = currentTime
+            lastRenderAdvanceUptime = ProcessInfo.processInfo.systemUptime
             isPlaying = engine.isRunning && activeNode.isPlaying
             if isPlaying {
                 startProgressTimer()
@@ -410,14 +544,14 @@ final class EqualizerAudioPlayer {
         }
     }
 
-    /// Rebuilds the AVAudioEngine graph from scratch and resumes cleanly at `seconds`.
+    /// Rebuilds the AVAudioEngine and its AudioUnits from scratch and resumes cleanly at `seconds`.
     /// Used when an interruption (such as Siri over Bluetooth) leaves the audio hardware clock frozen.
     @discardableResult
     func forceRecoverPlayback(at seconds: Double) -> Bool {
         guard currentFile != nil else { return false }
         let clamped = duration > 0 ? min(max(seconds, 0), max(0, duration - 0.25)) : max(0, seconds)
+        recreateEngine()
         currentTime = clamped
-        needsGraphRebuild = true
         resume(forceReschedule: true)
         return isEngineActive
     }
@@ -441,12 +575,29 @@ final class EqualizerAudioPlayer {
     }
 
     func seek(to seconds: Double) {
-        guard currentFile != nil else { return }
+        guard let file = currentFile else { return }
         abortCrossfade()
         let clamped = min(max(seconds, 0), max(duration, 0))
         let wasPlaying = isPlaying
 
-        guard scheduleSegment(fromSeconds: clamped) else { return }
+        do {
+            rebuildGraphIfNeeded()
+            if deckFormat(isDeckA: activeDeckIsA) == nil {
+                try connectActiveDeck(format: file.processingFormat, forceReconnect: true)
+            }
+            applyEQAndRateToNodes()
+        } catch {
+            isPlaying = false
+            needsGraphRebuild = true
+            stopProgressTimer()
+            return
+        }
+
+        guard scheduleSegment(fromSeconds: clamped) else {
+            isPlaying = false
+            stopProgressTimer()
+            return
+        }
         if wasPlaying {
             do {
                 if !engine.isRunning {
@@ -455,10 +606,18 @@ final class EqualizerAudioPlayer {
                 }
                 activeNode.volume = 1.0
                 activeNode.play()
-                isPlaying = true
-                startProgressTimer()
+                lastObservedRenderTime = currentTime
+                lastRenderAdvanceUptime = ProcessInfo.processInfo.systemUptime
+                isPlaying = engine.isRunning && activeNode.isPlaying
+                if isPlaying {
+                    startProgressTimer()
+                } else {
+                    stopProgressTimer()
+                }
             } catch {
                 isPlaying = false
+                needsGraphRebuild = true
+                stopProgressTimer()
             }
         }
     }
@@ -466,6 +625,26 @@ final class EqualizerAudioPlayer {
     func setPlaybackRate(_ rate: Float) {
         playbackRate = rate
         timePitchNode.rate = rate
+    }
+
+    /// Reads the live CoreAudio render clock directly (safe to call from Lock Screen / background when
+    /// `RunLoop.main` progress timers may be coalesced by iOS).
+    func liveCurrentTime() -> Double {
+        guard let file = currentFile else { return currentTime }
+        let fileRate = file.processingFormat.sampleRate
+        let targetNode = activeNode
+        guard engine.isRunning,
+              targetNode.isPlaying,
+              let nodeTime = targetNode.lastRenderTime,
+              nodeTime.isSampleTimeValid,
+              let playerTime = targetNode.playerTime(forNodeTime: nodeTime) else {
+            return currentTime
+        }
+        let clockRate = playerTime.sampleRate > 0 ? playerTime.sampleRate : fileRate
+        guard clockRate > 0 else { return currentTime }
+        let playedSeconds = max(0, Double(playerTime.sampleTime) / clockRate)
+        let updated = max(0, seekOffsetSeconds + playedSeconds)
+        return duration > 0 ? min(updated, duration) : updated
     }
 
     func installAudioCaptureTap(_ handler: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void) {
@@ -536,7 +715,7 @@ final class EqualizerAudioPlayer {
             completionCallbackType: .dataPlayedBack
         ) { [weak self] _ in
             DispatchQueue.main.async {
-                guard let self, self.scheduleGeneration == generation else { return }
+                guard let self, self.scheduleGeneration == generation, self.isPlaying else { return }
                 self.isPlaying = false
                 self.stopProgressTimer()
                 self.currentTime = self.duration
@@ -548,6 +727,8 @@ final class EqualizerAudioPlayer {
 
     private func startProgressTimer() {
         stopProgressTimer()
+        lastObservedRenderTime = currentTime
+        lastRenderAdvanceUptime = ProcessInfo.processInfo.systemUptime
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             self?.updateElapsedTime()
         }
@@ -561,19 +742,25 @@ final class EqualizerAudioPlayer {
     }
 
     private func updateElapsedTime() {
-        guard let file = currentFile else { return }
-        let sampleRate = file.processingFormat.sampleRate
-        let targetNode = activeNode
-        guard sampleRate > 0,
-              let nodeTime = targetNode.lastRenderTime,
-              let playerTime = targetNode.playerTime(forNodeTime: nodeTime) else {
+        guard currentFile != nil else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let liveTime = liveCurrentTime()
+        if abs(liveTime - lastObservedRenderTime) > 0.01 {
+            lastObservedRenderTime = liveTime
+            lastRenderAdvanceUptime = nowUptime
+            currentTime = liveTime
+            onProgressUpdate?(currentTime, duration)
             return
         }
-
-        let playedSeconds = max(0, Double(playerTime.sampleTime) / sampleRate)
-        let updated = max(0, seekOffsetSeconds + playedSeconds)
-        currentTime = duration > 0 ? min(updated, duration) : updated
-        onProgressUpdate?(currentTime, duration)
+        // Detect a silently stalled AVAudioEngine clock while isPlaying == true (piggybacks on the
+        // existing active playback timer — zero extra timers or background wakeups).
+        if isPlaying,
+           duration <= 0 || currentTime < duration - 0.15,
+           (!engine.isRunning || !activeNode.isPlaying || (nowUptime - lastRenderAdvanceUptime) > 1.8),
+           (nowUptime - lastStallNotifyUptime) > 4.0 {
+            lastStallNotifyUptime = nowUptime
+            onPlaybackStalled?()
+        }
     }
 
     private func saveSettings() {

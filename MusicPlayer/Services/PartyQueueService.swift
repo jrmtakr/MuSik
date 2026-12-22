@@ -230,9 +230,12 @@ final class PartyQueueService {
     @ObservationIgnored private var pollLoopTask: Task<Void, Never>?
     @ObservationIgnored private var hostSyncLoopTask: Task<Void, Never>?
     @ObservationIgnored private var participantHeartbeatTask: Task<Void, Never>?
+    @ObservationIgnored private var guestSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var partyPlayGeneration: UInt64 = 0
     @ObservationIgnored private var lastSnapshotBroadcastByParty: [UUID: Date] = [:]
     @ObservationIgnored private var lastGuestSyncedSignature: String?
     @ObservationIgnored private var lastGuestSyncedTrackID: UUID?
+    @ObservationIgnored private var lastGuestHostWasPlaying: Bool?
     @ObservationIgnored private var bonjourListener: NWListener?
     @ObservationIgnored private var bonjourBrowser: NWBrowser?
 
@@ -263,7 +266,16 @@ final class PartyQueueService {
 
     func isHost(of partyID: UUID) -> Bool {
         guard let party = parties.first(where: { $0.id == partyID }) else { return false }
-        return party.hostSenderID == nil || party.hostSenderID == deviceSenderID
+        if let hostID = party.hostSenderID, !hostID.isEmpty {
+            return hostID == deviceSenderID
+        }
+        // Only treat legacy nil hostSenderID as host if this device is explicitly marked as host in participants.
+        return party.participants?.first(where: { $0.id == deviceSenderID })?.isHost == true
+    }
+
+    nonisolated static func isStaleTransientEvent(eventTimestamp: TimeInterval, serverTime: TimeInterval?, now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        let refTime = serverTime ?? eventTimestamp
+        return (now - refTime) > 15.0
     }
 
     func canControlPlayback(in partyID: UUID) -> Bool {
@@ -892,13 +904,24 @@ final class PartyQueueService {
 
     private func installJamExternalQueueHandlers(for partyID: UUID) {
         MediaManager.shared.externalQueueNextHandler = { [weak self] in
-            guard let self else { return false }
-            Task { @MainActor in
-                _ = await self.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
+            guard let self,
+                  self.activePartyID == partyID,
+                  let party = self.parties.first(where: { $0.id == partyID }),
+                  party.isEnded != true,
+                  !party.upNext.isEmpty else {
+                return false
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let started = await self.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
+                if !started && !MediaManager.shared.isUserPaused {
+                    MediaManager.shared.pause()
+                }
             }
             return true
         }
-        MediaManager.shared.externalQueuePreviousHandler = {
+        MediaManager.shared.externalQueuePreviousHandler = { [weak self] in
+            guard let self, self.activePartyID == partyID else { return false }
             MediaManager.shared.seek(to: 0)
             Task { @MainActor in
                 await PartyQueueService.shared.broadcastHostPlaybackState(for: partyID)
@@ -910,12 +933,21 @@ final class PartyQueueService {
     private func loadAndPlayEntryLocally(
         _ targetEntry: PartyQueueEntry,
         in partyID: UUID,
-        downloader: WebMediaDownloader
+        downloader: WebMediaDownloader,
+        initialSeekTime: Double = 0,
+        respectUserPause: Bool = false
     ) async -> Bool {
+        partyPlayGeneration &+= 1
+        let gen = partyPlayGeneration
+
         if let localMatch = matchingLocalItem(for: targetEntry) {
-            MediaManager.shared.play(localMatch, inPlaylist: nil, keepExternalQueue: true)
+            if respectUserPause && MediaManager.shared.isUserPaused { return false }
+            let started = MediaManager.shared.play(localMatch, inPlaylist: nil, keepExternalQueue: true)
+            if started && initialSeekTime > 1.5 {
+                MediaManager.shared.seek(to: initialSeekTime, resumeAfterSeek: true)
+            }
             lastGuestSyncedTrackID = targetEntry.id
-            return true
+            return started
         }
 
         resolvingEntryID = targetEntry.id
@@ -928,6 +960,7 @@ final class PartyQueueService {
         var videoID = targetEntry.youtubeVideoID
         if videoID == nil {
             videoID = await PlaylistURLImporter.findBestYouTubeVideoID(title: targetEntry.title, artist: targetEntry.artist)
+            guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
             if let videoID {
                 let updateEvt = PartyQueueEventPayload(
                     id: UUID(),
@@ -945,6 +978,7 @@ final class PartyQueueService {
             }
         }
 
+        guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
         guard let vid = videoID,
               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)"),
               let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
@@ -959,10 +993,15 @@ final class PartyQueueService {
             return false
         }
 
-        let audioFirst = resolved.streams.filter { $0.isAudio }
-        let directFallback = resolved.streams.filter { !$0.isHLS && !$0.isAudio }
-        let preferred = audioFirst.isEmpty ? directFallback : (audioFirst + directFallback)
-        guard let primary = preferred.first else { return false }
+        guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
+        if respectUserPause && MediaManager.shared.isUserPaused { return false }
+
+        // Keep HLS streams as valid fallback (prioritizedPlayableStreams already orders audio -> direct -> HLS).
+        let orderedRemote = DiscoverQueueService.prioritizedPlayableStreams(
+            from: resolved.streams,
+            preferVideo: false
+        )
+        guard let primary = orderedRemote.first else { return false }
 
         let taggedPrimary = DetectedBrowserMedia(
             url: primary.url,
@@ -981,18 +1020,19 @@ final class PartyQueueService {
         if autoSavePartyTracks,
            let saved = await downloader.downloadGroupTrackOffline(
                taggedPrimary,
-               fallbackStreams: Array(preferred.dropFirst()),
+               fallbackStreams: Array(orderedRemote.dropFirst()),
                sourceVideoID: vid
            ) {
-            MediaManager.shared.play(saved, inPlaylist: nil, keepExternalQueue: true)
+            guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
+            if respectUserPause && MediaManager.shared.isUserPaused { return false }
+            let started = MediaManager.shared.play(saved, inPlaylist: nil, keepExternalQueue: true)
+            if started && initialSeekTime > 1.5 {
+                MediaManager.shared.seek(to: initialSeekTime, resumeAfterSeek: true)
+            }
             lastGuestSyncedTrackID = targetEntry.id
-            return true
+            return started
         }
 
-        let orderedRemote = DiscoverQueueService.prioritizedPlayableStreams(
-            from: preferred,
-            preferVideo: false
-        )
         let primaryRemote = orderedRemote.first ?? taggedPrimary
         let remoteFallbacks = orderedRemote.dropFirst().map {
             RemoteStreamCandidate(
@@ -1029,7 +1069,22 @@ final class PartyQueueService {
                         isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false)
                     )
                 }
-            }
+            },
+            onTerminalFailure: { [weak self] in
+                guard let self,
+                      !MediaManager.shared.isUserPaused,
+                      self.activePartyID == partyID,
+                      let party = self.parties.first(where: { $0.id == partyID }),
+                      party.isEnded != true,
+                      !party.upNext.isEmpty else {
+                    return false
+                }
+                Task { @MainActor [weak self] in
+                    _ = await self?.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
+                }
+                return true
+            },
+            initialSeekTime: initialSeekTime
         )
         lastGuestSyncedTrackID = targetEntry.id
         return true
@@ -1121,14 +1176,36 @@ final class PartyQueueService {
         await publishEvent(evt, topic: Self.topicName(forCode: parties[idx].code))
     }
 
-    private func applyRemotePlaybackToGuestDevice(_ state: JamPlaybackState, in party: PartyQueueSession) async {
+    private func scheduleGuestSync(_ state: JamPlaybackState, in party: PartyQueueSession, serverTime: TimeInterval? = nil) {
+        // Avoid cancelling/double-loading a track that is already resolving for the exact same entryID.
+        if let resolvingID = resolvingEntryID, resolvingID == state.entryID {
+            return
+        }
+        guestSyncTask?.cancel()
+        guestSyncTask = Task { @MainActor [weak self] in
+            await self?.applyRemotePlaybackToGuestDevice(state, in: party, serverTime: serverTime)
+        }
+    }
+
+    private func applyRemotePlaybackToGuestDevice(_ state: JamPlaybackState, in party: PartyQueueSession, serverTime: TimeInterval? = nil) async {
         guard !isHost(of: party.id), listenOnThisDevice, party.isEnded != true else { return }
 
         let sig = "\(state.entryID?.uuidString ?? state.title)|\(state.isPlaying)|\(Int(state.updatedAt))"
         if sig == lastGuestSyncedSignature { return }
         lastGuestSyncedSignature = sig
 
-        let desiredPos = state.estimatedPosition()
+        // Compensate host/guest clock skew using ntfy's server timestamp when available.
+        let skewOffset: TimeInterval = {
+            guard let serverTime else { return 0 }
+            let delta = serverTime - state.updatedAt
+            return abs(delta) < 120 ? delta : 0
+        }()
+        let elapsedSinceUpdate = max(0, Date().timeIntervalSince1970 - (state.updatedAt + skewOffset))
+        let rawDesired = state.isPlaying
+            ? (state.positionSeconds + elapsedSinceUpdate * Double(max(0.25, state.playbackRate)))
+            : state.positionSeconds
+        let desiredPos = state.durationSeconds.map { min(rawDesired, max(0, $0 - 0.5)) } ?? rawDesired
+
         let isSameTrack: Bool = {
             if let eid = state.entryID, eid == lastGuestSyncedTrackID, MediaManager.shared.currentItem != nil {
                 return true
@@ -1140,7 +1217,11 @@ final class PartyQueueService {
             return false
         }()
 
+        let prevHostPlaying = lastGuestHostWasPlaying
+        lastGuestHostWasPlaying = state.isPlaying
+
         if !isSameTrack {
+            // Respect guest's local pause if host is also paused; otherwise load new track seeking once ready.
             let entry = party.nowPlayingEntry ?? PartyQueueEntry(
                 id: state.entryID ?? UUID(),
                 title: state.title,
@@ -1152,26 +1233,29 @@ final class PartyQueueService {
                 localQueuedAt: state.updatedAt,
                 serverQueuedAt: nil
             )
-            let ok = await loadAndPlayEntryLocally(entry, in: party.id, downloader: WebMediaDownloader.shared)
-            if ok {
-                if desiredPos > 1.5 {
-                    MediaManager.shared.seek(to: desiredPos)
-                }
-                if !state.isPlaying {
-                    MediaManager.shared.pause()
-                }
+            let ok = await loadAndPlayEntryLocally(
+                entry,
+                in: party.id,
+                downloader: WebMediaDownloader.shared,
+                initialSeekTime: desiredPos > 1.5 ? desiredPos : 0
+            )
+            if ok && !state.isPlaying {
+                MediaManager.shared.pause()
             }
             return
         }
 
+        // Only auto-resume guest when host transitions paused -> playing (never override a guest's local pause every 4s!).
         if state.isPlaying && !MediaManager.shared.isPlaying {
-            MediaManager.shared.resume()
+            if !MediaManager.shared.isUserPaused || prevHostPlaying == false {
+                MediaManager.shared.resume()
+            }
         } else if !state.isPlaying && MediaManager.shared.isPlaying {
             MediaManager.shared.pause()
         }
 
         let localPos = MediaManager.shared.currentTime
-        if abs(localPos - desiredPos) > 2.0 {
+        if state.isPlaying && MediaManager.shared.isPlaying && abs(localPos - desiredPos) > 3.5 {
             MediaManager.shared.seek(to: desiredPos)
         }
     }
@@ -1300,6 +1384,12 @@ final class PartyQueueService {
         pollLoopTask = nil
         participantHeartbeatTask?.cancel()
         participantHeartbeatTask = nil
+        guestSyncTask?.cancel()
+        guestSyncTask = nil
+        if activePartyID == nil {
+            hostSyncLoopTask?.cancel()
+            hostSyncLoopTask = nil
+        }
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
     }
@@ -1468,12 +1558,18 @@ final class PartyQueueService {
             saveParties()
         }
 
-        if parties[idx].appliedEventIDs.contains(event.id) {
-            return
-        }
-        parties[idx].appliedEventIDs.append(event.id)
-        if parties[idx].appliedEventIDs.count > 600 {
-            parties[idx].appliedEventIDs.removeFirst(parties[idx].appliedEventIDs.count - 600)
+        // Exclude high-frequency periodic `.playbackSync` & `.heartbeat` events from the 600-item
+        // structural dedup buffer so older `.remoteCommand` / `.startPlaybackEntry` events are NEVER
+        // evicted and replayed on `since=all` polls after 40+ minutes!
+        let isPeriodicHeartbeat = (event.kind == .playbackSync || event.kind == .heartbeat)
+        if !isPeriodicHeartbeat {
+            if parties[idx].appliedEventIDs.contains(event.id) {
+                return
+            }
+            parties[idx].appliedEventIDs.append(event.id)
+            if parties[idx].appliedEventIDs.count > 600 {
+                parties[idx].appliedEventIDs.removeFirst(parties[idx].appliedEventIDs.count - 600)
+            }
         }
 
         let cleanMember = event.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1540,16 +1636,28 @@ final class PartyQueueService {
                 parties[idx].participants?.removeAll { $0.id == victim }
                 if victim == deviceSenderID {
                     parties[idx].isEnded = true
+                    if activePartyID == partyID {
+                        activePartyID = nil
+                        hostSyncLoopTask?.cancel()
+                        hostSyncLoopTask = nil
+                        MediaManager.shared.externalQueueNextHandler = nil
+                        MediaManager.shared.externalQueuePreviousHandler = nil
+                    }
                     if observedPartyID == partyID { stopObservingParty() }
-                    if activePartyID == partyID { activePartyID = nil }
                     lastSyncError = "Removed from \"\(parties[idx].name)\" by the host."
                 }
             }
 
         case .endJam:
             parties[idx].isEnded = true
+            if activePartyID == partyID {
+                activePartyID = nil
+                hostSyncLoopTask?.cancel()
+                hostSyncLoopTask = nil
+                MediaManager.shared.externalQueueNextHandler = nil
+                MediaManager.shared.externalQueuePreviousHandler = nil
+            }
             if observedPartyID == partyID { stopObservingParty() }
-            if activePartyID == partyID { activePartyID = nil }
 
         case .enqueueTrack:
             guard var entry = event.entry else { break }
@@ -1606,7 +1714,8 @@ final class PartyQueueService {
             if let state = event.playbackState {
                 parties[idx].livePlayback = state
                 let updatedParty = parties[idx]
-                if event.senderID != deviceSenderID {
+                let isFresh = !Self.isStaleTransientEvent(eventTimestamp: event.timestamp, serverTime: serverTime)
+                if event.senderID != deviceSenderID && activePartyID == partyID && isFresh {
                     if isHost(of: partyID) {
                         if let entry = parties[idx].nowPlayingEntry {
                             Task {
@@ -1614,8 +1723,8 @@ final class PartyQueueService {
                                 await self.broadcastHostPlaybackState(for: partyID)
                             }
                         }
-                    } else if activePartyID == partyID {
-                        Task { await self.applyRemotePlaybackToGuestDevice(state, in: updatedParty) }
+                    } else {
+                        scheduleGuestSync(state, in: updatedParty, serverTime: serverTime)
                     }
                 }
             }
@@ -1630,13 +1739,15 @@ final class PartyQueueService {
                     parties[idx].livePlayback = state
                     let updatedParty = parties[idx]
                     if event.senderID != deviceSenderID && activePartyID == partyID && !isHost(of: partyID) {
-                        Task { await self.applyRemotePlaybackToGuestDevice(state, in: updatedParty) }
+                        scheduleGuestSync(state, in: updatedParty, serverTime: serverTime)
                     }
                 }
             }
 
         case .remoteCommand:
             guard event.senderID != deviceSenderID,
+                  activePartyID == partyID,
+                  !Self.isStaleTransientEvent(eventTimestamp: event.timestamp, serverTime: serverTime),
                   isHost(of: partyID),
                   parties[idx].allowsGuestControls,
                   let action = event.remoteAction else { break }

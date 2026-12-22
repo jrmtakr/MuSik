@@ -30,31 +30,50 @@ final class ImportKeepAlive {
 
     private init() {}
 
-    /// When the user has a loaded/paused track in MuseJRM, keep `.playback` WITHOUT `.mixWithOthers`
-    /// so iOS never evicts MuseJRM from Control Center or the Lock Screen when the user pauses.
-    /// Only mix with other apps when MuseJRM has no loaded track (e.g. importing while listening to Spotify).
-    nonisolated static func audioSessionOptions(hasLoadedTrack: Bool) -> AVAudioSession.CategoryOptions {
-        hasLoadedTrack ? [] : [.mixWithOthers]
+    /// When the user has a loaded/paused track in MuseJRM AND no other app is currently playing audio,
+    /// keep `.playback` WITHOUT `.mixWithOthers` so iOS never evicts MuseJRM from Control Center.
+    /// Otherwise mix with other apps so silent keep-alive NEVER interrupts Spotify, YouTube, Instagram, or Siri.
+    nonisolated static func audioSessionOptions(
+        hasLoadedTrack: Bool,
+        isOtherAudioPlaying: Bool = false
+    ) -> AVAudioSession.CategoryOptions {
+        (hasLoadedTrack && !isOtherAudioPlaying) ? [] : [.mixWithOthers]
     }
 
     func start() {
         guard Self.isEnabled, player == nil else { return }
+        // Never spin up silent audio keep-alive while MuseJRM is playing, interrupted by Siri/calls,
+        // recovering from a route/config change, or transitioning between tracks.
+        guard !MediaManager.shared.isPlaybackTransitioningOrInterrupted else { return }
         let session = AVAudioSession.sharedInstance()
         do {
-            let options = Self.audioSessionOptions(hasLoadedTrack: MediaManager.shared.currentItem != nil)
-            try session.setCategory(.playback, mode: .default, options: options)
+            let options = Self.audioSessionOptions(
+                hasLoadedTrack: MediaManager.shared.currentItem != nil,
+                isOtherAudioPlaying: session.isOtherAudioPlaying
+            )
+            if session.category != .playback || session.mode != .default || session.categoryOptions != options {
+                try session.setCategory(.playback, mode: .default, options: options)
+            }
             try session.setActive(true)
             let silent = try AVAudioPlayer(data: Self.silentWAV(seconds: 2))
             silent.numberOfLoops = -1
             silent.volume = 1 // the samples are all zero, so this is silent
             silent.prepareToPlay()
-            silent.play()
+            guard silent.play() else {
+                player = nil
+                return
+            }
             player = silent
         } catch {
             player = nil
+            return
         }
 
-        // If a phone call etc. interrupts us, pick back up afterwards only if music isn't already playing.
+        if let existing = interruptionObserver {
+            NotificationCenter.default.removeObserver(existing)
+            interruptionObserver = nil
+        }
+        // If a phone call etc. interrupts us, pick back up afterwards only if music isn't already playing/interrupted.
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: AVAudioSession.sharedInstance(),
@@ -66,24 +85,44 @@ final class ImportKeepAlive {
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
             guard options.contains(.shouldResume) else { return }
             Task { @MainActor in
-                guard !MediaManager.shared.hasActiveOrInterruptedPlayback else { return }
-                self?.player?.play()
+                guard let self,
+                      let silentPlayer = self.player,
+                      !MediaManager.shared.isPlaybackTransitioningOrInterrupted,
+                      !AVAudioSession.sharedInstance().isOtherAudioPlaying else { return }
+                try? AVAudioSession.sharedInstance().setActive(true)
+                silentPlayer.play()
             }
         }
     }
 
     func stop(preservingPlaybackSession: Bool = false) {
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+            self.interruptionObserver = nil
+        }
         guard let player else { return }
         player.stop()
         self.player = nil
-        if let interruptionObserver {
-            NotificationCenter.default.removeObserver(interruptionObserver)
+        // Restore the normal (non-mixing) music category ONLY when no other app is playing audio
+        // and MuseJRM isn't actively configuring/resuming its own playback session.
+        let session = AVAudioSession.sharedInstance()
+        if !preservingPlaybackSession && !MediaManager.shared.isPlaybackTransitioningOrInterrupted {
+            if !session.isOtherAudioPlaying {
+                if session.category != .playback || session.mode != .default || !session.categoryOptions.isEmpty {
+                    try? session.setCategory(.playback, mode: .default)
+                }
+            }
+            if MediaManager.shared.currentItem == nil {
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            }
         }
-        interruptionObserver = nil
-        // Restore the normal (non-mixing) music category so lock-screen controls keep working
-        // for real playback. Never override a session that playback is actively configuring/using.
-        if !preservingPlaybackSession && !MediaManager.shared.hasActiveOrInterruptedPlayback {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+    }
+
+    func handleMediaServicesReset() {
+        let wasRunning = player != nil
+        stop(preservingPlaybackSession: false)
+        if wasRunning && !MediaManager.shared.isPlaybackTransitioningOrInterrupted {
+            start()
         }
     }
 
@@ -234,10 +273,10 @@ final class BackgroundWorkCoordinator {
         }
 
         beginBackgroundAssertionIfNeeded()
-        if !MediaManager.shared.isPlaying {
+        if !MediaManager.shared.isPlaybackTransitioningOrInterrupted {
             ImportKeepAlive.shared.start()
         } else {
-            ImportKeepAlive.shared.stop()
+            ImportKeepAlive.shared.stop(preservingPlaybackSession: true)
         }
         scheduleBGProcessingTaskIfNeeded()
     }

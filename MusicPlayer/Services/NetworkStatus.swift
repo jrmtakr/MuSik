@@ -6,6 +6,7 @@ import Network
 final class NetworkStatus: @unchecked Sendable {
     static let shared = NetworkStatus()
     static let didChangeNotification = Notification.Name("musejrm.networkStatusDidChange")
+    static let pathDidChangeNotification = Notification.Name("musejrm.networkPathDidChange")
 
     private let monitor = NWPathMonitor()
     private let lock = NSLock()
@@ -19,15 +20,23 @@ final class NetworkStatus: @unchecked Sendable {
             guard let self else { return }
             self.lock.lock()
             let wasWiFi = self.satisfied && !self.metered && !self.constrained
+            let wasSatisfied = self.satisfied
+            let hadPriorPath = self.generation > 0
             self.satisfied = (path.status == .satisfied)
             self.metered = path.isExpensive || path.isConstrained
             self.constrained = path.isConstrained
             let isNowWiFi = self.satisfied && !self.metered && !self.constrained
             self.generation &+= 1
+            let isNowSatisfied = self.satisfied
             self.lock.unlock()
             if isNowWiFi && !wasWiFi {
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+                }
+            }
+            if hadPriorPath && isNowSatisfied && (isNowWiFi != wasWiFi || !wasSatisfied) {
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: Self.pathDidChangeNotification, object: nil)
                 }
             }
         }

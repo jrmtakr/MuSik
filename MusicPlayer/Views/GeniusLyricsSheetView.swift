@@ -478,12 +478,39 @@ private struct LyricsWebView: UIViewRepresentable {
     })();
     """
 
+    private static let geniusMediaBlockJS = """
+    (function() {
+        if (window.__mpGeniusMediaBlocked) return;
+        window.__mpGeniusMediaBlocked = true;
+        try {
+            HTMLMediaElement.prototype.play = function() {
+                try { this.muted = true; this.pause(); } catch (e) {}
+                return Promise.resolve();
+            };
+        } catch (e) {}
+        document.addEventListener('play', function(e) {
+            try { if (e.target && e.target.pause) { e.target.muted = true; e.target.pause(); } } catch (err) {}
+        }, true);
+        document.addEventListener('playing', function(e) {
+            try { if (e.target && e.target.pause) { e.target.muted = true; e.target.pause(); } } catch (err) {}
+        }, true);
+    })();
+    """
+
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let userController = WKUserContentController()
+        // Always prevent autoplaying Genius video ads / Apple Music embeds from stealing AVAudioSession.
+        userController.addUserScript(
+            WKUserScript(
+                source: Self.geniusMediaBlockJS,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            )
+        )
         if adBlockEnabled {
             userController.addUserScript(
                 WKUserScript(
@@ -504,6 +531,9 @@ private struct LyricsWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.userContentController = userController
         config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = false
+        config.allowsAirPlayForMediaPlayback = false
+        config.mediaTypesRequiringUserActionForPlayback = .all
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = WebMediaDownloader.browserUserAgent
@@ -531,6 +561,14 @@ private struct LyricsWebView: UIViewRepresentable {
         return webView
     }
 
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.invalidateObservations()
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.loadHTMLString("", baseURL: nil)
+    }
+
     func updateUIView(_ webView: WKWebView, context: Context) {
         context.coordinator.parent = self
         if context.coordinator.lastLoadedURL != url {
@@ -546,6 +584,11 @@ private struct LyricsWebView: UIViewRepresentable {
 
         init(parent: LyricsWebView) {
             self.parent = parent
+        }
+
+        func invalidateObservations() {
+            observations.forEach { $0.invalidate() }
+            observations.removeAll()
         }
 
         func observe(_ webView: WKWebView) {

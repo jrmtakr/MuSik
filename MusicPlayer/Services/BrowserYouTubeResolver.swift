@@ -233,7 +233,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             let defaultMs = isBackground ? 6_000 : 9_000
             let maxWaitMs = maxWaitSeconds.map { max(1_500, min(defaultMs, Int($0 * 1000))) } ?? defaultMs
             let stepMs = 250
-            let autoplayFlag = MediaManager.shared.isPlaying ? "0" : "1"
+            let autoplayFlag = MediaManager.shared.hasActiveOrInterruptedPlayback ? "0" : "1"
             let embedURL = URL(string: "https://www.youtube.com/embed/\(cleanID)?autoplay=\(autoplayFlag)&playsinline=1&enablejsapi=1")
 
             var deadline = Date().addingTimeInterval(Double(maxWaitMs) / 1000)
@@ -552,7 +552,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         config.allowsInlineMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = false
         config.allowsPictureInPictureMediaPlayback = false
-        config.mediaTypesRequiringUserActionForPlayback = []
+        config.mediaTypesRequiringUserActionForPlayback = .all
 
         let wv = WKWebView(frame: CGRect(x: -400, y: -400, width: 320, height: 180), configuration: config)
         wv.customUserAgent = WebMediaDownloader.browserUserAgent
@@ -648,9 +648,10 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                     }
                 }
 
-                // 2. Wake YouTube player & <video> silently ONLY when the user isn't playing music in MuseJRM,
-                // so a background playlist fallback never triggers WebKit audio session interruptions.
-                var allowSilentVideoWake = \(MediaManager.shared.isPlaying ? "false" : "true");
+                // 2. Wake YouTube player & <video> silently ONLY when MuseJRM has no active or interrupted playback,
+                // so a background playlist fallback NEVER triggers WebKit audio session interruptions or hijacks NowPlaying.
+                var allowSilentVideoWake = \(MediaManager.shared.hasActiveOrInterruptedPlayback ? "false" : "true");
+                window.__mpBlockMediaPlay = !allowSilentVideoWake;
                 var p = document.getElementById('movie_player') || document.querySelector('#movie_player') || document.querySelector('.html5-video-player');
                 var isAdShowing = !!(p && p.classList && (p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting')));
                 var expectedVid = '\(activeVideoID?.replacingOccurrences(of: "'", with: "\\'") ?? "")';
@@ -1052,9 +1053,10 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                         try? await Task.sleep(nanoseconds: 350_000_000)
                         if Task.isCancelled { return nil }
                         await pollPlayerResponseFromDOM()
+                        let embedAutoplay = MediaManager.shared.hasActiveOrInterruptedPlayback ? "0" : "1"
                         if self.domAuthGateConfirmCount >= 1, !pivotedEmbed,
                            let vid = YouTubeStreamResolver.extractVideoID(from: contextURL),
-                           let embedURL = URL(string: "https://www.youtube.com/embed/\(vid)?autoplay=1&playsinline=1&enablejsapi=1") {
+                           let embedURL = URL(string: "https://www.youtube.com/embed/\(vid)?autoplay=\(embedAutoplay)&playsinline=1&enablejsapi=1") {
                             pivotedEmbed = true
                             self.domAuthGateReason = nil
                             self.domAuthGateConfirmCount = 0
@@ -1065,7 +1067,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                         if step >= 3, !pivotedEmbed, self.fallbackStreamURLs.isEmpty,
                            let vid = YouTubeStreamResolver.extractVideoID(from: contextURL),
                            !(wv.url?.path.hasPrefix("/embed/") ?? false),
-                           let embedURL = URL(string: "https://www.youtube.com/embed/\(vid)?autoplay=1&playsinline=1&enablejsapi=1") {
+                           let embedURL = URL(string: "https://www.youtube.com/embed/\(vid)?autoplay=\(embedAutoplay)&playsinline=1&enablejsapi=1") {
                             pivotedEmbed = true
                             self.activeWatchURL = embedURL
                             await loadAndWait(url: embedURL, in: wv, timeoutSeconds: 6)
@@ -1319,6 +1321,10 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 this.setAttribute('playsinline', '');
                 if (this.currentSrc || this.src) postMediaURL(this.currentSrc || this.src);
             } catch (e) {}
+            if (window.__mpBlockMediaPlay !== false) {
+                try { this.pause(); } catch (e) {}
+                return Promise.resolve();
+            }
             try {
                 return origPlay.apply(this, arguments);
             } catch (e) {

@@ -297,38 +297,68 @@ final class MediaManager {
     private var playerTimeControlObservation: NSKeyValueObservation?
     private var endObserver: NSObjectProtocol?
     private var failedToPlayToEndObserver: NSObjectProtocol?
+    private var playbackStalledObserver: NSObjectProtocol?
     private var interruptionObserver: NSObjectProtocol?
     private var routeChangeObserver: NSObjectProtocol?
     private var mediaServicesResetObserver: NSObjectProtocol?
     private var memoryWarningObserver: NSObjectProtocol?
+    private var didBecomeActiveObserver: NSObjectProtocol?
+    private var networkPathObserver: NSObjectProtocol?
     @ObservationIgnored private var isAudioInterrupted = false
     @ObservationIgnored private var shouldResumeAfterInterruption = false
+    @ObservationIgnored private var isRecoveringFromConfigChange = false
+    @ObservationIgnored private var lastUnintendedConfigPauseAt = Date.distantPast
+    @ObservationIgnored private var pausedByOutputDisconnect = false
     @ObservationIgnored private var interruptionResumeTask: Task<Void, Never>?
     @ObservationIgnored private var userDidPause = false
     @ObservationIgnored private var hasObservedPlaybackAdvance = false
     @ObservationIgnored private var lastPlaybackStartAt = Date.distantPast
-    @ObservationIgnored private var playbackIntentGeneration: UInt64 = 0
+    private(set) var playbackIntentGeneration: UInt64 = 0
     @ObservationIgnored private var startupAutoPlayTask: Task<Void, Never>?
+    @ObservationIgnored private var lockScreenGuardTask: Task<Void, Never>?
+    @ObservationIgnored private var remoteResumeVerifyTask: Task<Void, Never>?
+    @ObservationIgnored private var playbackStallRecoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var routeChangeVerifyTask: Task<Void, Never>?
+    @ObservationIgnored private var externalVideoPauseDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var suppressExternalVideoPauseUntil = Date.distantPast
+    @ObservationIgnored private var lastAudioPlayerPausedKickUptime: TimeInterval = 0
+    var isAudioSessionInterrupted: Bool { isAudioInterrupted }
+    var isUserPaused: Bool { userDidPause }
     var hasActiveOrInterruptedPlayback: Bool {
         isPlaying || isAudioInterrupted || shouldResumeAfterInterruption
+    }
+    var isPlaybackTransitioningOrInterrupted: Bool {
+        isPlaying || isAudioInterrupted || shouldResumeAfterInterruption
+            || isRecoveringFromConfigChange || pendingAutoDiscoverTask != nil
+    }
+    private var isActivePlayerRemote: Bool {
+        remoteStreamSourceURL != nil && !isUsingEqualizerBackend
     }
     private var ffmpegTimeTimer: Timer?
     private var ksBridge: KSMEPlayerBridge?
     private var isScrubbing = false
     @ObservationIgnored private var seekSettlingUntil: Date = .distantPast
     @ObservationIgnored private var seekSettlingTarget: Double = 0
+    @ObservationIgnored private var seekGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingInitialSeekTime: Double?
     /// When the seek now loading started (nil when none is): taps while it loads are folded into one.
     @ObservationIgnored private var seekStartedAt: Date?
     @ObservationIgnored private var queuedSeekTarget: Double?
     @ObservationIgnored private var lastWrappedHeartbeatUptime: TimeInterval = 0
+    @ObservationIgnored private var lastFFmpegObservedTime: Double = 0
+    @ObservationIgnored private var lastFFmpegAdvanceUptime: TimeInterval = 0
+    @ObservationIgnored private var ffmpegStallRecoveryAttempts: Int = 0
     @ObservationIgnored private var thumbnailAccessOrder: [String] = []
     @ObservationIgnored private var thumbnailLoadInFlight: Set<String> = []
     @ObservationIgnored private var failedYouTubeThumbnailIDs: Set<String> = []
     private(set) var remoteStreamSourceURL: URL?
+    @ObservationIgnored private var remoteStreamProxiedPort: UInt16?
+    @ObservationIgnored private var remoteStreamStartPathGeneration: UInt64 = 0
     @ObservationIgnored private var remoteAttemptToken = UUID()
     @ObservationIgnored private var remotePlaybackFallbackQueue: [RemoteStreamCandidate] = []
     @ObservationIgnored private var remoteFallbackRetryHandler: (@MainActor () async -> [RemoteStreamCandidate]?)?
-    @ObservationIgnored private var remoteDidAttemptFreshRetry = false
+    @ObservationIgnored private var remoteFreshRetryCount: Int = 0
+    @ObservationIgnored private var lastCleanProgressAdvanceAnchor: Double = 0
     @ObservationIgnored private var remoteTerminalFailureHandler: (@MainActor () -> Bool)?
     @ObservationIgnored private var remoteTrackTitle: String = ""
     @ObservationIgnored private var remoteTrackArtist: String?
@@ -370,9 +400,25 @@ final class MediaManager {
         KSOptions.canBackgroundPlay = true
         KSOptions.secondPlayerType = KSMEPlayer.self
         if Thread.isMainThread {
-            MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
+            MainActor.assumeIsolated {
+                LocalMediaCacheProxy.shared.start()
+                let appState = UIApplication.shared.applicationState
+                self.isInBackground = (appState == .background)
+                self.isAppActive = (appState == .active)
+                if appState == .background {
+                    MainThreadHangWatchdog.shared.setPaused(true)
+                }
+            }
         } else {
-            Task { @MainActor in LocalMediaCacheProxy.shared.start() }
+            Task { @MainActor [weak self] in
+                LocalMediaCacheProxy.shared.start()
+                let appState = UIApplication.shared.applicationState
+                self?.isInBackground = (appState == .background)
+                self?.isAppActive = (appState == .active)
+                if appState == .background {
+                    MainThreadHangWatchdog.shared.setPaused(true)
+                }
+            }
         }
         setupAudioSession()
         setupAudioNotifications()
@@ -399,6 +445,12 @@ final class MediaManager {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
         }
+        if let failedToPlayToEndObserver {
+            NotificationCenter.default.removeObserver(failedToPlayToEndObserver)
+        }
+        if let playbackStalledObserver {
+            NotificationCenter.default.removeObserver(playbackStalledObserver)
+        }
         if let interruptionObserver {
             NotificationCenter.default.removeObserver(interruptionObserver)
         }
@@ -412,6 +464,11 @@ final class MediaManager {
             NotificationCenter.default.removeObserver(memoryWarningObserver)
         }
         interruptionResumeTask?.cancel()
+        lockScreenGuardTask?.cancel()
+        remoteResumeVerifyTask?.cancel()
+        playbackStallRecoveryTask?.cancel()
+        routeChangeVerifyTask?.cancel()
+        externalVideoPauseDebounceTask?.cancel()
         if let lockScreenObserver {
             NotificationCenter.default.removeObserver(lockScreenObserver)
         }
@@ -420,6 +477,12 @@ final class MediaManager {
         }
         if let resignActiveObserver {
             NotificationCenter.default.removeObserver(resignActiveObserver)
+        }
+        if let didBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(didBecomeActiveObserver)
+        }
+        if let networkPathObserver {
+            NotificationCenter.default.removeObserver(networkPathObserver)
         }
         if let protectedDataObserver {
             NotificationCenter.default.removeObserver(protectedDataObserver)
@@ -448,6 +511,16 @@ final class MediaManager {
     /// While the app is in the background nothing on screen shows the time, so it's published twice a second
     /// instead of twenty times (less work for the phone while the screen is locked).
     @ObservationIgnored private var isInBackground = false
+    @ObservationIgnored private var isAppActive = true
+
+    func suppressExternalVideoPause(for duration: TimeInterval = 0.45) {
+        let candidate = Date().addingTimeInterval(max(0.1, duration))
+        if candidate > suppressExternalVideoPauseUntil {
+            suppressExternalVideoPauseUntil = candidate
+        }
+        externalVideoPauseDebounceTask?.cancel()
+        externalVideoPauseDebounceTask = nil
+    }
 
     nonisolated static func timeWorthPublishing(_ new: Double, previous: Double, inBackground: Bool) -> Bool {
         !inBackground || abs(new - previous) >= 0.5
@@ -455,16 +528,21 @@ final class MediaManager {
 
     /// Locking the screen sometimes stopped the song: iOS pauses a player that was showing video, and the app still
     /// thought it was playing. For a few seconds after going to the background, a song the app is playing that the
-    /// player stopped on its own is started again.
+    /// player stopped on its own is started again — while holding a short UIBackgroundTask so iOS never suspends us
+    /// before the check runs, and strictly respecting `userDidPause` & `isAudioInterrupted`.
     private func setupLockScreenPlaybackGuard() {
         lockScreenObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.isInBackground = true
-            self?.flushLibraryStateInBackground()
-            self?.trimThumbnailsIfNeeded(maxEntries: 60)
+            guard let self else { return }
+            self.isInBackground = true
+            self.isAppActive = false
+            self.externalVideoPauseDebounceTask?.cancel()
+            self.externalVideoPauseDebounceTask = nil
+            self.flushLibraryStateInBackground()
+            self.trimThumbnailsIfNeeded(maxEntries: 60)
             MainThreadHangWatchdog.shared.setPaused(true)
             // Immediately release idle ML models on background entry so Siri / lock-screen audio
             // playback stays well below iOS's strict background Jetsam memory ceiling.
@@ -472,16 +550,28 @@ final class MediaManager {
                 await ForcedAligner.shared.releaseModelKeepingReadyStatus()
                 await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
             }
-            guard let self, self.isPlaying else { return }
-            Task { @MainActor [weak self] in
-                for _ in 0..<8 {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                    guard let self, self.isPlaying else { return }
+            guard self.isPlaying, !self.userDidPause, !self.isAudioInterrupted else { return }
+            MainActor.assumeIsolated { self.beginLockScreenTransitionTask() }
+            self.lockScreenGuardTask?.cancel()
+            self.lockScreenGuardTask = Task { @MainActor [weak self] in
+                for delayNs: UInt64 in [
+                    150_000_000, 350_000_000, 500_000_000, 500_000_000,
+                    500_000_000, 500_000_000, 500_000_000, 500_000_000
+                ] {
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    guard !Task.isCancelled,
+                          let self,
+                          self.isInBackground,
+                          self.isPlaying,
+                          !self.userDidPause,
+                          !self.isAudioInterrupted else { return }
+                    if self.interruptionResumeTask != nil { continue }
                     if Self.playerStoppedOnItsOwn(appIsPlaying: self.isPlaying, playerIsRunning: self.playerIsRunning) {
                         DebugLogBuffer.shared.append("MJRM playback stopped after going to the background; resuming")
-                        self.resume()
+                        _ = self.performSingleResumeAttempt(triggerRecoveryIfInactive: false, fromInterruption: false)
                     }
                 }
+                self?.lockScreenGuardTask = nil
             }
         }
     }
@@ -496,8 +586,20 @@ final class MediaManager {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
+            self.isAppActive = false
+            self.externalVideoPauseDebounceTask?.cancel()
+            self.externalVideoPauseDebounceTask = nil
             self.ffmpegPlayer?.pipController?.canStartPictureInPictureAutomaticallyFromInline =
                 AppSettings.showsVideoWindowWhenLeavingApp
+        }
+        didBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.isAppActive = true
+            self.isInBackground = false
         }
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
@@ -508,11 +610,25 @@ final class MediaManager {
             MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
             guard let self else { return }
             self.isInBackground = false
+            self.lockScreenGuardTask?.cancel()
+            self.lockScreenGuardTask = nil
             SongIdentificationService.shared.notifyImportStateChanged()
             if self.needsProtectionRepairRetry {
                 self.repairLibraryFileProtectionIfNeeded(urls: self.items.filter { !$0.relativePath.hasPrefix("__remote__/") }.map(\.fileURL))
             }
             self.refreshTimeNow()
+        }
+        networkPathObserver = NotificationCenter.default.addObserver(
+            forName: NetworkStatus.pathDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self,
+                  self.isActivePlayerRemote,
+                  self.isPlaying,
+                  !self.userDidPause,
+                  !self.isAudioInterrupted else { return }
+            self.triggerPlaybackStallRecovery(reason: "network path changed")
         }
         protectedDataObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.protectedDataDidBecomeAvailableNotification,
@@ -622,7 +738,10 @@ final class MediaManager {
         guard !isScrubbing else { return }
         if isUsingFFmpegBackend {
             if let elapsed = ffmpegPlayer?.currentPlaybackTime, elapsed.isFinite, elapsed >= 0 { currentTime = elapsed }
-        } else if !isUsingEqualizerBackend, let player {
+        } else if isUsingEqualizerBackend {
+            let elapsed = equalizerPlayer.liveCurrentTime()
+            if elapsed.isFinite, elapsed >= 0 { currentTime = elapsed }
+        } else if let player {
             let elapsed = CMTimeGetSeconds(player.currentTime())
             if elapsed.isFinite, elapsed >= 0 { currentTime = elapsed }
         }
@@ -634,6 +753,13 @@ final class MediaManager {
         if isUsingEqualizerBackend { return equalizerPlayer.isEngineActive }
         guard let player else { return nil }
         return player.timeControlStatus != .paused
+    }
+
+    /// Stricter check requiring confirmed audio rendering (excludes AVPlayer's `.waitingToPlayAtSpecifiedRate`).
+    private var isPlayerConfirmedPlaying: Bool {
+        if isUsingFFmpegBackend { return ffmpegPlayer?.isPlaying == true }
+        if isUsingEqualizerBackend { return equalizerPlayer.isEngineActive }
+        return player?.timeControlStatus == .playing
     }
 
     /// The app means to be playing but the player stopped without being told to.
@@ -651,6 +777,59 @@ final class MediaManager {
         return options.contains(.shouldResume)
     }
 
+    /// Preserves resume intent across nested `.began` notifications and `AVAudioEngineConfigurationChange`
+    /// races (e.g. Siri switching Bluetooth A2DP -> HFP right before `.began`), while strictly honoring `userDidPause`.
+    nonisolated static func preserveResumeIntentOnInterruptionBegan(
+        userDidPause: Bool,
+        isPlaying: Bool,
+        playerIsRunning: Bool?,
+        existingShouldResume: Bool,
+        isRecoveringFromConfigChange: Bool
+    ) -> Bool {
+        guard !userDidPause else { return false }
+        return isPlaying || (playerIsRunning == true) || existingShouldResume || isRecoveringFromConfigChange
+    }
+
+    nonisolated static func shouldPauseOnOldDeviceUnavailable(
+        isAudioInterrupted: Bool,
+        currentRouteHasExternalOutput: Bool
+    ) -> Bool {
+        !isAudioInterrupted && !currentRouteHasExternalOutput
+    }
+
+    nonisolated static func shouldAutoPlayOnBluetoothRouteChange(
+        isEnabled: Bool,
+        isPlaying: Bool,
+        isAudioInterrupted: Bool,
+        userDidPause: Bool,
+        pausedByOutputDisconnect: Bool,
+        hasCurrentItem: Bool,
+        isOtherAudioPlaying: Bool,
+        previousRouteWasBluetooth: Bool,
+        currentRouteIsBluetooth: Bool
+    ) -> Bool {
+        guard isEnabled,
+              !isPlaying,
+              !isAudioInterrupted,
+              !isOtherAudioPlaying,
+              currentRouteIsBluetooth,
+              !previousRouteWasBluetooth else {
+            return false
+        }
+        return !userDidPause || pausedByOutputDisconnect || !hasCurrentItem
+    }
+
+    nonisolated static func hasExternalAudioOutput(_ route: AVAudioSessionRouteDescription) -> Bool {
+        route.outputs.contains { port in
+            switch port.portType {
+            case .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .headphones, .airPlay, .carAudio, .usbAudio, .lineOut:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     private func setupAudioNotifications() {
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
@@ -664,8 +843,49 @@ final class MediaManager {
 
             switch type {
             case .began:
-                let wasActive = !self.userDidPause
-                    && (self.isPlaying || (self.playerIsRunning == true))
+                let reason = (info[AVAudioSessionInterruptionReasonKey] as? UInt)
+                    .flatMap(AVAudioSession.InterruptionReason.init(rawValue:))
+                let wasSuspended = (reason == .appWasSuspended)
+                    || ((info["AVAudioSessionInterruptionWasSuspendedKey"] as? Bool) == true)
+                if wasSuspended {
+                    // iOS delivers `.appWasSuspended` on wake without a matching `.ended` — never wedge `isAudioInterrupted`.
+                    self.isAudioInterrupted = false
+                    self.shouldResumeAfterInterruption = false
+                    self.isRecoveringFromConfigChange = false
+                    if self.isPlaying || (self.playerIsRunning == true) {
+                        self.pausePlayback(clearInterruptionIntent: false)
+                    }
+                    return
+                }
+                if reason == .builtInMicMuted {
+                    // Playback-only app has no active microphone input.
+                    return
+                }
+                if #available(iOS 17.0, *), reason == .routeDisconnected {
+                    // iOS 17+ can post `.routeDisconnected` without `.ended`; pause cleanly without wedging interruption state.
+                    let hadActivePlayback = !self.userDidPause && (self.isPlaying || (self.playerIsRunning == true))
+                    self.isAudioInterrupted = false
+                    self.shouldResumeAfterInterruption = false
+                    self.isRecoveringFromConfigChange = false
+                    if hadActivePlayback {
+                        self.pause()
+                        self.pausedByOutputDisconnect = true
+                    }
+                    return
+                }
+                self.externalVideoPauseDebounceTask?.cancel()
+                self.externalVideoPauseDebounceTask = nil
+                let recentlyConfigPaused = !self.userDidPause && (
+                    self.isRecoveringFromConfigChange
+                    || Date().timeIntervalSince(self.lastUnintendedConfigPauseAt) < 1.5
+                )
+                let wasActive = Self.preserveResumeIntentOnInterruptionBegan(
+                    userDidPause: self.userDidPause,
+                    isPlaying: self.isPlaying,
+                    playerIsRunning: self.playerIsRunning,
+                    existingShouldResume: self.shouldResumeAfterInterruption,
+                    isRecoveringFromConfigChange: recentlyConfigPaused
+                )
                 self.isAudioInterrupted = true
                 self.shouldResumeAfterInterruption = wasActive
                 self.interruptionResumeTask?.cancel()
@@ -675,6 +895,7 @@ final class MediaManager {
                 }
             case .ended:
                 self.isAudioInterrupted = false
+                self.isRecoveringFromConfigChange = false
                 let wasPlayingBefore = self.shouldResumeAfterInterruption
                 self.shouldResumeAfterInterruption = false
                 let optionsValue = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
@@ -702,17 +923,54 @@ final class MediaManager {
                   let reasonValue = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
 
+            let currentRoute = AVAudioSession.sharedInstance().currentRoute
+            let previousRoute = info[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
+
             if reason == .oldDeviceUnavailable {
-                if !self.isAudioInterrupted {
+                let stillHasExternalOutput = Self.hasExternalAudioOutput(currentRoute)
+                if Self.shouldPauseOnOldDeviceUnavailable(
+                    isAudioInterrupted: self.isAudioInterrupted,
+                    currentRouteHasExternalOutput: stillHasExternalOutput
+                ) {
+                    let wasActivelyPlaying = self.isPlaying || (self.playerIsRunning == true)
                     self.pause()
+                    if wasActivelyPlaying {
+                        self.pausedByOutputDisconnect = true
+                    }
+                } else if self.isAudioInterrupted && !stillHasExternalOutput {
+                    // Headphones unplugged during a call: never blast speaker audio when the call ends.
+                    self.shouldResumeAfterInterruption = false
                 }
-            } else if reason == .newDeviceAvailable || reason == .categoryChange || reason == .routeConfigurationChange {
-                if !self.isAudioInterrupted && self.shouldResumeAfterInterruption && self.currentItem != nil {
+            } else if reason == .newDeviceAvailable || reason == .categoryChange || reason == .routeConfigurationChange || reason == .override {
+                if !self.userDidPause,
+                   !self.isAudioInterrupted,
+                   self.shouldResumeAfterInterruption,
+                   self.currentItem != nil,
+                   self.interruptionResumeTask == nil,
+                   self.playerIsRunning != true {
                     self.resumeAfterInterruptionWithRetries()
                 } else if reason == .newDeviceAvailable,
-                          AppSettings.isAutoPlayOnBluetoothEnabled,
-                          Self.isBluetoothAudioOutput(AVAudioSession.sharedInstance().currentRoute) {
+                          Self.shouldAutoPlayOnBluetoothRouteChange(
+                              isEnabled: AppSettings.isAutoPlayOnBluetoothEnabled,
+                              isPlaying: self.isPlaying,
+                              isAudioInterrupted: self.isAudioInterrupted,
+                              userDidPause: self.userDidPause,
+                              pausedByOutputDisconnect: self.pausedByOutputDisconnect,
+                              hasCurrentItem: self.currentItem != nil,
+                              isOtherAudioPlaying: AVAudioSession.sharedInstance().isOtherAudioPlaying,
+                              previousRouteWasBluetooth: previousRoute.map { Self.isBluetoothAudioOutput($0) } ?? false,
+                              currentRouteIsBluetooth: Self.isBluetoothAudioOutput(currentRoute)
+                          ) {
                     self.handleBluetoothConnectAutoPlay()
+                } else if (reason == .newDeviceAvailable || reason == .routeConfigurationChange || reason == .override),
+                          self.isPlaying,
+                          !self.userDidPause,
+                          !self.isAudioInterrupted,
+                          !self.isUsingEqualizerBackend,
+                          self.interruptionResumeTask == nil,
+                          self.currentItem != nil {
+                    // Active AVPlayer / KSMEPlayer can stall silently during codec/route switches without posting interruptionNotification.
+                    self.scheduleRouteChangePlaybackCheck()
                 }
             }
         }
@@ -723,10 +981,44 @@ final class MediaManager {
             queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            let wantResume = self.isPlaying || self.shouldResumeAfterInterruption
+            let savedItem = self.currentItem
+            let resumeAt = self.livePlaybackTimeNow()
+            let wantResume = !self.userDidPause && (self.isPlaying || self.shouldResumeAfterInterruption)
+            let wasDiscover = DiscoverQueueService.isPlayingFromDiscoverQueueSync
+            let savedPlaylistID = self.activePlaylistID
+            let savedScope = self.activeOfflineScope
+
+            self.isAudioInterrupted = false
+            self.shouldResumeAfterInterruption = false
+            self.isRecoveringFromConfigChange = false
+            self.interruptionResumeTask?.cancel()
+            self.interruptionResumeTask = nil
+
             self.setupAudioSession()
-            if wantResume && !self.isAudioInterrupted && self.currentItem != nil {
-                self.resumeAfterInterruptionWithRetries()
+            self.setupRemoteCommands()
+            self.equalizerPlayer.recreateEngine()
+            Task { @MainActor in ImportKeepAlive.shared.handleMediaServicesReset() }
+
+            guard let savedItem else { return }
+            if wantResume {
+                if savedItem.relativePath.hasPrefix("__remote__/") {
+                    self.recoverFailedRemoteTrackPlayback(for: savedItem, seekTo: resumeAt)
+                } else {
+                    self.reloadLocalTrackPreservingContext(
+                        savedItem,
+                        at: resumeAt,
+                        playlistID: savedPlaylistID,
+                        offlineScope: savedScope,
+                        fromDiscoverQueue: wasDiscover
+                    )
+                }
+            } else {
+                self.stopCurrentEngines()
+                self.currentItem = savedItem
+                self.currentTime = resumeAt
+                self.isPlaying = false
+                self.userDidPause = true
+                self.updateNowPlayingInfo(for: savedItem)
             }
         }
 
@@ -736,6 +1028,43 @@ final class MediaManager {
             queue: .main
         ) { [weak self] _ in
             self?.handleMemoryWarning()
+        }
+    }
+
+    private func scheduleRouteChangePlaybackCheck() {
+        routeChangeVerifyTask?.cancel()
+        let gen = playbackIntentGeneration
+        let snapBefore = livePlaybackTimeNow()
+        routeChangeVerifyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled,
+                  let self,
+                  self.playbackIntentGeneration == gen,
+                  self.isPlaying,
+                  !self.userDidPause,
+                  !self.isAudioInterrupted,
+                  !self.isUsingEqualizerBackend else { return }
+            if self.playerIsRunning == false {
+                self.resumeAfterInterruptionWithRetries()
+                return
+            }
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard !Task.isCancelled,
+                  self.playbackIntentGeneration == gen,
+                  self.isPlaying,
+                  !self.userDidPause,
+                  !self.isAudioInterrupted,
+                  !self.isUsingEqualizerBackend else { return }
+            let snapAfter = self.livePlaybackTimeNow()
+            if Self.needsFrozenPlaybackRecovery(
+                beforeTime: snapBefore,
+                afterTime: snapAfter,
+                userDidPause: self.userDidPause,
+                isAudioInterrupted: self.isAudioInterrupted
+            ) {
+                self.resumeAfterInterruptionWithRetries()
+            }
+            self.routeChangeVerifyTask = nil
         }
     }
 
@@ -750,6 +1079,7 @@ final class MediaManager {
 
     private func handleBluetoothConnectAutoPlay() {
         guard !isPlaying, !isAudioInterrupted else { return }
+        guard !userDidPause || pausedByOutputDisconnect || currentItem == nil else { return }
         let now = Date()
         guard now.timeIntervalSince(lastBluetoothAutoPlayAt) >= 4.0 else { return }
         lastBluetoothAutoPlayAt = now
@@ -758,37 +1088,36 @@ final class MediaManager {
             // Wait 350ms for the iOS Bluetooth A2DP audio route to finish switching before calling play;
             // calling AVPlayer.play() at 0ms during routeChangeNotification can freeze the timer with no audio.
             try? await Task.sleep(nanoseconds: 350_000_000)
-            guard let self, !Task.isCancelled, !self.isAudioInterrupted else { return }
+            guard let self,
+                  !Task.isCancelled,
+                  !self.isAudioInterrupted,
+                  !AVAudioSession.sharedInstance().isOtherAudioPlaying else { return }
             if let item = self.currentItem {
-                let startTimeSnapshot = self.currentTime
+                guard !self.userDidPause || self.pausedByOutputDisconnect else { return }
+                let startTimeSnapshot = self.livePlaybackTimeNow()
+                self.pausedByOutputDisconnect = false
+                self.userDidPause = false
                 _ = self.tryActivatePlaybackAudioSession()
                 self.resume()
-                if !self.isPlaying {
-                    _ = self.startBluetoothAutoPlay(forceTakeover: true)
+                if !self.isPlaying || self.playerIsRunning != true {
+                    // Never throw away the user's current track on a transient route handoff — recover it cleanly!
+                    self.resumeAfterInterruptionWithRetries()
                     return
                 }
-                // Verify 1.2s later that audio actually started advancing (not stuck showing pause icon with frozen timer).
+                // Verify 1.2s later that audio actually started advancing on ALL backends (EQ, FFmpeg, AVPlayer).
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
-                guard !Task.isCancelled, !self.userDidPause, self.currentItem?.relativePath == item.relativePath else { return }
-                let advanced = abs(self.currentTime - startTimeSnapshot) > 0.15
-                if !advanced {
-                    _ = self.tryActivatePlaybackAudioSession()
-                    if item.relativePath.hasPrefix("__remote__/") {
-                        self.recoverFailedRemoteTrackPlayback(for: item)
-                    } else if let player = self.player {
-                        let rate = Self.effectivePlaybackRate(self.playbackRate)
-                        player.defaultRate = rate
-                        player.playImmediately(atRate: rate)
-                        // If AVPlayer is still stuck after re-kicking the route, reload the local track at the saved timestamp.
-                        try? await Task.sleep(nanoseconds: 800_000_000)
-                        guard !Task.isCancelled, !self.userDidPause, self.currentItem?.relativePath == item.relativePath else { return }
-                        if abs(self.currentTime - startTimeSnapshot) <= 0.15 {
-                            _ = self.play(item, inPlaylist: self.activePlaylistID, offlineScope: self.activeOfflineScope)
-                            if startTimeSnapshot > 1.0 {
-                                self.seek(to: startTimeSnapshot)
-                            }
-                        }
-                    }
+                guard !Task.isCancelled,
+                      !self.userDidPause,
+                      !self.isAudioInterrupted,
+                      self.currentItem?.relativePath == item.relativePath else { return }
+                let nowTime = self.livePlaybackTimeNow()
+                if Self.needsFrozenPlaybackRecovery(
+                    beforeTime: startTimeSnapshot,
+                    afterTime: nowTime,
+                    userDidPause: self.userDidPause,
+                    isAudioInterrupted: self.isAudioInterrupted
+                ) {
+                    self.resumeAfterInterruptionWithRetries()
                 }
             } else {
                 _ = self.startBluetoothAutoPlay(forceTakeover: true)
@@ -842,14 +1171,20 @@ final class MediaManager {
 
         if started && forceTakeover {
             // Car stereos often fire a delayed AVRCP Play command ~0.5–1.5s after Bluetooth connects,
-            // which can briefly wake Apple Music. Re-assert our active playback session once if interrupted.
+            // which can briefly wake Apple Music. Re-assert our active playback session once if interrupted,
+            // ONLY if iOS allows activating playback audio (never wiping an active phone call / Siri).
             bluetoothTakeoverTask?.cancel()
             bluetoothTakeoverTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_400_000_000)
-                guard let self, !Task.isCancelled, !self.userDidPause, self.currentItem != nil else { return }
-                if !self.isPlaying {
-                    _ = self.tryActivatePlaybackAudioSession()
-                    self.resume()
+                guard let self,
+                      !Task.isCancelled,
+                      !self.userDidPause,
+                      !self.isAudioInterrupted,
+                      self.currentItem != nil else { return }
+                if !self.isPlaying || self.playerIsRunning == false {
+                    if self.tryActivatePlaybackAudioSession() {
+                        self.resume()
+                    }
                 }
             }
         }
@@ -1119,7 +1454,7 @@ final class MediaManager {
             if let refreshed = loadedItems.first(where: { $0.relativePath == targetPath }) {
                 self.currentItem = refreshed
                 updateNowPlayingInfo(for: refreshed)
-            } else {
+            } else if !FileManager.default.fileExists(atPath: currentItem.fileURL.path) {
                 stop()
             }
         } else {
@@ -1136,6 +1471,7 @@ final class MediaManager {
                 let clampedTime = restoredDur > 2 ? min(max(pendingRestoreTimestamp, 0), restoredDur - 1) : max(pendingRestoreTimestamp, 0)
                 currentTime = clampedTime
                 isPlaying = false
+                userDidPause = true
                 if let lastID = lastPlaylistID, playlists.contains(where: { $0.id == lastID }) {
                     activePlaylistID = lastID
                 }
@@ -1625,13 +1961,42 @@ final class MediaManager {
         }
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, mode: .default)
+            if session.category != .playback || session.mode != .default || !session.categoryOptions.isEmpty {
+                try session.setCategory(.playback, mode: .default, options: [])
+            }
             try session.setActive(true)
             return true
         } catch {
             DebugLogBuffer.shared.append("MJRM audio session activate failed: \(error.localizedDescription)")
             return false
         }
+    }
+
+    /// Reloads a local file while preserving playlist/scope/Discover/external-queue context and seeking cleanly
+    /// once ready (handles AVPlayer, EQ, and async FFmpeg `readyToPlay`).
+    @discardableResult
+    private func reloadLocalTrackPreservingContext(
+        _ item: MediaItem,
+        at seconds: Double,
+        playlistID: UUID? = nil,
+        offlineScope: OfflinePlaybackScope? = nil,
+        fromDiscoverQueue: Bool? = nil
+    ) -> Bool {
+        let effectivePlaylist = playlistID ?? activePlaylistID
+        let effectiveScope = effectivePlaylist == nil ? (offlineScope ?? activeOfflineScope) : nil
+        let effectiveDiscover = fromDiscoverQueue ?? DiscoverQueueService.isPlayingFromDiscoverQueueSync
+        let started = play(
+            item,
+            inPlaylist: effectivePlaylist,
+            offlineScope: effectiveScope,
+            resetExhaustedShuffle: false,
+            keepExternalQueue: true,
+            fromDiscoverQueue: effectiveDiscover
+        )
+        if started && seconds > 0.5 {
+            seek(to: seconds, resumeAfterSeek: true)
+        }
+        return started
     }
 
     @discardableResult
@@ -1671,15 +2036,18 @@ final class MediaManager {
             externalQueuePreviousHandler = nil
         }
 
+        let wasInterruptedBeforeStart = isAudioInterrupted
         stopCurrentEngines()
-        isAudioInterrupted = false
-        shouldResumeAfterInterruption = false
+        lastEndedItemID = nil
+        pausedByOutputDisconnect = false
+        isRecoveringFromConfigChange = false
         interruptionResumeTask?.cancel()
         interruptionResumeTask = nil
         clearRemoteFallbackChain()
         didAttemptAudioRescueForCurrentItem = false
         crossfadeTriggeredForCurrentTrack = false
         remoteStreamSourceURL = nil
+        remoteStreamProxiedPort = nil
         activePlaylistID = playlistID
         activeOfflineScope = (playlistID == nil && !fromDiscoverQueue) ? offlineScope : nil
         if let playlistID {
@@ -1707,7 +2075,15 @@ final class MediaManager {
         }
         recordRecent(item.relativePath)
         ensureThumbnailLoaded(for: item, maxDimension: 600)
-        activatePlaybackAudioSession()
+        let sessionActivated = tryActivatePlaybackAudioSession()
+        if sessionActivated {
+            isAudioInterrupted = false
+            shouldResumeAfterInterruption = false
+        } else {
+            // Keep resume intent alive when Siri / another transient interruption still owns the audio session.
+            isAudioInterrupted = wasInterruptedBeforeStart
+            shouldResumeAfterInterruption = true
+        }
 
         if item.prefersFFmpegEngine {
             playbackIntentGeneration &+= 1
@@ -1716,6 +2092,9 @@ final class MediaManager {
             lastPlaybackStartAt = Date()
             playWithFFmpegEngine(url: item.fileURL, item: item, headers: nil)
             scheduleAutoPlayStartupGuard()
+            if !sessionActivated && !wasInterruptedBeforeStart {
+                resumeAfterInterruptionWithRetries()
+            }
             Task { @MainActor in WholeSongAIService.shared.handlePlaybackStarted(for: item) }
             DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: fromDiscoverQueue)
             Task { @MainActor in DiscoverQueueService.shared.handleNowPlayingChanged(to: item, fromDiscoverQueue: fromDiscoverQueue) }
@@ -1726,19 +2105,26 @@ final class MediaManager {
             do {
                 let effectiveRate = Self.effectivePlaybackRate(playbackRate)
                 equalizerPlayer.setPlaybackRate(effectiveRate)
-                try equalizerPlayer.play(url: item.fileURL)
+                // If Siri currently owns the audio session (`!sessionActivated`), stage the file in EQ without
+                // starting `AVAudioEngine` yet so we don't catch a priority error and downgrade to AVPlayer!
+                try equalizerPlayer.play(url: item.fileURL, startImmediately: sessionActivated)
                 playbackIntentGeneration &+= 1
                 userDidPause = false
-                hasObservedPlaybackAdvance = equalizerPlayer.isEngineActive
+                hasObservedPlaybackAdvance = false
                 lastPlaybackStartAt = Date()
                 isUsingEqualizerBackend = true
                 currentItem = item
                 currentTime = 0
                 duration = equalizerPlayer.duration > 0 ? equalizerPlayer.duration : (item.durationSeconds ?? 0)
-                isPlaying = true
+                isPlaying = equalizerPlayer.isEngineActive || !sessionActivated
                 scheduleAutoPlayStartupGuard()
+                if !sessionActivated && !wasInterruptedBeforeStart {
+                    resumeAfterInterruptionWithRetries()
+                }
                 updateNowPlayingInfo(for: item)
-                syncWrappedSessionStart(for: item)
+                if equalizerPlayer.isEngineActive {
+                    syncWrappedSessionStart(for: item)
+                }
                 Task { @MainActor in WholeSongAIService.shared.handlePlaybackStarted(for: item) }
                 DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: fromDiscoverQueue)
                 Task { @MainActor in DiscoverQueueService.shared.handleNowPlayingChanged(to: item, fromDiscoverQueue: fromDiscoverQueue) }
@@ -1769,10 +2155,14 @@ final class MediaManager {
         lastPlaybackStartAt = Date()
         let rate = Self.effectivePlaybackRate(playbackRate)
         newPlayer.defaultRate = rate
-        newPlayer.playImmediately(atRate: rate)
         isPlaying = true
+        // Attach KVO observers BEFORE calling playImmediately so fast synchronous transitions to `.playing` are never missed.
         attachAutoPlayReadyObservers(to: newPlayer, playerItem: playerItem)
+        newPlayer.playImmediately(atRate: rate)
         scheduleAutoPlayStartupGuard()
+        if !sessionActivated && !wasInterruptedBeforeStart {
+            resumeAfterInterruptionWithRetries()
+        }
         updateNowPlayingInfo(for: item)
         syncWrappedSessionStart(for: item)
         Task { @MainActor in WholeSongAIService.shared.handlePlaybackStarted(for: item) }
@@ -1850,7 +2240,8 @@ final class MediaManager {
         remoteAttemptToken = UUID()
         remotePlaybackFallbackQueue = []
         remoteFallbackRetryHandler = nil
-        remoteDidAttemptFreshRetry = false
+        remoteFreshRetryCount = 0
+        lastCleanProgressAdvanceAnchor = 0
         remoteTerminalFailureHandler = nil
         remoteTrackTitle = ""
         remoteTrackArtist = nil
@@ -1989,7 +2380,8 @@ final class MediaManager {
         fromDiscoverQueue: Bool = false,
         fallbackCandidates: [RemoteStreamCandidate] = [],
         onRetryResolve: (@MainActor () async -> [RemoteStreamCandidate]?)? = nil,
-        onTerminalFailure: (@MainActor () -> Bool)? = nil
+        onTerminalFailure: (@MainActor () -> Bool)? = nil,
+        initialSeekTime: Double = 0
     ) {
         holdLockScreenTransitionAssertion()
         if !keepExternalQueue {
@@ -1997,16 +2389,25 @@ final class MediaManager {
             externalQueuePreviousHandler = nil
         }
 
+        let wasInterruptedBeforeStart = isAudioInterrupted
         stopCurrentEngines()
-        isAudioInterrupted = false
-        shouldResumeAfterInterruption = false
+        lastEndedItemID = nil
+        pausedByOutputDisconnect = false
+        isRecoveringFromConfigChange = false
         interruptionResumeTask?.cancel()
         interruptionResumeTask = nil
         clearRemoteFallbackChain()
         didAttemptAudioRescueForCurrentItem = false
         activePlaylistID = nil
         activeOfflineScope = nil
-        activatePlaybackAudioSession()
+        let sessionActivated = tryActivatePlaybackAudioSession()
+        if sessionActivated {
+            isAudioInterrupted = false
+            shouldResumeAfterInterruption = false
+        } else {
+            isAudioInterrupted = wasInterruptedBeforeStart
+            shouldResumeAfterInterruption = true
+        }
         if Thread.isMainThread {
             MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
         } else {
@@ -2061,7 +2462,10 @@ final class MediaManager {
         }
         Task { @MainActor in WholeSongAIService.shared.handlePlaybackStarted(for: virtualItem) }
 
-        startRemoteCandidate(primary, virtualItem: virtualItem, token: token)
+        startRemoteCandidate(primary, virtualItem: virtualItem, token: token, resumeAt: initialSeekTime)
+        if !sessionActivated && !wasInterruptedBeforeStart {
+            resumeAfterInterruptionWithRetries()
+        }
         DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: fromDiscoverQueue)
         Task { @MainActor in DiscoverQueueService.shared.handleNowPlayingChanged(to: virtualItem, fromDiscoverQueue: fromDiscoverQueue) }
     }
@@ -2069,15 +2473,19 @@ final class MediaManager {
     private func startRemoteCandidate(
         _ candidate: RemoteStreamCandidate,
         virtualItem: MediaItem,
-        token: UUID
+        token: UUID,
+        resumeAt: Double = 0
     ) {
         remoteStreamSourceURL = candidate.url
+        remoteStreamStartPathGeneration = NetworkStatus.shared.pathGeneration
+        LocalMediaCacheProxy.setActivePlaybackURL(candidate.url)
         let cleanHeaders = LocalMediaCacheProxy.sanitizedRequestHeaders(candidate.headers)
         let ext = candidate.url.pathExtension.lowercased()
         let isHLS = ext == "m3u8" || candidate.url.absoluteString.lowercased().contains(".m3u8")
 
         if isHLS || !Self.isFFmpegPreferredRemoteStream(url: candidate.url, isVideo: candidate.isVideo) {
             let playURL = isHLS ? candidate.url : LocalMediaCacheProxy.proxiedURL(for: candidate.url, headers: cleanHeaders)
+            remoteStreamProxiedPort = (playURL.host == "127.0.0.1") ? playURL.port.map(UInt16.init) : nil
             let assetOptions: [String: Any]? = Self.shouldPassAVAssetHeaders(playURL: playURL, originalURL: candidate.url)
                 ? ["AVURLAssetHTTPHeaderFieldsKey": cleanHeaders]
                 : nil
@@ -2093,7 +2501,8 @@ final class MediaManager {
 
             player = newPlayer
             currentItem = virtualItem
-            currentTime = 0
+            currentTime = max(0, resumeAt)
+            pendingInitialSeekTime = resumeAt > 0.5 ? resumeAt : nil
             duration = remoteTrackDurationSeconds ?? virtualItem.durationSeconds ?? 0
 
             attachTimeObserver(to: newPlayer, playerItem: playerItem)
@@ -2108,18 +2517,24 @@ final class MediaManager {
                               self.player?.currentItem === itemObj else { return }
                         self.remoteLoadWatchdogTask?.cancel()
                         self.remoteLoadWatchdogTask = nil
+                        if self.userDidPause {
+                            self.isPlaying = false
+                            return
+                        }
+                        let resumePos = self.livePlaybackTimeNow()
                         if upstreamErr != nil && (!self.remotePlaybackFallbackQueue.isEmpty || self.remoteFallbackRetryHandler != nil) {
                             DebugLogBuffer.shared.append("MJRM remote AVPlayer failed with HTTP \(upstreamErr!); skipping FFmpeg for fallback")
-                            self.handleRemotePlaybackFailure(forToken: token, errorDescription: "HTTP \(upstreamErr!)")
+                            self.handleRemotePlaybackFailure(forToken: token, errorDescription: "HTTP \(upstreamErr!)", resumeAt: resumePos)
                         } else {
                             DebugLogBuffer.shared.append("MJRM remote AVPlayer failed (\(underlyingErr)); trying FFmpeg via proxy")
-                            self.playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token)
+                            self.playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token, resumeAt: resumePos)
                         }
                     }
                 }
             }
 
             holdLockScreenTransitionAssertion()
+            let initialSnap = max(0, resumeAt)
             remoteLoadWatchdogTask?.cancel()
             remoteLoadWatchdogTask = Task { @MainActor [weak self, weak playerItem] in
                 // Fast zero-byte failover: if 0 bytes arrived after 3.2s and we have backup stream candidates,
@@ -2129,24 +2544,28 @@ final class MediaManager {
                       let self,
                       let playerItem,
                       self.isPlaying,
+                      !self.userDidPause,
+                      !self.isAudioInterrupted,
                       self.remoteAttemptToken == token,
                       self.player?.currentItem === playerItem,
-                      self.currentTime <= 0.15 else {
+                      abs(self.livePlaybackTimeNow() - initialSnap) <= 0.15 else {
                     return
                 }
                 let earlyLoaded = playerItem.loadedTimeRanges.compactMap { $0.timeRangeValue.duration.seconds }.filter(\.isFinite).max() ?? 0
                 if earlyLoaded <= 0.05 && (!self.remotePlaybackFallbackQueue.isEmpty || self.remoteFallbackRetryHandler != nil) {
                     DebugLogBuffer.shared.append("MJRM remote AVPlayer had 0 bytes after 3.2s; fast-switching to fallback candidate")
-                    self.handleRemotePlaybackFailure(forToken: token, errorDescription: "Timed out loading remote stream.")
+                    self.handleRemotePlaybackFailure(forToken: token, errorDescription: "Timed out loading remote stream.", resumeAt: initialSnap)
                     return
                 }
 
                 try? await Task.sleep(nanoseconds: 3_300_000_000)
                 guard !Task.isCancelled,
                       self.isPlaying,
+                      !self.userDidPause,
+                      !self.isAudioInterrupted,
                       self.remoteAttemptToken == token,
                       self.player?.currentItem === playerItem,
-                      self.currentTime <= 0.15 else {
+                      abs(self.livePlaybackTimeNow() - initialSnap) <= 0.15 else {
                     return
                 }
                 // If AVPlayer has already downloaded buffer data over cellular and is actively waiting to play,
@@ -2158,17 +2577,19 @@ final class MediaManager {
                     try? await Task.sleep(nanoseconds: 4_000_000_000)
                     guard !Task.isCancelled,
                           self.isPlaying,
+                          !self.userDidPause,
+                          !self.isAudioInterrupted,
                           self.remoteAttemptToken == token,
                           self.player?.currentItem === playerItem,
-                          self.currentTime <= 0.15 else {
+                          abs(self.livePlaybackTimeNow() - initialSnap) <= 0.15 else {
                         return
                     }
                 }
                 DebugLogBuffer.shared.append("MJRM remote AVPlayer stalled loading stream; trying fallback")
                 if !self.remotePlaybackFallbackQueue.isEmpty || self.remoteFallbackRetryHandler != nil {
-                    self.handleRemotePlaybackFailure(forToken: token, errorDescription: "Timed out loading remote stream.")
+                    self.handleRemotePlaybackFailure(forToken: token, errorDescription: "Timed out loading remote stream.", resumeAt: initialSnap)
                 } else {
-                    self.playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token)
+                    self.playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token, resumeAt: initialSnap)
                 }
             }
 
@@ -2178,9 +2599,9 @@ final class MediaManager {
             lastPlaybackStartAt = Date()
             let rate = Self.effectivePlaybackRate(playbackRate)
             newPlayer.defaultRate = rate
-            newPlayer.playImmediately(atRate: rate)
             isPlaying = true
             attachAutoPlayReadyObservers(to: newPlayer, playerItem: playerItem)
+            newPlayer.playImmediately(atRate: rate)
             scheduleAutoPlayStartupGuard()
             updateNowPlayingInfo(for: virtualItem)
             syncWrappedSessionStart(for: virtualItem)
@@ -2189,7 +2610,7 @@ final class MediaManager {
             userDidPause = false
             hasObservedPlaybackAdvance = false
             lastPlaybackStartAt = Date()
-            playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token)
+            playWithFFmpegEngine(url: candidate.url, item: virtualItem, headers: cleanHeaders, remoteToken: token, resumeAt: resumeAt)
             scheduleAutoPlayStartupGuard()
         }
     }
@@ -2260,8 +2681,11 @@ final class MediaManager {
         url: URL,
         item: MediaItem,
         headers: [String: String]?,
-        remoteToken: UUID? = nil
+        remoteToken: UUID? = nil,
+        resumeAt: Double = 0
     ) {
+        holdLockScreenTransitionAssertion()
+        _ = tryActivatePlaybackAudioSession()
         cleanupObservers()
         ffmpegTimeTimer?.invalidate()
         ffmpegTimeTimer = nil
@@ -2269,6 +2693,7 @@ final class MediaManager {
         ffmpegPlayer = nil
         ksBridge = nil
         player?.pause()
+        player?.replaceCurrentItem(with: nil)
         player = nil
         equalizerPlayer.stop()
         isUsingEqualizerBackend = false
@@ -2303,26 +2728,33 @@ final class MediaManager {
         self.ffmpegPlayer = ksPlayer
         self.isUsingFFmpegBackend = true
         self.currentItem = item
-        self.currentTime = 0
+        self.currentTime = max(0, resumeAt)
+        self.pendingInitialSeekTime = resumeAt > 0.5 ? resumeAt : nil
+        self.lastFFmpegObservedTime = max(0, resumeAt)
+        self.lastFFmpegAdvanceUptime = ProcessInfo.processInfo.systemUptime
+        self.ffmpegStallRecoveryAttempts = 0
         self.duration = item.durationSeconds ?? 0
         self.isPlaying = true
 
-        if item.relativePath.hasPrefix("__remote__/") {
+        if !url.isFileURL || item.relativePath.hasPrefix("__remote__/") {
             let activeToken = remoteToken ?? remoteAttemptToken
+            let initialSnap = max(0, resumeAt)
             remoteLoadWatchdogTask = Task { @MainActor [weak self, weak ksPlayer] in
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
                 guard !Task.isCancelled,
                       let self,
                       let ksPlayer,
                       self.isPlaying,
+                      !self.userDidPause,
+                      !self.isAudioInterrupted,
                       self.isUsingFFmpegBackend,
                       self.ffmpegPlayer === ksPlayer,
                       self.remoteAttemptToken == activeToken,
-                      self.currentTime <= 0.15 || !ksPlayer.isPlaying else {
+                      abs(self.livePlaybackTimeNow() - initialSnap) <= 0.15 || !ksPlayer.isPlaying else {
                     return
                 }
                 DebugLogBuffer.shared.append("MJRM remote FFmpeg timed out opening stream; trying fallback")
-                self.handleRemotePlaybackFailure(forToken: activeToken, errorDescription: "Timed out opening remote stream.")
+                self.handleRemotePlaybackFailure(forToken: activeToken, errorDescription: "Timed out opening remote stream.", resumeAt: initialSnap)
             }
         }
 
@@ -2332,10 +2764,33 @@ final class MediaManager {
     }
 
     @MainActor
-    private func handleRemotePlaybackFailure(forToken token: UUID, errorDescription: String) {
+    private func handleRemotePlaybackFailure(
+        forToken token: UUID,
+        errorDescription: String,
+        resumeAt: Double = 0,
+        skipStaleFallbackCandidates: Bool = false
+    ) {
         guard remoteAttemptToken == token else { return }
         remoteLoadWatchdogTask?.cancel()
         remoteLoadWatchdogTask = nil
+        if userDidPause {
+            isPlaying = false
+            return
+        }
+
+        // If the remote stream was already adopted as a local saved file on disk, hot-swap immediately
+        // onto the local file at `resumeAt` instead of re-fetching YouTube over cellular!
+        if let localSaved = currentItem,
+           !localSaved.relativePath.hasPrefix("__remote__/"),
+           FileManager.default.fileExists(atPath: localSaved.fileURL.path) {
+            DebugLogBuffer.shared.append("MJRM remote failed after local copy was saved; hot-swapping to local file at \(String(format: "%.1f", resumeAt))s")
+            _ = reloadLocalTrackPreservingContext(localSaved, at: resumeAt)
+            return
+        }
+
+        if skipStaleFallbackCandidates {
+            remotePlaybackFallbackQueue.removeAll()
+        }
 
         if !remotePlaybackFallbackQueue.isEmpty {
             let next = remotePlaybackFallbackQueue.removeFirst()
@@ -2352,22 +2807,29 @@ final class MediaManager {
                 durationSeconds: remoteTrackDurationSeconds ?? currentItem?.durationSeconds,
                 previousArtworkPath: previousPath
             )
-            startRemoteCandidate(next, virtualItem: nextVirtualItem, token: nextToken)
+            startRemoteCandidate(next, virtualItem: nextVirtualItem, token: nextToken, resumeAt: resumeAt)
             return
         }
 
-        if !remoteDidAttemptFreshRetry, let retryHandler = remoteFallbackRetryHandler {
-            remoteDidAttemptFreshRetry = true
+        // Allow up to 3 fresh stream re-resolutions per song (counter resets whenever >10s of clean playback passes)
+        // so walking through multiple 5G dead zones / Wi-Fi handoffs during a song recovers seamlessly at `resumeAt`.
+        if remoteFreshRetryCount < 3, let retryHandler = remoteFallbackRetryHandler {
+            remoteFreshRetryCount += 1
             let retryToken = token
             let previousPath = currentItem?.relativePath
+            let savedResumeAt = resumeAt
             stopCurrentEngines()
             isPlaying = false
             Task { @MainActor [weak self] in
-                guard let self, self.remoteAttemptToken == retryToken else { return }
-                DebugLogBuffer.shared.append("MJRM remote stream candidates exhausted; resolving fresh stream")
+                guard let self, self.remoteAttemptToken == retryToken, !self.userDidPause else { return }
+                DebugLogBuffer.shared.append("MJRM remote stream candidates exhausted (attempt \(self.remoteFreshRetryCount)/3); resolving fresh stream")
                 if let fresh = await retryHandler(),
                    !fresh.isEmpty,
                    self.remoteAttemptToken == retryToken {
+                    guard !self.userDidPause else {
+                        self.isPlaying = false
+                        return
+                    }
                     let firstFresh = fresh[0]
                     self.remotePlaybackFallbackQueue = Array(fresh.dropFirst())
                     let nextToken = UUID()
@@ -2380,7 +2842,11 @@ final class MediaManager {
                         durationSeconds: self.remoteTrackDurationSeconds ?? self.currentItem?.durationSeconds,
                         previousArtworkPath: previousPath
                     )
-                    self.startRemoteCandidate(firstFresh, virtualItem: nextVirtualItem, token: nextToken)
+                    self.startRemoteCandidate(firstFresh, virtualItem: nextVirtualItem, token: nextToken, resumeAt: savedResumeAt)
+                    return
+                }
+                guard !self.userDidPause else {
+                    self.isPlaying = false
                     return
                 }
                 self.finalizeRemoteTerminalFailure(forToken: retryToken, errorDescription: errorDescription)
@@ -2411,10 +2877,27 @@ final class MediaManager {
 
     private func stopCurrentEngines() {
         isScrubbing = false
+        seekGeneration &+= 1
+        pendingInitialSeekTime = nil
+        startupAutoPlayTask?.cancel()
+        startupAutoPlayTask = nil
+        bluetoothTakeoverTask?.cancel()
+        bluetoothTakeoverTask = nil
+        lockScreenGuardTask?.cancel()
+        lockScreenGuardTask = nil
+        remoteResumeVerifyTask?.cancel()
+        remoteResumeVerifyTask = nil
+        playbackStallRecoveryTask?.cancel()
+        playbackStallRecoveryTask = nil
+        routeChangeVerifyTask?.cancel()
+        routeChangeVerifyTask = nil
+        externalVideoPauseDebounceTask?.cancel()
+        externalVideoPauseDebounceTask = nil
         pendingAutoDiscoverTask?.cancel()
         pendingAutoDiscoverTask = nil
         remoteLoadWatchdogTask?.cancel()
         remoteLoadWatchdogTask = nil
+        LocalMediaCacheProxy.setActivePlaybackURL(nil)
         cleanupObservers()
         ffmpegTimeTimer?.invalidate()
         ffmpegTimeTimer = nil
@@ -2427,6 +2910,7 @@ final class MediaManager {
         isUsingFFmpegBackend = false
 
         player?.pause()
+        player?.replaceCurrentItem(with: nil)
         player = nil
         equalizerPlayer.stop()
         isUsingEqualizerBackend = false
@@ -2440,6 +2924,11 @@ final class MediaManager {
                     guard let self,
                           self.player?.currentItem === itemObj,
                           self.currentItem?.relativePath == item.relativePath else { return }
+                    if self.userDidPause {
+                        self.isPlaying = false
+                        return
+                    }
+                    let resumePos = self.livePlaybackTimeNow()
                     DebugLogBuffer.shared.append("MJRM AVPlayer failed for \(item.fileName): \(avErr)")
                     if !Self.ensureLockScreenReadableProtection(at: item.fileURL) {
                         self.needsProtectionRepairRetry = true
@@ -2449,11 +2938,11 @@ final class MediaManager {
                     // so transient background video/VideoToolbox interruptions don't trigger avformat errors.
                     if appInBackground && !item.isHLS && !self.didAttemptAudioRescueForCurrentItem {
                         self.didAttemptAudioRescueForCurrentItem = true
-                        if self.tryEqualizerAudioRescue(for: item, resumingAt: self.currentTime) {
+                        if self.tryEqualizerAudioRescue(for: item, resumingAt: resumePos) {
                             return
                         }
                     }
-                    self.playWithFFmpegEngine(url: item.fileURL, item: item, headers: nil)
+                    self.playWithFFmpegEngine(url: item.fileURL, item: item, headers: nil, resumeAt: resumePos)
                 }
             }
         }
@@ -2471,14 +2960,18 @@ final class MediaManager {
                 equalizerPlayer.seek(to: seconds)
             }
             isUsingEqualizerBackend = true
+            remoteStreamSourceURL = nil
+            remoteStreamProxiedPort = nil
             currentItem = item
             currentTime = equalizerPlayer.currentTime
             duration = equalizerPlayer.duration > 0 ? equalizerPlayer.duration : (item.durationSeconds ?? 0)
-            isPlaying = true
+            isPlaying = equalizerPlayer.isEngineActive
             updateNowPlayingInfo(for: item)
-            syncWrappedSessionStart(for: item)
+            if isPlaying {
+                syncWrappedSessionStart(for: item)
+            }
             DebugLogBuffer.shared.append("MJRM CoreAudio rescue active for \(item.fileName)")
-            return true
+            return isPlaying
         } catch {
             equalizerPlayer.stop()
             isUsingEqualizerBackend = false
@@ -2488,12 +2981,24 @@ final class MediaManager {
 
     private func startFFmpegTimer() {
         ffmpegTimeTimer?.invalidate()
+        lastFFmpegObservedTime = currentTime
+        lastFFmpegAdvanceUptime = ProcessInfo.processInfo.systemUptime
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self, self.isUsingFFmpegBackend, let ks = self.ffmpegPlayer else { return }
+            let nowUptime = ProcessInfo.processInfo.systemUptime
             if !self.isScrubbing {
                 let elapsed = ks.currentPlaybackTime
                 let settling = Date() < self.seekSettlingUntil
                 if elapsed.isFinite && elapsed >= 0 {
+                    if abs(elapsed - self.lastFFmpegObservedTime) > 0.03 {
+                        self.lastFFmpegObservedTime = elapsed
+                        self.lastFFmpegAdvanceUptime = nowUptime
+                        self.ffmpegStallRecoveryAttempts = 0
+                        if elapsed - self.lastCleanProgressAdvanceAnchor > 10.0 {
+                            self.lastCleanProgressAdvanceAnchor = elapsed
+                            self.remoteFreshRetryCount = 0
+                        }
+                    }
                     if settling && abs(elapsed - self.seekSettlingTarget) > 0.15 {
                         // Ignore stale pre-seek ticks until KSPlayer lands on the target timestamp.
                     } else {
@@ -2515,6 +3020,18 @@ final class MediaManager {
                         }
                     }
                 }
+                // Detect mid-song FFmpeg silent freezes (piggybacks on existing active timer — zero extra battery).
+                let stallThreshold: TimeInterval = self.isActivePlayerRemote ? 6.5 : 3.5
+                if self.isPlaying,
+                   self.hasObservedPlaybackAdvance,
+                   !self.userDidPause,
+                   !self.isAudioInterrupted,
+                   self.interruptionResumeTask == nil,
+                   (self.duration <= 0 || self.currentTime < self.duration - 0.5),
+                   (!ks.isPlaying || (nowUptime - self.lastFFmpegAdvanceUptime) >= stallThreshold) {
+                    self.lastFFmpegAdvanceUptime = nowUptime
+                    self.recoverStalledFFmpegPlayback()
+                }
             }
             let dur = ks.duration
             if dur.isFinite, dur > 0, abs(self.duration - dur) > 0.2 {
@@ -2532,6 +3049,46 @@ final class MediaManager {
         ffmpegTimeTimer = timer
     }
 
+    private func recoverStalledFFmpegPlayback() {
+        guard isUsingFFmpegBackend,
+              let ks = ffmpegPlayer,
+              let item = currentItem,
+              isPlaying,
+              !userDidPause,
+              !isAudioInterrupted else { return }
+        let resumeAt = livePlaybackTimeNow()
+        ffmpegStallRecoveryAttempts += 1
+        if ffmpegStallRecoveryAttempts == 1 {
+            DebugLogBuffer.shared.append("MJRM FFmpeg stalled at \(String(format: "%.1f", resumeAt))s; re-kicking playback")
+            _ = tryActivatePlaybackAudioSession()
+            ks.pause()
+            ks.playbackRate = Self.effectivePlaybackRate(playbackRate)
+            ks.play()
+        } else if ffmpegStallRecoveryAttempts == 2 {
+            DebugLogBuffer.shared.append("MJRM FFmpeg still stalled at \(String(format: "%.1f", resumeAt))s; reloading track")
+            if !item.relativePath.hasPrefix("__remote__/"),
+               FileManager.default.fileExists(atPath: item.fileURL.path) {
+                _ = reloadLocalTrackPreservingContext(item, at: resumeAt)
+            } else if isActivePlayerRemote {
+                let pathChanged = NetworkStatus.shared.pathGeneration != remoteStreamStartPathGeneration
+                Task { @MainActor in
+                    self.handleRemotePlaybackFailure(
+                        forToken: self.remoteAttemptToken,
+                        errorDescription: "FFmpeg playback stalled",
+                        resumeAt: resumeAt,
+                        skipStaleFallbackCandidates: pathChanged
+                    )
+                }
+            } else {
+                isPlaying = false
+                updateNowPlayingInfo(for: item)
+            }
+        } else {
+            isPlaying = false
+            updateNowPlayingInfo(for: item)
+        }
+    }
+
     fileprivate func handleFFmpegReady(player: any MediaPlayerProtocol) {
         guard isUsingFFmpegBackend, let ks = player as? KSMEPlayer, ks === ffmpegPlayer else { return }
         if player.duration.isFinite, player.duration > 0 {
@@ -2545,14 +3102,39 @@ final class MediaManager {
         }
         player.playbackRate = Self.effectivePlaybackRate(playbackRate)
         if !userDidPause && !isAudioInterrupted && isPlaying {
-            player.play()
-            isPlaying = true
-            if let currentItem {
-                updateNowPlayingInfo(for: currentItem)
-                syncWrappedSessionStart(for: currentItem)
+            _ = tryActivatePlaybackAudioSession()
+            if let seekTarget = pendingInitialSeekTime, seekTarget > 0.5 {
+                pendingInitialSeekTime = nil
+                let clamped = duration > 1 ? min(seekTarget, duration - 0.5) : seekTarget
+                ks.seek(time: clamped) { [weak self, weak ks] _ in
+                    DispatchQueue.main.async {
+                        guard let self,
+                              let ks,
+                              self.isUsingFFmpegBackend,
+                              self.ffmpegPlayer === ks,
+                              !self.userDidPause,
+                              !self.isAudioInterrupted,
+                              self.isPlaying else { return }
+                        ks.play()
+                        if let currentItem = self.currentItem {
+                            self.updateNowPlayingInfo(for: currentItem)
+                            self.syncWrappedSessionStart(for: currentItem)
+                        }
+                    }
+                }
+            } else {
+                pendingInitialSeekTime = nil
+                player.play()
+                isPlaying = true
+                if let currentItem {
+                    updateNowPlayingInfo(for: currentItem)
+                    syncWrappedSessionStart(for: currentItem)
+                }
             }
         } else {
+            pendingInitialSeekTime = nil
             player.pause()
+            isPlaying = false
             if let currentItem {
                 updateNowPlayingInfo(for: currentItem)
             }
@@ -2583,17 +3165,22 @@ final class MediaManager {
         guard isUsingFFmpegBackend, let ks = player as? KSMEPlayer, ks === ffmpegPlayer else { return }
         remoteLoadWatchdogTask?.cancel()
         remoteLoadWatchdogTask = nil
+        if userDidPause {
+            isPlaying = false
+            return
+        }
         if let error {
+            let resumePos = livePlaybackTimeNow()
             DebugLogBuffer.shared.append("MJRM FFmpeg finished with error for \(currentItem?.fileName ?? "-"): \(error.localizedDescription)")
-            if let item = currentItem, item.relativePath.hasPrefix("__remote__/") {
-                handleRemotePlaybackFailure(forToken: remoteAttemptToken, errorDescription: error.localizedDescription)
+            if isActivePlayerRemote {
+                handleRemotePlaybackFailure(forToken: remoteAttemptToken, errorDescription: error.localizedDescription, resumeAt: resumePos)
                 return
             }
             if let item = currentItem, !item.relativePath.hasPrefix("__remote__/"), !item.isHLS {
                 if !didAttemptAudioRescueForCurrentItem,
                    FileManager.default.isReadableFile(atPath: item.fileURL.path) {
                     didAttemptAudioRescueForCurrentItem = true
-                    if tryEqualizerAudioRescue(for: item, resumingAt: currentTime) {
+                    if tryEqualizerAudioRescue(for: item, resumingAt: resumePos) {
                         return
                     }
                 }
@@ -2625,7 +3212,10 @@ final class MediaManager {
     }
 
     func resume() {
+        holdLockScreenTransitionAssertion()
         userDidPause = false
+        pausedByOutputDisconnect = false
+        isRecoveringFromConfigChange = false
         isAudioInterrupted = false
         shouldResumeAfterInterruption = false
         interruptionResumeTask?.cancel()
@@ -2655,38 +3245,39 @@ final class MediaManager {
     /// Re-kicks playback when opening the full-screen player or finishing initial buffering if a
     /// sheet/WKWebView/audio-session transition left the newly started track paused.
     func ensureAutoPlayWhenPlayerOpens() {
-        guard !userDidPause, currentItem != nil else { return }
+        guard !userDidPause, currentItem != nil, (isPlaying || shouldResumeAfterInterruption) else { return }
+        if currentItem?.relativePath.contains("/pending/") == true { return }
         let elapsed = Date().timeIntervalSince(lastPlaybackStartAt)
         guard Self.shouldEnforceStartupAutoPlay(
             userDidPause: userDidPause,
             hasCurrentItem: true,
-            isActuallyRunning: playerIsRunning == true,
+            isActuallyRunning: isPlayerConfirmedPlaying,
             hasObservedAdvance: hasObservedPlaybackAdvance,
             elapsedSincePlayStart: elapsed
         ) else {
             return
         }
+        // While Siri/CallKit still holds an active interruption, do NOT wipe `shouldResumeAfterInterruption`;
+        // wait for `.ended(.shouldResume)` so `resumeAfterInterruptionWithRetries()` takes over cleanly.
         if isAudioInterrupted {
-            // Only clear an interruption flag if iOS lets us re-activate playback audio (not in an active call).
-            guard tryActivatePlaybackAudioSession() else { return }
-            isAudioInterrupted = false
-            shouldResumeAfterInterruption = false
-        } else {
-            _ = tryActivatePlaybackAudioSession()
+            return
         }
+        _ = tryActivatePlaybackAudioSession()
         _ = performSingleResumeAttempt(triggerRecoveryIfInactive: false)
     }
 
     private func scheduleAutoPlayStartupGuard() {
         let gen = playbackIntentGeneration
+        let startSnapshot = livePlaybackTimeNow()
         startupAutoPlayTask?.cancel()
         startupAutoPlayTask = Task { @MainActor [weak self] in
             // Cover both fast local starts (150ms) and Siri spoken-dialog handoffs (~2-8s while Siri
             // finishes speaking "Playing ..." and releases the iOS audio session).
-            for delayNs: UInt64 in [
+            let delays: [UInt64] = [
                 150_000_000, 450_000_000, 900_000_000,
                 1_000_000_000, 1_200_000_000, 1_500_000_000, 1_500_000_000, 1_500_000_000
-            ] {
+            ]
+            for (index, delayNs) in delays.enumerated() {
                 try? await Task.sleep(nanoseconds: delayNs)
                 guard !Task.isCancelled,
                       let self,
@@ -2695,11 +3286,23 @@ final class MediaManager {
                       self.currentItem != nil else {
                     return
                 }
-                if self.playerIsRunning == true {
+                let liveNow = self.livePlaybackTimeNow()
+                let advanced = liveNow > startSnapshot + 0.08
+                if self.isPlayerConfirmedPlaying && advanced {
                     self.hasObservedPlaybackAdvance = true
                     return
                 }
-                self.ensureAutoPlayWhenPlayerOpens()
+                if !self.isAudioInterrupted {
+                    self.ensureAutoPlayWhenPlayerOpens()
+                    if index == delays.count - 1 && self.isUsingEqualizerBackend && !advanced {
+                        _ = self.tryActivatePlaybackAudioSession()
+                        _ = self.equalizerPlayer.forceRecoverPlayback(at: startSnapshot)
+                        self.isPlaying = self.equalizerPlayer.isEngineActive
+                        if let item = self.currentItem {
+                            self.updateNowPlayingInfo(for: item)
+                        }
+                    }
+                }
             }
         }
     }
@@ -2711,14 +3314,22 @@ final class MediaManager {
             DispatchQueue.main.async {
                 guard let self,
                       self.player?.currentItem === itemObj,
-                      !self.userDidPause,
+                      let activePlayer = self.player else { return }
+                if let seekTarget = self.pendingInitialSeekTime {
+                    self.pendingInitialSeekTime = nil
+                    let shouldResume = self.isPlaying && !self.userDidPause && !self.isAudioInterrupted
+                    self.seek(to: seekTarget, resumeAfterSeek: shouldResume)
+                    return
+                }
+                guard !self.userDidPause,
+                      !self.isAudioInterrupted,
                       self.isPlaying,
-                      let activePlayer = self.player,
                       activePlayer.timeControlStatus == .paused else { return }
-                self.activatePlaybackAudioSession()
-                let rate = Self.effectivePlaybackRate(self.playbackRate)
-                activePlayer.defaultRate = rate
-                activePlayer.playImmediately(atRate: rate)
+                if self.tryActivatePlaybackAudioSession() {
+                    let rate = Self.effectivePlaybackRate(self.playbackRate)
+                    activePlayer.defaultRate = rate
+                    activePlayer.playImmediately(atRate: rate)
+                }
             }
         }
         playerTimeControlObservation?.invalidate()
@@ -2727,6 +3338,8 @@ final class MediaManager {
                 guard let self, self.player === observedPlayer else { return }
                 switch observedPlayer.timeControlStatus {
                 case .playing:
+                    self.externalVideoPauseDebounceTask?.cancel()
+                    self.externalVideoPauseDebounceTask = nil
                     let wasWaiting = !self.hasObservedPlaybackAdvance
                     let wasPausedVideo = !self.isPlaying && (self.currentItem?.isVideo == true)
                     self.hasObservedPlaybackAdvance = true
@@ -2737,34 +3350,94 @@ final class MediaManager {
                     if (wasWaiting || wasPausedVideo), let item = self.currentItem {
                         self.updateNowPlayingInfo(for: item)
                     }
+                case .waitingToPlayAtSpecifiedRate:
+                    // When the user finishes dragging AVPlayerViewController's native scrubber on a remote video,
+                    // AVKit sets rate > 0 and enters `.waitingToPlayAtSpecifiedRate` while buffering.
+                    self.externalVideoPauseDebounceTask?.cancel()
+                    self.externalVideoPauseDebounceTask = nil
+                    if self.currentItem?.isVideo == true,
+                       !self.isPlaying,
+                       observedPlayer.rate > 0,
+                       !self.isAudioInterrupted {
+                        self.isPlaying = true
+                        self.userDidPause = false
+                        if let item = self.currentItem {
+                            self.updateNowPlayingInfo(for: item)
+                        }
+                    }
                 case .paused:
                     let elapsed = Date().timeIntervalSince(self.lastPlaybackStartAt)
+                    let atEOF = self.duration > 1 && self.livePlaybackTimeNow() >= self.duration - 0.35
                     if Self.shouldEnforceStartupAutoPlay(
                         userDidPause: self.userDidPause,
                         hasCurrentItem: self.currentItem != nil,
                         isActuallyRunning: false,
                         hasObservedAdvance: self.hasObservedPlaybackAdvance,
                         elapsedSincePlayStart: elapsed
-                    ), self.isPlaying, !self.isAudioInterrupted, !self.isScrubbing {
-                        self.activatePlaybackAudioSession()
-                        let rate = Self.effectivePlaybackRate(self.playbackRate)
-                        observedPlayer.defaultRate = rate
-                        observedPlayer.playImmediately(atRate: rate)
+                    ), self.isPlaying, !self.isAudioInterrupted, !self.isScrubbing, !atEOF {
+                        let nowUptime = ProcessInfo.processInfo.systemUptime
+                        guard nowUptime - self.lastAudioPlayerPausedKickUptime >= 0.30 else { return }
+                        self.lastAudioPlayerPausedKickUptime = nowUptime
+                        if self.tryActivatePlaybackAudioSession() {
+                            let rate = Self.effectivePlaybackRate(self.playbackRate)
+                            observedPlayer.defaultRate = rate
+                            observedPlayer.playImmediately(atRate: rate)
+                        }
                     } else if self.hasObservedPlaybackAdvance,
                               self.isPlaying,
                               !self.isAudioInterrupted,
                               !self.isScrubbing,
+                              !atEOF,
+                              self.isAppActive,
                               !self.isInBackground,
-                              self.currentItem?.isVideo == true {
-                        // User paused directly via AVPlayerViewController / PiP overlay controls.
-                        self.isPlaying = false
-                        self.userDidPause = true
-                        ListeningWrappedService.shared.pauseSession()
-                        if let item = self.currentItem {
-                            self.updateNowPlayingInfo(for: item)
+                              Date() >= self.suppressExternalVideoPauseUntil,
+                              self.currentItem?.isVideo == true,
+                              observedPlayer.currentItem?.status == .readyToPlay,
+                              observedPlayer.currentItem?.isPlaybackBufferEmpty == false {
+                        // Debounce 150ms before treating an AVPlayerViewController `.paused` as an intentional user pause
+                        // so racing screen locks, Siri `.began`, sheet dismissal, or EOF never falsely set `userDidPause = true`.
+                        self.externalVideoPauseDebounceTask?.cancel()
+                        let gen = self.playbackIntentGeneration
+                        self.externalVideoPauseDebounceTask = Task { @MainActor [weak self, weak observedPlayer] in
+                            try? await Task.sleep(nanoseconds: 150_000_000)
+                            guard !Task.isCancelled,
+                                  let self,
+                                  let observedPlayer,
+                                  self.player === observedPlayer,
+                                  self.playbackIntentGeneration == gen,
+                                  self.isPlaying,
+                                  !self.isAudioInterrupted,
+                                  !self.isScrubbing,
+                                  self.isAppActive,
+                                  !self.isInBackground,
+                                  Date() >= self.suppressExternalVideoPauseUntil,
+                                  observedPlayer.timeControlStatus == .paused,
+                                  !(self.duration > 1 && self.livePlaybackTimeNow() >= self.duration - 0.35) else {
+                                return
+                            }
+                            self.isPlaying = false
+                            self.userDidPause = true
+                            self.pausedByOutputDisconnect = false
+                            ListeningWrappedService.shared.pauseSession()
+                            if let item = self.currentItem {
+                                self.updateNowPlayingInfo(for: item)
+                            }
+                        }
+                    } else if self.isPlaying,
+                              !self.userDidPause,
+                              !self.isAudioInterrupted,
+                              !self.isScrubbing,
+                              !atEOF,
+                              self.interruptionResumeTask == nil {
+                        // Audio AVPlayer (or a video paused transiently during screen lock / sheet detach) dropped to `.paused`
+                        // unexpectedly — recover cleanly with bounded backoff instead of staying frozen with `isPlaying == true`.
+                        let nowUptime = ProcessInfo.processInfo.systemUptime
+                        if nowUptime - self.lastAudioPlayerPausedKickUptime >= 0.40 {
+                            self.lastAudioPlayerPausedKickUptime = nowUptime
+                            self.resumeAfterInterruptionWithRetries()
                         }
                     }
-                default:
+                @unknown default:
                     break
                 }
             }
@@ -2778,7 +3451,7 @@ final class MediaManager {
             return t
         }
         if isUsingEqualizerBackend {
-            return equalizerPlayer.currentTime
+            return equalizerPlayer.liveCurrentTime()
         }
         if let player {
             let t = CMTimeGetSeconds(player.currentTime())
@@ -2806,21 +3479,26 @@ final class MediaManager {
         fromInterruption: Bool = false
     ) -> Bool {
         guard let currentItem else { return false }
+        // If Lookup / Artist Profile is actively resolving a pending remote track, don't spawn a duplicate PlaySongIntent.
+        if currentItem.relativePath.contains("/pending/") {
+            userDidPause = false
+            return false
+        }
         let sessionActive = tryActivatePlaybackAudioSession()
 
         if isUsingFFmpegBackend, let ks = ffmpegPlayer {
             ks.playbackRate = playbackRate
             ks.play()
-            let started = sessionActive || ks.isPlaying
+            let started = sessionActive && ks.isPlaying
             isPlaying = started
             updateNowPlayingInfo(for: currentItem)
             if started {
                 syncWrappedSessionStart(for: currentItem)
             }
-            if (!sessionActive || !ks.isPlaying) && triggerRecoveryIfInactive {
+            if !started && triggerRecoveryIfInactive {
                 resumeAfterInterruptionWithRetries()
             }
-            return sessionActive && ks.isPlaying
+            return started
         }
 
         if isUsingEqualizerBackend {
@@ -2837,16 +3515,44 @@ final class MediaManager {
         }
 
         if !isUsingFFmpegBackend && !isUsingEqualizerBackend {
-            let isRemote = currentItem.relativePath.hasPrefix("__remote__/")
+            let isRemote = isActivePlayerRemote || currentItem.relativePath.hasPrefix("__remote__/")
+            if isRemote {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
+                } else {
+                    Task { @MainActor in LocalMediaCacheProxy.shared.start() }
+                }
+                // If the local proxy listener died while paused and rebound onto a different port,
+                // hot-swap the AVPlayerItem onto the active port (or onto the adopted local file!) at `currentTime`.
+                if let boundPort = remoteStreamProxiedPort,
+                   let livePort = LocalMediaCacheProxy.currentPort,
+                   boundPort != livePort {
+                    let resumeAt = livePlaybackTimeNow()
+                    if !currentItem.relativePath.hasPrefix("__remote__/"),
+                       FileManager.default.fileExists(atPath: currentItem.fileURL.path) {
+                        return reloadLocalTrackPreservingContext(currentItem, at: resumeAt)
+                    } else if triggerRecoveryIfInactive {
+                        recoverFailedRemoteTrackPlayback(for: currentItem, seekTo: resumeAt)
+                        return false
+                    }
+                }
+            }
             let itemStatus = player?.currentItem?.status
+            let unknownTooLong = (itemStatus == .unknown)
+                && remoteLoadWatchdogTask == nil
+                && Date().timeIntervalSince(lastPlaybackStartAt) > 4.0
             let remoteIsDead = isRemote
                 && (player == nil
                     || player?.currentItem == nil
                     || itemStatus == .failed
-                    || (currentTime <= 0.15 && itemStatus == .unknown))
+                    || (currentTime <= 0.15 && unknownTooLong))
             if remoteIsDead {
+                if !currentItem.relativePath.hasPrefix("__remote__/"),
+                   FileManager.default.fileExists(atPath: currentItem.fileURL.path) {
+                    return reloadLocalTrackPreservingContext(currentItem, at: livePlaybackTimeNow())
+                }
                 if triggerRecoveryIfInactive {
-                    recoverFailedRemoteTrackPlayback(for: currentItem)
+                    recoverFailedRemoteTrackPlayback(for: currentItem, seekTo: livePlaybackTimeNow())
                 }
                 return false
             }
@@ -2854,12 +3560,7 @@ final class MediaManager {
 
         if player == nil && !currentItem.relativePath.hasPrefix("__remote__/") {
             // Cold-launch restored session: start the local track and jump straight to the saved timestamp.
-            let savedTimestamp = currentTime
-            let started = play(currentItem, inPlaylist: activePlaylistID, offlineScope: activeOfflineScope)
-            if started && savedTimestamp > 1.0 {
-                seek(to: savedTimestamp)
-            }
-            return started
+            return reloadLocalTrackPreservingContext(currentItem, at: currentTime)
         }
 
         guard let player else { return false }
@@ -2872,26 +3573,37 @@ final class MediaManager {
         let running = fromInterruption
             ? (sessionActive && player.timeControlStatus == .playing)
             : (sessionActive && player.timeControlStatus != .paused)
-        isPlaying = sessionActive || (player.timeControlStatus != .paused)
+        isPlaying = sessionActive && (player.timeControlStatus != .paused)
         updateNowPlayingInfo(for: currentItem)
         if isPlaying {
             syncWrappedSessionStart(for: currentItem)
         }
         // If user explicitly tapped Play on a remote track whose HTTP socket quietly died while paused,
-        // verify 1.6s later that playback actually advanced — otherwise re-resolve and recover automatically.
-        if triggerRecoveryIfInactive && currentItem.relativePath.hasPrefix("__remote__/") {
+        // verify 1.6s later that playback actually advanced — otherwise hot-swap to local copy or re-resolve.
+        if triggerRecoveryIfInactive && (isActivePlayerRemote || currentItem.relativePath.hasPrefix("__remote__/")) {
             let capturedPath = currentItem.relativePath
             let capturedItem = currentItem
-            Task { @MainActor [weak self] in
+            let gen = playbackIntentGeneration
+            remoteResumeVerifyTask?.cancel()
+            remoteResumeVerifyTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_600_000_000)
-                guard let self,
+                guard !Task.isCancelled,
+                      let self,
+                      self.playbackIntentGeneration == gen,
                       !self.userDidPause,
+                      !self.isAudioInterrupted,
                       self.currentItem?.relativePath == capturedPath else { return }
                 let moved = abs(self.livePlaybackTimeNow() - beforeTime) > 0.12
                 let actuallyPlaying = self.player?.timeControlStatus == .playing
                 if !moved && !actuallyPlaying {
-                    self.recoverFailedRemoteTrackPlayback(for: capturedItem)
+                    if !capturedItem.relativePath.hasPrefix("__remote__/"),
+                       FileManager.default.fileExists(atPath: capturedItem.fileURL.path) {
+                        _ = self.reloadLocalTrackPreservingContext(capturedItem, at: beforeTime)
+                    } else {
+                        self.recoverFailedRemoteTrackPlayback(for: capturedItem, seekTo: beforeTime)
+                    }
                 }
+                self.remoteResumeVerifyTask = nil
             }
         }
         if !running && triggerRecoveryIfInactive {
@@ -2900,37 +3612,89 @@ final class MediaManager {
         return running
     }
 
-    private func recoverFailedRemoteTrackPlayback(for item: MediaItem) {
+    private func recoverFailedRemoteTrackPlayback(for item: MediaItem, seekTo: Double? = nil) {
+        guard !userDidPause, !isAudioInterrupted else { return }
+        let resumeAt = seekTo ?? livePlaybackTimeNow()
+        // If the track already finished caching locally via adoptSavedCopy, play the local file directly!
+        if !item.relativePath.hasPrefix("__remote__/"),
+           FileManager.default.fileExists(atPath: item.fileURL.path) {
+            _ = reloadLocalTrackPreservingContext(item, at: resumeAt)
+            return
+        }
         let vid = remoteTrackSourceVideoID ?? customMetadataByPath[item.relativePath]?.sourceVideoID
+        // Prefer the existing remoteFallbackRetryHandler so Discover/Group/Jam queue flags & onTerminalFailure stay intact!
+        if remoteFallbackRetryHandler != nil {
+            let token = remoteAttemptToken
+            Task { @MainActor [weak self] in
+                if let vid, !vid.isEmpty {
+                    await YouTubeStreamResolver.invalidateCachedStreams(for: vid)
+                }
+                self?.handleRemotePlaybackFailure(
+                    forToken: token,
+                    errorDescription: "Stream connection lost",
+                    resumeAt: resumeAt,
+                    skipStaleFallbackCandidates: true
+                )
+            }
+            return
+        }
         let title = item.displayTitle
         let artist = item.artist ?? ""
         let artworkURL = vid.flatMap { URL(string: "https://i.ytimg.com/vi/\($0)/hqdefault.jpg") }
         let dur = item.durationSeconds ?? (duration > 0 ? duration : nil)
-        Task { @MainActor in
-            if let vid, !vid.isEmpty {
-                let discoverItem = DiscoverQueueItem(
-                    id: "retry_\(vid)_\(UUID().uuidString.prefix(6))",
+        let gen = playbackIntentGeneration
+        let wasDiscover = DiscoverQueueService.isPlayingFromDiscoverQueueSync
+        Task { @MainActor [weak self] in
+            guard let self, !self.userDidPause, !self.isAudioInterrupted, self.playbackIntentGeneration == gen else { return }
+            if let vid, !vid.isEmpty, let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)") {
+                await YouTubeStreamResolver.invalidateCachedStreams(for: vid)
+                if let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                    for: watchURL,
                     videoID: vid,
-                    title: title,
-                    artist: artist,
-                    album: nil,
-                    artworkURL: artworkURL,
-                    durationSeconds: dur,
-                    durationText: nil,
-                    kind: item.isVideo ? .video : .song,
-                    localRelativePath: nil,
-                    relationReason: "Retry playback"
-                )
-                _ = await DiscoverQueueService.shared.playItem(discoverItem, userTapped: true, autoAdvanceOnFailure: false)
-            } else {
-                let query = artist.isEmpty ? title : "\(title) by \(artist)"
-                _ = await PlaySongIntent.execute(query: query)
+                    titleHint: title,
+                    authorHint: artist,
+                    durationHint: dur,
+                    bypassCache: true,
+                    interactiveFast: true,
+                    preferAudio: !item.isVideo,
+                    preferAlternateClients: true
+                ) {
+                    guard !self.userDidPause, !self.isAudioInterrupted, self.playbackIntentGeneration == gen else { return }
+                    let ordered = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: item.isVideo)
+                    if let primary = ordered.first {
+                        let fallbacks = ordered.dropFirst().map {
+                            RemoteStreamCandidate(
+                                url: $0.url,
+                                headers: $0.customHeaders,
+                                isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: item.isVideo)
+                            )
+                        }
+                        self.playRemoteStream(
+                            url: primary.url,
+                            title: title,
+                            artist: artist.isEmpty ? nil : artist,
+                            headers: primary.customHeaders,
+                            isVideo: DiscoverQueueService.candidateIsVideo(primary, preferVideo: item.isVideo),
+                            keepExternalQueue: true,
+                            sourceVideoID: vid,
+                            artworkURL: artworkURL,
+                            durationSeconds: dur,
+                            fromDiscoverQueue: wasDiscover,
+                            fallbackCandidates: fallbacks,
+                            initialSeekTime: resumeAt
+                        )
+                        return
+                    }
+                }
             }
+            guard !self.userDidPause, !self.isAudioInterrupted, self.playbackIntentGeneration == gen else { return }
+            let query = artist.isEmpty ? title : "\(title) by \(artist)"
+            _ = await PlaySongIntent.execute(query: query)
         }
     }
 
     private func resumeAfterInterruptionWithRetries() {
-        guard let item = currentItem, !isAudioInterrupted else { return }
+        guard let item = currentItem, !userDidPause, !isAudioInterrupted else { return }
         shouldResumeAfterInterruption = true
         if Thread.isMainThread {
             MainActor.assumeIsolated { beginLockScreenTransitionTask() }
@@ -3009,25 +3773,27 @@ final class MediaManager {
                     self.isPlaying = self.equalizerPlayer.isEngineActive
                     self.updateNowPlayingInfo(for: activeItem)
                 } else if self.isUsingFFmpegBackend, let ks = self.ffmpegPlayer {
+                    ks.pause()
                     ks.playbackRate = self.playbackRate
                     ks.play()
                     self.isPlaying = ks.isPlaying
                     self.updateNowPlayingInfo(for: activeItem)
-                } else if activeItem.relativePath.hasPrefix("__remote__/") {
-                    self.recoverFailedRemoteTrackPlayback(for: activeItem)
+                } else if self.isActivePlayerRemote || activeItem.relativePath.hasPrefix("__remote__/") {
                     self.shouldResumeAfterInterruption = false
+                    self.isRecoveringFromConfigChange = false
                     self.interruptionResumeTask = nil
+                    self.recoverFailedRemoteTrackPlayback(for: activeItem, seekTo: resumeAt)
                     return
                 } else if let player = self.player {
                     let rate = Self.effectivePlaybackRate(self.playbackRate)
                     player.defaultRate = rate
                     player.playImmediately(atRate: rate)
-                    self.isPlaying = true
+                    self.isPlaying = (player.timeControlStatus != .paused)
                     self.updateNowPlayingInfo(for: activeItem)
                 }
 
                 // Final confirmation 1.0s later: if AVPlayer/FFmpeg/EQ STILL hasn't moved, reload the local track
-                // cleanly from disk and jump right back to the exact timestamp where Siri paused it.
+                // cleanly from disk preserving context and jump right back to the exact timestamp where Siri paused it.
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled,
                       !self.userDidPause,
@@ -3045,15 +3811,13 @@ final class MediaManager {
                 ) {
                     self.interruptionResumeTask = nil
                     self.shouldResumeAfterInterruption = false
+                    self.isRecoveringFromConfigChange = false
                     if !reloadItem.relativePath.hasPrefix("__remote__/") {
                         DebugLogBuffer.shared.append("MJRM reloading local track at \(String(format: "%.1f", resumeAt))s after stalled interruption resume")
                         _ = self.tryActivatePlaybackAudioSession()
-                        let reloaded = self.play(reloadItem, inPlaylist: self.activePlaylistID, offlineScope: self.activeOfflineScope)
-                        if reloaded && resumeAt > 0.5 {
-                            self.seek(to: resumeAt)
-                        }
+                        _ = self.reloadLocalTrackPreservingContext(reloadItem, at: resumeAt)
                     } else {
-                        self.recoverFailedRemoteTrackPlayback(for: reloadItem)
+                        self.recoverFailedRemoteTrackPlayback(for: reloadItem, seekTo: resumeAt)
                     }
                     return
                 } else {
@@ -3069,6 +3833,7 @@ final class MediaManager {
             }
 
             self.interruptionResumeTask = nil
+            self.isRecoveringFromConfigChange = false
             // Keep UI honest if iOS ultimately refused audio playback after all recovery passes.
             if self.playerIsRunning != true {
                 self.isPlaying = false
@@ -3087,8 +3852,20 @@ final class MediaManager {
     private func pausePlayback(clearInterruptionIntent: Bool) {
         if clearInterruptionIntent {
             userDidPause = true
+            pausedByOutputDisconnect = false
+            isRecoveringFromConfigChange = false
             startupAutoPlayTask?.cancel()
             startupAutoPlayTask = nil
+            lockScreenGuardTask?.cancel()
+            lockScreenGuardTask = nil
+            remoteResumeVerifyTask?.cancel()
+            remoteResumeVerifyTask = nil
+            playbackStallRecoveryTask?.cancel()
+            playbackStallRecoveryTask = nil
+            routeChangeVerifyTask?.cancel()
+            routeChangeVerifyTask = nil
+            externalVideoPauseDebounceTask?.cancel()
+            externalVideoPauseDebounceTask = nil
             shouldResumeAfterInterruption = false
             interruptionResumeTask?.cancel()
             interruptionResumeTask = nil
@@ -3100,12 +3877,17 @@ final class MediaManager {
         ListeningWrappedService.shared.pauseSession()
         if isUsingFFmpegBackend, let ks = ffmpegPlayer {
             ks.pause()
-            currentTime = ks.currentPlaybackTime
+            let t = ks.currentPlaybackTime
+            if t.isFinite && t >= 0 {
+                currentTime = t
+            }
             isPlaying = false
             if let currentItem {
                 updateNowPlayingInfo(for: currentItem)
             }
-            Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+            if clearInterruptionIntent {
+                Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+            }
             return
         }
 
@@ -3116,21 +3898,28 @@ final class MediaManager {
             if let currentItem {
                 updateNowPlayingInfo(for: currentItem)
             }
-            Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+            if clearInterruptionIntent {
+                Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+            }
             return
         }
 
+        currentTime = livePlaybackTimeNow()
         player?.pause()
         isPlaying = false
         if let currentItem {
             updateNowPlayingInfo(for: currentItem)
         }
-        Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+        if clearInterruptionIntent {
+            Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
+        }
     }
 
     func stop() {
         playbackIntentGeneration &+= 1
         userDidPause = true
+        pausedByOutputDisconnect = false
+        isRecoveringFromConfigChange = false
         startupAutoPlayTask?.cancel()
         startupAutoPlayTask = nil
         isAudioInterrupted = false
@@ -3146,6 +3935,7 @@ final class MediaManager {
         clearRemoteFallbackChain()
         crossfadeTriggeredForCurrentTrack = false
         remoteStreamSourceURL = nil
+        remoteStreamProxiedPort = nil
         activePlaylistID = nil
         activeOfflineScope = nil
         resumePlaylistTrackPath = nil
@@ -3169,38 +3959,65 @@ final class MediaManager {
         isScrubbing = true
     }
 
+    func cancelScrubbing() {
+        isScrubbing = false
+    }
+
     func endScrubbing(at seconds: Double) {
         isScrubbing = false
         seek(to: seconds)
     }
 
-    func seek(to seconds: Double) {
+    func seek(to seconds: Double, resumeAfterSeek: Bool = false) {
         crossfadeTriggeredForCurrentTrack = false
         let upperBound = max(duration, 0)
         let clamped = min(max(seconds, 0), upperBound > 0 ? upperBound : max(seconds, 0))
+        if upperBound <= 0 || clamped < upperBound - 0.5 {
+            lastEndedItemID = nil
+        }
         seekSettlingTarget = clamped
         seekSettlingUntil = Date().addingTimeInterval(0.75)
 
         // Skipping again and again while a streamed song loads on data used to stack the seeks up and freeze the
         // song. While one seek is loading, the slider and lyrics move to the newest spot right away and only that
         // spot is loaded next.
-        if Self.seekShouldWait(loadingSince: seekStartedAt, now: Date()) {
+        if !resumeAfterSeek && Self.seekShouldWait(loadingSince: seekStartedAt, now: Date()) {
             queuedSeekTarget = clamped
             currentTime = clamped
             seekSettlingUntil = Date().addingTimeInterval(Self.seekLoadLimit)
             return
         }
         queuedSeekTarget = nil
+        seekGeneration &+= 1
+        let activeSeekGen = seekGeneration
         seekStartedAt = Date()
 
         if isUsingFFmpegBackend, let ks = ffmpegPlayer {
-            let wasPlaying = isPlaying
+            let shouldBePlaying = (isPlaying || resumeAfterSeek) && !userDidPause && !isAudioInterrupted
             currentTime = clamped
-            ks.seek(time: clamped) { [weak self] _ in
+            // If KSPlayer hasn't become ready yet, stash pendingInitialSeekTime so handleFFmpegReady applies it cleanly.
+            if ks.duration <= 0 && !hasObservedPlaybackAdvance {
+                pendingInitialSeekTime = clamped
+                seekStartedAt = nil
+                return
+            }
+            ks.seek(time: clamped) { [weak self, weak ks] _ in
                 DispatchQueue.main.async {
-                    guard let self, self.isUsingFFmpegBackend, self.ffmpegPlayer === ks else { return }
-                    if wasPlaying && self.isPlaying && !self.userDidPause {
+                    guard let self, let ks,
+                          self.isUsingFFmpegBackend,
+                          self.ffmpegPlayer === ks,
+                          self.seekGeneration == activeSeekGen else { return }
+                    if shouldBePlaying && !self.userDidPause && !self.isAudioInterrupted {
+                        _ = self.tryActivatePlaybackAudioSession()
+                        ks.playbackRate = Self.effectivePlaybackRate(self.playbackRate)
                         ks.play()
+                        self.isPlaying = ks.isPlaying
+                        if !ks.isPlaying && resumeAfterSeek, let item = self.currentItem, !item.relativePath.hasPrefix("__remote__/") {
+                            // EOF'd FFmpeg demuxer occasionally ignores seek(0)+play; reload cleanly.
+                            _ = self.reloadLocalTrackPreservingContext(item, at: clamped)
+                            self.finishSeek()
+                            return
+                        }
                     }
                     let actual = ks.currentPlaybackTime
                     if !actual.isFinite || abs(actual - clamped) <= 0.15 {
@@ -3220,8 +4037,21 @@ final class MediaManager {
         if isUsingEqualizerBackend {
             seekSettlingUntil = .distantPast
             seekStartedAt = nil
+            let wantPlay = (isPlaying || resumeAfterSeek) && !userDidPause && !isAudioInterrupted
+            if wantPlay {
+                _ = tryActivatePlaybackAudioSession()
+            }
             equalizerPlayer.seek(to: clamped)
+            if wantPlay && !equalizerPlayer.isEngineActive {
+                equalizerPlayer.resume(forceReschedule: true)
+            }
             currentTime = equalizerPlayer.currentTime
+            if wantPlay {
+                isPlaying = equalizerPlayer.isEngineActive
+                if !equalizerPlayer.isEngineActive {
+                    resumeAfterInterruptionWithRetries()
+                }
+            }
             if let currentItem {
                 updateNowPlayingInfo(for: currentItem)
             }
@@ -3232,22 +4062,45 @@ final class MediaManager {
             seekStartedAt = nil
             return
         }
+        // If AVPlayerItem hasn't loaded metadata yet, defer the seek cleanly until `.readyToPlay`.
+        if player.currentItem?.status == .unknown && clamped > 0.1 {
+            pendingInitialSeekTime = clamped
+            currentTime = clamped
+            seekStartedAt = nil
+            return
+        }
+        let shouldBePlaying = (isPlaying || resumeAfterSeek) && !userDidPause && !isAudioInterrupted
         currentTime = clamped
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
         // A streamed song lands on the nearest spot it can play right away (within half a second) instead of
         // waiting to download the exact frame.
-        let isStream = currentItem?.relativePath.hasPrefix("__remote__/") == true
-        let tolerance = isStream ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
+        let isStream = isActivePlayerRemote || (currentItem?.relativePath.hasPrefix("__remote__/") == true)
+        let tolerance = (isStream && clamped > 0.1) ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
         player.seek(to: cmTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self, weak player] finished in
             DispatchQueue.main.async {
-                guard let self, self.player === player else { return }
-                if finished {
-                    self.seekSettlingUntil = .distantPast
+                guard let self,
+                      let player,
+                      self.player === player,
+                      self.seekGeneration == activeSeekGen else { return }
+                self.seekSettlingUntil = .distantPast
+                if shouldBePlaying && !self.userDidPause && !self.isAudioInterrupted {
+                    if player.timeControlStatus == .paused {
+                        if self.tryActivatePlaybackAudioSession() {
+                            let rate = Self.effectivePlaybackRate(self.playbackRate)
+                            player.defaultRate = rate
+                            player.playImmediately(atRate: rate)
+                        }
+                    }
+                    self.isPlaying = (player.timeControlStatus != .paused)
                 }
                 if let item = self.currentItem {
                     self.updateNowPlayingInfo(for: item)
                 }
-                self.finishSeek()
+                if finished || self.queuedSeekTarget != nil {
+                    self.finishSeek()
+                } else {
+                    self.seekStartedAt = nil
+                }
             }
         }
     }
@@ -3665,13 +4518,15 @@ final class MediaManager {
             return
         }
         let seed = currentItem
-        pause()
+        // Pause engines without marking `userDidPause = true` or starting `ImportKeepAlive`,
+        // because Discover Queue auto-advance is a system track transition, not an explicit user pause.
+        pausePlayback(clearInterruptionIntent: false)
         pendingAutoDiscoverTask?.cancel()
         pendingAutoDiscoverTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: true)
             guard !Task.isCancelled else { return }
-            if !started {
+            if !started && !self.userDidPause {
                 self.finishPlaybackAtEndOfQueue()
             }
         }
@@ -5621,6 +6476,12 @@ final class MediaManager {
             try? FileManager.default.removeItem(at: tempM4A)
             return nil
         }
+        // Re-check after async remux: if auto-advance started playing this video while remuxing,
+        // never delete the active file out from under the player!
+        guard currentItem?.relativePath != item.relativePath else {
+            try? FileManager.default.removeItem(at: tempM4A)
+            return nil
+        }
 
         let destURL = uniqueDestinationURL(for: "\(item.name).m4a", inFolder: item.folderRelativePath)
         do {
@@ -6492,12 +7353,16 @@ final class MediaManager {
             NotificationCenter.default.removeObserver(failedToPlayToEndObserver)
             self.failedToPlayToEndObserver = nil
         }
+        if let playbackStalledObserver {
+            NotificationCenter.default.removeObserver(playbackStalledObserver)
+            self.playbackStalledObserver = nil
+        }
     }
 
     private func attachTimeObserver(to player: AVPlayer, playerItem: AVPlayerItem) {
         let interval = CMTime(seconds: 0.05, preferredTimescale: 600)
-        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            guard let self else { return }
+        timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak player] time in
+            guard let self, let player, self.player === player else { return }
             let elapsed = CMTimeGetSeconds(time)
             if elapsed.isFinite, elapsed >= 0, !self.isScrubbing {
                 let settling = Date() < self.seekSettlingUntil
@@ -6505,9 +7370,24 @@ final class MediaManager {
                     if settling {
                         self.seekSettlingUntil = .distantPast
                     }
+                    if elapsed > 0.1 && !self.hasObservedPlaybackAdvance {
+                        self.hasObservedPlaybackAdvance = true
+                        if let currentItem = self.currentItem {
+                            self.updateNowPlayingInfo(for: currentItem)
+                        }
+                    }
                     if elapsed > 0.25, self.remoteLoadWatchdogTask != nil {
                         self.remoteLoadWatchdogTask?.cancel()
                         self.remoteLoadWatchdogTask = nil
+                    }
+                    if elapsed > 1.5 && self.isInBackground && playerItem.preferredForwardBufferDuration < 5.0 {
+                        // Once initial instant start succeeds on Lock Screen, buffer 5s ahead so brief cellular
+                        // hiccups never starve the audio stream.
+                        playerItem.preferredForwardBufferDuration = 5.0
+                    }
+                    if elapsed - self.lastCleanProgressAdvanceAnchor > 10.0 {
+                        self.lastCleanProgressAdvanceAnchor = elapsed
+                        self.remoteFreshRetryCount = 0
                     }
                     if Self.timeWorthPublishing(elapsed, previous: self.currentTime, inBackground: self.isInBackground) {
                         self.currentTime = elapsed
@@ -6535,7 +7415,21 @@ final class MediaManager {
             object: playerItem,
             queue: .main
         ) { [weak self] _ in
-            self?.handlePlaybackEnded()
+            guard let self, self.player?.currentItem === playerItem else { return }
+            self.handlePlaybackEnded()
+        }
+        playbackStalledObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: playerItem,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self,
+                  self.player?.currentItem === playerItem,
+                  self.isPlaying,
+                  !self.userDidPause,
+                  !self.isAudioInterrupted,
+                  !self.isScrubbing else { return }
+            self.triggerPlaybackStallRecovery(reason: "AVPlayerItemPlaybackStalled")
         }
         failedToPlayToEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime,
@@ -6543,26 +7437,198 @@ final class MediaManager {
             queue: .main
         ) { [weak self] note in
             guard let self, self.player?.currentItem === playerItem else { return }
+            if self.userDidPause {
+                self.isPlaying = false
+                return
+            }
             let err = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
                 ?? playerItem.error?.localizedDescription
                 ?? "Stream interrupted"
-            if self.currentItem?.relativePath.hasPrefix("__remote__/") == true {
-                if self.currentTime < 3.0 || !self.remotePlaybackFallbackQueue.isEmpty || self.remoteFallbackRetryHandler != nil {
-                    self.handleRemotePlaybackFailure(forToken: self.remoteAttemptToken, errorDescription: err)
+            let resumePos = self.livePlaybackTimeNow()
+
+            // Case 1: Local file (either originally offline OR adopted via adoptSavedCopy while streaming!).
+            if let item = self.currentItem,
+               !item.relativePath.hasPrefix("__remote__/"),
+               FileManager.default.fileExists(atPath: item.fileURL.path) {
+                if self.isActivePlayerRemote {
+                    DebugLogBuffer.shared.append("MJRM adopted remote stream failed mid-song (\(err)); hot-swapping to local copy at \(String(format: "%.1f", resumePos))s")
+                    _ = self.reloadLocalTrackPreservingContext(item, at: resumePos)
+                    return
+                }
+                if !self.didAttemptAudioRescueForCurrentItem && !item.isHLS {
+                    self.didAttemptAudioRescueForCurrentItem = true
+                    if self.tryEqualizerAudioRescue(for: item, resumingAt: resumePos) {
+                        return
+                    }
+                    self.playWithFFmpegEngine(url: item.fileURL, item: item, headers: nil, resumeAt: resumePos)
+                    return
+                }
+                if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
+                    self.handlePlaybackEnded()
+                } else {
+                    self.isPlaying = false
+                    ListeningWrappedService.shared.pauseSession()
+                    self.updateNowPlayingInfo(for: item)
+                    self.errorMessage = "Playback error: \(err)"
+                }
+                return
+            }
+
+            // Case 2: Remote stream failure mid-song — recover at `resumePos` instead of restarting at 0:00 or freezing!
+            if self.isActivePlayerRemote || self.currentItem?.relativePath.hasPrefix("__remote__/") == true {
+                let pathChanged = NetworkStatus.shared.pathGeneration != self.remoteStreamStartPathGeneration
+                if !self.remotePlaybackFallbackQueue.isEmpty || (self.remoteFreshRetryCount < 3 && self.remoteFallbackRetryHandler != nil) {
+                    self.handleRemotePlaybackFailure(
+                        forToken: self.remoteAttemptToken,
+                        errorDescription: err,
+                        resumeAt: resumePos,
+                        skipStaleFallbackCandidates: pathChanged
+                    )
+                } else if let item = self.currentItem {
+                    self.recoverFailedRemoteTrackPlayback(for: item, seekTo: resumePos)
                 } else {
                     self.handlePlaybackEnded()
                 }
             } else if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
                 self.handlePlaybackEnded()
+            } else {
+                self.isPlaying = false
+                ListeningWrappedService.shared.pauseSession()
+                if let item = self.currentItem {
+                    self.updateNowPlayingInfo(for: item)
+                }
+                self.errorMessage = "Playback error: \(err)"
             }
         }
     }
 
+    /// Bounded mid-song stall recovery for `AVPlayer` (5G dead zones, Wi-Fi <-> 5G IP handoffs, URL expiry, proxy port bounce).
+    /// Piggybacks purely on notifications (zero background polling) and strictly honors `userDidPause` & `isAudioInterrupted`.
+    private func triggerPlaybackStallRecovery(reason: String) {
+        guard isPlaying,
+              !userDidPause,
+              !isAudioInterrupted,
+              !isScrubbing,
+              !isUsingEqualizerBackend,
+              !isUsingFFmpegBackend,
+              let activePlayer = player,
+              let activeItem = currentItem else { return }
+        if playbackStallRecoveryTask != nil { return }
+
+        let gen = playbackIntentGeneration
+        let targetPath = activeItem.relativePath
+        let snapBefore = livePlaybackTimeNow()
+        let initialBuffered = bufferedAheadSeconds
+        DebugLogBuffer.shared.append("MJRM mid-song stall detected (\(reason)) at \(String(format: "%.1f", snapBefore))s")
+
+        playbackStallRecoveryTask = Task { @MainActor [weak self, weak activePlayer] in
+            defer { self?.playbackStallRecoveryTask = nil }
+            // Step 1: Give healthy cellular buffering 1.5s to self-recover before intervening.
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled,
+                  let self,
+                  let activePlayer,
+                  self.player === activePlayer,
+                  self.playbackIntentGeneration == gen,
+                  self.isPlaying,
+                  !self.userDidPause,
+                  !self.isAudioInterrupted,
+                  !self.isScrubbing,
+                  self.currentItem?.relativePath == targetPath else { return }
+
+            if abs(self.livePlaybackTimeNow() - snapBefore) > 0.15 {
+                return
+            }
+
+            // If a local saved copy was adopted on disk while streaming, immediately hot-swap onto it!
+            if self.isActivePlayerRemote,
+               !activeItem.relativePath.hasPrefix("__remote__/"),
+               FileManager.default.fileExists(atPath: activeItem.fileURL.path) {
+                DebugLogBuffer.shared.append("MJRM stall recovery hot-swapping to adopted local copy at \(String(format: "%.1f", snapBefore))s")
+                _ = self.reloadLocalTrackPreservingContext(activeItem, at: snapBefore)
+                return
+            }
+
+            // Step 2: Ensure proxy & audio session are live and nudge AVPlayer once (unless IP/expiry already invalid).
+            let pathChanged = NetworkStatus.shared.pathGeneration != self.remoteStreamStartPathGeneration
+            let urlExpired: Bool = {
+                guard let url = self.remoteStreamSourceURL else { return false }
+                return !YouTubeStreamResolver.isStreamURLUnexpired(url)
+            }()
+            if self.isActivePlayerRemote && (pathChanged || urlExpired) {
+                DebugLogBuffer.shared.append("MJRM mid-song stall with \(pathChanged ? "IP/network change" : "expired URL"); re-resolving at \(String(format: "%.1f", snapBefore))s")
+                self.handleRemotePlaybackFailure(
+                    forToken: self.remoteAttemptToken,
+                    errorDescription: pathChanged ? "Network changed" : "Stream URL expired",
+                    resumeAt: snapBefore,
+                    skipStaleFallbackCandidates: true
+                )
+                return
+            }
+
+            if self.isActivePlayerRemote {
+                LocalMediaCacheProxy.shared.start()
+            }
+            _ = self.tryActivatePlaybackAudioSession()
+            let rate = Self.effectivePlaybackRate(self.playbackRate)
+            activePlayer.defaultRate = rate
+            activePlayer.playImmediately(atRate: rate)
+
+            // Step 3: Wait 3.5s (or 5.0s if buffer is actively growing); if still frozen, recover cleanly at `snapBefore`.
+            let waitNs: UInt64 = (self.bufferedAheadSeconds > initialBuffered + 0.5) ? 5_000_000_000 : 3_500_000_000
+            try? await Task.sleep(nanoseconds: waitNs)
+            guard !Task.isCancelled,
+                  self.player === activePlayer,
+                  self.playbackIntentGeneration == gen,
+                  self.isPlaying,
+                  !self.userDidPause,
+                  !self.isAudioInterrupted,
+                  !self.isScrubbing,
+                  self.currentItem?.relativePath == targetPath else { return }
+
+            let snapAfter = self.livePlaybackTimeNow()
+            if abs(snapAfter - snapBefore) > 0.15 {
+                return
+            }
+
+            DebugLogBuffer.shared.append("MJRM mid-song stall persisted at \(String(format: "%.1f", snapAfter))s; forcing recovery")
+            if self.isActivePlayerRemote || activeItem.relativePath.hasPrefix("__remote__/") {
+                if !self.remotePlaybackFallbackQueue.isEmpty || (self.remoteFreshRetryCount < 3 && self.remoteFallbackRetryHandler != nil) {
+                    self.handleRemotePlaybackFailure(
+                        forToken: self.remoteAttemptToken,
+                        errorDescription: "Stream stalled mid-playback",
+                        resumeAt: snapAfter,
+                        skipStaleFallbackCandidates: NetworkStatus.shared.pathGeneration != self.remoteStreamStartPathGeneration
+                    )
+                } else {
+                    self.recoverFailedRemoteTrackPlayback(for: activeItem, seekTo: snapAfter)
+                }
+            } else if !activeItem.isHLS && !self.didAttemptAudioRescueForCurrentItem {
+                self.didAttemptAudioRescueForCurrentItem = true
+                if !self.tryEqualizerAudioRescue(for: activeItem, resumingAt: snapAfter) {
+                    _ = self.reloadLocalTrackPreservingContext(activeItem, at: snapAfter)
+                }
+            } else {
+                self.isPlaying = false
+                self.updateNowPlayingInfo(for: activeItem)
+            }
+        }
+    }
+
+    private func restartCurrentTrackFromZero() {
+        lastEndedItemID = nil
+        seek(to: 0, resumeAfterSeek: true)
+    }
+
     private func handlePlaybackEnded() {
+        guard !userDidPause else {
+            isPlaying = false
+            return
+        }
         holdLockScreenTransitionAssertion()
         // The same song can report "ended" twice (player and stream engine); act on it once.
         let endedID = currentItem?.id
-        if let endedID, endedID == lastEndedItemID, Date().timeIntervalSince(lastEndedAt) < 3 { return }
+        if let endedID, endedID == lastEndedItemID, Date().timeIntervalSince(lastEndedAt) < 0.6 { return }
         lastEndedItemID = endedID
         lastEndedAt = Date()
         DebugLogBuffer.shared.append(String(format: "MJRM ended %@ at=%.1f/%.1f discover=%@ upNext=%ld",
@@ -6571,8 +7637,7 @@ final class MediaManager {
                                             upNextPaths.count))
         ListeningWrappedService.shared.endSession(didFinishTrack: true)
         if repeatMode == .one {
-            seek(to: 0)
-            resume()
+            restartCurrentTrackFromZero()
             return
         }
 
@@ -6594,7 +7659,7 @@ final class MediaManager {
             pendingAutoDiscoverTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: false)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !self.userDidPause else { return }
                 if !started {
                     if self.activeQueue.count > 1 || self.repeatMode == .all {
                         self.playFallbackActiveQueue(fromQueueOnly: false)
@@ -6633,13 +7698,12 @@ final class MediaManager {
             pendingAutoDiscoverTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: true)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !self.userDidPause else { return }
                 if !started {
                     if self.activeQueue.count > 1 {
                         self.playFallbackActiveQueue(fromQueueOnly: false)
                     } else if self.repeatMode == .all {
-                        self.seek(to: 0)
-                        self.resume()
+                        self.restartCurrentTrackFromZero()
                     } else {
                         self.finishPlaybackAtEndOfQueue()
                     }
@@ -6654,8 +7718,7 @@ final class MediaManager {
         }
 
         if repeatMode == .all {
-            seek(to: 0)
-            resume()
+            restartCurrentTrackFromZero()
         } else {
             finishPlaybackAtEndOfQueue()
         }
@@ -6692,7 +7755,7 @@ final class MediaManager {
             artist: resolvedArtist,
             album: resolvedAlbum,
             duration: duration,
-            elapsed: currentTime,
+            elapsed: isScrubbing ? currentTime : livePlaybackTimeNow(),
             artworkImage: thumbnails[item.relativePath],
             playbackRate: (isPlaying && !isBufferingRemoteAtStart) ? Double(playbackRate) : 0.0,
             mediaType: item.isVideo ? .movie : .music,
@@ -6705,6 +7768,12 @@ final class MediaManager {
     private func setupEqualizerCallbacks() {
         equalizerPlayer.onProgressUpdate = { [weak self] elapsed, totalDuration in
             guard let self, self.isUsingEqualizerBackend, !self.isScrubbing else { return }
+            if elapsed > 0.1 && !self.hasObservedPlaybackAdvance {
+                self.hasObservedPlaybackAdvance = true
+                if let currentItem = self.currentItem {
+                    self.updateNowPlayingInfo(for: currentItem)
+                }
+            }
             if Self.timeWorthPublishing(elapsed, previous: self.currentTime, inBackground: self.isInBackground) {
                 self.currentTime = elapsed
             }
@@ -6735,8 +7804,22 @@ final class MediaManager {
         }
 
         equalizerPlayer.onPlaybackEnded = { [weak self] in
-            guard let self, self.isUsingEqualizerBackend else { return }
+            guard let self,
+                  self.isUsingEqualizerBackend,
+                  !self.userDidPause,
+                  !self.isAudioInterrupted else { return }
             self.handlePlaybackEnded()
+        }
+
+        equalizerPlayer.onPlaybackStalled = { [weak self] in
+            guard let self,
+                  self.isUsingEqualizerBackend,
+                  self.isPlaying,
+                  !self.userDidPause,
+                  !self.isAudioInterrupted,
+                  self.interruptionResumeTask == nil else { return }
+            DebugLogBuffer.shared.append("MJRM EqualizerAudioPlayer render clock stalled; triggering bounded recovery")
+            self.resumeAfterInterruptionWithRetries()
         }
 
         equalizerPlayer.onConfigurationPause = { [weak self] in
@@ -6748,6 +7831,10 @@ final class MediaManager {
                 self.updateNowPlayingInfo(for: currentItem)
             }
             if !self.userDidPause && !self.isAudioInterrupted {
+                // Record recovery intent BEFORE the 0.15s delay so if `.began` arrives milliseconds later
+                // (e.g. Siri switching Bluetooth A2DP -> HFP), we preserve `shouldResumeAfterInterruption = true`.
+                self.isRecoveringFromConfigChange = true
+                self.lastUnintendedConfigPauseAt = Date()
                 let delaySeconds: TimeInterval = self.shouldResumeAfterInterruption ? 0.05 : 0.15
                 DispatchQueue.main.asyncAfter(deadline: .now() + delaySeconds) { [weak self] in
                     guard let self,
@@ -6757,8 +7844,9 @@ final class MediaManager {
                           !self.isAudioInterrupted else { return }
                     self.resumeAfterInterruptionWithRetries()
                 }
+            } else {
+                Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
             }
-            Task { @MainActor in BackgroundWorkCoordinator.shared.refreshBackgroundState() }
         }
     }
 
@@ -6811,8 +7899,11 @@ final class MediaManager {
                 _ = popNextQueuedItem()
             }
             ListeningWrappedService.shared.endSession(didFinishTrack: true)
+            cancelScrubbing()
+            playbackIntentGeneration &+= 1
             isUsingEqualizerBackend = true
             remoteStreamSourceURL = nil
+            remoteStreamProxiedPort = nil
             currentItem = nextItem
             if isShuffleEnabled && !candidate.fromUserQueue {
                 shuffleBag.sync(

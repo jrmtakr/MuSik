@@ -6,6 +6,7 @@ import Observation
 private final class ProxyRuntimeState: @unchecked Sendable {
     private let lock = NSLock()
     var port: UInt16?
+    var activePlaybackCacheKey: String?
     var storedHeadersByKey: [String: [String: String]] = [:]
     var upstreamFailuresByKey: [String: (statusCode: Int, at: Date)] = [:]
     var prefetchInFlightKeys: Set<String> = []
@@ -20,6 +21,18 @@ private final class ProxyRuntimeState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return port
+    }
+
+    func setActivePlaybackKey(_ key: String?) {
+        lock.lock()
+        self.activePlaybackCacheKey = key
+        lock.unlock()
+    }
+
+    func getActivePlaybackKey() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return activePlaybackCacheKey
     }
 
     func setHeaders(_ headers: [String: String], forKey key: String) {
@@ -91,16 +104,28 @@ final class LocalMediaCacheProxy {
     private(set) var cachedBytes: Int64 = 0
 
     @ObservationIgnored private var listener: NWListener?
+    @ObservationIgnored private var lastBoundPort: UInt16?
+    @ObservationIgnored private var consecutiveRestartAttempts = 0
+    @ObservationIgnored private var pendingRestartTask: Task<Void, Never>?
     private nonisolated static let runtimeState = ProxyRuntimeState()
     private nonisolated static let upstreamRelay = ProxyUpstreamRelay()
     private nonisolated static let upstreamSession: URLSession = {
         let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
-            timeoutRequest: 25,
+            timeoutRequest: 12,
             timeoutResource: 900,
-            maxConnections: 8
+            maxConnections: 8,
+            waitsForConnectivity: false
         )
         return URLSession(configuration: config, delegate: upstreamRelay, delegateQueue: nil)
     }()
+
+    nonisolated static var currentPort: UInt16? {
+        runtimeState.getPort()
+    }
+
+    nonisolated static func setActivePlaybackURL(_ url: URL?) {
+        runtimeState.setActivePlaybackKey(url.map { cacheKey(for: $0.absoluteString) })
+    }
 
     private nonisolated static let prefetchSession: URLSession = {
         let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
@@ -165,7 +190,9 @@ final class LocalMediaCacheProxy {
             }
         }
         guard totalSize > maxTotalBytes else { return }
+        let pinnedKey = runtimeState.getActivePlaybackKey()
         for oldest in entries.sorted(by: { $0.modifiedAt < $1.modifiedAt }) where totalSize > maxTotalBytes {
+            if let pinnedKey, oldest.key == pinnedKey { continue }
             try? fm.removeItem(at: oldest.binURL)
             try? fm.removeItem(at: dir.appendingPathComponent("\(oldest.key).meta"))
             totalSize -= oldest.size
@@ -251,10 +278,32 @@ final class LocalMediaCacheProxy {
         refreshCacheSize()
     }
 
+    private static func makeLoopbackListener(preferredPort: UInt16?) throws -> NWListener {
+        if let preferredPort, let nwPort = NWEndpoint.Port(rawValue: preferredPort) {
+            let preferredParams = NWParameters.tcp
+            preferredParams.allowLocalEndpointReuse = true
+            preferredParams.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
+            if let reused = try? NWListener(using: preferredParams) {
+                return reused
+            }
+        }
+        let fallbackParams = NWParameters.tcp
+        fallbackParams.allowLocalEndpointReuse = true
+        fallbackParams.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        return try NWListener(using: fallbackParams)
+    }
+
     func start() {
+        // If an existing listener is wedged in `.waiting` (port == nil) after background suspension, tear it down first.
+        if let existing = listener, port == nil {
+            existing.cancel()
+            listener = nil
+        }
         guard listener == nil else { return }
+        pendingRestartTask?.cancel()
+        pendingRestartTask = nil
         do {
-            let newListener = try NWListener(using: .tcp)
+            let newListener = try Self.makeLoopbackListener(preferredPort: lastBoundPort)
             newListener.newConnectionHandler = { connection in
                 Self.handle(connection: connection)
             }
@@ -263,7 +312,19 @@ final class LocalMediaCacheProxy {
                 case .ready:
                     if let actualPort = newListener?.port?.rawValue {
                         Self.runtimeState.setPort(actualPort)
-                        Task { @MainActor in self?.port = actualPort }
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.port = actualPort
+                            self.lastBoundPort = actualPort
+                            self.consecutiveRestartAttempts = 0
+                        }
+                    }
+                case .waiting:
+                    Self.runtimeState.setPort(nil)
+                    Task { @MainActor [weak self, weak newListener] in
+                        guard let self, self.listener === newListener else { return }
+                        self.port = nil
+                        self.scheduleRestartIfNeeded()
                     }
                 case .failed, .cancelled:
                     Self.runtimeState.setPort(nil)
@@ -272,6 +333,9 @@ final class LocalMediaCacheProxy {
                         if self.listener === newListener {
                             self.listener = nil
                             self.port = nil
+                            if case .failed = state {
+                                self.scheduleRestartIfNeeded()
+                            }
                         }
                     }
                 default:
@@ -282,6 +346,22 @@ final class LocalMediaCacheProxy {
             listener = newListener
         } catch {
             print("Proxy listener error: \(error)")
+        }
+    }
+
+    private func scheduleRestartIfNeeded() {
+        guard MediaManager.shared.hasActiveOrInterruptedPlayback else { return }
+        guard consecutiveRestartAttempts < 3 else { return }
+        consecutiveRestartAttempts += 1
+        pendingRestartTask?.cancel()
+        let attempt = consecutiveRestartAttempts
+        pendingRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(attempt) * 300_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.listener?.cancel()
+            self.listener = nil
+            self.port = nil
+            self.start()
         }
     }
 
@@ -500,6 +580,7 @@ final class LocalMediaCacheProxy {
                     try? FileManager.default.removeItem(at: cacheMeta)
                 } else {
                     let mime = (savedMime?.isEmpty == false ? savedMime! : inferredMIME(for: targetURL))
+                    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: cacheBin.path)
 
                 if method == "HEAD" {
                     sendHeaderOnly(
@@ -512,13 +593,33 @@ final class LocalMediaCacheProxy {
                     return
                 }
 
-                if let rangeHeader, let slice = parseByteRange(rangeHeader, totalLength: totalSize) {
+                if let rangeHeader {
+                    guard let slice = parseByteRange(rangeHeader, totalLength: totalSize) else {
+                        sendHeaderOnly(
+                            connection: connection,
+                            status: "416 Range Not Satisfiable",
+                            contentType: "text/plain",
+                            contentLength: 0,
+                            extraHeaders: ["Content-Range": "bytes */\(totalSize)", "Accept-Ranges": "bytes"]
+                        )
+                        return
+                    }
                     if let fh = try? FileHandle(forReadingFrom: cacheBin) {
                         let count = slice.end - slice.start + 1
                         if count <= 262_144 {
                             defer { try? fh.close() }
                             try? fh.seek(toOffset: UInt64(slice.start))
                             let bodyData = (try? fh.read(upToCount: Int(count))) ?? Data()
+                            guard !bodyData.isEmpty else {
+                                sendHeaderOnly(
+                                    connection: connection,
+                                    status: "416 Range Not Satisfiable",
+                                    contentType: "text/plain",
+                                    contentLength: 0,
+                                    extraHeaders: ["Content-Range": "bytes */\(totalSize)", "Accept-Ranges": "bytes"]
+                                )
+                                return
+                            }
                             sendHTTP(
                                 connection: connection,
                                 status: "206 Partial Content",
@@ -604,7 +705,8 @@ final class LocalMediaCacheProxy {
                 targetURL: targetURL,
                 cacheKey: key,
                 cacheBin: cacheBin,
-                cacheMeta: cacheMeta
+                cacheMeta: cacheMeta,
+                dataTask: task
             )
             upstreamRelay.register(task: task, context: context)
             connection.stateUpdateHandler = { [weak task] state in
@@ -670,8 +772,12 @@ final class LocalMediaCacheProxy {
             }
             let pump = PumpState(handle: handle, remaining: length)
             connection.stateUpdateHandler = { state in
-                if case .cancelled = state { pump.cancelled = true }
-                if case .failed = state { pump.cancelled = true }
+                switch state {
+                case .cancelled, .failed:
+                    queue.async { pump.cancelled = true }
+                default:
+                    break
+                }
             }
 
             @Sendable
@@ -812,6 +918,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
     let cacheKey: String
     let cacheBin: URL
     let cacheMeta: URL
+    weak var dataTask: URLSessionDataTask?
 
     var didSendHeader = false
     var mime = "video/mp4"
@@ -822,12 +929,20 @@ private final class ProxyStreamContext: @unchecked Sendable {
     var writtenBytes: Int64 = 0
     private static let maxCacheBytes: Int64 = 250 * 1024 * 1024
 
-    init(connection: NWConnection, targetURL: URL, cacheKey: String, cacheBin: URL, cacheMeta: URL) {
+    init(
+        connection: NWConnection,
+        targetURL: URL,
+        cacheKey: String,
+        cacheBin: URL,
+        cacheMeta: URL,
+        dataTask: URLSessionDataTask? = nil
+    ) {
         self.connection = connection
         self.targetURL = targetURL
         self.cacheKey = cacheKey
         self.cacheBin = cacheBin
         self.cacheMeta = cacheMeta
+        self.dataTask = dataTask
     }
 
     func handleResponse(_ httpResp: HTTPURLResponse) {
@@ -891,7 +1006,11 @@ private final class ProxyStreamContext: @unchecked Sendable {
                     self.discardTempCache()
                 }
             }
-            self.connection.send(content: data, completion: .idempotent)
+            self.connection.send(content: data, completion: .contentProcessed { [weak self] sendError in
+                guard let self, sendError != nil else { return }
+                self.dataTask?.cancel()
+                self.connection.cancel()
+            })
         }
     }
 
@@ -937,6 +1056,9 @@ private final class ProxyStreamContext: @unchecked Sendable {
             }
 
             if !self.didSendHeader {
+                if error != nil {
+                    LocalMediaCacheProxy.recordUpstreamFailure(statusCode: 502, forKey: self.cacheKey)
+                }
                 LocalMediaCacheProxy.sendSimpleResponse(connection: self.connection, status: "502 Bad Gateway", body: Data())
             } else {
                 self.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in

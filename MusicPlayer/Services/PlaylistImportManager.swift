@@ -500,7 +500,7 @@ final class PlaylistImportManager {
         }
 
         // Stay awake while locked/backgrounded so songs keep being found, not just downloaded.
-        if !MediaManager.shared.isPlaying {
+        if !MediaManager.shared.isPlaybackTransitioningOrInterrupted {
             ImportKeepAlive.shared.start()
         }
         BackgroundWorkCoordinator.shared.refreshBackgroundState()

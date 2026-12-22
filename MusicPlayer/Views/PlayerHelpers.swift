@@ -31,10 +31,22 @@ final class NonPausingPlayerViewController: AVPlayerViewController {
     weak var detacher: BackgroundVideoDetacher?
     weak var targetPlayer: AVPlayer?
 
+    override func willMove(toParent parent: UIViewController?) {
+        if parent == nil,
+           detacher?.pictureInPictureActive != true,
+           detacher?.isFullScreenActive != true {
+            MediaManager.shared.suppressExternalVideoPause(for: 0.45)
+            self.player = nil
+        }
+        super.willMove(toParent: parent)
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         let shouldDetach = detacher?.pictureInPictureActive != true
+            && detacher?.isFullScreenActive != true
         let activePlayer = self.player ?? targetPlayer
         if shouldDetach {
+            MediaManager.shared.suppressExternalVideoPause(for: 0.45)
             self.player = nil
         }
         super.viewWillDisappear(animated)
@@ -104,11 +116,15 @@ struct PiPVideoPlayer: UIViewControllerRepresentable {
     static func dismantleUIViewController(_ uiViewController: AVPlayerViewController, coordinator: BackgroundVideoDetacher) {
         let activePlayer = uiViewController.player ?? (uiViewController as? NonPausingPlayerViewController)?.targetPlayer
         if !coordinator.pictureInPictureActive {
+            MediaManager.shared.suppressExternalVideoPause(for: 0.45)
             uiViewController.player = nil
         }
-        if MediaManager.shared.shouldAutoPlayAttachedPlayer, let activePlayer {
+        if MediaManager.shared.shouldAutoPlayAttachedPlayer,
+           !MediaManager.shared.isAudioSessionInterrupted,
+           let activePlayer {
             DispatchQueue.main.async {
                 if MediaManager.shared.shouldAutoPlayAttachedPlayer,
+                   !MediaManager.shared.isAudioSessionInterrupted,
                    MediaManager.shared.player === activePlayer,
                    activePlayer.timeControlStatus == .paused {
                     activePlayer.playImmediately(atRate: MediaManager.effectivePlaybackRate(MediaManager.shared.playbackRate))
@@ -126,6 +142,7 @@ final class BackgroundVideoDetacher: NSObject, AVPlayerViewControllerDelegate {
     private var reattach: (() -> Void)?
     private var observers: [NSObjectProtocol] = []
     private(set) var pictureInPictureActive = false
+    private(set) var isFullScreenActive = false
     private(set) var isDetached = false
     /// Runs just before the app leaves the screen (the video window setting is applied then, so a change in
     /// Settings counts right away).
@@ -145,7 +162,19 @@ final class BackgroundVideoDetacher: NSObject, AVPlayerViewControllerDelegate {
         observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.pictureInPictureActive else { return }
             self.isDetached = true
+            MediaManager.shared.suppressExternalVideoPause(for: 0.45)
             self.detach?()
+            // Immediately nudge playback on the next turn if iOS paused AVPlayer during background detach.
+            if MediaManager.shared.shouldAutoPlayAttachedPlayer && !MediaManager.shared.isAudioSessionInterrupted {
+                DispatchQueue.main.async {
+                    if MediaManager.shared.shouldAutoPlayAttachedPlayer,
+                       !MediaManager.shared.isAudioSessionInterrupted,
+                       let player = MediaManager.shared.player,
+                       player.timeControlStatus == .paused {
+                        player.playImmediately(atRate: MediaManager.effectivePlaybackRate(MediaManager.shared.playbackRate))
+                    }
+                }
+            }
         })
         observers.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.isDetached else { return }
@@ -172,8 +201,40 @@ final class BackgroundVideoDetacher: NSObject, AVPlayerViewControllerDelegate {
         pictureInPictureActive = true
     }
 
+    func playerViewController(_ playerViewController: AVPlayerViewController, failedToStartPictureInPictureWithError error: Error) {
+        pictureInPictureActive = false
+        if Self.isAppInBackground {
+            isDetached = true
+            detach?()
+        }
+    }
+
     func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
         pictureInPictureActive = false
+        if Self.isAppInBackground {
+            isDetached = true
+            detach?()
+        }
+    }
+
+    func playerViewController(
+        _ playerViewController: AVPlayerViewController,
+        willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator
+    ) {
+        isFullScreenActive = true
+        MediaManager.shared.suppressExternalVideoPause(for: 0.6)
+    }
+
+    func playerViewController(
+        _ playerViewController: AVPlayerViewController,
+        willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator
+    ) {
+        MediaManager.shared.suppressExternalVideoPause(for: 0.6)
+        coordinator.animate(alongsideTransition: nil) { [weak self] context in
+            if !context.isCancelled {
+                self?.isFullScreenActive = false
+            }
+        }
     }
 }
 

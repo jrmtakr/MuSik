@@ -511,16 +511,43 @@ struct PlaySongIntent: AudioPlaybackIntent {
         // When invoked live from Siri (especially over Apple Maps navigation), keep a strict time budget so
         // Siri never hangs on the rainbow glow or gets killed by iOS while stream resolution finishes in background.
         if let budget = siriTimeBudgetSeconds {
-            let bgTaskID: UIBackgroundTaskIdentifier = await MainActor.run {
-                UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.SiriStreamStart") {}
+            final class BgTaskHolder: @unchecked Sendable {
+                var id: UIBackgroundTaskIdentifier = .invalid
+                @MainActor
+                func end() {
+                    guard id != .invalid else { return }
+                    let taskID = id
+                    id = .invalid
+                    UIApplication.shared.endBackgroundTask(taskID)
+                }
             }
-            let playTask = Task { () -> String? in
+            let bgHolder = BgTaskHolder()
+            let previousItemID: UUID? = await MainActor.run {
+                bgHolder.id = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.SiriStreamStart") {
+                    Task { @MainActor in bgHolder.end() }
+                }
+                return MediaManager.shared.currentItem?.id
+            }
+            final class PlayOutcomeBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var _finished = false
+                private var _spokenLabel: String?
+                func complete(label: String?) {
+                    lock.lock()
+                    _spokenLabel = label
+                    _finished = true
+                    lock.unlock()
+                }
+                func snapshot() -> (finished: Bool, label: String?) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return (_finished, _spokenLabel)
+                }
+            }
+            let outcome = PlayOutcomeBox()
+            let playTask = Task {
                 defer {
-                    Task { @MainActor in
-                        if bgTaskID != .invalid {
-                            UIApplication.shared.endBackgroundTask(bgTaskID)
-                        }
-                    }
+                    Task { @MainActor in bgHolder.end() }
                 }
                 for candidate in candidateItems {
                     if await DiscoverQueueService.shared.playItem(
@@ -529,23 +556,34 @@ struct PlaySongIntent: AudioPlaybackIntent {
                         autoAdvanceOnFailure: false,
                         reseedDiscoverQueue: true
                     ) {
-                        return candidate.spokenLabel
+                        outcome.complete(label: candidate.spokenLabel)
+                        return
                     }
                 }
-                return nil
+                outcome.complete(label: nil)
             }
             let remaining = max(1.5, budget - Date().timeIntervalSince(startedAt))
             let deadline = Date().addingTimeInterval(remaining)
             while Date() < deadline {
-                let alreadyRunning: Bool = await MainActor.run {
-                    MediaManager.shared.currentTime > 0.1 || MediaManager.shared.isPlaying
+                let snap = outcome.snapshot()
+                if snap.finished {
+                    if let label = snap.label {
+                        return "Playing \(label)."
+                    }
+                    let fallbackLabel = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) by \(parsed.artist)"
+                    return "Couldn't play \"\(fallbackLabel)\" right now. Check your connection and try again."
                 }
-                if alreadyRunning {
+                let newTrackPlaying: Bool = await MainActor.run {
+                    let mm = MediaManager.shared
+                    guard let cur = mm.currentItem, cur.id != previousItemID else { return false }
+                    return mm.currentTime > 0.1
+                }
+                if newTrackPlaying {
                     return "Playing \(candidateItems[0].spokenLabel)."
                 }
                 try? await Task.sleep(nanoseconds: 150_000_000)
             }
-            // Still resolving/buffering over cellular: let playTask finish in the background with bgTaskID
+            // Still resolving/buffering over cellular: let playTask finish in the background with bgHolder
             // and return immediately so Siri dismisses cleanly without freezing over Maps.
             _ = playTask
             return "Playing \(candidateItems[0].spokenLabel)."
@@ -738,7 +776,7 @@ struct LikeCurrentSongIntent: AppIntent {
     }
 }
 
-struct SkipTrackIntent: AppIntent {
+struct SkipTrackIntent: AudioPlaybackIntent {
     static var title: LocalizedStringResource = "Skip Track"
     static var description = IntentDescription("Skips to the next or previous track in MuseJRM.")
     static var openAppWhenRun: Bool = false
@@ -748,6 +786,7 @@ struct SkipTrackIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let title: String? = await MainActor.run {
+            activateSiriAudioSession()
             switch direction {
             case .next:
                 MediaManager.shared.playNext()
