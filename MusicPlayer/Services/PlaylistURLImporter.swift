@@ -104,7 +104,7 @@ enum PlaylistImportError: LocalizedError {
 
 enum PlaylistURLImporter {
     private static let webClientVersion = "2.20260301.01.00"
-    private static let remixClientVersion = "1.20260301.01.00"
+    static let remixClientVersion = "1.20260301.01.00"
     private static let consentCookies = "CONSENT=YES+cb.20210328-17-p0.en+FX+299; SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg"
 
     private static func extractFirstHTTPURL(in raw: String) -> String {

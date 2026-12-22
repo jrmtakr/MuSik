@@ -97,11 +97,13 @@ enum LookupOtherResultsService {
     static func search(
         query: String,
         officialSongs: [LookupSongMatch],
+        onOfficialSongs: @MainActor @escaping ([LookupSongMatch]) -> Void = { _ in },
         onUpdate: @MainActor @escaping ([LookupOtherSection]) -> Void
     ) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return }
         var bySource: [LookupOtherSource: [LookupOtherUpload]] = [:]
+        var officialSongs = officialSongs
         await withTaskGroup(of: (LookupOtherSource, [LookupOtherUpload]).self) { group in
             for source in LookupOtherSource.allCases {
                 group.addTask {
@@ -116,6 +118,12 @@ enum LookupOtherResultsService {
             }
             for await (source, found) in group {
                 guard !Task.isCancelled else { return }
+                // A song that is only on the artist's own channel is official, so it moves up into Songs.
+                let promoted = OfficialCatalogSearch.songsFromOfficialUploads(found, query: trimmed, existing: officialSongs)
+                if !promoted.isEmpty {
+                    officialSongs += promoted
+                    await onOfficialSongs(promoted)
+                }
                 bySource[source] = selectUploads(
                     found,
                     query: trimmed,

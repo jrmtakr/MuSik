@@ -172,6 +172,8 @@ struct LookupSongMatch: Identifiable, Hashable, Sendable {
     let albumName: String?
     let durationSeconds: Double?
     let artworkURL: URL?
+    /// Set when the song exists only as this official upload, so a tap plays it and never a lookalike.
+    var exactUpload: LookupOtherUpload? = nil
 }
 
 struct LookupGenreMatch: Identifiable, Hashable, Sendable {
@@ -887,8 +889,9 @@ final class TrendingArtistsService {
         async let musicVideosTask = Self.fetchITunesArtistMusicVideos(artistId: resolvedITunesID)
         async let dzTopTask = Self.fetchDeezerArtistTopTracks(deezerId: resolvedDeezerID)
         async let dzRelatedTask = Self.fetchDeezerSimilarArtists(deezerId: resolvedDeezerID)
+        async let dzReleasesTask = OfficialCatalogSearch.deezerReleases(ofArtist: resolvedDeezerID, named: dzArtist.name ?? queryName)
 
-        let allReleases = await albumsTask
+        let allReleases = OfficialCatalogSearch.mergeArtistReleases(apple: await albumsTask, deezer: await dzReleasesTask)
         let iTunesSongs = await iTunesSongsTask
         let musicVideos = await musicVideosTask
         let dzTopSongs = await dzTopTask
@@ -934,7 +937,16 @@ final class TrendingArtistsService {
         )
     }
 
-    func fetchReleaseTracks(collectionId: Int) async -> [ArtistReleaseTrackItem] {
+    /// The tracklist of a release, from whichever source has it.
+    func fetchReleaseTracks(for release: ArtistReleaseItem) async -> [ArtistReleaseTrackItem] {
+        if OfficialCatalogSearch.deezerAlbumID(of: release) == nil {
+            let tracks = await fetchAppleReleaseTracks(collectionId: release.collectionId)
+            if !tracks.isEmpty { return tracks }
+        }
+        return await OfficialCatalogSearch.tracks(for: release)
+    }
+
+    private func fetchAppleReleaseTracks(collectionId: Int) async -> [ArtistReleaseTrackItem] {
         guard let url = URL(string: "https://itunes.apple.com/lookup?id=\(collectionId)&entity=song&limit=100"),
               let dict = await Self.getJSON(url: url) as? [String: Any],
               let results = dict["results"] as? [[String: Any]] else {
@@ -2857,13 +2869,23 @@ final class TrendingArtistsService {
         async let albumsTask = Self.searchITunesAlbums(encoded: encoded)
         async let songsTask = Self.searchITunesSongs(encoded: encoded, limit: 25)
         async let deezerTask = Self.searchDeezerCatalog(encoded: encoded)
+        async let deezerAlbumsTask = OfficialCatalogSearch.searchDeezerAlbums(encoded: encoded)
+        async let deezerArtistsTask = OfficialCatalogSearch.searchDeezerArtists(encoded: encoded)
         async let genreTracksTask: [LookupSongMatch] = {
             if let matchedGenre {
                 return await Self.fetchGenrePopularTracks(for: matchedGenre)
             }
             return []
         }()
-        let (remoteArtists, albums, songs, deezer, genreTracks) = await (artistsTask, albumsTask, songsTask, deezerTask, genreTracksTask)
+        let (appleArtists, appleAlbums, appleSongs, deezer, genreTracks) = await (artistsTask, albumsTask, songsTask, deezerTask, genreTracksTask)
+        let (deezerAlbums, deezerArtists) = await (deezerAlbumsTask, deezerArtistsTask)
+        let addedArtists = OfficialCatalogSearch.missingArtists(deezerArtists, from: appleArtists, query: trimmed)
+        let remoteArtists = addedArtists + (appleArtists ?? [])
+        let addedAlbums = appleAlbums.map {
+            OfficialCatalogSearch.missingAlbums(deezerAlbums, from: $0, query: trimmed)
+        } ?? []
+        let albums = appleAlbums.map { $0 + addedAlbums } ?? OfficialCatalogSearch.missingReleases(deezerAlbums, from: [])
+        let songs = appleSongs ?? deezer.songs
 
         // Enrich artist matches with cached artist artwork or matching album/song artwork.
         var artByArtistKey: [String: URL] = [:]
@@ -2912,15 +2934,16 @@ final class TrendingArtistsService {
         let filteredAlbums = albums.filter {
             !Self.isUnofficialCoverOrTribute(title: $0.title, artist: $0.artistName, queryAllowsCover: allowCovers)
         }
-        let mergedSongs = Self.mergeOfficialSongs(iTunes: songs, deezer: deezer.songs, query: trimmed, popularityRanks: deezer.ranks)
-        let rankedSongs = Self.rankLookupSongs(mergedSongs, query: trimmed, popularityRanks: deezer.ranks)
+        let merged = await OfficialCatalogSearch.officialSongs(
+            query: trimmed, apple: appleSongs, deezer: deezer.songs, ranks: deezer.ranks
+        )
+        let rankedSongs = Self.rankLookupSongs(merged.songs, query: trimmed, popularityRanks: deezer.ranks)
         let rankedAlbums = Self.rankLookupAlbums(filteredAlbums, query: trimmed)
 
-        let finalArtists = Array(mergedArtists.prefix(8))
-        let finalAlbums = Array(rankedAlbums.prefix(8))
-        // Added songs get their own room, so they never push one of Apple's results off the list.
-        let addedCount = mergedSongs.filter { $0.id.hasPrefix(Self.deezerSearchIDPrefix) }.count
-        let finalSongs = Array(rankedSongs.prefix(8 + addedCount))
+        // Additions get their own room, so they never push one of Apple's results off the list.
+        let finalArtists = Array(mergedArtists.prefix(8 + addedArtists.count))
+        let finalAlbums = Array(rankedAlbums.prefix(8 + addedAlbums.count))
+        let finalSongs = Array(rankedSongs.prefix(8 + merged.addedCount))
         let draft = LookupCatalogResults(
             artists: finalArtists,
             albums: finalAlbums,
@@ -3112,8 +3135,10 @@ final class TrendingArtistsService {
         async let rawTask = Self.searchITunesSongs(encoded: encoded, limit: max(25, limit * 2))
         async let deezerTask = Self.searchDeezerCatalog(encoded: encoded)
         let (raw, deezer) = await (rawTask, deezerTask)
-        let merged = Self.mergeOfficialSongs(iTunes: raw, deezer: deezer.songs, query: trimmed, popularityRanks: deezer.ranks)
-        let ranked = Self.rankLookupSongs(merged, query: trimmed, popularityRanks: deezer.ranks)
+        let merged = await OfficialCatalogSearch.officialSongs(
+            query: trimmed, apple: raw, deezer: deezer.songs, ranks: deezer.ranks
+        )
+        let ranked = Self.rankLookupSongs(merged.songs, query: trimmed, popularityRanks: deezer.ranks)
         return Array(ranked.prefix(limit))
     }
 
@@ -3459,7 +3484,7 @@ final class TrendingArtistsService {
 
     /// `lookupQueryMatch` for a whole result list. A query that is really one name must not be split into a title
     /// and an artist: "Frank Ocean" is not "Frank" by Ocean Drive, and "Purple Rain" is not "Purple" by Rain.
-    nonisolated private static func lookupQueryMatches(
+    nonisolated static func lookupQueryMatches(
         _ songs: [LookupSongMatch],
         query: String,
         popularityRanks: [String: Int]
@@ -3488,7 +3513,7 @@ final class TrendingArtistsService {
         }
     }
 
-    nonisolated private static func lookupCompactCore(_ title: String) -> String {
+    nonisolated static func lookupCompactCore(_ title: String) -> String {
         ArtistDatabase.normalizeLookupKey(splitCoreTitleAndSuffix(title).core).replacingOccurrences(of: " ", with: "")
     }
 
@@ -3586,7 +3611,7 @@ final class TrendingArtistsService {
             var combined: [LookupSongMatch] = []
             for term in genre.searchTerms.prefix(2) {
                 if let enc = term.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                    let hits = await searchITunesSongs(encoded: enc)
+                    let hits = await searchITunesSongs(encoded: enc) ?? []
                     combined.append(contentsOf: hits)
                 }
             }
@@ -3814,9 +3839,11 @@ final class TrendingArtistsService {
         return score
     }
 
-    private static func searchITunesArtists(encoded: String) async -> [LookupArtistMatch] {
+    // These three return nil when Apple didn't answer, so another source can stand in.
+
+    private static func searchITunesArtists(encoded: String) async -> [LookupArtistMatch]? {
         guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=musicArtist&limit=8") else {
-            return []
+            return nil
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
@@ -3825,7 +3852,7 @@ final class TrendingArtistsService {
               (200...299).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = root["results"] as? [[String: Any]] else {
-            return []
+            return nil
         }
         return results.compactMap { row in
             guard let name = (row["artistName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -3836,9 +3863,9 @@ final class TrendingArtistsService {
         }
     }
 
-    private static func searchITunesAlbums(encoded: String) async -> [ArtistReleaseItem] {
+    private static func searchITunesAlbums(encoded: String) async -> [ArtistReleaseItem]? {
         guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=album&limit=10") else {
-            return []
+            return nil
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
@@ -3847,7 +3874,7 @@ final class TrendingArtistsService {
               (200...299).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = root["results"] as? [[String: Any]] else {
-            return []
+            return nil
         }
         let iso = ISO8601DateFormatter()
         var seen = Set<Int>()
@@ -3879,9 +3906,9 @@ final class TrendingArtistsService {
         }
     }
 
-    private static func searchITunesSongs(encoded: String, limit: Int = 20) async -> [LookupSongMatch] {
+    private static func searchITunesSongs(encoded: String, limit: Int = 20) async -> [LookupSongMatch]? {
         guard let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=song&limit=\(max(8, min(50, limit)))") else {
-            return []
+            return nil
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
@@ -3890,7 +3917,7 @@ final class TrendingArtistsService {
               (200...299).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let results = root["results"] as? [[String: Any]] else {
-            return []
+            return nil
         }
         var seenTrackIDs = Set<String>()
         return results.compactMap { row in
