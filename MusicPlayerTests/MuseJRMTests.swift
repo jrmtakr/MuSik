@@ -5077,12 +5077,12 @@ final class MuseJRMTests: XCTestCase {
 
         // Typing only the title adds the well-known song, not a cover band's version of it.
         let covers = TrendingArtistsService.parseDeezerCatalogRows([
-            row(7, "Owner of a Lonely Heart", "Yes", "90125", 780_000),
-            row(8, "Owner of a Lonely Heart", "Hindley Street Country Club", "Covers Band", 213_257),
+            row(7, "Bohemian Rhapsody", "Queen", "A Night at the Opera", 780_000),
+            row(8, "Bohemian Rhapsody", "Hindley Street Country Club", "Covers Band", 213_257),
         ])
         XCTAssertEqual(
             TrendingArtistsService.mergeOfficialSongs(
-                iTunes: [], deezer: covers.songs, query: "owner of a lonely heart", popularityRanks: covers.ranks
+                iTunes: [], deezer: covers.songs, query: "bohemian rhapsody", popularityRanks: covers.ranks
             ).map(\.id),
             ["dz-search-7"]
         )
