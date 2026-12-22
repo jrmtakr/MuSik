@@ -320,20 +320,6 @@ struct ArtistProfileView: View {
         )
 
         return HStack(spacing: 12) {
-            AsyncImage(url: song.artworkURL) { img in
-                img.resizable().scaledToFill()
-            } placeholder: {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.14))
-                    .overlay {
-                        Text("\(number)")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Color.accentColor)
-                    }
-            }
-            .frame(width: 46, height: 46)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
             Button {
                 isSongSearchFocused = false
                 if let localMatch {
@@ -348,25 +334,41 @@ struct ArtistProfileView: View {
                     Task { await streamSongAdFree(song, artist: artist) }
                 }
             } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(song.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    HStack(spacing: 5) {
-                        if localMatch != nil {
-                            Image(systemName: "arrow.down.circle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
-                        }
-                        Text(song.albumTitle ?? song.artistName)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    AsyncImage(url: song.artworkURL) { img in
+                        img.resizable().scaledToFill()
+                    } placeholder: {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.14))
+                            .overlay {
+                                Text("\(number)")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                    }
+                    .frame(width: 46, height: 46)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(song.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
-                        if let d = song.durationSeconds, d > 0 {
-                            Text("• \(MediaTimeFormatter.format(d))")
-                                .font(.caption2.monospacedDigit())
+                        HStack(spacing: 5) {
+                            if localMatch != nil {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            }
+                            Text(song.albumTitle ?? song.artistName)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            if let d = song.durationSeconds, d > 0 {
+                                Text("• \(MediaTimeFormatter.format(d))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
