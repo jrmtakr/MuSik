@@ -946,6 +946,14 @@ final class TrendingArtistsService {
 
     // MARK: - Play & Save Offline Helpers
 
+    /// Returns `expected` only when it represents a trustworthy full-track duration (> 45s),
+    /// filtering out 30-second store preview clip lengths so they never cause YouTube stream matching
+    /// to reject full-length official tracks or prefer 30-second clips/Shorts.
+    nonisolated static func trustworthyExpectedTrackDuration(_ expected: Double?) -> Double? {
+        guard let expected, expected.isFinite, expected > 45 else { return nil }
+        return expected
+    }
+
     /// Picks the best YouTube hit for a song, enforcing duration matching when iTunes provides the real track
     /// length so 25-minute silent/padded uploads or 1-hour loops never beat the real song.
     nonisolated static func pickBestYouTubeHit(
@@ -956,7 +964,7 @@ final class TrendingArtistsService {
     ) -> (videoID: String, title: String, artist: String, durationSeconds: Double?)? {
         guard !hits.isEmpty else { return nil }
         let ranked = PlaySongIntent.rankSearchHits(hits, parsedTitle: title, parsedArtist: artist)
-        guard let expected = expectedDurationSeconds, expected > 20 else {
+        guard let expected = trustworthyExpectedTrackDuration(expectedDurationSeconds) else {
             return ranked.first
         }
         return ranked.enumerated().max { lhs, rhs in
@@ -1054,11 +1062,12 @@ final class TrendingArtistsService {
             let (officialHit, ytHits) = await (officialHitTask, ytHitsTask)
 
             // Prefer official audio if duration matches; otherwise immediately use the already-fetched YouTube search hit.
+            let safeExpectedDuration = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
             var chosenVideoID: String?
             var chosenDuration: Double?
             if let official = officialHit {
                 let durMismatch: Bool = {
-                    guard let expected = expectedDurationSeconds, expected > 20,
+                    guard let expected = safeExpectedDuration,
                           let officialDur = official.durationSeconds, officialDur > 10 else { return false }
                     return officialDur > expected * 1.45 || officialDur > expected + 120 || officialDur < expected * 0.55
                 }()
@@ -1068,13 +1077,13 @@ final class TrendingArtistsService {
                 }
             }
             if chosenVideoID == nil,
-               let best = Self.pickBestYouTubeHit(ytHits, title: title, artist: artist, expectedDurationSeconds: expectedDurationSeconds) {
+               let best = Self.pickBestYouTubeHit(ytHits, title: title, artist: artist, expectedDurationSeconds: safeExpectedDuration) {
                 chosenVideoID = best.videoID
                 chosenDuration = best.durationSeconds
             }
             if chosenVideoID == nil {
                 let fallbackHits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 8)
-                if let best = Self.pickBestYouTubeHit(fallbackHits, title: title, artist: artist, expectedDurationSeconds: expectedDurationSeconds) {
+                if let best = Self.pickBestYouTubeHit(fallbackHits, title: title, artist: artist, expectedDurationSeconds: safeExpectedDuration) {
                     chosenVideoID = best.videoID
                     chosenDuration = best.durationSeconds
                 }
@@ -1086,7 +1095,7 @@ final class TrendingArtistsService {
                     videoID: videoID,
                     titleHint: title,
                     authorHint: artist,
-                    durationHint: expectedDurationSeconds ?? chosenDuration,
+                    durationHint: chosenDuration ?? safeExpectedDuration,
                     interactiveFast: true,
                     preferAudio: true
                 )
@@ -1097,16 +1106,17 @@ final class TrendingArtistsService {
             return nil
         }
 
+        let safeExpectedDuration = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
         let query = "\(artist) \(title) official music video"
         let hits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 8)
-        if let best = Self.pickBestYouTubeHit(hits, title: title, artist: artist, expectedDurationSeconds: expectedDurationSeconds),
+        if let best = Self.pickBestYouTubeHit(hits, title: title, artist: artist, expectedDurationSeconds: safeExpectedDuration),
            let watchURL = URL(string: "https://www.youtube.com/watch?v=\(best.videoID)") {
             let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
                 for: watchURL,
                 videoID: best.videoID,
                 titleHint: title,
                 authorHint: artist,
-                durationHint: expectedDurationSeconds ?? best.durationSeconds,
+                durationHint: best.durationSeconds ?? safeExpectedDuration,
                 interactiveFast: true,
                 preferAudio: false
             )
@@ -1198,6 +1208,8 @@ final class TrendingArtistsService {
         let resolvedVID = resolved.videoID
         let watchURL = URL(string: "https://www.youtube.com/watch?v=\(resolvedVID)")
         let resolvedArtwork = artworkURL ?? URL(string: "https://i.ytimg.com/vi/\(resolvedVID)/hqdefault.jpg")
+        let safeExpectedDuration = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
+        let playbackDuration = resolved.durationSeconds ?? safeExpectedDuration
         MediaManager.shared.playRemoteStream(
             url: stream.url,
             title: title,
@@ -1206,7 +1218,7 @@ final class TrendingArtistsService {
             isVideo: DiscoverQueueService.candidateIsVideo(stream, preferVideo: isVideo),
             sourceVideoID: resolvedVID,
             artworkURL: resolvedArtwork,
-            durationSeconds: expectedDurationSeconds ?? resolved.durationSeconds,
+            durationSeconds: playbackDuration,
             fromDiscoverQueue: fromDiscoverQueue,
             fallbackCandidates: fallbackCandidates,
             onRetryResolve: {
@@ -1216,7 +1228,7 @@ final class TrendingArtistsService {
                           videoID: resolvedVID,
                           titleHint: title,
                           authorHint: artist,
-                          durationHint: expectedDurationSeconds ?? resolved.durationSeconds,
+                          durationHint: playbackDuration,
                           bypassCache: true,
                           interactiveFast: true,
                           preferAudio: !isVideo,
@@ -1251,7 +1263,7 @@ final class TrendingArtistsService {
                 qualityLabel: stream.qualityLabel,
                 referer: watchURL?.absoluteString,
                 customHeaders: stream.customHeaders,
-                durationSeconds: expectedDurationSeconds ?? resolved.durationSeconds
+                durationSeconds: playbackDuration
             )
             let cacheFallbacks = Array(ordered.dropFirst())
             Task(priority: .utility) { @MainActor in
@@ -2166,7 +2178,8 @@ final class TrendingArtistsService {
               let official = await PlaylistURLImporter.findOfficialAudio(title: title, artist: artist) else {
             return nil
         }
-        if let expected = expectedDurationSeconds, expected > 20,
+        let safeExpected = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
+        if let expected = safeExpected,
            let officialDur = official.durationSeconds, officialDur > 10,
            (officialDur > expected * 1.45 || officialDur > expected + 120 || officialDur < expected * 0.55) {
             // Skip mismatched official-audio durations (e.g. padded 25-min video vs 12m40s track).
@@ -2178,7 +2191,7 @@ final class TrendingArtistsService {
                   videoID: official.videoID,
                   titleHint: title,
                   authorHint: artist,
-                  durationHint: expectedDurationSeconds ?? official.durationSeconds,
+                  durationHint: official.durationSeconds ?? safeExpected,
                   interactiveFast: true,
                   preferAudio: true
               ),
@@ -3193,7 +3206,8 @@ final class TrendingArtistsService {
         }()
 
         let (rss, dz, fb) = await (itunesRSS, deezerChart, searchFallback)
-        let pool = rss + dz + fb
+        // Prefer Deezer & iTunes Search entries first (they always carry full-track durations) before RSS entries.
+        let pool = dz + fb + rss
         var deduped = Self.filterOfficialSongs(pool, query: genre.displayName)
         deduped.shuffle()
         return Array(deduped.prefix(65))
@@ -3213,27 +3227,68 @@ final class TrendingArtistsService {
             return []
         }
 
+        // Apple's RSS feed only includes the 30-second Store preview clip duration (`im:duration = 30000`)
+        // on enclosure links — NOT the real song length. Batch-resolve true full-track `trackTimeMillis`
+        // for all 50 RSS track IDs in a single fast iTunes Lookup request.
+        let numericTrackIDs: [String] = entries.compactMap { entry in
+            guard let rawID = ((entry["id"] as? [String: Any])?["attributes"] as? [String: Any])?["im:id"] as? String,
+                  !rawID.isEmpty,
+                  rawID.allSatisfy(\.isNumber) else {
+                return nil
+            }
+            return rawID
+        }
+        let realDurations = await fetchITunesBatchTrackDurations(trackIDs: numericTrackIDs)
+        return parseITunesGenreRSSEntries(entries, realDurationsByTrackID: realDurations)
+    }
+
+    /// Batch-fetches true full-track durations (`trackTimeMillis / 1000`) from iTunes Lookup API
+    /// for up to 50 track IDs in a single request.
+    nonisolated private static func fetchITunesBatchTrackDurations(trackIDs: [String]) async -> [String: Double] {
+        let uniqueIDs = Array(NSOrderedSet(array: trackIDs).array.compactMap { $0 as? String }.prefix(50))
+        guard !uniqueIDs.isEmpty,
+              let url = URL(string: "https://itunes.apple.com/lookup?id=\(uniqueIDs.joined(separator: ","))&entity=song") else {
+            return [:]
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = root["results"] as? [[String: Any]] else {
+            return [:]
+        }
+        var durationsByID: [String: Double] = [:]
+        for row in rows {
+            guard let tidNum = row["trackId"] as? NSNumber,
+                  let ms = (row["trackTimeMillis"] as? NSNumber)?.doubleValue,
+                  ms.isFinite, ms > 10_000 else {
+                continue
+            }
+            durationsByID[tidNum.stringValue] = ms / 1000.0
+        }
+        return durationsByID
+    }
+
+    /// Parses Apple iTunes Genre RSS entries, strictly ignoring 30-second preview enclosure `im:duration`
+    /// fields and using verified full-track durations from `realDurationsByTrackID` when available.
+    nonisolated static func parseITunesGenreRSSEntries(
+        _ entries: [[String: Any]],
+        realDurationsByTrackID: [String: Double] = [:]
+    ) -> [LookupSongMatch] {
         var out: [LookupSongMatch] = []
         for entry in entries {
             let title = (entry["im:name"] as? [String: Any])?["label"] as? String ?? ""
             let artist = (entry["im:artist"] as? [String: Any])?["label"] as? String ?? ""
             guard !title.isEmpty, !artist.isEmpty else { continue }
             let album = ((entry["im:collection"] as? [String: Any])?["im:name"] as? [String: Any])?["label"] as? String
-            let idVal = ((entry["id"] as? [String: Any])?["attributes"] as? [String: Any])?["im:id"] as? String ?? "\(title)|\(artist)"
+            let rawTrackID = ((entry["id"] as? [String: Any])?["attributes"] as? [String: Any])?["im:id"] as? String
+            let idVal = rawTrackID ?? "\(title)|\(artist)"
             let images = entry["im:image"] as? [[String: Any]] ?? []
             let rawArt = (images.last?["label"] as? String)
                 .map { $0.replacingOccurrences(of: "170x170bb", with: "600x600bb").replacingOccurrences(of: "100x100bb", with: "600x600bb") }
-            var durationSecs: Double?
-            if let links = entry["link"] as? [[String: Any]] {
-                for l in links {
-                    if let durDict = l["im:duration"] as? [String: Any],
-                       let msStr = durDict["label"] as? String,
-                       let ms = Double(msStr), ms > 10_000 {
-                        durationSecs = ms / 1000.0
-                        break
-                    }
-                }
-            }
+            // Never read `entry["link"][*]["im:duration"]`: that field is Apple's 30-second Store preview clip length!
+            let durationSecs = rawTrackID.flatMap { realDurationsByTrackID[$0] }
             out.append(LookupSongMatch(
                 id: "itunes-rss-\(idVal)",
                 title: title,
@@ -3270,7 +3325,14 @@ final class TrendingArtistsService {
             let artStr = (albumDict?["cover_xl"] as? String)
                 ?? (albumDict?["cover_big"] as? String)
                 ?? (albumDict?["cover_medium"] as? String)
-            let dur = (row["duration"] as? NSNumber)?.doubleValue
+            let rawDur = (row["duration"] as? NSNumber)?.doubleValue
+            let isReadable = (row["readable"] as? Bool) ?? true
+            // Drop Deezer preview-only 30s durations (`readable == false` + `duration == 30`) or invalid <= 0 durations.
+            let dur: Double? = {
+                guard let rawDur, rawDur.isFinite, rawDur > 0 else { return nil }
+                if !isReadable && abs(rawDur - 30.0) < 1.0 { return nil }
+                return rawDur
+            }()
             let rowID = (row["id"] as? NSNumber)?.stringValue ?? "\(title)|\(artist)"
             out.append(LookupSongMatch(
                 id: "dz-genre-\(rowID)",

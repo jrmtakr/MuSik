@@ -5434,4 +5434,59 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "The College Dropout", results: kanyeResults).first, .albums)
         XCTAssertEqual(TrendingArtistsService.preferredLookupSectionOrder(query: "College Dropout Kanye", results: kanyeResults).first, .albums)
     }
+
+    func testITunesGenreRSSIgnores30SecondPreviewDurationAndResolvesFullSongs() {
+        // Apple's iTunes RSS feed attaches `im:duration = 30000` (30s store preview) to enclosure links.
+        let rssEntries: [[String: Any]] = [
+            [
+                "im:name": ["label": "Enter Sandman"],
+                "im:artist": ["label": "Metallica"],
+                "im:collection": ["im:name": ["label": "Metallica"]],
+                "id": ["attributes": ["im:id": "579373079"]],
+                "link": [
+                    ["attributes": ["rel": "alternate"]],
+                    ["attributes": ["rel": "enclosure", "title": "Preview"], "im:duration": ["label": "30000"]]
+                ]
+            ],
+            [
+                "im:name": ["label": "Livin' On a Prayer"],
+                "im:artist": ["label": "Bon Jovi"],
+                "id": ["attributes": ["im:id": "1440677662"]],
+                "link": [
+                    ["attributes": ["rel": "enclosure", "title": "Preview"], "im:duration": ["label": "30000"]]
+                ]
+            ]
+        ]
+
+        // 1. Without a lookup match, 30s preview `im:duration` MUST be ignored (nil, never 30.0).
+        let withoutLookup = TrendingArtistsService.parseITunesGenreRSSEntries(rssEntries)
+        XCTAssertEqual(withoutLookup.count, 2)
+        XCTAssertNil(withoutLookup[0].durationSeconds)
+        XCTAssertNil(withoutLookup[1].durationSeconds)
+
+        // 2. With batch iTunes Lookup `trackTimeMillis` durations, real full-track lengths are used.
+        let withLookup = TrendingArtistsService.parseITunesGenreRSSEntries(
+            rssEntries,
+            realDurationsByTrackID: ["579373079": 331.5, "1440677662": 249.2]
+        )
+        XCTAssertEqual(withLookup[0].durationSeconds ?? 0, 331.5, accuracy: 0.01)
+        XCTAssertEqual(withLookup[1].durationSeconds ?? 0, 249.2, accuracy: 0.01)
+
+        // 3. Guard rejects 30s preview hints while preserving real full-track hints.
+        XCTAssertNil(TrendingArtistsService.trustworthyExpectedTrackDuration(30.0))
+        XCTAssertEqual(TrendingArtistsService.trustworthyExpectedTrackDuration(331.5), 331.5)
+
+        // 4. Even if a 30s hint ever leaks in, pickBestYouTubeHit MUST pick the full 5:31 song, never a 0:30 clip.
+        let ytHits: [(videoID: String, title: String, artist: String, durationSeconds: Double?)] = [
+            ("clip30", "Enter Sandman", "Metallica", 30.0),
+            ("full531", "Enter Sandman (Remastered)", "Metallica", 331.0)
+        ]
+        let chosen = TrendingArtistsService.pickBestYouTubeHit(
+            ytHits,
+            title: "Enter Sandman",
+            artist: "Metallica",
+            expectedDurationSeconds: 30.0
+        )
+        XCTAssertEqual(chosen?.videoID, "full531")
+    }
 }
