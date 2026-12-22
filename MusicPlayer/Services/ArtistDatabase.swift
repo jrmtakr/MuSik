@@ -194,6 +194,9 @@ enum ArtistDatabase {
         let tokens = norm.split(separator: " ").map(String.init)
         let padded = " \(norm) "
         for kw in channelKeywordTokens {
+            if kw == "radio" && (padded.contains(" the radio ") || norm.hasSuffix(" the radio")) {
+                continue
+            }
             if padded.contains(" \(kw) ") {
                 // Avoid flagging real artist names containing "news" or "tv" mid-name (e.g. "Huey Lewis & The News", "TV On The Radio")
                 if (kw == "news" || kw == "tv") && tokens.count >= 3 {

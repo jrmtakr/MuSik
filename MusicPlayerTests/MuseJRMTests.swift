@@ -5619,7 +5619,8 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Jamie xx"), "Jamie xx")
         XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Big Thief"), "Big Thief")
         XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Adrianne Lenker"), "Adrianne Lenker")
-        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Black Eyed Peas"), "Black Eyed Peas")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("The Black Eyed Peas"), "The Black Eyed Peas")
+        XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Black Eyed Peas"), "The Black Eyed Peas")
         XCTAssertEqual(ArtistDatabase.canonicalizeSingle("Fergie"), "Fergie")
 
         // Numbered artists & song titles survive stripLeadingTrackNumber
