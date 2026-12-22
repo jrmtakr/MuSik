@@ -37,6 +37,13 @@ def differences(a: list[str], b: list[str]) -> int:
 
 def phone_address() -> str:
     saved = ADDRESS.read_text().strip() if ADDRESS.exists() else ""
+    if saved:
+        try:
+            requests.get(f"{saved}/debug/modelcheck.json", timeout=8).raise_for_status()
+            print(f"Found the phone at {saved}")
+            return saved
+        except requests.RequestException:
+            print(f"The phone doesn't answer at {saved}.")
     typed = input(f"Phone address shown on the app's Wi-Fi page{f' [{saved}]' if saved else ''}: ").strip() or saved
     match = re.fullmatch(r"(?:https?://)?([0-9A-Za-z.-]+)(?::(\d+))?/?", typed)
     if not match:
@@ -166,5 +173,26 @@ def main():
     print(f"\n{verdict} {share:.1%} of words differ.\nSaved to {REPORT}")
 
 
+def save_phone_log():
+    """The app's own log, for finding out what went wrong."""
+    try:
+        log = requests.get(f"{ADDRESS.read_text().strip()}/debug/log.txt", timeout=15)
+        HERE.joinpath("phone_log.txt").write_bytes(log.content)
+    except (OSError, requests.RequestException):
+        pass
+
+
 if __name__ == "__main__":
-    main()
+    REPORT.unlink(missing_ok=True)
+    try:
+        main()
+    except SystemExit as stop:
+        if stop.code:
+            REPORT.write_text(f"STOPPED: {stop.code}", encoding="utf-8")
+        raise
+    except Exception:
+        import traceback
+        REPORT.write_text("STOPPED:\n" + traceback.format_exc(), encoding="utf-8")
+        raise
+    finally:
+        save_phone_log()
