@@ -425,6 +425,7 @@ struct LibraryView: View {
                 TextStoryReaderView(file: file)
             }
             .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+            .songMenuHost(showPlayerSheet: $showPlayerSheet)
             .fileImporter(
                 isPresented: $showFileImporter,
                 allowedContentTypes: [.item, .folder],

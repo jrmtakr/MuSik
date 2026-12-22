@@ -535,6 +535,7 @@ struct PlaylistsView: View {
                 }
             }
             .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+            .songMenuHost(showPlayerSheet: $showPlayerSheet)
             .modifier(
                 PlaylistsRoutingModifier(
                     showPlayerSheet: $showPlayerSheet,
@@ -971,6 +972,7 @@ private struct SmartPlaylistDetailView: View {
         }
         .navigationTitle(kind.rawValue)
         .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+        .songMenuHost(showPlayerSheet: $showPlayerSheet)
         .sheet(item: $editingInfoItem) { item in
             EditTrackInfoSheet(item: item)
         }
@@ -1292,6 +1294,7 @@ struct PlaylistDetailView: View {
             )
         }
         .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+        .songMenuHost(showPlayerSheet: $showPlayerSheet)
     }
 }
 

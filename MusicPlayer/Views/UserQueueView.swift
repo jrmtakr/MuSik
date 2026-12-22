@@ -53,6 +53,7 @@ struct UserQueueSheetView: View {
             .sheet(isPresented: $showHistorySheet) {
                 ListeningHistorySheetView()
             }
+            .songMenuHost()
             .alert(
                 "Notice",
                 isPresented: Binding(
@@ -366,39 +367,50 @@ struct UserQueueContentView: View {
                 .listRowBackground(Color.clear)
             } else {
                 ForEach(queuedRows) { row in
-                    Button {
-                        mediaManager.playQueuedItem(at: row.index)
-                    } label: {
-                        HStack(spacing: 12) {
-                            MediaArtworkView(
-                                item: row.item,
-                                image: mediaManager.thumbnails[row.item.relativePath],
-                                cornerRadius: 8,
-                                iconSize: 15
-                            )
-                            .frame(width: 44, height: 44)
+                    HStack(spacing: 8) {
+                        Button {
+                            mediaManager.playQueuedItem(at: row.index)
+                        } label: {
+                            HStack(spacing: 12) {
+                                MediaArtworkView(
+                                    item: row.item,
+                                    image: mediaManager.thumbnails[row.item.relativePath],
+                                    cornerRadius: 8,
+                                    iconSize: 15
+                                )
+                                .frame(width: 44, height: 44)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(row.item.displayTitle)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(isEmbeddedDarkGlass ? .white : .primary)
-                                    .lineLimit(1)
-                                Text(row.item.artist ?? row.item.fileExtension.uppercased())
-                                    .font(.caption)
-                                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.68) : .secondary)
-                                    .lineLimit(1)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(row.item.displayTitle)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(isEmbeddedDarkGlass ? .white : .primary)
+                                        .lineLimit(1)
+                                    Text(row.item.artist ?? row.item.fileExtension.uppercased())
+                                        .font(.caption)
+                                        .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.68) : .secondary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer()
+
+                                if let dur = row.item.formattedDuration {
+                                    Text(dur)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.55) : .secondary)
+                                }
                             }
-
-                            Spacer()
-
-                            if let dur = row.item.formattedDuration {
-                                Text(dur)
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.55) : .secondary)
-                            }
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+
+                        LocalSongMenuButton(
+                            item: row.item,
+                            onPlay: { mediaManager.playQueuedItem(at: row.index) },
+                            tint: rowMenuTint,
+                            onMoveToTop: row.index > 0 ? { mediaManager.moveQueuedItemToTop(at: row.index) } : nil,
+                            onRemoveFromQueue: { mediaManager.removeFromUpNext(at: IndexSet(integer: row.index)) }
+                        )
                     }
-                    .buttonStyle(.plain)
                     .contextMenu {
                         Button {
                             mediaManager.playQueuedItem(at: row.index)
@@ -452,16 +464,24 @@ struct UserQueueContentView: View {
         }
     }
 
+    private var rowMenuTint: Color {
+        isEmbeddedDarkGlass ? .white.opacity(0.7) : .secondary
+    }
+
+    private func playContinueItem(_ item: MediaItem) {
+        mediaManager.play(
+            item,
+            inPlaylist: mediaManager.activePlaylistID,
+            offlineScope: mediaManager.activePlaylistID == nil ? mediaManager.activeOfflineScope : nil
+        )
+    }
+
     private func continuePlayingSection(_ upcoming: [MediaItem]) -> some View {
         Section {
             ForEach(upcoming.prefix(80)) { item in
                 HStack(spacing: 12) {
                     Button {
-                        mediaManager.play(
-                            item,
-                            inPlaylist: mediaManager.activePlaylistID,
-                            offlineScope: mediaManager.activePlaylistID == nil ? mediaManager.activeOfflineScope : nil
-                        )
+                        playContinueItem(item)
                     } label: {
                         HStack(spacing: 12) {
                             MediaArtworkView(
@@ -484,25 +504,11 @@ struct UserQueueContentView: View {
                             }
                             Spacer()
                         }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
 
-                    Menu {
-                        Button {
-                            mediaManager.addToNextPlay(item)
-                        } label: {
-                            Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
-                        }
-                        Button {
-                            mediaManager.addToQueue(item)
-                        } label: {
-                            Label("Add to Queue", systemImage: "text.append")
-                        }
-                    } label: {
-                        Image(systemName: "plus.circle")
-                            .font(.subheadline)
-                            .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.7) : .secondary)
-                    }
+                    LocalSongMenuButton(item: item, onPlay: { playContinueItem(item) }, tint: rowMenuTint)
                 }
                 .listRowBackground(Color.clear)
             }
@@ -769,34 +775,19 @@ struct UserQueueContentView: View {
             }
             .buttonStyle(.plain)
 
-            Menu {
-                Button {
-                    Task { await discoverQueue.playItem(item, userTapped: true) }
-                } label: {
-                    Label("Play Now", systemImage: "play.fill")
+            SongEntryMenuButton(
+                title: item.title,
+                artist: item.artist,
+                durationSeconds: item.durationSeconds,
+                localMatch: localMatch,
+                tint: rowMenuTint,
+                onPlay: { Task { await discoverQueue.playItem(item, userTapped: true) } },
+                onPlayNext: { discoverQueue.enqueueNext(item, downloader: downloader) },
+                onAddToQueue: { discoverQueue.addToPersonalQueue(item, downloader: downloader) },
+                onSaveOffline: item.videoID == nil ? nil : {
+                    discoverQueue.cacheOffline(item, downloader: downloader)
                 }
-                Button {
-                    discoverQueue.enqueueNext(item, downloader: downloader)
-                } label: {
-                    Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
-                }
-                Button {
-                    discoverQueue.addToPersonalQueue(item, downloader: downloader)
-                } label: {
-                    Label("Add to Queue", systemImage: "text.append")
-                }
-                if localMatch == nil && item.videoID != nil {
-                    Button {
-                        discoverQueue.cacheOffline(item, downloader: downloader)
-                    } label: {
-                        Label("Save Offline", systemImage: "arrow.down.circle")
-                    }
-                }
-            } label: {
-                Image(systemName: "plus.circle")
-                    .font(.subheadline)
-                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.75) : .secondary)
-            }
+            )
         }
         .listRowBackground(Color.clear)
     }
@@ -958,6 +949,12 @@ struct ListeningHistorySheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var busyEntryID: UUID?
+    @State private var navigateToArtistName: String?
+
+    private func goToArtist(_ entry: ListeningHistoryEntry) -> (() -> Void)? {
+        guard let name = SongMenuArtist.pageName(for: entry.artist) else { return nil }
+        return { navigateToArtistName = name }
+    }
 
     private func localMatch(for entry: ListeningHistoryEntry) -> MediaItem? {
         if let rel = entry.relativePath,
@@ -1086,7 +1083,7 @@ struct ListeningHistorySheetView: View {
                                         }
                                         dismiss()
                                     },
-                                    onGoToArtist: nil,
+                                    onGoToArtist: goToArtist(entry),
                                     onSaveOffline: {
                                         busyEntryID = entry.id
                                         mediaManager.statusMessage = "Saving Offline: \(entry.title)"
@@ -1107,6 +1104,9 @@ struct ListeningHistorySheetView: View {
                 }
             }
             .navigationTitle("Recently Played")
+            .navigationDestination(item: $navigateToArtistName) { name in
+                ArtistProfileView(artistName: name)
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

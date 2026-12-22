@@ -700,6 +700,12 @@ struct ArtistReleaseDetailView: View {
     @State private var isSavingRelease = false
     @State private var saveProgressText = ""
     @State private var busyTrackKey: String?
+    @State private var navigateToArtistName: String?
+
+    private func goToArtist(_ name: String) -> (() -> Void)? {
+        guard let page = SongMenuArtist.pageName(for: name) else { return nil }
+        return { navigateToArtistName = page }
+    }
 
     var body: some View {
         List {
@@ -780,11 +786,6 @@ struct ArtistReleaseDetailView: View {
                     ForEach(tracks) { track in
                         let localMatch = offlineTrackMatch(for: track)
                         HStack(spacing: 12) {
-                            Text("\(track.trackNumber)")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .frame(width: 24)
-
                             Button {
                                 if let localMatch {
                                     _ = mediaManager.play(localMatch)
@@ -816,22 +817,29 @@ struct ArtistReleaseDetailView: View {
                                     }
                                 }
                             } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 5) {
-                                        Text(track.title)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        if localMatch != nil {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .font(.caption2)
-                                                .foregroundStyle(.green)
+                                HStack(spacing: 12) {
+                                    Text("\(track.trackNumber)")
+                                        .font(.caption.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 24)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 5) {
+                                            Text(track.title)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            if localMatch != nil {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.green)
+                                            }
                                         }
-                                    }
-                                    if let d = track.durationSeconds, d > 0 {
-                                        Text(MediaTimeFormatter.format(d))
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                                        if let d = track.durationSeconds, d > 0 {
+                                            Text(MediaTimeFormatter.format(d))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
                                     }
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -860,7 +868,7 @@ struct ArtistReleaseDetailView: View {
                                         busyTrackKey = nil
                                     }
                                 },
-                                onGoToArtist: nil,
+                                onGoToArtist: goToArtist(resolvedTrackArtist),
                                 onSaveOffline: {
                                     Task {
                                         busyTrackKey = track.id
@@ -884,6 +892,9 @@ struct ArtistReleaseDetailView: View {
         .applyAppTheme()
         .navigationTitle(release.title)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $navigateToArtistName) { name in
+            ArtistProfileView(artistName: name, showPlayerSheet: showPlayerSheet)
+        }
         .task(id: release.collectionId) {
             isLoadingTracks = true
             tracks = await trendingService.fetchReleaseTracks(collectionId: release.collectionId)

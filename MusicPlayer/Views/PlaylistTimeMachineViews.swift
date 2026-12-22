@@ -582,6 +582,7 @@ struct PlaylistSnapshotDetailView: View {
                 ContentUnavailableView("Snapshot Deleted", systemImage: "trash")
             }
         }
+        .songMenuHost()
     }
 
     private func headerCard(snapshot: PlaylistSnapshot, diff: PlaylistSnapshotDiff) -> some View {
@@ -718,7 +719,11 @@ struct PlaylistSnapshotDetailView: View {
         )
         let isDownloading = downloadingTrackIDs.contains(track.id)
 
-        return HStack(spacing: 12) {
+        let play: () -> Void = {
+            guard let matched else { return }
+            mediaManager.playFromRow(matched, showPlayerSheet: $showPlayerSheet) { mediaManager.play(matched) }
+        }
+        let info = HStack(spacing: 12) {
             Image(systemName: track.isVideo ? "film.fill" : "music.note")
                 .font(.body)
                 .foregroundStyle(matched == nil ? .orange : (isRemovedSince ? .red : .accentColor))
@@ -749,7 +754,18 @@ struct PlaylistSnapshotDetailView: View {
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 4)
+        }
+
+        return HStack(spacing: 12) {
+            if matched != nil {
+                Button(action: play) {
+                    info.contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                info
+            }
 
             if let matched {
                 if isRemovedSince, let currentPlaylist {
@@ -765,16 +781,7 @@ struct PlaylistSnapshotDetailView: View {
                     .font(.caption.weight(.semibold))
                 }
 
-                Button {
-                    if mediaManager.play(matched) && matched.isVideo {
-                        showPlayerSheet = true
-                    }
-                } label: {
-                    Image(systemName: "play.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(Color.accentColor)
-                }
-                .buttonStyle(.plain)
+                LocalSongMenuButton(item: matched, onPlay: play)
             } else if isDownloading {
                 ProgressView()
                     .scaleEffect(0.85)

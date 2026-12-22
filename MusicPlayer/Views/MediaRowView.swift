@@ -12,9 +12,6 @@ struct MediaRowView: View {
     var onRemoveFromPlaylist: (() -> Void)? = nil
 
     @State private var songIDService = SongIdentificationService.shared
-    @State private var showVerifyArtistSheet = false
-    @State private var showDeleteConfirmation = false
-    @State private var collabSendTarget: CollabSongNoteTarget?
 
     private var isCurrent: Bool {
         mediaManager.currentItem?.relativePath == item.relativePath
@@ -181,208 +178,17 @@ struct MediaRowView: View {
             }
             .buttonStyle(.plain)
 
-            Menu {
-                Button {
-                    if isCurrent && mediaManager.isPlaying {
-                        mediaManager.pause()
-                    } else {
-                        if isPendingAIAnalysis {
-                            songIDService.prioritize(item)
-                        }
-                        onPlay()
-                    }
-                } label: {
-                    Label(isCurrent && mediaManager.isPlaying ? "Pause" : "Play",
-                          systemImage: isCurrent && mediaManager.isPlaying ? "pause.fill" : "play.fill")
-                }
-
-                Button {
-                    mediaManager.addToNextPlay(item)
-                } label: {
-                    Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
-                }
-
-                Button {
-                    mediaManager.addToQueue(item)
-                } label: {
-                    Label("Add to Queue", systemImage: "text.append")
-                }
-
-                Button {
-                    mediaManager.toggleFavorite(item)
-                } label: {
-                    Label(isFavorite ? "Remove Favorite" : "Favorite",
-                          systemImage: isFavorite ? "heart.slash" : "heart")
-                }
-
-                Menu {
-                    Button {
-                        mediaManager.newPlaylistTargetItem = item
-                    } label: {
-                        Label("New Playlist...", systemImage: "plus")
-                    }
-
-                    if !mediaManager.playlists.isEmpty {
-                        Divider()
-                        ForEach(mediaManager.playlists) { playlist in
-                            let isInPlaylist = mediaManager.playlistContains(item, in: playlist)
-                            Button {
-                                if isInPlaylist {
-                                    mediaManager.remove(item, from: playlist)
-                                } else {
-                                    mediaManager.add(item, to: playlist)
-                                }
-                            } label: {
-                                Label(
-                                    playlist.name,
-                                    systemImage: isInPlaylist ? "checkmark" : "plus"
-                                )
-                            }
-                        }
-                    }
-
-                    if !GroupPlaylistService.shared.groups.isEmpty {
-                        Divider()
-                        ForEach(GroupPlaylistService.shared.groups) { group in
-                            Button {
-                                collabSendTarget = CollabSongNoteTarget(
-                                    groupID: group.id,
-                                    songTitle: item.displayTitle,
-                                    songArtist: item.artist ?? "",
-                                    localItem: item,
-                                    youtubeVideoID: mediaManager.sourceVideoID(for: item),
-                                    durationSeconds: item.durationSeconds
-                                )
-                            } label: {
-                                Label("Send to Group: \(group.name)", systemImage: "person.2.wave.2")
-                            }
-                        }
-                    }
-
-                    let activeParties = PartyQueueService.shared.parties.filter { $0.isEnded != true }
-                    if !activeParties.isEmpty {
-                        Divider()
-                        ForEach(activeParties) { party in
-                            Button {
-                                PartyQueueService.shared.queueLocalItem(item, to: party.id)
-                            } label: {
-                                Label("Queue in Party: \(party.name)", systemImage: "radio")
-                            }
-                        }
-                    }
-                } label: {
-                    Label("Add to Playlist", systemImage: "text.badge.plus")
-                }
-
-                Divider()
-
-                if let onEditInfo {
-                    Button(action: onEditInfo) {
-                        Label("Edit Info & Cover", systemImage: "music.note.list")
-                    }
-                }
-
-                if !item.relativePath.hasPrefix("__remote__/") {
-                    Button {
-                        showVerifyArtistSheet = true
-                    } label: {
-                        Label("Verify Artist (Wrapped)", systemImage: "checkmark.seal")
-                    }
-                }
-
-                if let onMove {
-                    Button(action: onMove) {
-                        Label("Move to Folder", systemImage: "folder")
-                    }
-                }
-
-                if !item.isHLS && item.isVideo {
-                    Button {
-                        Task {
-                            await mediaManager.extractAudioToM4A(item: item)
-                        }
-                    } label: {
-                        Label("Extract Audio (.m4a)", systemImage: "music.note")
-                    }
-                    .disabled(mediaManager.convertingItemID != nil)
-
-                    if item.fileExtension.lowercased() != "mp4" {
-                        Button {
-                            Task {
-                                await mediaManager.convertToMP4(item: item)
-                            }
-                        } label: {
-                            Label("Convert to MP4", systemImage: "film.stack")
-                        }
-                        .disabled(mediaManager.convertingItemID != nil)
-                    }
-                }
-
-                if !item.isHLS {
-                    Button {
-                        if mediaManager.isPlaying {
-                            mediaManager.pause()
-                        }
-                        onQuickLook()
-                    } label: {
-                        Label("Quick Look", systemImage: "eye")
-                    }
-                }
-
-                Button {
-                    onRename()
-                } label: {
-                    Label("Rename", systemImage: "pencil")
-                }
-
-                if !item.isHLS {
-                    ShareLink(item: item.fileURL) {
-                        Label("Share", systemImage: "square.and.arrow.up")
-                    }
-                }
-
-                Divider()
-
-                if let onRemoveFromPlaylist {
-                    Button(role: .destructive) {
-                        onRemoveFromPlaylist()
-                    } label: {
-                        Label("Remove from Playlist", systemImage: "minus.circle")
-                    }
-                }
-
-                Button(role: .destructive) {
-                    showDeleteConfirmation = true
-                } label: {
-                    Label(onRemoveFromPlaylist != nil ? "Delete from Device" : "Delete", systemImage: "trash")
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 34, height: 34)
-                    .contentShape(Rectangle())
-            }
+            LocalSongMenuButton(
+                item: item,
+                onPlay: onPlay,
+                onQuickLook: onQuickLook,
+                onRename: onRename,
+                onEditInfo: onEditInfo,
+                onMove: onMove,
+                onRemoveFromPlaylist: onRemoveFromPlaylist
+            )
         }
         .padding(.vertical, 4)
-        .confirmationDialog(
-            "Delete \"\(item.displayTitle)\" from device?",
-            isPresented: $showDeleteConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Delete Permanently", role: .destructive) {
-                mediaManager.delete(item)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This removes the file from your library and all playlists.")
-        }
-        .sheet(isPresented: $showVerifyArtistSheet) {
-            VerifyTrackArtistSheet(item: item)
-        }
-        .sheet(item: $collabSendTarget) { target in
-            CollabSongNoteComposerSheet(target: target)
-        }
     }
 }
 
