@@ -5097,4 +5097,42 @@ final class MuseJRMTests: XCTestCase {
             )
         )
     }
+
+    func testFrozenPlaybackAfterSiriInterruptionDetection() {
+        // Frozen clock after Siri ends (exact 1:37 stuck bug) MUST trigger recovery.
+        XCTAssertTrue(
+            MediaManager.needsFrozenPlaybackRecovery(
+                beforeTime: 97.0,
+                afterTime: 97.0,
+                userDidPause: false,
+                isAudioInterrupted: false
+            )
+        )
+        // Genuine advancing audio MUST NOT trigger unnecessary recovery.
+        XCTAssertFalse(
+            MediaManager.needsFrozenPlaybackRecovery(
+                beforeTime: 97.0,
+                afterTime: 98.1,
+                userDidPause: false,
+                isAudioInterrupted: false
+            )
+        )
+        // User-paused or still-interrupted playback MUST NOT trigger recovery.
+        XCTAssertFalse(
+            MediaManager.needsFrozenPlaybackRecovery(
+                beforeTime: 97.0,
+                afterTime: 97.0,
+                userDidPause: true,
+                isAudioInterrupted: false
+            )
+        )
+        XCTAssertFalse(
+            MediaManager.needsFrozenPlaybackRecovery(
+                beforeTime: 97.0,
+                afterTime: 97.0,
+                userDidPause: false,
+                isAudioInterrupted: true
+            )
+        )
+    }
 }

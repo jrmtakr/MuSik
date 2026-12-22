@@ -2771,8 +2771,40 @@ final class MediaManager {
         }
     }
 
+    /// Reads the active backend's live playback position directly (even while backgrounded/locked when
+    /// UI timers are throttled) so interruption recovery can verify that audio is genuinely advancing.
+    private func livePlaybackTimeNow() -> Double {
+        if isUsingFFmpegBackend, let t = ffmpegPlayer?.currentPlaybackTime, t.isFinite, t >= 0 {
+            return t
+        }
+        if isUsingEqualizerBackend {
+            return equalizerPlayer.currentTime
+        }
+        if let player {
+            let t = CMTimeGetSeconds(player.currentTime())
+            if t.isFinite, t >= 0 {
+                return t
+            }
+        }
+        return currentTime
+    }
+
+    nonisolated static func needsFrozenPlaybackRecovery(
+        beforeTime: Double,
+        afterTime: Double,
+        userDidPause: Bool,
+        isAudioInterrupted: Bool
+    ) -> Bool {
+        guard !userDidPause, !isAudioInterrupted else { return false }
+        guard beforeTime.isFinite, afterTime.isFinite else { return true }
+        return abs(afterTime - beforeTime) <= 0.15
+    }
+
     @discardableResult
-    private func performSingleResumeAttempt(triggerRecoveryIfInactive: Bool) -> Bool {
+    private func performSingleResumeAttempt(
+        triggerRecoveryIfInactive: Bool,
+        fromInterruption: Bool = false
+    ) -> Bool {
         guard let currentItem else { return false }
         let sessionActive = tryActivatePlaybackAudioSession()
 
@@ -2792,7 +2824,7 @@ final class MediaManager {
         }
 
         if isUsingEqualizerBackend {
-            equalizerPlayer.resume()
+            equalizerPlayer.resume(forceReschedule: fromInterruption)
             let engineActive = equalizerPlayer.isEngineActive
             isPlaying = engineActive
             updateNowPlayingInfo(for: currentItem)
@@ -2831,11 +2863,15 @@ final class MediaManager {
         }
 
         guard let player else { return false }
-        let beforeTime = currentTime
+        let beforeTime = livePlaybackTimeNow()
         let rate = Self.effectivePlaybackRate(playbackRate)
         player.defaultRate = rate
         player.playImmediately(atRate: rate)
-        let running = sessionActive && (player.timeControlStatus != .paused)
+        // During an interruption handoff (e.g. Siri releasing Bluetooth HFP -> A2DP), `.waitingToPlayAtSpecifiedRate`
+        // is NOT confirmed audio yet — require `.playing` when resuming from an interruption so retries stay active.
+        let running = fromInterruption
+            ? (sessionActive && player.timeControlStatus == .playing)
+            : (sessionActive && player.timeControlStatus != .paused)
         isPlaying = sessionActive || (player.timeControlStatus != .paused)
         updateNowPlayingInfo(for: currentItem)
         if isPlaying {
@@ -2851,7 +2887,7 @@ final class MediaManager {
                 guard let self,
                       !self.userDidPause,
                       self.currentItem?.relativePath == capturedPath else { return }
-                let moved = abs(self.currentTime - beforeTime) > 0.12
+                let moved = abs(self.livePlaybackTimeNow() - beforeTime) > 0.12
                 let actuallyPlaying = self.player?.timeControlStatus == .playing
                 if !moved && !actuallyPlaying {
                     self.recoverFailedRemoteTrackPlayback(for: capturedItem)
@@ -2902,41 +2938,138 @@ final class MediaManager {
             Task { @MainActor [weak self] in self?.beginLockScreenTransitionTask() }
         }
         interruptionResumeTask?.cancel()
-        if performSingleResumeAttempt(triggerRecoveryIfInactive: false) {
-            shouldResumeAfterInterruption = false
-            return
-        }
         let targetPath = item.relativePath
+        let initialSnapshot = livePlaybackTimeNow()
+        let immediateStarted = performSingleResumeAttempt(triggerRecoveryIfInactive: false, fromInterruption: true)
+
         interruptionResumeTask = Task { @MainActor [weak self] in
-            let backoffNs: [UInt64] = [
-                150_000_000,
-                250_000_000,
-                400_000_000,
-                600_000_000,
-                800_000_000,
-                1_000_000_000,
-                1_000_000_000,
-                1_000_000_000
-            ]
-            for waitNs in backoffNs {
-                try? await Task.sleep(nanoseconds: waitNs)
-                guard !Task.isCancelled,
-                      let self,
-                      !self.isAudioInterrupted,
-                      self.shouldResumeAfterInterruption,
-                      self.currentItem?.relativePath == targetPath else {
-                    return
-                }
-                if self.performSingleResumeAttempt(triggerRecoveryIfInactive: false) {
-                    self.shouldResumeAfterInterruption = false
-                    self.interruptionResumeTask = nil
-                    DebugLogBuffer.shared.append("MJRM resumed cleanly after audio interruption")
-                    return
+            var started = immediateStarted
+            if !started {
+                let backoffNs: [UInt64] = [
+                    250_000_000,
+                    350_000_000,
+                    500_000_000,
+                    700_000_000,
+                    900_000_000,
+                    1_000_000_000,
+                    1_000_000_000,
+                    1_000_000_000
+                ]
+                for waitNs in backoffNs {
+                    try? await Task.sleep(nanoseconds: waitNs)
+                    guard !Task.isCancelled,
+                          let self,
+                          !self.userDidPause,
+                          !self.isAudioInterrupted,
+                          self.shouldResumeAfterInterruption,
+                          self.currentItem?.relativePath == targetPath else {
+                        return
+                    }
+                    if self.performSingleResumeAttempt(triggerRecoveryIfInactive: false, fromInterruption: true) {
+                        started = true
+                        break
+                    }
                 }
             }
-            guard !Task.isCancelled, let self, self.currentItem?.relativePath == targetPath else { return }
+
+            guard !Task.isCancelled,
+                  let self,
+                  !self.userDidPause,
+                  !self.isAudioInterrupted,
+                  self.currentItem?.relativePath == targetPath else {
+                return
+            }
+
+            // Even when the engine/player reports `isPlaying == true` right after Siri ends (especially over
+            // Bluetooth HFP -> A2DP route transitions), verify 1.1s later that the real playback clock actually
+            // advanced. If the clock is frozen (pause icon showing with flat waveform dots), force-recover it!
+            let checkBaseline = started ? self.livePlaybackTimeNow() : initialSnapshot
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            guard !Task.isCancelled,
+                  !self.userDidPause,
+                  !self.isAudioInterrupted,
+                  let activeItem = self.currentItem,
+                  activeItem.relativePath == targetPath else {
+                return
+            }
+
+            let afterFirstCheck = self.livePlaybackTimeNow()
+            if Self.needsFrozenPlaybackRecovery(
+                beforeTime: checkBaseline,
+                afterTime: afterFirstCheck,
+                userDidPause: self.userDidPause,
+                isAudioInterrupted: self.isAudioInterrupted
+            ) {
+                DebugLogBuffer.shared.append("MJRM playback clock frozen at \(String(format: "%.1f", afterFirstCheck))s after interruption; forcing recovery")
+                _ = self.tryActivatePlaybackAudioSession()
+                let resumeAt = max(checkBaseline, afterFirstCheck)
+
+                if self.isUsingEqualizerBackend {
+                    _ = self.equalizerPlayer.forceRecoverPlayback(at: resumeAt)
+                    self.isPlaying = self.equalizerPlayer.isEngineActive
+                    self.updateNowPlayingInfo(for: activeItem)
+                } else if self.isUsingFFmpegBackend, let ks = self.ffmpegPlayer {
+                    ks.playbackRate = self.playbackRate
+                    ks.play()
+                    self.isPlaying = ks.isPlaying
+                    self.updateNowPlayingInfo(for: activeItem)
+                } else if activeItem.relativePath.hasPrefix("__remote__/") {
+                    self.recoverFailedRemoteTrackPlayback(for: activeItem)
+                    self.shouldResumeAfterInterruption = false
+                    self.interruptionResumeTask = nil
+                    return
+                } else if let player = self.player {
+                    let rate = Self.effectivePlaybackRate(self.playbackRate)
+                    player.defaultRate = rate
+                    player.playImmediately(atRate: rate)
+                    self.isPlaying = true
+                    self.updateNowPlayingInfo(for: activeItem)
+                }
+
+                // Final confirmation 1.0s later: if AVPlayer/FFmpeg/EQ STILL hasn't moved, reload the local track
+                // cleanly from disk and jump right back to the exact timestamp where Siri paused it.
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled,
+                      !self.userDidPause,
+                      !self.isAudioInterrupted,
+                      let reloadItem = self.currentItem,
+                      reloadItem.relativePath == targetPath else {
+                    return
+                }
+                let afterSecondCheck = self.livePlaybackTimeNow()
+                if Self.needsFrozenPlaybackRecovery(
+                    beforeTime: resumeAt,
+                    afterTime: afterSecondCheck,
+                    userDidPause: self.userDidPause,
+                    isAudioInterrupted: self.isAudioInterrupted
+                ) {
+                    self.interruptionResumeTask = nil
+                    self.shouldResumeAfterInterruption = false
+                    if !reloadItem.relativePath.hasPrefix("__remote__/") {
+                        DebugLogBuffer.shared.append("MJRM reloading local track at \(String(format: "%.1f", resumeAt))s after stalled interruption resume")
+                        _ = self.tryActivatePlaybackAudioSession()
+                        let reloaded = self.play(reloadItem, inPlaylist: self.activePlaylistID, offlineScope: self.activeOfflineScope)
+                        if reloaded && resumeAt > 0.5 {
+                            self.seek(to: resumeAt)
+                        }
+                    } else {
+                        self.recoverFailedRemoteTrackPlayback(for: reloadItem)
+                    }
+                    return
+                } else {
+                    self.currentTime = afterSecondCheck
+                    self.isPlaying = true
+                    self.updateNowPlayingInfo(for: reloadItem)
+                }
+            } else {
+                self.currentTime = afterFirstCheck
+                self.isPlaying = true
+                self.updateNowPlayingInfo(for: activeItem)
+                DebugLogBuffer.shared.append("MJRM resumed cleanly after audio interruption (advancing past \(String(format: "%.1f", afterFirstCheck))s)")
+            }
+
             self.interruptionResumeTask = nil
-            // Keep UI honest if iOS refused audio session activation after retries.
+            // Keep UI honest if iOS ultimately refused audio playback after all recovery passes.
             if self.playerIsRunning != true {
                 self.isPlaying = false
                 if let current = self.currentItem {

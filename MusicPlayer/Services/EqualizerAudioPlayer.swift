@@ -364,18 +364,19 @@ final class EqualizerAudioPlayer {
         stopProgressTimer()
     }
 
-    func resume() {
+    func resume(forceReschedule: Bool = false) {
         guard let file = currentFile else { return }
+        let resumeFrom = (currentTime >= duration && duration > 0) ? 0 : max(0, currentTime)
         do {
+            let engineWasStopped = !engine.isRunning
             rebuildGraphIfNeeded()
             if deckFormat(isDeckA: activeDeckIsA) == nil {
                 let format = file.processingFormat
-                let resumeFrom = currentTime
                 try connectActiveDeck(format: format, forceReconnect: true)
                 timePitchNode.rate = playbackRate
                 engine.prepare()
                 try engine.start()
-                scheduleSegment(fromSeconds: resumeFrom)
+                _ = scheduleSegment(fromSeconds: resumeFrom)
                 activeNode.volume = 1.0
                 activeNode.play()
             } else {
@@ -383,9 +384,14 @@ final class EqualizerAudioPlayer {
                     engine.prepare()
                     try engine.start()
                 }
-                if !activeNode.isPlaying {
-                    if currentTime >= duration && duration > 0 {
-                        scheduleSegment(fromSeconds: 0)
+                // After an iOS audio interruption (e.g. Siri / phone call / Bluetooth HFP->A2DP switch),
+                // AVAudioEngine stops and AVAudioPlayerNode's render timeline/scheduled segment can be
+                // flushed even though `activeNode.play()` flips `isPlaying = true` with frozen time and
+                // silence. Always re-schedule the segment from `resumeFrom` whenever the engine had stopped
+                // or `forceReschedule` was requested.
+                if engineWasStopped || forceReschedule || !activeNode.isPlaying {
+                    if engineWasStopped || forceReschedule || (currentTime >= duration && duration > 0) {
+                        _ = scheduleSegment(fromSeconds: resumeFrom)
                     }
                     activeNode.volume = 1.0
                     activeNode.play()
@@ -402,6 +408,18 @@ final class EqualizerAudioPlayer {
             needsGraphRebuild = true
             stopProgressTimer()
         }
+    }
+
+    /// Rebuilds the AVAudioEngine graph from scratch and resumes cleanly at `seconds`.
+    /// Used when an interruption (such as Siri over Bluetooth) leaves the audio hardware clock frozen.
+    @discardableResult
+    func forceRecoverPlayback(at seconds: Double) -> Bool {
+        guard currentFile != nil else { return false }
+        let clamped = duration > 0 ? min(max(seconds, 0), max(0, duration - 0.25)) : max(0, seconds)
+        currentTime = clamped
+        needsGraphRebuild = true
+        resume(forceReschedule: true)
+        return isEngineActive
     }
 
     func stop() {
