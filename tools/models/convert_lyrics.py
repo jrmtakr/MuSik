@@ -41,6 +41,7 @@ text_decoder.SDPA_IMPL = _sdpa.Cat
 if part == "MelSpectrogram":
     test_audio_encoder.TEST_WHISPER_VERSION = "lyrics-src"
     mel = test_audio_encoder.TestWhisperMelSpectrogram
+    test_utils.CoreMLTestsMixin.setUpClass = classmethod(lambda cls: None)   # runs the model, which needs a Mac
     mel.setUpClass()
     model = test_utils._create_coreml_model(mel.test_torch_model, mel.test_torch_inputs, mel.test_output_names)
     outputs, inputs, answer = mel.test_output_names, test_utils._create_coreml_inputs(mel.test_torch_inputs), mel.test_torch_output

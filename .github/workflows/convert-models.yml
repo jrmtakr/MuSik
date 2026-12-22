@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
+      fail-fast: false
       matrix: { part: [AudioEncoder, TextDecoder, MelSpectrogram] }
     steps:
       - uses: actions/checkout@v4
