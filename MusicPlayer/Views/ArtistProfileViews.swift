@@ -1250,6 +1250,10 @@ struct LookupTabView: View {
 
     @State private var query = ""
     @State private var results = LookupCatalogResults(artists: [], albums: [], songs: [])
+    @State private var otherSections: [LookupOtherSection] = []
+    @State private var isSearchingOther = false
+    /// The search the "Other" section belongs to; nil while it doesn't apply (no search, or a genre search).
+    @State private var otherQuery: String?
     @State private var isSearching = false
     @State private var searchTask: Task<Void, Never>?
     @State private var busySongID: String?
@@ -1296,7 +1300,7 @@ struct LookupTabView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 40)
-                    } else if results.isEmpty {
+                    } else if results.isEmpty && otherSections.isEmpty && !isSearchingOther {
                         VStack(spacing: 10) {
                             Image(systemName: "magnifyingglass")
                                 .font(.title2)
@@ -1313,6 +1317,7 @@ struct LookupTabView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 36)
+                        lookupOtherSection
                     } else {
                         liveResultsContent
                     }
@@ -1527,6 +1532,214 @@ struct LookupTabView: View {
                 lookupAlbumsSection
             }
         }
+
+        lookupOtherSection
+    }
+
+    /// Unofficial uploads, always below the official results and grouped by where they were posted.
+    @ViewBuilder
+    private var lookupOtherSection: some View {
+        if let otherQuery {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("Other")
+                            .font(.headline)
+                        if isSearchingOther {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                    Text(LookupOtherResultsService.isVersionSearch(otherQuery)
+                        ? "Slowed, sped up and nightcore versions"
+                        : "Unofficial and unreleased uploads")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                // YouTube and SoundCloud always offer their full search; other sources appear only with a match.
+                ForEach(LookupOtherSource.allCases, id: \.self) { source in
+                    let uploads = otherSections.first { $0.source == source }?.uploads ?? []
+                    if !uploads.isEmpty || source != .internetArchive {
+                        lookupOtherSourceCard(source: source, uploads: uploads, query: otherQuery)
+                    }
+                }
+            }
+        }
+    }
+
+    private func otherSourceColor(_ source: LookupOtherSource) -> Color {
+        switch source {
+        case .youtube: return .red
+        case .soundcloud: return .orange
+        case .internetArchive: return .teal
+        }
+    }
+
+    private func lookupOtherSourceCard(source: LookupOtherSource, uploads: [LookupOtherUpload], query: String) -> some View {
+        let tint = otherSourceColor(source)
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: source.systemImage)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(tint)
+                    .frame(width: 26, height: 26)
+                    .background(tint.opacity(0.16), in: Circle())
+                Text(source.displayName)
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            ForEach(uploads) { upload in
+                lookupOtherRow(upload)
+                Divider().padding(.leading, 68)
+            }
+
+            Button {
+                AppHaptics.selection()
+                isSearchFocused = false
+                SystemActionRouter.shared.pendingBrowserURLString = source.searchPageURL(for: query)?.absoluteString
+            } label: {
+                HStack(spacing: 6) {
+                    Text(uploads.isEmpty ? "Search \(source.displayName)" : "More on \(source.displayName)")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption.weight(.bold))
+                }
+                .foregroundStyle(tint)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 11)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens the full search in the browser")
+        }
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private func lookupOtherRow(_ upload: LookupOtherUpload) -> some View {
+        let labels = upload.trackLabels
+        let localMatch = LookupOtherResultsService.savedCopy(of: upload)
+        let details = [
+            upload.uploader.isEmpty ? nil : upload.uploader,
+            upload.durationSeconds.map { MediaTimeFormatter.format($0) },
+            LookupOtherResultsService.playCountText(upload.playCount)
+        ].compactMap { $0 }.joined(separator: " • ")
+
+        return HStack(spacing: 8) {
+            Button {
+                if let localMatch {
+                    _ = mediaManager.play(localMatch)
+                    showPlayerSheet = true
+                    return
+                }
+                if busySongID == upload.id {
+                    showPlayerSheet = true
+                    return
+                }
+                mediaManager.preparePendingRemoteTrack(
+                    title: labels.title,
+                    artist: labels.artist,
+                    artworkURL: upload.artworkURL,
+                    durationSeconds: upload.durationSeconds
+                )
+                showPlayerSheet = true
+                busySongID = upload.id
+                Task {
+                    _ = await trendingService.playArtistTrackAdFree(
+                        title: labels.title,
+                        artist: labels.artist,
+                        artworkURL: upload.artworkURL,
+                        expectedDurationSeconds: upload.durationSeconds,
+                        exactUpload: upload
+                    )
+                    if busySongID == upload.id { busySongID = nil }
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    AsyncImage(url: upload.artworkURL) { img in
+                        img.resizable().scaledToFill()
+                    } placeholder: {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.secondary.opacity(0.2))
+                            .overlay {
+                                Image(systemName: "music.note")
+                                    .foregroundStyle(.secondary)
+                            }
+                    }
+                    .frame(width: 44, height: 44)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(upload.rawTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if localMatch != nil {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                        Text(details)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            CatalogSongMenuButton(
+                title: labels.title,
+                artist: labels.artist,
+                artworkURL: upload.artworkURL,
+                durationSeconds: upload.durationSeconds,
+                localMatch: localMatch,
+                isBusy: busySongID == upload.id,
+                exactUpload: upload,
+                onStartRadio: {
+                    showPlayerSheet = true
+                    busySongID = upload.id
+                    Task {
+                        _ = await trendingService.startRadioFromCatalogTrack(
+                            title: labels.title,
+                            artist: labels.artist,
+                            artworkURL: upload.artworkURL,
+                            durationSeconds: upload.durationSeconds,
+                            exactUpload: upload
+                        )
+                        if busySongID == upload.id { busySongID = nil }
+                    }
+                },
+                onGoToArtist: labels.artist.isEmpty ? nil : {
+                    navigateToArtistName = labels.artist
+                },
+                onSaveOffline: {
+                    Task {
+                        busySongID = upload.id
+                        mediaManager.statusMessage = "Saving Offline: \(labels.title)"
+                        _ = await trendingService.downloadArtistTrackOffline(
+                            title: labels.title,
+                            artist: labels.artist,
+                            downloader: downloader,
+                            expectedDurationSeconds: upload.durationSeconds,
+                            exactUpload: upload
+                        )
+                        if busySongID == upload.id { busySongID = nil }
+                    }
+                }
+            )
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
     }
 
     @ViewBuilder
@@ -2049,11 +2262,14 @@ struct LookupTabView: View {
 
     private func scheduleSearch(for text: String, immediate: Bool = false) {
         searchTask?.cancel()
+        isSearchingOther = false
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else {
             isSearching = false
             results = LookupCatalogResults(artists: [], albums: [], songs: [])
             displayedGenreTracks = []
+            otherSections = []
+            otherQuery = nil
             return
         }
         isSearching = true
@@ -2062,16 +2278,50 @@ struct LookupTabView: View {
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
             guard !Task.isCancelled else { return }
+            // "blinding lights slowed" gets "Other" on its own; official results return only if that finds nothing.
+            let isVersionSearch = LookupOtherResultsService.isVersionSearch(trimmed)
+            if isVersionSearch {
+                results = LookupCatalogResults(artists: [], albums: [], songs: [])
+                displayedGenreTracks = []
+                await searchOther(query: trimmed, officialSongs: [])
+                guard !Task.isCancelled, otherSections.isEmpty else { return }
+                isSearching = true
+            }
             let found = await trendingService.searchCatalog(query: trimmed)
             guard !Task.isCancelled else { return }
             results = found
             displayedGenreTracks = found.genreTracks
             isSearching = false
+            // A genre name such as "Rock" isn't a song search, so unofficial uploads would only be noise.
+            let showsOther = found.genreMatch == nil
+            otherSections = []
+            otherQuery = showsOther ? trimmed : nil
+            isSearchingOther = showsOther && !isVersionSearch
             // Speculatively pre-warm the top 2 visible Lookup / Genre songs so tapping them is nearly instant on 5G.
             let warmSource = !found.genreTracks.isEmpty ? found.genreTracks : found.songs
             let toWarm = warmSource.prefix(2).map { ($0.title, $0.artistName, $0.durationSeconds) }
             trendingService.prewarmTopTracks(toWarm)
+
+            guard isSearchingOther else { return }
+            // Runs only after the official results are on screen, and waits out further typing.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            await searchOther(query: trimmed, officialSongs: found.songs)
         }
+    }
+
+    @MainActor
+    private func searchOther(query: String, officialSongs: [LookupSongMatch]) async {
+        otherSections = []
+        otherQuery = query
+        isSearchingOther = true
+        isSearching = false
+        await LookupOtherResultsService.search(query: query, officialSongs: officialSongs) { sections in
+            guard !Task.isCancelled else { return }
+            otherSections = sections
+        }
+        guard !Task.isCancelled else { return }
+        isSearchingOther = false
     }
 }
 
@@ -2088,6 +2338,8 @@ struct CatalogSongMenuButton: View {
     let durationSeconds: Double?
     let localMatch: MediaItem?
     let isBusy: Bool
+    /// Set for uploads in Lookup's "Other" section, so every action uses that upload and not a lookalike.
+    var exactUpload: LookupOtherUpload? = nil
     let onStartRadio: () -> Void
     let onGoToArtist: (() -> Void)?
     let onSaveOffline: () -> Void
@@ -2106,7 +2358,8 @@ struct CatalogSongMenuButton: View {
                         artist: artist,
                         playNext: true,
                         downloader: downloader,
-                        expectedDurationSeconds: durationSeconds
+                        expectedDurationSeconds: durationSeconds,
+                        exactUpload: exactUpload
                     )
                 } label: {
                     Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
@@ -2119,7 +2372,8 @@ struct CatalogSongMenuButton: View {
                         artist: artist,
                         playNext: false,
                         downloader: downloader,
-                        expectedDurationSeconds: durationSeconds
+                        expectedDurationSeconds: durationSeconds,
+                        exactUpload: exactUpload
                     )
                 } label: {
                     Label("Add to Queue", systemImage: "text.append")
@@ -2164,7 +2418,8 @@ struct CatalogSongMenuButton: View {
                                             artist: artist,
                                             downloader: downloader,
                                             targetPlaylistID: playlist.id,
-                                            expectedDurationSeconds: durationSeconds
+                                            expectedDurationSeconds: durationSeconds,
+                                            exactUpload: exactUpload
                                         )
                                     }
                                 }
