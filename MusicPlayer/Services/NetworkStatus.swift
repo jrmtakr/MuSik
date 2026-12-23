@@ -43,6 +43,12 @@ final class NetworkStatus: @unchecked Sendable {
         monitor.start(queue: DispatchQueue(label: "musejrm.network-status"))
     }
 
+    var isConnected: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return satisfied
+    }
+
     /// True on cellular data (or Low Data Mode).
     var isOnCellular: Bool {
         lock.lock()

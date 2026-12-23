@@ -5689,7 +5689,9 @@ final class MediaManager {
         title: String,
         artist: String?,
         expectedDuration: Double? = nil,
-        videoID: String? = nil
+        videoID: String? = nil,
+        excluding excludedPaths: Set<String> = [],
+        in candidates: [MediaItem]? = nil
     ) -> MediaItem? {
         if let vid = videoID?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty,
            let byVID = existingMediaItem(forVideoID: vid) {
@@ -5697,7 +5699,7 @@ final class MediaManager {
         }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return nil }
-        for candidate in items {
+        for candidate in candidates ?? items where !excludedPaths.contains(candidate.relativePath) {
             guard ArtistDatabase.matchesOfflineCatalogTrack(
                 itemTitle: candidate.displayTitle,
                 itemArtist: candidate.artist,
