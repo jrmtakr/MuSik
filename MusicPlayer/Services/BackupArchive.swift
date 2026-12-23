@@ -399,19 +399,23 @@ enum BackupArchive {
         case 8:
             #if canImport(Compression)
             // Used when a backup was unpacked and zipped again on a computer.
-            var writeError: Error?
-            do {
-                let filter = try OutputFilter(.decompress, using: .zlib) { data in
-                    guard let data, !data.isEmpty else { return }
-                    do { try save(data) } catch { writeError = error; throw error }
-                }
-                try eachChunk { try filter.write($0) }
-                try filter.finalize()
-            } catch let error where error is CancellationError {
-                throw error
-            } catch {
-                throw writeError ?? ArchiveError.damaged(name)
+            var unpacked: [Data] = []
+            func damagedOnFailure(_ body: () throws -> Void) throws {
+                do { try body() } catch { throw ArchiveError.damaged(name) }
             }
+            func saveUnpacked() throws {
+                for piece in unpacked { try save(piece) }
+                unpacked.removeAll()
+            }
+            let filter = try OutputFilter(.decompress, using: .zlib) { piece in
+                if let piece { unpacked.append(piece) }
+            }
+            try eachChunk { chunk in
+                try damagedOnFailure { try filter.write(chunk) }
+                try saveUnpacked()
+            }
+            try damagedOnFailure { try filter.finalize() }
+            try saveUnpacked()
             #else
             throw ArchiveError.unsupported(name)
             #endif
