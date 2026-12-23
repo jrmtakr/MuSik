@@ -9,6 +9,7 @@ on:
         default: 'macos-15'
   push:
     branches: [ main, master, 'claude/**' ]
+    paths-ignore: [ 'FolderTest/**', '.github/workflows/**' ]
 
 jobs:
   build-ipa:

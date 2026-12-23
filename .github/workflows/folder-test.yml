@@ -1,0 +1,59 @@
+name: Folder test
+
+# Builds the small test app that compares ways to get group songs to friends. Must not reach main.
+on:
+  push:
+    branches: [ 'claude/project-thread-f3vpz6' ]
+    paths: [ 'FolderTest/**', '.github/workflows/folder-test.yml' ]
+
+concurrency:
+  group: folder-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test 2>&1 | tee test.log | grep -E "error|TEXT|(passed|failed) \(|Executed|Fatal"; grep -q "with 0 failures" test.log
+        working-directory: FolderTest
+
+  app:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: FolderTest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen generate
+      - name: Test on a simulator
+        run: |
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; devs=[x['udid'] for k,v in sorted(d.items(), reverse=True) for x in v if 'iPhone' in x.get('name','')]; print(devs[0])")
+          echo "SIM_ID=$SIM_ID" >> "$GITHUB_ENV"
+          xcodebuild -project FolderTest.xcodeproj -scheme FolderTest -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO test
+      - name: Take pictures of the screens
+        run: |
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID"
+          xcrun simctl install "$SIM_ID" build/dd/Build/Products/Debug-iphonesimulator/MuseTest.app
+          xcrun simctl launch "$SIM_ID" com.personal.musejrm.foldertest -demo
+          sleep 8
+          xcrun simctl io "$SIM_ID" screenshot build/main.png
+      - name: Build the app file
+        run: |
+          xcodebuild -project FolderTest.xcodeproj -scheme FolderTest -configuration Release -destination 'generic/platform=iOS' \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} CODE_SIGNING_ALLOWED=NO archive -archivePath build/MuseTest.xcarchive
+          mkdir -p build/Payload
+          cp -R build/MuseTest.xcarchive/Products/Applications/MuseTest.app build/Payload/
+          codesign --force --deep --sign - --timestamp=none build/Payload/MuseTest.app
+          cd build && zip -qry MuseTest.ipa Payload && ls -l MuseTest.ipa
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: MuseTest
+          path: |
+            FolderTest/build/MuseTest.ipa
+            FolderTest/build/main.png
