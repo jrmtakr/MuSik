@@ -13,7 +13,10 @@ struct StorageManagerView: View {
     )
     @State private var isShrinkingVideos = false
     @State private var shrinkProgressText: String?
-    @State private var showCleanAllConfirm = false
+    @State private var clearableDownloads: [MediaItem] = []
+    @State private var clearableSongs: [MediaItem] = []
+    @State private var showClearDownloadsConfirm = false
+    @State private var showClearEverythingConfirm = false
     @State private var lastActionSummary: String?
 
     private let ageOptions: [(label: String, days: Int)] = [
@@ -64,13 +67,13 @@ struct StorageManagerView: View {
                 }
 
                 HStack {
-                    Label("Un-liked Auto-Cached", systemImage: "sparkles")
+                    Label("Un-liked Songs", systemImage: "sparkles")
                         .foregroundStyle(.orange)
                     Spacer()
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(formatBytes(breakdown.cleanableUnlikedBytes))
                             .font(.subheadline.weight(.semibold))
-                        Text("\(breakdown.cleanableUnlikedCount) tracks • Safe to clean")
+                        Text("\(breakdown.cleanableUnlikedCount) songs • Not protected")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -113,18 +116,57 @@ struct StorageManagerView: View {
                 }
             }
 
-            Section("Quick Cleanup") {
+            Section {
                 Button(role: .destructive) {
-                    showCleanAllConfirm = true
+                    refresh()
+                    showClearDownloadsConfirm = true
                 } label: {
                     HStack {
                         Label("Clear All Un-liked Caches Now", systemImage: "trash")
                         Spacer()
-                        Text(formatBytes(breakdown.cleanableUnlikedBytes))
+                        Text(formatBytes(totalBytes(clearableDownloads)))
                             .font(.caption.weight(.semibold))
                     }
                 }
-                .disabled(breakdown.cleanableUnlikedCount == 0)
+                .disabled(clearableDownloads.isEmpty)
+                .confirmationDialog(
+                    "Delete \(songCount(clearableDownloads.count)) (\(formatBytes(totalBytes(clearableDownloads))))?",
+                    isPresented: $showClearDownloadsConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("Delete \(songCount(clearableDownloads.count))", role: .destructive) {
+                        clear(clearableDownloads, includingPossibleImports: false)
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Only songs MuseJRM knows it downloaded. Liked, playlist and queued songs stay, and so does anything that might be your own import.")
+                }
+
+                if possibleImportCount > 0 {
+                    Button(role: .destructive) {
+                        refresh()
+                        showClearEverythingConfirm = true
+                    } label: {
+                        HStack {
+                            Label("Clear Un-liked Songs, Including Possible Imports", systemImage: "exclamationmark.triangle")
+                            Spacer()
+                            Text(formatBytes(totalBytes(clearableSongs)))
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                    .confirmationDialog(
+                        "Delete \(songCount(clearableSongs.count)) (\(formatBytes(totalBytes(clearableSongs)))), including possible imports?",
+                        isPresented: $showClearEverythingConfirm,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Delete \(songCount(clearableSongs.count))", role: .destructive) {
+                            clear(clearableSongs, includingPossibleImports: true)
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("\(possibleImportCount) of these might be files you imported yourself. MuseJRM can't get those back. Liked, playlist and queued songs stay.")
+                    }
+                }
 
                 if breakdown.videoCount > 0 {
                     Button {
@@ -153,29 +195,41 @@ struct StorageManagerView: View {
                         .font(.caption)
                         .foregroundStyle(.green)
                 }
+            } header: {
+                Text("Quick Cleanup")
+            } footer: {
+                if possibleImportCount > 0 {
+                    Text("Songs downloaded by older versions of MuseJRM look the same as songs you imported, so they count as possible imports.")
+                }
             }
         }
         .navigationTitle("Storage & Auto-Cleanup")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { refresh() }
-        .confirmationDialog(
-            "Clear \(breakdown.cleanableUnlikedCount) un-liked cached tracks (\(formatBytes(breakdown.cleanableUnlikedBytes)))?",
-            isPresented: $showCleanAllConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Clear Un-liked Caches", role: .destructive) {
-                let res = mediaManager.cleanUnlikedStorage(deleteAllUnliked: true)
-                lastActionSummary = "Cleared \(res.removedCount) un-liked tracks, freed \(formatBytes(res.freedBytes)). All Liked & Playlist songs kept."
-                refresh()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Every song you pressed Like on and every song in your playlists will stay untouched.")
-        }
+    }
+
+    private var possibleImportCount: Int {
+        clearableSongs.count - clearableDownloads.count
+    }
+
+    private func clear(_ songs: [MediaItem], includingPossibleImports: Bool) {
+        let result = mediaManager.clearUnlikedItems(songs, includingPossibleImports: includingPossibleImports)
+        lastActionSummary = "Deleted \(songCount(result.removedCount)), freed \(formatBytes(result.freedBytes)). Liked, playlist and queued songs kept."
+        refresh()
+    }
+
+    private func songCount(_ count: Int) -> String {
+        count == 1 ? "1 song" : "\(count) songs"
+    }
+
+    private func totalBytes(_ songs: [MediaItem]) -> Int64 {
+        songs.reduce(0) { $0 + $1.fileSize }
     }
 
     private func refresh() {
         breakdown = mediaManager.storageBreakdown()
+        clearableDownloads = mediaManager.clearableUnlikedItems(includingPossibleImports: false)
+        clearableSongs = mediaManager.clearableUnlikedItems(includingPossibleImports: true)
     }
 
     private func shrinkAllVideos() async {

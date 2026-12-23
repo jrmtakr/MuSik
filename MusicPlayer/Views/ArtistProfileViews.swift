@@ -1263,6 +1263,11 @@ struct LookupTabView: View {
     @State private var results = LookupCatalogResults(artists: [], albums: [], songs: [])
     @State private var otherSections: [LookupOtherSection] = []
     @State private var isSearchingOther = false
+    /// Saved songs that match the search, best first. Rows already shown under Songs are left out when drawing.
+    @State private var savedMatches: [LookupSavedSongs.Match] = []
+    /// By official song id: the paths of saved songs that share its name but are another recording.
+    @State private var otherSavedVersions: [String: Set<String>] = [:]
+    @State private var versionCheckTask: Task<Void, Never>?
     /// The search the "Other" section belongs to; nil while it doesn't apply (no search, or a genre search).
     @State private var otherQuery: String?
     @State private var isSearching = false
@@ -1311,7 +1316,8 @@ struct LookupTabView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 40)
-                    } else if results.isEmpty && otherSections.isEmpty && !isSearchingOther {
+                    } else if results.isEmpty && otherSections.isEmpty && !isSearchingOther
+                        && visibleSavedSongs.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "magnifyingglass")
                                 .font(.title2)
@@ -1347,6 +1353,8 @@ struct LookupTabView: View {
             .onChange(of: query) { _, newValue in
                 scheduleSearch(for: newValue)
             }
+            .onDisappear { versionCheckTask?.cancel() }
+            .songMenuHost(openArtistPage: { navigateToArtistName = $0 })
             .navigationDestination(item: $navigateToArtistName) { artistName in
                 ArtistProfileView(artistName: artistName, showPlayerSheet: $showPlayerSheet)
                     .onAppear { trendingService.recordLookupArtist(artistName) }
@@ -1539,6 +1547,7 @@ struct LookupTabView: View {
                 lookupArtistsSection
             case .songs:
                 lookupSongsSection
+                savedSongsSection
             case .albums:
                 lookupAlbumsSection
             }
@@ -1547,10 +1556,180 @@ struct LookupTabView: View {
         lookupOtherSection
     }
 
+    // MARK: On your phone
+
+    /// The saved copy that a tap on an official song plays. Copies found to be another recording don't count.
+    private func savedCopy(of song: LookupSongMatch, in candidates: [MediaItem]? = nil) -> MediaItem? {
+        if let upload = song.exactUpload, let copy = LookupOtherResultsService.savedCopy(of: upload),
+           candidates?.contains(where: { $0.relativePath == copy.relativePath }) ?? true {
+            return copy
+        }
+        return mediaManager.findVerifiedLocalMatch(
+            title: song.title,
+            artist: song.artistName,
+            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(song.durationSeconds),
+            excluding: otherSavedVersions[song.id] ?? [],
+            in: candidates
+        )
+    }
+
+    /// Saved songs that the official results don't already show. An artist search that found something lists only
+    /// the saved songs whose title fits, so it doesn't fill up with the artist's saved songs.
+    private var visibleSavedSongs: [MediaItem] {
+        guard !savedMatches.isEmpty, displayedGenreTracks.isEmpty else { return [] }
+        let paths = savedMatches.filter { $0.isNamedByTitle || results.isEmpty }.map(\.path)
+        guard !paths.isEmpty else { return [] }
+        let itemsByPath = Dictionary(
+            mediaManager.items.lazy.filter { paths.contains($0.relativePath) }.map { ($0.relativePath, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let missing = paths.compactMap { itemsByPath[$0] }.filter { item in
+            !results.songs.contains { savedCopy(of: $0, in: [item]) != nil }
+        }
+        return Array(missing.prefix(LookupSavedSongs.maxRows))
+    }
+
+    @ViewBuilder
+    private var savedSongsSection: some View {
+        let songs = visibleSavedSongs
+        if !songs.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("On your phone")
+                    .font(.headline)
+
+                VStack(spacing: 0) {
+                    ForEach(songs, id: \.relativePath) { item in
+                        savedSongRow(item)
+                        if item.relativePath != songs.last?.relativePath {
+                            Divider().padding(.leading, 68)
+                        }
+                    }
+                }
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+    }
+
+    private func savedSongRow(_ item: MediaItem) -> some View {
+        let sharesOfficialName = results.songs.contains {
+            LookupSavedSongs.sharesName(savedTitle: item.displayTitle, savedArtist: item.artist, with: $0)
+        }
+        let isThisYear = Calendar.current.isDate(item.dateAdded, equalTo: .now, toGranularity: .year)
+        let day = Date.FormatStyle.dateTime.month(.abbreviated).day()
+        let details = [
+            item.hasKnownArtist ? item.displayArtist : item.uploaderName,
+            item.formattedDuration,
+            "Saved \(item.dateAdded.formatted(isThisYear ? day : day.year()))"
+        ].compactMap { $0 }.joined(separator: " • ")
+        func play() {
+            _ = mediaManager.play(item)
+            showPlayerSheet = true
+        }
+
+        return HStack(spacing: 8) {
+            Button(action: play) {
+                HStack(spacing: 12) {
+                    MediaArtworkView(
+                        item: item,
+                        image: mediaManager.thumbnails[item.relativePath],
+                        cornerRadius: 8,
+                        iconSize: 18
+                    )
+                    .frame(width: 44, height: 44)
+                    .onAppear { mediaManager.ensureThumbnailLoaded(for: item) }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(item.displayTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                            if sharesOfficialName {
+                                Text("Your version")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.green)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.16), in: Capsule())
+                                    .fixedSize()
+                            }
+                        }
+                        Text(details)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            LocalSongMenuButton(item: item, onPlay: play)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+
+    @MainActor
+    private func findSavedSongs(for query: String) async -> [LookupSavedSongs.Match] {
+        let candidates = mediaManager.items.map(LookupSavedSongs.Candidate.init)
+        let search = Task.detached(priority: .userInitiated) {
+            LookupSavedSongs.matches(candidates, query: query)
+        }
+        return await withTaskCancellationHandler { await search.value } onCancel: { search.cancel() }
+    }
+
+    /// Other recordings already known from an earlier search, so both versions show right away.
+    @MainActor
+    private func knownOtherVersions(for songs: [LookupSongMatch]) -> [String: Set<String>] {
+        var known: [String: Set<String>] = [:]
+        for song in songs {
+            var excluded = Set<String>()
+            while let copy = mediaManager.findVerifiedLocalMatch(
+                title: song.title,
+                artist: song.artistName,
+                expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(song.durationSeconds),
+                excluding: excluded
+            ) {
+                let key = LookupSavedSongs.verdictKey(saved: copy, song: song)
+                guard let verdict = LookupSavedSongs.knownVerdict(forKey: key), verdict != .same else { break }
+                excluded.insert(copy.relativePath)
+            }
+            if !excluded.isEmpty { known[song.id] = excluded }
+        }
+        return known
+    }
+
+    /// Compares saved copies with the official songs on screen, one at a time. Until a copy is known to be another
+    /// recording it counts as the same song, so ordinary results don't jump around.
+    @MainActor
+    private func checkSavedVersions(of songs: [LookupSongMatch]) {
+        versionCheckTask?.cancel()
+        guard NetworkStatus.shared.isConnected, !NetworkStatus.shared.isConstrained else { return }
+        versionCheckTask = Task(priority: .utility) { @MainActor in
+            // Leaves the connection to the first tap and to "Other".
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            for song in songs {
+                while !Task.isCancelled, let copy = savedCopy(of: song) {
+                    let verdict = await LookupSavedSongs.compare(saved: copy, with: song)
+                    guard !Task.isCancelled else { return }
+                    guard verdict != .same,
+                          otherSavedVersions[song.id, default: []].insert(copy.relativePath).inserted else { break }
+                }
+            }
+        }
+    }
+
     /// Unofficial uploads, always below the official results and grouped by where they were posted.
     @ViewBuilder
     private var lookupOtherSection: some View {
-        if let otherQuery {
+        // Without a connection there is nothing to find and nowhere for "More" to go.
+        if let otherQuery, NetworkStatus.shared.isConnected || !otherSections.isEmpty {
+            let shownAbove = Set(visibleSavedSongs.map(\.relativePath))
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
@@ -1570,7 +1749,10 @@ struct LookupTabView: View {
 
                 // YouTube and SoundCloud always offer their full search; other sources appear only with a match.
                 ForEach(LookupOtherSource.allCases, id: \.self) { source in
-                    let uploads = otherSections.first { $0.source == source }?.uploads ?? []
+                    let uploads = (otherSections.first { $0.source == source }?.uploads ?? []).filter { upload in
+                        shownAbove.isEmpty
+                            || !(LookupOtherResultsService.savedCopy(of: upload).map { shownAbove.contains($0.relativePath) } ?? false)
+                    }
                     if !uploads.isEmpty || source != .internetArchive {
                         lookupOtherSourceCard(source: source, uploads: uploads, query: otherQuery)
                     }
@@ -1877,8 +2059,8 @@ struct LookupTabView: View {
 
                 VStack(spacing: 0) {
                     ForEach(Array(results.songs.enumerated()), id: \.element.id) { idx, song in
-                        let localMatch = song.exactUpload.flatMap { LookupOtherResultsService.savedCopy(of: $0) }
-                            ?? offlineSongMatch(title: song.title, artist: song.artistName, expectedDuration: song.durationSeconds)
+                        let localMatch = savedCopy(of: song)
+                        let otherVersions = otherSavedVersions[song.id] ?? []
                         HStack(spacing: 8) {
                             Button {
                                 if let localMatch {
@@ -1904,7 +2086,8 @@ struct LookupTabView: View {
                                         artist: song.artistName,
                                         artworkURL: song.artworkURL,
                                         expectedDurationSeconds: song.durationSeconds,
-                                        exactUpload: song.exactUpload
+                                        exactUpload: song.exactUpload,
+                                        otherSavedVersions: otherVersions
                                     )
                                     if busySongID == song.id {
                                         busySongID = nil
@@ -1958,6 +2141,8 @@ struct LookupTabView: View {
                                 localMatch: localMatch,
                                 isBusy: busySongID == song.id,
                                 exactUpload: song.exactUpload,
+                                otherSavedVersions: otherVersions,
+                                onPlayOfficial: { playOfficialVersion(song) },
                                 onStartRadio: {
                                     showPlayerSheet = true
                                     busySongID = song.id
@@ -2005,6 +2190,28 @@ struct LookupTabView: View {
                 }
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
+        }
+    }
+
+    /// Plays what is online now even though a saved copy exists. The saved copy stays as it is.
+    private func playOfficialVersion(_ song: LookupSongMatch) {
+        mediaManager.preparePendingRemoteTrack(
+            title: song.title,
+            artist: song.artistName,
+            artworkURL: song.artworkURL,
+            durationSeconds: song.durationSeconds
+        )
+        showPlayerSheet = true
+        busySongID = song.id
+        Task {
+            _ = await trendingService.playArtistTrackAdFree(
+                title: song.title,
+                artist: song.artistName,
+                artworkURL: song.artworkURL,
+                expectedDurationSeconds: song.durationSeconds,
+                exactUpload: song.exactUpload
+            )
+            if busySongID == song.id { busySongID = nil }
         }
     }
 
@@ -2278,6 +2485,7 @@ struct LookupTabView: View {
 
     private func scheduleSearch(for text: String, immediate: Bool = false) {
         searchTask?.cancel()
+        versionCheckTask?.cancel()
         isSearchingOther = false
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else {
@@ -2286,6 +2494,8 @@ struct LookupTabView: View {
             displayedGenreTracks = []
             otherSections = []
             otherQuery = nil
+            savedMatches = []
+            otherSavedVersions = [:]
             return
         }
         isSearching = true
@@ -2296,7 +2506,11 @@ struct LookupTabView: View {
             guard !Task.isCancelled else { return }
             // "blinding lights slowed" gets "Other" on its own; official results return only if that finds nothing.
             let isVersionSearch = LookupOtherResultsService.isVersionSearch(trimmed)
+            async let savedSearch = findSavedSongs(for: trimmed)
             if isVersionSearch {
+                let saved = await savedSearch
+                guard !Task.isCancelled else { return }
+                savedMatches = saved
                 results = LookupCatalogResults(artists: [], albums: [], songs: [])
                 displayedGenreTracks = []
                 await searchOther(query: trimmed, officialSongs: [])
@@ -2304,7 +2518,10 @@ struct LookupTabView: View {
                 isSearching = true
             }
             let found = await trendingService.searchCatalog(query: trimmed)
+            let saved = await savedSearch
             guard !Task.isCancelled else { return }
+            savedMatches = saved
+            otherSavedVersions = knownOtherVersions(for: found.songs)
             results = found
             displayedGenreTracks = found.genreTracks
             isSearching = false
@@ -2317,6 +2534,7 @@ struct LookupTabView: View {
             let warmSource = !found.genreTracks.isEmpty ? found.genreTracks : found.songs
             let toWarm = warmSource.prefix(2).map { ($0.title, $0.artistName, $0.durationSeconds) }
             trendingService.prewarmTopTracks(toWarm)
+            checkSavedVersions(of: found.songs)
 
             guard isSearchingOther else { return }
             // Runs only after the official results are on screen, and waits out further typing.
@@ -2335,6 +2553,7 @@ struct LookupTabView: View {
         await LookupOtherResultsService.search(query: query, officialSongs: officialSongs, onOfficialSongs: { songs in
             guard !Task.isCancelled else { return }
             results = results.addingOfficialUploads(songs, query: query)
+            checkSavedVersions(of: results.songs)
         }) { sections in
             guard !Task.isCancelled else { return }
             otherSections = sections
@@ -2359,6 +2578,9 @@ struct CatalogSongMenuButton: View {
     let isBusy: Bool
     /// Set for uploads in Lookup's "Other" section, so every action uses that upload and not a lookalike.
     var exactUpload: LookupOtherUpload? = nil
+    /// Saved songs with this name that are another recording, so no action here picks one of them.
+    var otherSavedVersions: Set<String> = []
+    var onPlayOfficial: (() -> Void)? = nil
     let onStartRadio: () -> Void
     let onGoToArtist: (() -> Void)?
     let onSaveOffline: () -> Void
@@ -2370,6 +2592,18 @@ struct CatalogSongMenuButton: View {
                 .frame(width: 34, height: 34)
         } else {
             Menu {
+                if localMatch != nil, let onPlayOfficial {
+                    Button {
+                        AppHaptics.selection()
+                        onPlayOfficial()
+                    } label: {
+                        Text("Play the official version")
+                        Text("Tapping the song plays your saved copy")
+                        Image(systemName: "play.circle")
+                    }
+                    Divider()
+                }
+
                 Button {
                     AppHaptics.selection()
                     trendingService.queueCatalogTrack(
@@ -2378,7 +2612,8 @@ struct CatalogSongMenuButton: View {
                         playNext: true,
                         downloader: downloader,
                         expectedDurationSeconds: durationSeconds,
-                        exactUpload: exactUpload
+                        exactUpload: exactUpload,
+                        otherSavedVersions: otherSavedVersions
                     )
                 } label: {
                     Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
@@ -2392,7 +2627,8 @@ struct CatalogSongMenuButton: View {
                         playNext: false,
                         downloader: downloader,
                         expectedDurationSeconds: durationSeconds,
-                        exactUpload: exactUpload
+                        exactUpload: exactUpload,
+                        otherSavedVersions: otherSavedVersions
                     )
                 } label: {
                     Label("Add to Queue", systemImage: "text.append")

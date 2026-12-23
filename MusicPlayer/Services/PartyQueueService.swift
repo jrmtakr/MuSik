@@ -574,7 +574,6 @@ final class PartyQueueService {
                    artist: entry.artist,
                    expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(entry.durationSeconds)
                ) {
-                MediaManager.shared.setSourceVideoID(resolvedVID, for: item)
                 let vidEvt = PartyQueueEventPayload(
                     id: UUID(),
                     senderID: deviceSenderID,

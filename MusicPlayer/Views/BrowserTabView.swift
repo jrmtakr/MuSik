@@ -1638,7 +1638,10 @@ struct BrowserTabView: View {
                 isResolvingYouTubeCache = false
                 if let vid = activeCacheVideoID ?? currentYouTubeVideoID {
                     cachedMediaByYouTubeID[vid] = cachedItem.id
-                    mediaManager.setSourceVideoID(vid, for: cachedItem)
+                    // Another download can finish while this page is open; it keeps the ID it was saved with.
+                    if mediaManager.sourceVideoID(for: cachedItem) == nil {
+                        mediaManager.setSourceVideoID(vid, for: cachedItem)
+                    }
                 }
                 activeCacheVideoID = nil
                 cachingOverlayTitle = nil

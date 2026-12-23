@@ -508,7 +508,6 @@ final class GroupPlaylistService {
                     artist: track.artist,
                     expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(track.durationSeconds)
                 ) {
-                    MediaManager.shared.setSourceVideoID(resolvedVID, for: item)
                     let updateEvt = GroupPlaylistEventPayload(
                         id: UUID(),
                         senderID: deviceSenderID,

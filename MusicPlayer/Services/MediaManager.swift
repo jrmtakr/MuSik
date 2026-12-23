@@ -53,6 +53,9 @@ final class MediaManager {
         var artist: String?
         var coverFileName: String?
         var sourceVideoID: String?
+        /// The upload this file was downloaded from, set when the app saves the download. `sourceVideoID` alone doesn't
+        /// prove that: older versions also filled it in on imported files, from a search by title and artist.
+        var downloadedVideoID: String?
         var isArtistVerified: Bool?
         var verifiedArtist: String?
         var genre: String?
@@ -132,6 +135,9 @@ final class MediaManager {
     var customMetadataByPath: [String: CustomTrackMetadata] = [:]
     @ObservationIgnored private var lastPlayedAtByPath: [String: Date] = [:]
     @ObservationIgnored private var didUserClearQueueThisSession = false
+    /// Second copies of a recording that Shuffle All left out, each with the copy it queued instead.
+    @ObservationIgnored private var shuffleAllSkippedCopies: [String: String] = [:]
+    @ObservationIgnored private var copyComparisonTask: Task<Void, Never>?
 
     var currentItem: MediaItem? {
         didSet {
@@ -1715,6 +1721,7 @@ final class MediaManager {
                 let relFolder = folderPath.isEmpty ? destURL.lastPathComponent : "\(folderPath)/\(destURL.lastPathComponent)"
                 if conflictAction == .overwrite, FileManager.default.fileExists(atPath: destURL.path) {
                     clearCachedMetadata(underRelativePrefix: relFolder)
+                    forgetDownloadSource { $0.hasPrefix(relFolder + "/") }
                     try FileManager.default.removeItem(at: destURL)
                 }
 
@@ -1752,6 +1759,7 @@ final class MediaManager {
             Self.ensureLockScreenReadableProtection(at: destURL)
             let rel = folderPath.isEmpty ? destURL.lastPathComponent : "\(folderPath)/\(destURL.lastPathComponent)"
             lastPlayedAtByPath[rel] = Date()
+            forgetDownloadSource { $0 == rel }
             if conflictAction == .overwrite {
                 durationsByPath.removeValue(forKey: rel)
                 metadataLoadedPaths.remove(rel)
@@ -1888,6 +1896,7 @@ final class MediaManager {
             try FileManager.default.moveItem(at: tempURL, to: destURL)
             Self.ensureLockScreenReadableProtection(at: destURL)
             let rel = folderPath.isEmpty ? destURL.lastPathComponent : "\(folderPath)/\(destURL.lastPathComponent)"
+            forgetDownloadSource { $0 == rel }
             if conflictAction == .overwrite {
                 durationsByPath.removeValue(forKey: rel)
                 metadataLoadedPaths.remove(rel)
@@ -2118,12 +2127,14 @@ final class MediaManager {
         } else {
             resumePlaylistTrackPath = nil
         }
-        if isShuffleEnabled && !fromDiscoverQueue && resetExhaustedShuffle {
+        if isShuffleEnabled && !fromDiscoverQueue {
             let queuePaths = activeQueue.map(\.relativePath)
             let key = shuffleContextKey
-            if shuffleBag.contextKey != key || shuffleBag.isCycleExhausted(forContextKey: key) {
+            if resetExhaustedShuffle,
+               shuffleBag.contextKey != key || shuffleBag.isCycleExhausted(forContextKey: key) {
                 shuffleBag.reset()
             }
+            // Songs played from Playing Next count as played too, so shuffle doesn't deal them again afterwards.
             shuffleBag.sync(queue: queuePaths, current: item.relativePath, contextKey: key)
         }
         recordRecent(item.relativePath)
@@ -2789,6 +2800,11 @@ final class MediaManager {
             }
         }
         currentItem = adoptedItem
+        // It's playing now, so it shouldn't also be waiting in Playing Next, unless it was put there by hand.
+        if upNextPaths.contains(adoptedItem.relativePath), !manualQueuePaths.contains(adoptedItem.relativePath) {
+            upNextPaths.removeAll { $0 == adoptedItem.relativePath }
+            saveLibraryState()
+        }
         updateNowPlayingInfo(for: adoptedItem)
         // The saved song is analyzed before library songs waiting in the background.
         SongIdentificationService.shared.prioritize(adoptedItem)
@@ -4317,7 +4333,12 @@ final class MediaManager {
                 return scoped
             }
         }
-        return items
+        guard !shuffleAllSkippedCopies.isEmpty else { return items }
+        let currentPath = currentItem?.relativePath
+        return items.filter { item in
+            guard item.relativePath != currentPath, let kept = shuffleAllSkippedCopies[item.relativePath] else { return true }
+            return itemsByPath[kept] == nil
+        }
     }
 
     var upNextItems: [MediaItem] {
@@ -4394,7 +4415,19 @@ final class MediaManager {
         return nil
     }
 
+    /// What plays after Playing Next. Songs still waiting in Playing Next aren't listed a second time.
     var continuePlayingItems: [MediaItem] {
+        let upcoming = upcomingContextItems
+        guard !upNextPaths.isEmpty else { return upcoming }
+        let queued = Set(upNextPaths)
+        return upcoming.filter { item in
+            if queued.contains(item.relativePath) { return false }
+            guard let kept = shuffleAllSkippedCopies[item.relativePath] else { return true }
+            return !queued.contains(kept)
+        }
+    }
+
+    private var upcomingContextItems: [MediaItem] {
         let queue = activeQueue
         guard !queue.isEmpty else { return [] }
         if isShuffleEnabled {
@@ -4441,12 +4474,54 @@ final class MediaManager {
 
     func reshuffleQueueWithAllCachedMedia() {
         let currentRel = currentItem?.relativePath
-        let pool = items.map(\.relativePath).filter { $0 != currentRel }.shuffled()
+        let lookalikes = SavedSongCopies.lookalikes(
+            in: items,
+            duration: { $0.durationSeconds ?? durationsByPath[$0.relativePath] },
+            rank: { item in
+                if item.relativePath == currentRel { return 4 }
+                return (likedPaths.contains(item.relativePath) ? 2 : 0) + (item.isVideo ? 0 : 1)
+            }
+        )
+        // A shared name and length isn't enough: an artist's old version may be saved next to the new one. Only copies
+        // whose sound was compared are left out, and the rest are compared in the background.
+        var skipped: [String: String] = [:]
+        var uncompared: [SavedSongCopies.Pair] = []
+        for pair in lookalikes {
+            switch SavedSongCopies.knownAnswer(for: pair) {
+            case true?: skipped[pair.copy.relativePath] = pair.kept.relativePath
+            case false?: break
+            case nil: uncompared.append(pair)
+            }
+        }
+        shuffleAllSkippedCopies = skipped
+        copyComparisonTask?.cancel()
+        copyComparisonTask = uncompared.isEmpty ? nil : Task { @MainActor [weak self] in
+            for pair in uncompared {
+                let isSame = await SavedSongCopies.compare(pair)
+                guard !Task.isCancelled, let self else { return }
+                if isSame { self.leaveCopyOutOfShuffleAll(pair) }
+            }
+        }
+        let pool = items.map(\.relativePath)
+            .filter { $0 != currentRel && shuffleAllSkippedCopies[$0] == nil }
+            .shuffled()
         manualQueuePaths = []
         didUserClearQueueThisSession = false
         upNextPaths = pool
         saveLibraryState()
         statusMessage = "Randomized queue (\(pool.count) items)"
+    }
+
+    private func leaveCopyOutOfShuffleAll(_ pair: SavedSongCopies.Pair) {
+        let copy = pair.copy.relativePath
+        // A song that's playing or was queued by hand stays.
+        guard itemsByPath[pair.kept.relativePath] != nil,
+              currentItem?.relativePath != copy,
+              !manualQueuePaths.contains(copy) else { return }
+        shuffleAllSkippedCopies[copy] = pair.kept.relativePath
+        guard upNextPaths.contains(copy) else { return }
+        upNextPaths.removeAll { $0 == copy }
+        saveLibraryState()
     }
 
     func addToNextPlay(_ item: MediaItem, afterPaths: Set<String> = []) {
@@ -4554,9 +4629,20 @@ final class MediaManager {
 
     func clearUpNext() {
         didUserClearQueueThisSession = true
+        copyComparisonTask?.cancel()
+        copyComparisonTask = nil
+        shuffleAllSkippedCopies = [:]
         upNextPaths.removeAll()
         manualQueuePaths.removeAll()
         saveLibraryState()
+    }
+
+    /// True for the song that's streaming now or one streamed just before it. Its saved copy shouldn't be queued:
+    /// it would play a second time.
+    func wasJustStreamed(videoID: String?) -> Bool {
+        guard let videoID, !videoID.isEmpty else { return false }
+        if currentItem?.relativePath.hasPrefix("__remote__/") == true, remoteTrackSourceVideoID == videoID { return true }
+        return listeningHistory.prefix(5).contains { $0.relativePath == nil && $0.sourceVideoID == videoID }
     }
 
     private func popNextQueuedItem() -> MediaItem? {
@@ -4995,6 +5081,8 @@ final class MediaManager {
         customMetadataByPath[path]
     }
 
+    /// For a file the app just downloaded. Never pass an ID found by searching: a shared title and artist can belong
+    /// to another recording.
     func setSourceVideoID(_ videoID: String?, for item: MediaItem) {
         guard let raw = videoID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
         var entry = customMetadataByPath[item.relativePath] ?? CustomTrackMetadata()
@@ -5014,6 +5102,37 @@ final class MediaManager {
 
     func sourceVideoID(for item: MediaItem) -> String? {
         customMetadataByPath[item.relativePath]?.sourceVideoID
+    }
+
+    /// The upload this file is known to come from. Nil for imported files, and for downloads saved before the app
+    /// kept track of it.
+    func confirmedVideoID(forPath path: String) -> String? {
+        guard let entry = customMetadataByPath[path] else { return nil }
+        return Self.confirmedVideoID(in: entry)
+    }
+
+    static func confirmedVideoID(in entry: CustomTrackMetadata) -> String? {
+        guard let id = entry.downloadedVideoID, !id.isEmpty, id == entry.sourceVideoID else { return nil }
+        return id
+    }
+
+    /// Whether a file may stand in for the upload its saved ID names. An unconfirmed ID can be an old guess, so it
+    /// doesn't count on files that can't have come from YouTube: it never serves MP3, WAV or FLAC.
+    static func canStandIn(path: String, entry: CustomTrackMetadata) -> Bool {
+        if confirmedVideoID(in: entry) != nil { return true }
+        let youTubeFormats: Set<String> = ["m4a", "m4b", "mp4", "webm", "ogg", "opus", "movpkg"]
+        return entry.title?.isEmpty == false
+            && youTubeFormats.contains((path as NSString).pathExtension.lowercased())
+    }
+
+    /// A file the person just put here replaces whatever was downloaded under that name.
+    private func forgetDownloadSource(where isReplaced: (String) -> Bool) {
+        for (path, entry) in customMetadataByPath
+        where isReplaced(path) && (entry.sourceVideoID != nil || entry.downloadedVideoID != nil) {
+            customMetadataByPath[path]?.sourceVideoID = nil
+            customMetadataByPath[path]?.downloadedVideoID = nil
+            videoIDIndexValid = false
+        }
     }
 
     @discardableResult
@@ -5543,10 +5662,11 @@ final class MediaManager {
         for (relPath, meta) in customMetadataByPath {
             guard let vid = meta.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !vid.isEmpty,
-                  let item = byPath[relPath] else {
+                  let item = byPath[relPath],
+                  Self.canStandIn(path: relPath, entry: meta) else {
                 continue
             }
-            if map[vid] == nil {
+            if map[vid] == nil || Self.confirmedVideoID(in: meta) != nil {
                 map[vid] = item
             }
         }
@@ -5562,7 +5682,8 @@ final class MediaManager {
             if let cleanVID = meta.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines),
                !cleanVID.isEmpty,
                itemsByPath[relPath] != nil,
-               vidIndex[cleanVID] == nil {
+               Self.canStandIn(path: relPath, entry: meta),
+               vidIndex[cleanVID] == nil || Self.confirmedVideoID(in: meta) != nil {
                 vidIndex[cleanVID] = relPath
             }
         }
@@ -5602,15 +5723,18 @@ final class MediaManager {
         title: String,
         artist: String?,
         expectedDuration: Double? = nil,
-        videoID: String? = nil
+        videoID: String? = nil,
+        excluding excludedPaths: Set<String> = [],
+        in candidates: [MediaItem]? = nil
     ) -> MediaItem? {
         if let vid = videoID?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty,
-           let byVID = existingMediaItem(forVideoID: vid) {
+           let byVID = existingMediaItem(forVideoID: vid),
+           !excludedPaths.contains(byVID.relativePath) {
             return byVID
         }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return nil }
-        for candidate in items {
+        for candidate in candidates ?? items where !excludedPaths.contains(candidate.relativePath) {
             guard ArtistDatabase.matchesOfflineCatalogTrack(
                 itemTitle: candidate.displayTitle,
                 itemArtist: candidate.artist,
@@ -5803,7 +5927,10 @@ final class MediaManager {
         if let cleanArtist, !cleanArtist.isEmpty { entry.artist = cleanArtist }
         if let resolvedUploader { entry.uploaderName = resolvedUploader }
         if let resolvedTags { entry.releaseTags = resolvedTags }
-        if let cleanVID, !cleanVID.isEmpty { entry.sourceVideoID = cleanVID }
+        if let cleanVID, !cleanVID.isEmpty {
+            entry.sourceVideoID = cleanVID
+            entry.downloadedVideoID = cleanVID
+        }
         if isVerifiedCatalogMetadata {
             entry.metadataVerifiedByCatalog = true
             if let cleanArtist, !cleanArtist.isEmpty {
@@ -5842,7 +5969,8 @@ final class MediaManager {
         items.insert(newItem, at: 0)
         itemsByPath[relPath] = newItem
         fileNameIndexValid = false
-        if videoIDIndexValid, let cleanVID, !cleanVID.isEmpty, videoIDToRelativePath[cleanVID] == nil {
+        if videoIDIndexValid, let cleanVID, !cleanVID.isEmpty,
+           videoIDToRelativePath[cleanVID].map({ confirmedVideoID(forPath: $0) == nil }) ?? true {
             videoIDToRelativePath[cleanVID] = relPath
         }
 
@@ -5872,7 +6000,8 @@ final class MediaManager {
            activeOfflineScope == nil,
            !DiscoverQueueService.isPlayingFromDiscoverQueueSync,
            !upNextPaths.contains(relPath),
-           currentItem?.relativePath != relPath {
+           currentItem?.relativePath != relPath,
+           !wasJustStreamed(videoID: cleanVID) {
             upNextPaths.append(relPath)
         }
 
@@ -6686,25 +6815,49 @@ final class MediaManager {
         )
     }
 
-    /// Deletes un-liked, non-playlist tracks matching the age/cap limits (or all un-liked non-playlist tracks if both are 0).
+    /// The songs a manual clear would delete: not liked, not in a playlist, and not playing, queued or being identified.
+    /// Songs the app has no record of downloading might be the person's own files, which can't be downloaded
+    /// again, so they're left out unless asked for.
+    func clearableUnlikedItems(includingPossibleImports: Bool) -> [MediaItem] {
+        let playlistSet = allPlaylistMemberPaths
+        let protectedSet = activeProtectedStoragePaths
+        return items.filter { item in
+            !likedPaths.contains(item.relativePath)
+                && !playlistSet.contains(item.relativePath)
+                && !protectedSet.contains(item.relativePath)
+                && (includingPossibleImports || confirmedVideoID(forPath: item.relativePath) != nil)
+        }
+    }
+
+    /// Deletes the songs the person agreed to clear. Each one is checked again first, so a song that was liked
+    /// or queued in the meantime stays, and a song that wasn't in the count they saw is never deleted.
+    @discardableResult
+    func clearUnlikedItems(
+        _ agreed: [MediaItem],
+        includingPossibleImports: Bool
+    ) -> (removedCount: Int, freedBytes: Int64) {
+        let agreedPaths = Set(agreed.map(\.relativePath))
+        return deleteItems(
+            clearableUnlikedItems(includingPossibleImports: includingPossibleImports)
+                .filter { agreedPaths.contains($0.relativePath) }
+        )
+    }
+
+    /// Deletes un-liked, non-playlist tracks matching the age/cap limits.
     /// Liked songs, playlist songs, queued tracks, and active/identifying tracks are NEVER deleted.
     @discardableResult
     func cleanUnlikedStorage(
         olderThanDays: Int? = nil,
         maxBytes: Int64? = nil,
-        deleteAllUnliked: Bool = false,
         automaticOnly: Bool = false
     ) -> (removedCount: Int, freedBytes: Int64) {
         let playlistSet = allPlaylistMemberPaths
         let protectedSet = activeProtectedStoragePaths
         let activePath = currentItem?.relativePath
         let candidates: [StorageCandidateInfo] = items.compactMap { item in
-            // During automatic background launch cleanup, never silently delete user-imported local files
-            // (files with no remote sourceVideoID); only auto-evict cached online downloads.
-            if automaticOnly {
-                let vid = customMetadataByPath[item.relativePath]?.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if vid.isEmpty { return nil }
-            }
+            // Automatic cleanup only removes files the app is sure it downloaded. A saved video ID isn't enough:
+            // older versions also put one on imported files, which can't be downloaded again.
+            if automaticOnly, confirmedVideoID(forPath: item.relativePath) == nil { return nil }
             let vals = try? item.fileURL.resourceValues(forKeys: [.creationDateKey])
             let activityDate = max(
                 lastPlayedAtByPath[item.relativePath] ?? .distantPast,
@@ -6718,27 +6871,15 @@ final class MediaManager {
             )
         }
 
-        let pathsToRemove: [String]
-        if deleteAllUnliked {
-            pathsToRemove = candidates
-                .filter {
-                    !likedPaths.contains($0.relativePath)
-                        && !playlistSet.contains($0.relativePath)
-                        && !protectedSet.contains($0.relativePath)
-                        && $0.relativePath != activePath
-                }
-                .map(\.relativePath)
-        } else {
-            pathsToRemove = Self.selectAutoCleanupCandidates(
-                items: candidates,
-                likedPaths: likedPaths,
-                playlistPaths: playlistSet,
-                currentlyPlayingPath: activePath,
-                maxAgeDays: olderThanDays ?? AppSettings.autoCleanUnlikedAgeDaysValue,
-                maxCacheBytes: maxBytes ?? AppSettings.autoCleanUnlikedMaxBytes,
-                protectedPaths: protectedSet
-            )
-        }
+        let pathsToRemove = Self.selectAutoCleanupCandidates(
+            items: candidates,
+            likedPaths: likedPaths,
+            playlistPaths: playlistSet,
+            currentlyPlayingPath: activePath,
+            maxAgeDays: olderThanDays ?? AppSettings.autoCleanUnlikedAgeDaysValue,
+            maxCacheBytes: maxBytes ?? AppSettings.autoCleanUnlikedMaxBytes,
+            protectedPaths: protectedSet
+        )
 
         guard !pathsToRemove.isEmpty else { return (0, 0) }
         let removeSet = Set(pathsToRemove)
@@ -8298,7 +8439,7 @@ final class MediaManager {
             if activePlaylistID != nil {
                 resumePlaylistTrackPath = nextItem.relativePath
             }
-            if isShuffleEnabled && !candidate.fromUserQueue {
+            if isShuffleEnabled {
                 shuffleBag.sync(
                     queue: activeQueue.map(\.relativePath),
                     current: nextItem.relativePath,

@@ -666,7 +666,7 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
         return landmarks
     }
 
-    private static func decodeMono11kSamples(from url: URL) -> [Float]? {
+    static func decodeMono11kSamples(from url: URL) -> [Float]? {
         guard let prepared = SongAudioListener.prepareReadableAudioFile(for: url) else { return nil }
         defer {
             if let cleanupURL = prepared.cleanupURL {
