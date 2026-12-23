@@ -216,6 +216,34 @@ enum RecordingComparison {
         return Double(matching) >= Double(judged) * matchingShareNeeded
     }
 
+    /// Stricter check for two whole songs, second by second, so one changed verse or line makes them different.
+    /// Uncertain cases count as different. Nil when there's too little sound to judge.
+    static func isSameThroughout(_ a: [Float], _ b: [Float]) -> Bool? {
+        let sampleLength = min(sampleRate * 30, a.count / 2)
+        guard sampleLength >= sampleRate * 5, b.count >= sampleLength else { return nil }
+        let sampleStart = (a.count - sampleLength) / 2
+        guard let found = bestOffset(of: Array(a[sampleStart..<sampleStart + sampleLength]), in: b) else { return nil }
+        let shift = found - sampleStart
+
+        var judged = 0
+        for start in stride(from: max(0, -shift), through: min(a.count, b.count - shift) - sampleRate, by: sampleRate) {
+            guard let similarity = bestSimilarity(a, start, b, start + shift) else {
+                // Quiet in one song only, such as vocals added over a pause.
+                if loudness(b, start + shift) > 1e-5 { return false }
+                continue
+            }
+            judged += 1
+            if similarity < 0.95 { return false }
+        }
+        return judged >= 10 ? true : nil
+    }
+
+    private static func loudness(_ samples: [Float], _ start: Int) -> Double {
+        var energy = 0.0
+        for i in start..<start + sampleRate { energy += Double(samples[i] * samples[i]) }
+        return energy / Double(sampleRate)
+    }
+
     /// Similarity of one second of audio, from 0 to 1, allowing for the coarse alignment being slightly off.
     private static func bestSimilarity(_ a: [Float], _ aStart: Int, _ b: [Float], _ bStart: Int) -> Double? {
         let count = sampleRate

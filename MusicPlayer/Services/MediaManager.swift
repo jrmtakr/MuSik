@@ -132,8 +132,9 @@ final class MediaManager {
     var customMetadataByPath: [String: CustomTrackMetadata] = [:]
     @ObservationIgnored private var lastPlayedAtByPath: [String: Date] = [:]
     @ObservationIgnored private var didUserClearQueueThisSession = false
-    /// Second copies of a song that Shuffle All left out, each with the copy it queued instead.
+    /// Second copies of a recording that Shuffle All left out, each with the copy it queued instead.
     @ObservationIgnored private var shuffleAllSkippedCopies: [String: String] = [:]
+    @ObservationIgnored private var copyComparisonTask: Task<Void, Never>?
 
     var currentItem: MediaItem? {
         didSet {
@@ -4465,51 +4466,9 @@ final class MediaManager {
         saveLibraryState()
     }
 
-    /// Files that are the same song as another file in `items` (same title and artist, lengths within 2 s), each
-    /// mapped to the copy to keep. Remixes, live takes, sped-up edits and clean versions keep their own place.
-    static func repeatedCopies(
-        in items: [MediaItem],
-        duration: (MediaItem) -> Double?,
-        rank: (MediaItem) -> Int
-    ) -> [String: String] {
-        let maxLengthGap = 2.0
-        typealias Song = (item: MediaItem, seconds: Double)
-        var byArtist: [String: [Song]] = [:]
-        for item in items {
-            guard let artist = item.artist, !ArtistDatabase.isUnknownArtistPlaceholder(artist),
-                  let seconds = duration(item), seconds.isFinite, seconds > 0 else { continue }
-            let key = ArtistDatabase.normalizeLookupKey(artist)
-            if !key.isEmpty { byArtist[key, default: []].append((item, seconds)) }
-        }
-
-        var result: [String: String] = [:]
-        for group in byArtist.values where group.count > 1 {
-            // Cleaning titles is slow, so only songs with a near-identical length to another one are compared.
-            let sorted = group.sorted { $0.seconds < $1.seconds }
-            let close = sorted.indices.filter { i in
-                (i > 0 && sorted[i].seconds - sorted[i - 1].seconds <= maxLengthGap)
-                    || (i + 1 < sorted.count && sorted[i + 1].seconds - sorted[i].seconds <= maxLengthGap)
-            }.map { sorted[$0] }
-
-            var keptByTitle: [String: [Song]] = [:]
-            for song in close.sorted(by: { rank($0.item) > rank($1.item) }) {
-                let core = ArtistDatabase.normalizedMatchCoreTitle(song.item.displayTitle)
-                guard !core.isEmpty else { continue }
-                let words = ArtistDatabase.normalizeLookupKey(song.item.displayTitle).split(separator: " ")
-                let title = words.contains("clean") ? core + "|clean" : core
-                if let kept = keptByTitle[title]?.first(where: { abs($0.seconds - song.seconds) <= maxLengthGap }) {
-                    result[song.item.relativePath] = kept.item.relativePath
-                } else {
-                    keptByTitle[title, default: []].append(song)
-                }
-            }
-        }
-        return result
-    }
-
     func reshuffleQueueWithAllCachedMedia() {
         let currentRel = currentItem?.relativePath
-        shuffleAllSkippedCopies = Self.repeatedCopies(
+        let lookalikes = SavedSongCopies.lookalikes(
             in: items,
             duration: { $0.durationSeconds ?? durationsByPath[$0.relativePath] },
             rank: { item in
@@ -4517,6 +4476,26 @@ final class MediaManager {
                 return (likedPaths.contains(item.relativePath) ? 2 : 0) + (item.isVideo ? 0 : 1)
             }
         )
+        // A shared name and length isn't enough: an artist's old version may be saved next to the new one. Only copies
+        // whose sound was compared are left out, and the rest are compared in the background.
+        var skipped: [String: String] = [:]
+        var uncompared: [SavedSongCopies.Pair] = []
+        for pair in lookalikes {
+            switch SavedSongCopies.knownAnswer(for: pair) {
+            case true?: skipped[pair.copy.relativePath] = pair.kept.relativePath
+            case false?: break
+            case nil: uncompared.append(pair)
+            }
+        }
+        shuffleAllSkippedCopies = skipped
+        copyComparisonTask?.cancel()
+        copyComparisonTask = uncompared.isEmpty ? nil : Task { @MainActor [weak self] in
+            for pair in uncompared {
+                let isSame = await SavedSongCopies.compare(pair)
+                guard !Task.isCancelled, let self else { return }
+                if isSame { self.leaveCopyOutOfShuffleAll(pair) }
+            }
+        }
         let pool = items.map(\.relativePath)
             .filter { $0 != currentRel && shuffleAllSkippedCopies[$0] == nil }
             .shuffled()
@@ -4525,6 +4504,18 @@ final class MediaManager {
         upNextPaths = pool
         saveLibraryState()
         statusMessage = "Randomized queue (\(pool.count) items)"
+    }
+
+    private func leaveCopyOutOfShuffleAll(_ pair: SavedSongCopies.Pair) {
+        let copy = pair.copy.relativePath
+        // A song that's playing or was queued by hand stays.
+        guard itemsByPath[pair.kept.relativePath] != nil,
+              currentItem?.relativePath != copy,
+              !manualQueuePaths.contains(copy) else { return }
+        shuffleAllSkippedCopies[copy] = pair.kept.relativePath
+        guard upNextPaths.contains(copy) else { return }
+        upNextPaths.removeAll { $0 == copy }
+        saveLibraryState()
     }
 
     func addToNextPlay(_ item: MediaItem, afterPaths: Set<String> = []) {
@@ -4632,6 +4623,8 @@ final class MediaManager {
 
     func clearUpNext() {
         didUserClearQueueThisSession = true
+        copyComparisonTask?.cancel()
+        copyComparisonTask = nil
         shuffleAllSkippedCopies = [:]
         upNextPaths.removeAll()
         manualQueuePaths.removeAll()

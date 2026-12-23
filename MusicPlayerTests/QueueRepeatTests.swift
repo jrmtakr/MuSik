@@ -9,12 +9,13 @@ final class QueueRepeatTests: XCTestCase {
     func testCopiesOfTheSameSongAreFoundAndTheBestOneIsKept() {
         let video = Self.song("Espresso (Official Video)", artist: "Sabrina Carpenter", seconds: 175.4)
         let audio = Self.song("Espresso", artist: "Sabrina Carpenter", seconds: 175)
-        let copies = MediaManager.repeatedCopies(
+        let pairs = SavedSongCopies.lookalikes(
             in: [video, audio],
             duration: { $0.durationSeconds },
             rank: { $0.relativePath == audio.relativePath ? 1 : 0 }
         )
-        XCTAssertEqual(copies, [video.relativePath: audio.relativePath])
+        XCTAssertEqual(pairs.map(\.copy), [video])
+        XCTAssertEqual(pairs.map(\.kept), [audio])
     }
 
     func testDifferentVersionsAndDifferentSongsAreNotCopies() {
@@ -29,14 +30,39 @@ final class QueueRepeatTests: XCTestCase {
             Self.song("Hello", artist: "Unknown Artist", seconds: 295),
             Self.song("Hello", artist: "Adele", seconds: nil)
         ]
-        let copies = MediaManager.repeatedCopies(in: songs, duration: { $0.durationSeconds }, rank: { _ in 0 })
-        XCTAssertTrue(copies.isEmpty, "\(copies)")
+        let pairs = SavedSongCopies.lookalikes(in: songs, duration: { $0.durationSeconds }, rank: { _ in 0 })
+        XCTAssertTrue(pairs.isEmpty, "\(pairs)")
+    }
+
+    func testOneChangedLineMakesTwoRecordingsDifferent() {
+        let rate = RecordingComparison.sampleRate
+        // Eight random notes a second, so that no two seconds sound alike.
+        func melody(seconds: Int, seed: UInt64) -> [Float] {
+            var state = seed
+            var pitch = 220.0, phase = 0.0
+            return (0..<seconds * rate).map { i in
+                if i % (rate / 8) == 0 {
+                    state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                    pitch = 150 + Double((state >> 33) % 350)
+                }
+                phase += 2 * .pi * pitch / Double(rate)
+                return Float(0.2 * sin(phase))
+            }
+        }
+        let song = melody(seconds: 40, seed: 7)
+        let laterAndQuieter = [Float](repeating: 0, count: rate / 2) + song.map { $0 * 0.6 }
+        XCTAssertEqual(RecordingComparison.isSameThroughout(song, laterAndQuieter), true)
+
+        var newLine = song
+        newLine.replaceSubrange(rate * 4..<rate * 7, with: melody(seconds: 3, seed: 8))
+        XCTAssertEqual(RecordingComparison.isSameThroughout(song, newLine), false)
+        XCTAssertNil(RecordingComparison.isSameThroughout([Float](repeating: 0, count: rate * 40), song))
     }
 
     // MARK: - Playing Next and Continue Playing
 
     @MainActor
-    func testShuffleAllQueuesOneCopyAndContinuePlayingDoesNotRepeatIt() throws {
+    func testShuffleAllKeepsBothVersionsUnlessTheyAreTheSameRecording() throws {
         let manager = MediaManager.shared
         let restore = Self.saveState(of: manager)
         var imported: [MediaItem] = []
@@ -55,8 +81,13 @@ final class QueueRepeatTests: XCTestCase {
         manager.isShuffleEnabled = false
         manager.currentItem = nil
 
+        // Same title, artist and length, but nothing shows that they're the same recording: both play.
         manager.reshuffleQueueWithAllCachedMedia()
+        XCTAssertEqual(manager.upNextPaths.filter(paths.contains).count, 3)
+        XCTAssertTrue(manager.continuePlayingItems.allSatisfy { !paths.contains($0.relativePath) })
 
+        SavedSongCopies.remember(true, for: SavedSongCopies.Pair(copy: imported[1], kept: imported[2]))
+        manager.reshuffleQueueWithAllCachedMedia()
         XCTAssertEqual(manager.upNextPaths.filter(paths.contains).count, 2)
         XCTAssertTrue(manager.continuePlayingItems.allSatisfy { !paths.contains($0.relativePath) })
 
