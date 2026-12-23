@@ -1885,7 +1885,7 @@ final class PartyQueueService {
         link = (partyID, driver)
         liveConnectedPartyID = isHost(of: partyID) ? partyID : nil
         driver.shareSongs { [shelf] in shelf.song($0) }
-        driver.start(network: linkNetwork)
+        driver.start(network: linkNetwork, port: Self.jamPort)
         watchNetwork()
         lastPreparedQueue = nil
         queueChanged(in: partyID)
@@ -1955,6 +1955,15 @@ final class PartyQueueService {
     nonisolated private static func ipv4Router(_ endpoint: NWEndpoint) -> JamEndpoint? {
         guard case .hostPort(host: .ipv4(let address), port: _) = endpoint else { return nil }
         return JamEndpoint(bytes: Array(address.rawValue), port: 5351)
+    }
+
+    /// Picked once per phone, so that a link still works after the app was closed and opened again.
+    private static var jamPort: UInt16 {
+        let key = "musicplayer.party.port"
+        if let saved = UInt16(exactly: UserDefaults.standard.integer(forKey: key)), saved >= 49152 { return saved }
+        let port = UInt16.random(in: 49152...65000)
+        UserDefaults.standard.set(Int(port), forKey: key)
+        return port
     }
 
     private func linkNetworkChanged() {

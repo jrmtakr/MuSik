@@ -77,6 +77,26 @@ final class JamTogetherTests: XCTestCase {
         XCTAssertEqual(sync.step(gap: 0.002, now: 6), .pace(1))
     }
 
+    // MARK: - Routers and invites
+
+    func testReadsWhatARouterSays() {
+        let answer = Data("HTTP/1.1 200 OK\r\nST: x\r\nLOCATION: http://192.168.4.1:5000/root.xml\r\n\r\n".utf8)
+        XCTAssertEqual(JamRouter.description(in: answer, router: "192.168.4.1")?.absoluteString, "http://192.168.4.1:5000/root.xml")
+        XCTAssertNil(JamRouter.description(in: answer, router: "192.168.4.2"), "only the router itself is ever asked")
+        let xml = "<root><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>"
+            + "<controlURL>/ctl</controlURL></service></root>"
+        XCTAssertEqual(JamRouter.services(in: xml), [.init(type: "urn:schemas-upnp-org:service:WANIPConnection:1", control: "/ctl")])
+    }
+
+    func testAnInviteNamesFriendsWhoAreEasyToReach() {
+        let own = JamEndpoint(bytes: [10, 0, 0, 2], port: 50_000)!, open = JamEndpoint(bytes: [8, 8, 4, 4], port: 50_001)!
+        let key = Data(repeating: 7, count: 16)
+        let invite = JamInvite(key: key, peerID: 1, isReply: false, endpoints: [own], others: [.init(id: 2, endpoints: [open])])
+        XCTAssertEqual(JamInvite(encoded: invite.encoded), invite)
+        let plain = JamInvite(key: key, peerID: 1, isReply: false, endpoints: [own])
+        XCTAssertEqual(JamInvite(encoded: plain.encoded), plain)
+    }
+
     // MARK: - Passing songs on
 
     private func pass(size: Int, trip: Double, bytesPerSecond: Double, loss: Double = 0, isBluetooth: Bool = false,

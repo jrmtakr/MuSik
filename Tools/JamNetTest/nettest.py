@@ -4,7 +4,7 @@ def sh(c,ok=False):
     if r.returncode and not ok: print("FAIL",c,r.stderr.strip()); sys.exit(1)
     return r.stdout
 BIN=""+os.path.abspath(os.path.dirname(__file__))+"/.build/debug/jamnode"; KEY="00112233445566778899aabbccddeeff"
-NS=["inet","rh","h","rg","g","rc","m","rf","f"]
+NS=["inet","rh","h","rg","g","rc","m","rf","f","rn","n"]
 def clean():
     for n in NS: sh(f"ip netns pids {n} | xargs -r kill -9; ip netns del {n}",True)
 clean()
@@ -27,7 +27,7 @@ def site(r,c,k,v6=True,nat=True,fw=True,ci="wlan0"):
     rules=FW if fw else ""
     if nat: rules+=f'\ntable ip nat {{ chain p {{ type nat hook postrouting priority 100; oifname "wan" masquerade; }}\n}}'
     sp.run(["ip","netns","exec",r,"nft","-f","-"],input=rules,text=True,check=True)
-site("rh","h",1); site("rg","g",2); site("rf","f",4,v6=False)
+site("rh","h",1); site("rg","g",2); site("rf","f",4,v6=False); site("rn","n",5)
 # m: a second, mobile-data style connection for phone g is added later as interface cell0
 link("inet","torc","rc","wan"); link("rc","lan","g","cell0"); addr("inet","torc","2001:db8:3::1/64"); addr("rc","wan","2001:db8:3::2/64"); addr("rc","lan","2001:db8:3:1::1/64"); addr("g","cell0","2001:db8:3:1::10/64")
 sh("ip -n rc -6 route add default via 2001:db8:3::1; ip -n inet -6 route add 2001:db8:3:1::/64 via 2001:db8:3::2; ip -n g -6 route add default via 2001:db8:3:1::1 dev cell0 metric 4096")
@@ -82,6 +82,19 @@ if sp.run("which miniupnpd",shell=True,capture_output=True).returncode==0:
     t=time.time(); H.do("add "+fi); ts=linked(H,F,8,t); check("IPv4-only phone at home: ONE link is enough",ts is not None,f"{ts and ts-t:.2f}s")
     ts=linked(G,F,1,0); check("mobile-only IPv6 phone and IPv4-only phone can't link",ts is None)
     F.do("pub via-friend"); l,_=G.wait("via-friend",5); check("...but hear each other through the host",l is not None)
+# A guest behind a strict firewall, with a link from a host behind one too. Only the friend's router is open.
+if F:
+    H.do("invite"); time.sleep(.3); l=[l for _,l in H.out if l.startswith("INVITE")][-1].split()[1]
+    N=Node("n","New"); time.sleep(1); t=time.time(); N.do("add "+l); ts=linked(N,F,10,t)
+    check("one link gets a newcomer in through a friend",ts is not None,f"{ts and ts-t:.2f}s")
+    H.do("pub hi-new"); l,_=N.wait("hi-new",5); check("...and they hear the host",l is not None)
+    N.do("quit"); F.do("quit"); time.sleep(1.5); mu.kill(); sh("pkill miniupnpd",True)
+    # The same router, now only speaking UPnP
+    open("/tmp/mu.conf","w").write(conf.replace("enable_natpmp=yes","enable_natpmp=no").replace("enable_pcp_pmp=yes","enable_pcp_pmp=no").replace("enable_upnp=no","enable_upnp=yes"))
+    mu=sp.Popen("ip netns exec rf miniupnpd -d -f /tmp/mu.conf",shell=True,stdout=open("/tmp/mu2.log","w"),stderr=sp.STDOUT); time.sleep(1)
+    F=Node("f","Five","guest",router="192.168.4.1"); time.sleep(4); fi,fe=F.invite(); print("UPnP only",fe)
+    check("UPnP router opened a port",("198.51.4.2" in fe))
+    t=time.time(); H.do("add "+fi); ts=linked(H,F,8,t); check("UPnP home: ONE link is enough",ts is not None,f"{ts and ts-t:.2f}s")
 F and F.do("off"); G.do("off"); time.sleep(.5); print([l for _,l in G.out if "OFFSET" in l],F and [l for _,l in F.out if "OFFSET" in l])
 for n in (H,G,F): n and n.do("quit")
 time.sleep(1); clean()

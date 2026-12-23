@@ -48,6 +48,9 @@ final class JamLinkDriver: @unchecked Sendable {
     private var routerAddress: [UInt8]?
     private var routerPort: UInt16?
     private var routerTries = 0
+    private var door: JamRouter?
+    private var isOpeningDoor = false
+    private var wantedPort: UInt16?
     private var nextRouterAsk: TimeInterval = 0
     private var closed = false
     private var sides: [JamEndpoint: (port: Int, send: (Data) -> Void)] = [:]
@@ -78,9 +81,11 @@ final class JamLinkDriver: @unchecked Sendable {
         core.onPeersChanged = { [unowned self] in onPeersChanged(core.peerList) }
     }
 
-    func start(network: Network) {
+    /// With the same `port` each time, a link sent earlier still leads here after the app was closed.
+    func start(network: Network, port: UInt16? = nil) {
         queue.async { [self] in
             guard timer == nil, !closed else { return }
+            wantedPort = port
             self.network = network
             openSockets()
             lastTick = JamClock.now
@@ -100,6 +105,7 @@ final class JamLinkDriver: @unchecked Sendable {
                 opened = nil
                 routerTries = 0
                 nextRouterAsk = 0
+                door = nil
             }
             openSockets()
         }
@@ -169,7 +175,8 @@ final class JamLinkDriver: @unchecked Sendable {
 
     /// The invite for this phone as it is right now. It stops working when the phone changes networks.
     func invite(isReply: Bool) -> JamInvite {
-        queue.sync { JamInvite(key: key, peerID: core.selfID, isReply: isReply, endpoints: core.ownEndpoints) }
+        queue.sync { JamInvite(key: key, peerID: core.selfID, isReply: isReply, endpoints: core.ownEndpoints,
+                               others: isReply ? [] : core.openFriends) }
     }
 
     /// Says goodbye and closes. The short wait lets the last messages out.
@@ -212,7 +219,7 @@ final class JamLinkDriver: @unchecked Sendable {
                 sockets[id] = makeSocket(id, interface: old.interface, port: old.port)
             }
         }
-        if sockets[Self.wifiPort] == nil { sockets[Self.wifiPort] = makeSocket(Self.wifiPort, interface: nil, port: nil) }
+        if sockets[Self.wifiPort] == nil { sockets[Self.wifiPort] = makeSocket(Self.wifiPort, interface: nil, port: wantedPort) }
         let mobile = network.mobileInterface
         if sockets[Self.mobilePort]?.interface != mobile {
             sockets[Self.mobilePort]?.close()
@@ -229,6 +236,9 @@ final class JamLinkDriver: @unchecked Sendable {
             if id == Self.wifiPort, remote.port == Self.routerService, remote.isIPv4,
                Array(remote.bytes[12...]) == network.router.map({ Array($0.bytes[12...]) }) {
                 routerAnswered(data)
+            } else if id == Self.wifiPort, remote.isIPv4, data.starts(with: Data("HTTP/1.".utf8)),
+                      remote.address == network.router?.address {
+                routerDescribed(data)
             } else {
                 core.receive(data, port: id, from: remote, now: JamClock.now)
             }
@@ -268,6 +278,44 @@ final class JamLinkDriver: @unchecked Sendable {
         ask.u32(seconds)
         if seconds > 0 { socket.send(Data([0, 0]), to: to) } // what's your outside address?
         socket.send(ask.data, to: to)
+        guard seconds > 0 else {
+            if let door {
+                self.door = nil
+                Task { await door.close() }
+            }
+            return
+        }
+        // No answer yet, or this router needed the longer way last time.
+        if routerTries > 1 || door != nil, let search = JamEndpoint(bytes: router.bytes, port: 1900) {
+            socket.send(JamRouter.search(router.address), to: search)
+        }
+    }
+
+    /// The router speaks UPnP. That takes a few questions back and forth.
+    private func routerDescribed(_ answer: Data) {
+        guard !isOpeningDoor, let router = network.router, let main = sockets[Self.wifiPort], let own = main.ownAddress(ipv6: false),
+              let description = JamRouter.description(in: answer, router: router.address) else { return }
+        isOpeningDoor = true
+        let door = door ?? JamRouter(description: description, own: own)
+        let v6 = main.ownAddress(ipv6: true).flatMap { $0.isPublic ? $0 : nil }
+        Task { [weak self] in
+            let outside = await door.open(v6: v6, seconds: 7200)
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                isOpeningDoor = false
+                guard let outside else { return }
+                // The Jam ended or the phone moved on while the router was thinking.
+                guard !closed, network.router == router else {
+                    Task { await door.close() }
+                    return
+                }
+                self.door = door
+                routerTries = 0
+                nextRouterAsk = JamClock.now + 3600
+                opened = (outside, JamClock.now + 7200)
+                updateAddresses()
+            }
+        }
     }
 
     private func routerAnswered(_ data: Data) {
