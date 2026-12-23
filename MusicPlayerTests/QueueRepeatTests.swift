@@ -203,6 +203,56 @@ final class QueueRepeatTests: XCTestCase {
         XCTAssertFalse(manager.items.contains { $0.relativePath == download.relativePath })
     }
 
+    @MainActor
+    func testManualClearNeverDeletesAPossibleImportUnlessAsked() throws {
+        let manager = MediaManager.shared
+        let restore = Self.saveState(of: manager)
+        let savedLikes = manager.likedPaths
+        manager.likedPaths = Set(manager.items.map(\.relativePath))
+        var imported: [MediaItem] = []
+        defer {
+            for item in imported where manager.items.contains(where: { $0.relativePath == item.relativePath }) {
+                manager.delete(item)
+            }
+            manager.likedPaths = savedLikes
+            restore()
+        }
+        func isSaved(_ item: MediaItem) -> Bool {
+            manager.items.contains { $0.relativePath == item.relativePath }
+        }
+        manager.upNextPaths = []
+        manager.manualQueuePaths = []
+        manager.currentItem = nil
+        let own = try Self.importSong("Own File", artist: "Clear Artist", into: manager)
+        let guessed = try Self.importSong("Guessed File", artist: "Clear Artist", into: manager)
+        let download = try Self.importSong("Download", artist: "Clear Artist", videoID: UUID().uuidString, into: manager)
+        let queued = try Self.importSong("Queued", artist: "Clear Artist", videoID: UUID().uuidString, into: manager)
+        let liked = try Self.importSong("Liked", artist: "Clear Artist", videoID: UUID().uuidString, into: manager)
+        imported = [own, guessed, download, queued, liked]
+        manager.setSourceVideoID(UUID().uuidString, for: guessed)
+        manager.upNextPaths = [queued.relativePath]
+        manager.likedPaths.insert(liked.relativePath)
+
+        // What the person is told will be deleted.
+        let downloads = manager.clearableUnlikedItems(includingPossibleImports: false)
+        XCTAssertEqual(downloads.map(\.relativePath), [download.relativePath])
+        let everything = manager.clearableUnlikedItems(includingPossibleImports: true)
+        XCTAssertEqual(
+            Set(everything.map(\.relativePath)),
+            [own.relativePath, guessed.relativePath, download.relativePath]
+        )
+
+        // Even handed the full list, the main choice leaves out possible imports.
+        XCTAssertEqual(manager.clearUnlikedItems(everything, includingPossibleImports: false).removedCount, 1)
+        XCTAssertFalse(isSaved(download))
+        for item in [own, guessed, queued, liked] { XCTAssertTrue(isSaved(item)) }
+
+        // A song that wasn't in the count the person saw stays.
+        XCTAssertEqual(manager.clearUnlikedItems([own], includingPossibleImports: true).removedCount, 1)
+        XCTAssertFalse(isSaved(own))
+        for item in [guessed, queued, liked] { XCTAssertTrue(isSaved(item)) }
+    }
+
     func testAnUnconfirmedIDDoesNotCountOnFormatsYouTubeNeverServes() {
         var entry = MediaManager.CustomTrackMetadata()
         entry.title = "Circles"

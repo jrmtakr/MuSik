@@ -6815,13 +6815,40 @@ final class MediaManager {
         )
     }
 
-    /// Deletes un-liked, non-playlist tracks matching the age/cap limits (or all un-liked non-playlist tracks if both are 0).
+    /// The songs a manual clear would delete: not liked, not in a playlist, and not playing, queued or being identified.
+    /// Songs the app has no record of downloading might be the person's own files, which can't be downloaded
+    /// again, so they're left out unless asked for.
+    func clearableUnlikedItems(includingPossibleImports: Bool) -> [MediaItem] {
+        let playlistSet = allPlaylistMemberPaths
+        let protectedSet = activeProtectedStoragePaths
+        return items.filter { item in
+            !likedPaths.contains(item.relativePath)
+                && !playlistSet.contains(item.relativePath)
+                && !protectedSet.contains(item.relativePath)
+                && (includingPossibleImports || confirmedVideoID(forPath: item.relativePath) != nil)
+        }
+    }
+
+    /// Deletes the songs the person agreed to clear. Each one is checked again first, so a song that was liked
+    /// or queued in the meantime stays, and a song that wasn't in the count they saw is never deleted.
+    @discardableResult
+    func clearUnlikedItems(
+        _ agreed: [MediaItem],
+        includingPossibleImports: Bool
+    ) -> (removedCount: Int, freedBytes: Int64) {
+        let agreedPaths = Set(agreed.map(\.relativePath))
+        return deleteItems(
+            clearableUnlikedItems(includingPossibleImports: includingPossibleImports)
+                .filter { agreedPaths.contains($0.relativePath) }
+        )
+    }
+
+    /// Deletes un-liked, non-playlist tracks matching the age/cap limits.
     /// Liked songs, playlist songs, queued tracks, and active/identifying tracks are NEVER deleted.
     @discardableResult
     func cleanUnlikedStorage(
         olderThanDays: Int? = nil,
         maxBytes: Int64? = nil,
-        deleteAllUnliked: Bool = false,
         automaticOnly: Bool = false
     ) -> (removedCount: Int, freedBytes: Int64) {
         let playlistSet = allPlaylistMemberPaths
@@ -6844,27 +6871,15 @@ final class MediaManager {
             )
         }
 
-        let pathsToRemove: [String]
-        if deleteAllUnliked {
-            pathsToRemove = candidates
-                .filter {
-                    !likedPaths.contains($0.relativePath)
-                        && !playlistSet.contains($0.relativePath)
-                        && !protectedSet.contains($0.relativePath)
-                        && $0.relativePath != activePath
-                }
-                .map(\.relativePath)
-        } else {
-            pathsToRemove = Self.selectAutoCleanupCandidates(
-                items: candidates,
-                likedPaths: likedPaths,
-                playlistPaths: playlistSet,
-                currentlyPlayingPath: activePath,
-                maxAgeDays: olderThanDays ?? AppSettings.autoCleanUnlikedAgeDaysValue,
-                maxCacheBytes: maxBytes ?? AppSettings.autoCleanUnlikedMaxBytes,
-                protectedPaths: protectedSet
-            )
-        }
+        let pathsToRemove = Self.selectAutoCleanupCandidates(
+            items: candidates,
+            likedPaths: likedPaths,
+            playlistPaths: playlistSet,
+            currentlyPlayingPath: activePath,
+            maxAgeDays: olderThanDays ?? AppSettings.autoCleanUnlikedAgeDaysValue,
+            maxCacheBytes: maxBytes ?? AppSettings.autoCleanUnlikedMaxBytes,
+            protectedPaths: protectedSet
+        )
 
         guard !pathsToRemove.isEmpty else { return (0, 0) }
         let removeSet = Set(pathsToRemove)
