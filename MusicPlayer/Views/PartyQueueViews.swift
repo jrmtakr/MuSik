@@ -49,7 +49,7 @@ struct CreatePartyQueueSheet: View {
                     }
                     .disabled(isCreating)
                 } footer: {
-                    Text("Friends scan your code or tap your link. Anyone on the same Wi-Fi sees your Jam automatically.")
+                    Text("Friends scan your code or tap your link. Friends right next to you see your Jam by themselves, even without Wi-Fi. Keep Bluetooth on.")
                 }
             }
             .applyAppTheme()
@@ -84,7 +84,7 @@ struct JoinPartyQueueSheet: View {
         NavigationStack {
             Form {
                 if !partyService.nearbyJams.isEmpty {
-                    Section("Nearby Jams on Wi-Fi") {
+                    Section("Jams near you") {
                         ForEach(partyService.nearbyJams) { nearby in
                             Button {
                                 isJoining = true
@@ -274,7 +274,7 @@ struct JamSessionSheet: View {
                     }
 
                     if !partyService.nearbyJams.isEmpty {
-                        Section("Nearby on Wi-Fi") {
+                        Section("Jams near you") {
                             ForEach(partyService.nearbyJams) { nearby in
                                 Button {
                                     Task {
@@ -282,7 +282,7 @@ struct JamSessionSheet: View {
                                     }
                                 } label: {
                                     HStack {
-                                        Label(nearby.name, systemImage: "wifi")
+                                        Label(nearby.name, systemImage: "dot.radiowaves.left.and.right")
                                         Spacer()
                                         Text("Join")
                                             .font(.caption.weight(.bold))

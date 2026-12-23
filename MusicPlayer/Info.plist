@@ -40,6 +40,8 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>bluetooth-central</string>
+		<string>bluetooth-peripheral</string>
 		<string>fetch</string>
 		<string>processing</string>
 	</array>
@@ -69,6 +71,8 @@
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Import videos from your Photos library and choose custom cover images for tracks and playlists.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>MuseJRM uses Bluetooth to connect you to a friend's Jam when your phones are next to each other, even without Wi-Fi.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Run a local Wi-Fi transfer server and discover nearby MuseJRM Jam sessions.</string>
 	<key>NSBonjourServices</key>

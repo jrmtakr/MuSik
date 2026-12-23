@@ -180,6 +180,8 @@ final class BackgroundWorkCoordinator {
             // Downloading or preparing the speech model: keep the app awake so preparing (about 2 minutes) can
             // finish on the home screen instead of waiting for the app to be opened again.
             || SpeechModelStatus.shared.isBusy
+            // The Jam is playing and this phone's song is still loading. Going quiet here would put the app to sleep.
+            || PartyQueueService.shared.isWaitingForSong
     }
 
     func registerBackgroundTasks() {

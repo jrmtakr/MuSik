@@ -154,6 +154,11 @@ struct JamLinkedPeer: Equatable, Sendable {
 final class JamLinkCore {
     /// Which of this phone's sockets a packet goes through (Wi-Fi, mobile data, a nearby phone).
     typealias PortID = Int
+    /// Ports from here on are single links to one phone next to this one (phone-to-phone Wi-Fi, Bluetooth), not sockets
+    /// that reach the internet. Nobody knocks through those.
+    static let firstSidePort: PortID = 2
+    /// Bluetooth is slow, so it steps back when there's another way that is about as quick.
+    static let bluetoothPort: PortID = 3
 
     // Where things go out. Set before use.
     var send: (PortID, JamEndpoint, Data) -> Void = { _, _, _ in }
@@ -198,6 +203,8 @@ final class JamLinkCore {
         var lastAck: TimeInterval = 0
         var resent: [MessageKey: TimeInterval] = [:]
         var hostClock: (hops: UInt8, offset: TimeInterval)?
+        /// Locked and paused: iOS put the app to sleep, or is about to. Bluetooth still gets through and wakes it.
+        var isResting = false
         /// Everyone this phone says it can reach, and over how many phones.
         var reaches: [JamPeerID: UInt8] = [:]
     }
@@ -223,12 +230,13 @@ final class JamLinkCore {
     private var banned: Set<JamPeerID> = []
     private var removedAt: [JamPeerID: TimeInterval] = [:]
     private var logs: [UInt64: OriginLog] = [:]
-    private var live: [UInt64: (seq: UInt32, body: Data)] = [:]
+    private var live: [UInt64: (seq: UInt32, body: Data, wakes: Bool)] = [:]
     private var liveSeq: UInt32 = 0
     private var localEndpoints: [JamEndpoint] = []
     private var seenAs: [(endpoint: JamEndpoint, at: TimeInterval)] = []
     private var now: TimeInterval = 0
     private var left = false
+    private var isResting = false
 
     // How often things happen, in seconds.
     static let linkTimeout = 12.0
@@ -255,7 +263,7 @@ final class JamLinkCore {
     func setPorts(_ ids: Set<PortID>) {
         ports = ids
         for (id, peer) in peers {
-            peers[id]!.paths = peer.paths.filter { ids.contains($0.key.port) }
+            peers[id]!.paths = peer.paths.filter { ids.contains($0.key.port) || $0.key.port >= Self.firstSidePort }
         }
     }
 
@@ -286,6 +294,24 @@ final class JamLinkCore {
         tick(now: now)
     }
 
+    /// A link to a phone right next to this one opened.
+    func openSide(to id: JamPeerID, port: PortID, remote: JamEndpoint, now: TimeInterval) {
+        self.now = now
+        guard id != selfID, !banned.contains(id) else { return }
+        if roster[id] == nil { roster[id] = RosterEntry(version: 0, name: "", removed: false, endpoints: []) }
+        roster[id]!.removed = false
+        ensurePeer(id)
+        let key = PathKey(port: port, remote: remote)
+        peers[id]!.paths[key] = Path(lastHeard: now)
+        ping(id, key, wantReply: true)
+    }
+
+    func closeSide(port: PortID, remote: JamEndpoint, now: TimeInterval) {
+        self.now = now
+        for id in peers.keys { peers[id]!.paths[PathKey(port: port, remote: remote)] = nil }
+        tick(now: now)
+    }
+
     /// Knocks hard on everyone again: the network changed, or the app came back.
     func nudge(now: TimeInterval) {
         self.now = now
@@ -300,15 +326,28 @@ final class JamLinkCore {
         for id in linkedIDs() { sendMessage(origin: origin, seq: seq, body: body, to: id) }
     }
 
-    /// Bodies over `chunk` bytes don't fit in one packet and are refused.
+    /// Bodies over `chunk` bytes don't fit in one packet and are refused. `wakes` is for what a sleeping phone has to
+    /// know right away, such as the music starting. It misses the rest until it's awake.
     @discardableResult
-    func publishLive(_ body: Data, now: TimeInterval) -> Bool {
+    func publishLive(_ body: Data, wakes: Bool = false, now: TimeInterval) -> Bool {
         self.now = now
         guard body.count <= Self.chunk else { return false }
         liveSeq += 1
-        live[origin] = (liveSeq, body)
+        live[origin] = (liveSeq, body, wakes)
         for id in linkedIDs() { sendLive(origin: origin, to: id) }
         return true
+    }
+
+    /// iOS is about to put this phone's app to sleep, or it's awake again. Phones next to this one stop pinging it in
+    /// the meantime, because every packet over Bluetooth would wake it up.
+    func setResting(_ resting: Bool, now: TimeInterval) {
+        self.now = now
+        guard resting != isResting, !left else { return }
+        isResting = resting
+        guard resting else { return nudge(now: now) }
+        for (id, peer) in peers {
+            for key in peer.paths.keys where key.port >= Self.firstSidePort { ping(id, key, wantReply: false) }
+        }
     }
 
     func rename(_ newName: String, now: TimeInterval) {
@@ -373,7 +412,7 @@ final class JamLinkCore {
     /// Call about four times a second.
     func tick(now: TimeInterval) {
         self.now = now
-        guard !left else { return }
+        guard !left, !isResting else { return }
         for id in peers.keys {
             let linked = isLinked(id)
             if peers[id]!.wasLinked != linked {
@@ -389,9 +428,12 @@ final class JamLinkCore {
             }
 
             // Forget paths that have been silent for long, and keep the good ones open.
-            peers[id]!.paths = peers[id]!.paths.filter { now - $0.value.lastHeard < 60 }
+            // A side link stays until it's closed.
+            peers[id]!.paths = peers[id]!.paths.filter {
+                now - $0.value.lastHeard < 60 || $0.key.port >= Self.firstSidePort
+            }
             let best = bestPath(id)?.key
-            for (key, path) in peers[id]!.paths {
+            for (key, path) in peers[id]!.paths where !(peers[id]!.isResting && key.port >= Self.firstSidePort) {
                 let every = key == best || path.confirmedAt == nil || best == nil ? Self.pingEvery : Self.sparePathPingEvery
                 if now - path.lastPing >= every { ping(id, key, wantReply: true) }
             }
@@ -468,7 +510,7 @@ final class JamLinkCore {
     private func sendPing(to id: JamPeerID, _ key: PathKey, echo: (stamp: TimeInterval, arrived: TimeInterval)?,
                           wantReply: Bool) {
         var w = packet(Kind.ping)
-        w.u8(wantReply ? 1 : 0)
+        w.u8((wantReply ? 1 : 0) | (isResting ? 2 : 0))
         w.f64(now)
         w.f64(echo?.stamp ?? 0)
         w.f64(echo.map { now - $0.arrived } ?? 0)
@@ -510,6 +552,9 @@ final class JamLinkCore {
         peers[sender]!.reaches = reaches
         defer { if changed { onPeersChanged() } }
 
+        // Only the newest ping counts: one that took a detour may be from before.
+        let isNewest = peers[sender]!.paths.values.allSatisfy { ($0.echo?.stamp ?? 0) <= stamp }
+        if isNewest { peers[sender]!.isResting = flags & 2 == 2 }
         peers[sender]!.paths[key]!.echo = (stamp, now)
         peers[sender]!.hostClock = hops < 8 ? (hops, hostOffset) : nil
         if echoed != 0 {
@@ -669,18 +714,20 @@ final class JamLinkCore {
     }
 
     private func sendLive(origin source: UInt64, to id: JamPeerID) {
-        guard let state = live[source], let key = bestPath(id)?.key else { return }
+        guard let state = live[source], state.wakes || !peers[id]!.isResting, let key = bestPath(id)?.key else { return }
         var w = packet(Kind.live)
         w.u64(source)
         w.u32(state.seq)
+        w.u8(state.wakes ? 1 : 0)
         w.raw(state.body)
         transmit(w, key)
     }
 
     private func receiveLive(_ r: inout JamReader, _ sender: JamPeerID) {
-        guard let source = r.u64(), let seq = r.u32(), source != origin, seq > (live[source]?.seq ?? 0) else { return }
+        guard let source = r.u64(), let seq = r.u32(), let flags = r.u8(), source != origin,
+              seq > (live[source]?.seq ?? 0) else { return }
         let body = r.rest()
-        live[source] = (seq, body)
+        live[source] = (seq, body, flags & 1 == 1)
         for id in linkedIDs() where id != sender { sendLive(origin: source, to: id) }
         onLive(body)
     }
@@ -693,12 +740,17 @@ final class JamLinkCore {
 
     private func bestPath(_ id: JamPeerID) -> (key: PathKey, rtt: TimeInterval)? {
         guard let paths = peers[id]?.paths else { return nil }
+        // Only Bluetooth reaches a phone whose app is asleep.
+        if peers[id]!.isResting, let side = paths.first(where: { $0.key.port == Self.bluetoothPort && $0.value.confirmedAt != nil }) {
+            return (side.key, side.value.samples.map(\.rtt).min() ?? 0)
+        }
         var best: (key: PathKey, rtt: TimeInterval)?
         for (key, path) in paths {
             guard path.confirmedAt != nil, now - path.lastHeard < Self.linkTimeout,
                   let rtt = path.samples.map(\.rtt).min() else { continue }
             // A path that has gone quiet loses to one that hasn't.
-            let cost = rtt + (now - path.lastHeard > 2.5 * Self.pingEvery ? 100 : 0)
+            let cost = rtt + (key.port == Self.bluetoothPort ? 0.05 : 0)
+                + (now - path.lastHeard > 2.5 * Self.pingEvery ? 100 : 0)
             if best == nil || cost < best!.rtt { best = (key, cost) }
         }
         return best.map { ($0.key, $0.rtt >= 100 ? $0.rtt - 100 : $0.rtt) }

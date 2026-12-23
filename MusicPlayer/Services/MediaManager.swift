@@ -298,6 +298,10 @@ final class MediaManager {
     @ObservationIgnored private var crossfadeTriggeredForCurrentTrack = false
 
     @ObservationIgnored var externalQueueNextHandler: (() -> Bool)?
+    /// Asked first when a song ends. True means somebody else picks the next song: the host of a Jam.
+    @ObservationIgnored var songEndedHandler: (() -> Bool)?
+    /// A Jam may have to start the music while the phone is locked. iOS allows that only for sound that can mix.
+    @ObservationIgnored var mayStartFromBackground = false
     @ObservationIgnored private var lastEndedItemID: UUID?
     @ObservationIgnored private var lastEndedAt = Date.distantPast
     @ObservationIgnored var externalQueuePreviousHandler: (() -> Bool)?
@@ -1999,6 +2003,17 @@ final class MediaManager {
             return true
         } catch {
             DebugLogBuffer.shared.append("MJRM audio session activate failed: \(error.localizedDescription)")
+            // Another app that's playing right now keeps the speaker.
+            if mayStartFromBackground, isInBackground, !isAudioInterrupted, !session.isOtherAudioPlaying {
+                do {
+                    try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                    try session.setActive(true)
+                    DebugLogBuffer.shared.append("MJRM audio session started from the background, mixing")
+                    return true
+                } catch {
+                    DebugLogBuffer.shared.append("MJRM background start failed: \(error.localizedDescription)")
+                }
+            }
             return false
         }
     }
@@ -8153,6 +8168,11 @@ final class MediaManager {
                                             DiscoverQueueService.isPlayingFromDiscoverQueueSync ? "yes" : "no",
                                             upNextPaths.count))
         ListeningWrappedService.shared.endSession(didFinishTrack: true)
+        if let songEndedHandler, songEndedHandler() {
+            isPlaying = false
+            if let currentItem { updateNowPlayingInfo(for: currentItem) }
+            return
+        }
         if repeatMode == .one {
             restartCurrentTrackFromZero()
             return

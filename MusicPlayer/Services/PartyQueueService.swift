@@ -186,7 +186,12 @@ final class PartyQueueService {
     var resolvingEntryID: UUID?
     var activePartyID: UUID?
     var lastSyncError: String?
-    var nearbyJams: [NearbyJamSession] = []
+    /// Jams around this phone, over Bluetooth or on the same Wi-Fi.
+    var nearbyJams: [NearbyJamSession] {
+        bluetoothJams + wifiJams.filter { jam in !bluetoothJams.contains { $0.code == jam.code } }
+    }
+    private var wifiJams: [NearbyJamSession] = []
+    private var bluetoothJams: [NearbyJamSession] = []
 
     var autoSavePartyTracks: Bool {
         didSet {
@@ -229,6 +234,17 @@ final class PartyQueueService {
     @ObservationIgnored private var lastGuestHostWasPlaying: Bool?
     @ObservationIgnored private var bonjourListener: NWListener?
     @ObservationIgnored private var bonjourBrowser: NWBrowser?
+    @ObservationIgnored private var bluetoothHost: JamBluetoothHost?
+    @ObservationIgnored private var bluetoothGuest: JamBluetoothGuest?
+
+    // Staying in step while the phone is locked
+    @ObservationIgnored private var wakefulnessTask: Task<Void, Never>?
+    @ObservationIgnored private var stayAwakeID = UIBackgroundTaskIdentifier.invalid
+    @ObservationIgnored private var quietSince: Date?
+    @ObservationIgnored private var isResting = false
+    @ObservationIgnored private var waitingForSongSince: Date?
+    /// The Jam is playing, and this phone is about to join in as soon as its song has loaded.
+    @ObservationIgnored private(set) var isWaitingForSong = false
 
     private static let senderIDDefaultsKey = "musicplayer.party.senderID"
     private static let autoSaveDefaultsKey = "musicplayer.party.autoSave"
@@ -530,6 +546,7 @@ final class PartyQueueService {
         applyEvent(evt, serverTime: nil, toPartyID: id)
         if isHost(of: id), let updated = parties.first(where: { $0.id == id }) {
             startBonjourAdvertising(for: updated)
+            showToPhonesNearby(updated)
         }
         publishEvent(evt, in: id)
     }
@@ -1293,17 +1310,20 @@ final class PartyQueueService {
                         }
                     }
                 }
-                self.nearbyJams = found
+                self.wifiJams = found
             }
         }
         browser.start(queue: .main)
         bonjourBrowser = browser
+        nearbyGuest?.setBrowsing(true)
     }
 
     func stopBonjourDiscovery() {
         bonjourBrowser?.cancel()
         bonjourBrowser = nil
-        nearbyJams = []
+        wifiJams = []
+        bluetoothJams = []
+        bluetoothGuest?.setBrowsing(false)
     }
 
     private func startBonjourAdvertising(for party: PartyQueueSession) {
@@ -1334,6 +1354,156 @@ final class PartyQueueService {
         bonjourListener = nil
     }
 
+    // MARK: - Phones right next to each other (Bluetooth)
+
+    /// The simulator has no Bluetooth.
+    private var nearbyGuest: JamBluetoothGuest? {
+        #if targetEnvironment(simulator)
+        return nil
+        #else
+        if let bluetoothGuest { return bluetoothGuest }
+        let guest = JamBluetoothGuest()
+        guest.onFound = { [weak self] cards in
+            Task { @MainActor in
+                guard let self else { return }
+                self.bluetoothJams = cards.compactMap { card in
+                    let code = GroupPlaylistService.normalizeCode(card.code)
+                    guard !self.parties.contains(where: {
+                        GroupPlaylistService.normalizeCode($0.code) == code && self.isHost(of: $0.id)
+                    }) else { return nil }
+                    return NearbyJamSession(id: code, code: code, name: card.name, hostName: card.host, link: card.link)
+                }
+            }
+        }
+        bluetoothGuest = guest
+        return guest
+        #endif
+    }
+
+    private func showToPhonesNearby(_ party: PartyQueueSession) {
+        #if !targetEnvironment(simulator)
+        guard let link, link.partyID == party.id, isHost(of: party.id) else { return }
+        let card = JamCard(code: party.code, name: party.name, host: currentMemberName,
+                           link: link.driver.invite(isReply: false).encoded)
+        if let bluetoothHost {
+            bluetoothHost.update(card)
+        } else {
+            bluetoothHost = JamBluetoothHost(card: card, driver: link.driver)
+        }
+        #endif
+    }
+
+    // MARK: - Locked phones
+
+    /// iOS puts an app that isn't playing to sleep within seconds of the screen locking. While the music plays none of
+    /// this matters. In a short pause the phone stays awake for as long as iOS allows for free. After that it rests:
+    /// a friend next to it can wake it over Bluetooth, and otherwise it catches up when it's opened or play is pressed.
+    private func checkWakefulness() {
+        guard let link else { return }
+        let party = parties.first { $0.id == link.partyID }
+        let media = MediaManager.shared
+        let jamPlays = party?.livePlayback?.isPlaying == true && party?.isEnded != true && activePartyID == link.partyID
+            && (listenOnThisDevice || isHost(of: link.partyID))
+        let isMissing = jamPlays && !media.isPlaying && (resolvingEntryID != nil || !media.isUserPaused)
+        waitingForSongSince = isMissing ? waitingForSongSince ?? .now : nil
+        let isWaiting = waitingForSongSince.map { Date().timeIntervalSince($0) < 180 } ?? false
+        if isWaiting != isWaitingForSong {
+            isWaitingForSong = isWaiting
+            BackgroundWorkCoordinator.shared.refreshBackgroundState()
+        }
+
+        guard UIApplication.shared.applicationState == .background else {
+            quietSince = nil
+            wakeUp()
+            letSleep()
+            return
+        }
+        if media.isPlaying || isWaiting {
+            quietSince = nil
+            wakeUp()
+            stayAwake()
+            return
+        }
+        guard !isResting else { return }
+        stayAwake()
+        let since = quietSince ?? .now
+        quietSince = since
+        if Date().timeIntervalSince(since) > 20 { rest() }
+    }
+
+    /// A guest's song ended. The host picks the next one, so this phone waits for it instead of playing something of its
+    /// own. Without a host in reach, it carries on with the Jam's queue by itself.
+    private func songEnded(in partyID: UUID) -> Bool {
+        guard activePartyID == partyID, !isHost(of: partyID), listenOnThisDevice,
+              let party = parties.first(where: { $0.id == partyID }), party.isEnded != true else { return false }
+        let endedID = lastGuestSyncedTrackID
+        waitingForSongSince = .now
+        isWaitingForSong = true
+        BackgroundWorkCoordinator.shared.refreshBackgroundState()
+        Task { [weak self] in
+            for _ in 0..<12 {
+                try? await Task.sleep(for: .seconds(0.5))
+                guard let self, self.activePartyID == partyID, self.lastGuestSyncedTrackID == endedID,
+                      self.resolvingEntryID == nil else { return }
+                if !self.reachesHost(of: partyID) { break }
+            }
+            guard let self, !self.reachesHost(of: partyID), !MediaManager.shared.isPlaying,
+                  let next = self.parties.first(where: { $0.id == partyID })?.upNext
+                      .first(where: { $0.id != endedID }) else { return }
+            _ = await self.loadAndPlayEntryLocally(next, in: partyID, downloader: WebMediaDownloader.shared)
+        }
+        return true
+    }
+
+    private func reachesHost(of partyID: UUID) -> Bool {
+        guard let host = parties.first(where: { $0.id == partyID })?.hostSenderID,
+              let id = JamLinkID.make(from: host) else { return false }
+        return linkPeers.contains { $0.id == id && $0.reach != .lost }
+    }
+
+    private func wakeUp() {
+        guard isResting else { return }
+        isResting = false
+        link?.driver.setResting(false)
+    }
+
+    private func rest() {
+        isResting = true
+        link?.driver.setResting(true)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(0.5)) // Bluetooth needs a moment to pass it on
+            if self?.isResting == true { self?.letSleep() }
+        }
+    }
+
+    /// Something came in over Bluetooth while the app was asleep. iOS allows about ten seconds.
+    private func stirred() {
+        guard isResting else { return }
+        quietSince = Date().addingTimeInterval(-13)
+        wakeUp()
+        stayAwake()
+    }
+
+    private func stayAwake() {
+        guard stayAwakeID == .invalid else { return }
+        stayAwakeID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.Jam") { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if !MediaManager.shared.isPlaying {
+                    self.isResting = true
+                    self.link?.driver.setResting(true)
+                }
+                self.letSleep()
+            }
+        }
+    }
+
+    private func letSleep() {
+        guard stayAwakeID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(stayAwakeID)
+        stayAwakeID = .invalid
+    }
+
     // MARK: - Direct link between the phones
 
     /// Joins the phones to each other. Leaving the Jam screen keeps the link, so a guest still hears the next song.
@@ -1356,8 +1526,25 @@ final class PartyQueueService {
             hostSyncLoopTask?.cancel()
             hostSyncLoopTask = nil
         }
-        link?.driver.stop()
+        if let driver = link?.driver {
+            driver.stop()
+            // The goodbye goes out over Bluetooth too.
+            let host = bluetoothHost, guest = bluetoothGuest
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+                host?.stop()
+                guest?.leave(driver)
+            }
+        }
+        bluetoothHost = nil
         link = nil
+        wakefulnessTask?.cancel()
+        wakefulnessTask = nil
+        letSleep()
+        isResting = false
+        isWaitingForSong = false
+        waitingForSongSince = nil
+        MediaManager.shared.songEndedHandler = nil
+        MediaManager.shared.mayStartFromBackground = false
         linkPeers = []
         liveConnectedPartyID = nil
         linkMonitors.forEach { $0.cancel() }
@@ -1374,7 +1561,9 @@ final class PartyQueueService {
 
     /// The app is back on screen. iOS may have paused it, which cuts every link.
     func appBecameActive() {
+        checkWakefulness()
         link?.driver.nudge()
+        bluetoothGuest?.lookAgain()
     }
 
     private func startLink(for party: PartyQueueSession) {
@@ -1410,6 +1599,19 @@ final class PartyQueueService {
         liveConnectedPartyID = isHost(of: partyID) ? partyID : nil
         driver.start(network: linkNetwork)
         watchNetwork()
+        if isHost(of: partyID) {
+            showToPhonesNearby(party)
+        } else {
+            nearbyGuest?.join(code: party.code, driver: driver)
+        }
+        MediaManager.shared.mayStartFromBackground = true
+        MediaManager.shared.songEndedHandler = { [weak self] in self?.songEnded(in: partyID) ?? false }
+        wakefulnessTask = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.checkWakefulness()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
 
         participantHeartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -1425,6 +1627,7 @@ final class PartyQueueService {
         guard link?.partyID == partyID, isHost(of: partyID),
               let party = parties.first(where: { $0.id == partyID }) else { return }
         startBonjourAdvertising(for: party)
+        showToPhonesNearby(party)
     }
 
     /// Follows Wi-Fi and mobile data separately. With both links ready, walking out of the house doesn't drop the Jam.
@@ -1467,6 +1670,7 @@ final class PartyQueueService {
     private func received(_ body: Data, partyID: UUID) {
         guard link?.partyID == partyID,
               let event = try? JSONDecoder().decode(PartyQueueEventPayload.self, from: body) else { return }
+        stirred()
         receive(event, partyID: partyID)
     }
 

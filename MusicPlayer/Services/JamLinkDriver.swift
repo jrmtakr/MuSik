@@ -49,6 +49,8 @@ final class JamLinkDriver: @unchecked Sendable {
     private var routerTries = 0
     private var nextRouterAsk: TimeInterval = 0
     private var closed = false
+    private var sides: [JamEndpoint: (port: Int, send: (Data) -> Void)] = [:]
+    private var nextSide: UInt16 = 0
 
     /// Called on the engine's own queue.
     var onMessage: (Data) -> Void = { _ in }
@@ -64,7 +66,9 @@ final class JamLinkDriver: @unchecked Sendable {
     init(key: Data, selfID: JamPeerID, name: String, isHost: Bool, sealer: JamSealer) {
         self.key = key
         core = JamLinkCore(selfID: selfID, name: name, isHost: isHost, sealer: sealer, now: JamClock.now)
-        core.send = { [unowned self] port, remote, data in sockets[port]?.send(data, to: remote) }
+        core.send = { [unowned self] port, remote, data in
+            if port >= JamLinkCore.firstSidePort { sides[remote]?.send(data) } else { sockets[port]?.send(data, to: remote) }
+        }
         core.onMessage = { [unowned self] in onMessage($0) }
         core.onLive = { [unowned self] in onLive($0) }
         core.onPeersChanged = { [unowned self] in onPeersChanged(core.peerList) }
@@ -99,8 +103,41 @@ final class JamLinkDriver: @unchecked Sendable {
 
     func add(_ invite: JamInvite) { queue.async { self.core.add(invite, now: JamClock.now) } }
     func publish(_ body: Data) { queue.async { self.core.publish(body, now: JamClock.now) } }
-    func publishLive(_ body: Data) { queue.async { self.core.publishLive(body, now: JamClock.now) } }
+    func publishLive(_ body: Data, wakes: Bool = false) {
+        queue.async { self.core.publishLive(body, wakes: wakes, now: JamClock.now) }
+    }
+    /// Waits until the news is on its way, because iOS may stop the app right after.
+    func setResting(_ resting: Bool) { queue.sync { core.setResting(resting, now: JamClock.now) } }
     func rename(_ name: String) { queue.async { self.core.rename(name, now: JamClock.now) } }
+
+    /// A link to a phone right next to this one. Returns the name to use for it from here on.
+    /// `peer` is who's on the other end, when known. Otherwise the link waits until they speak first.
+    func openSide(port: Int, peer: JamPeerID?, send: @escaping (Data) -> Void) -> JamEndpoint {
+        queue.sync {
+            repeat { nextSide = nextSide == .max ? 1 : nextSide + 1 } while sides.keys.contains { $0.port == nextSide }
+            // 100::/64 is never a real address, so this can't be mistaken for one.
+            let name = JamEndpoint(bytes: [1] + [UInt8](repeating: 0, count: 14) + [UInt8(port)], port: nextSide)!
+            guard !closed else { return name }
+            sides[name] = (port, send)
+            if let peer { core.openSide(to: peer, port: port, remote: name, now: JamClock.now) }
+            return name
+        }
+    }
+
+    func sideReceived(_ data: Data, from side: JamEndpoint) {
+        queue.async { [self] in
+            guard !closed, let port = sides[side]?.port else { return }
+            core.receive(data, port: port, from: side, now: JamClock.now)
+        }
+    }
+
+    func closeSide(_ side: JamEndpoint) {
+        queue.async { [self] in
+            guard let port = sides.removeValue(forKey: side)?.port, !closed else { return }
+            core.closeSide(port: port, remote: side, now: JamClock.now)
+        }
+    }
+
     func nudge() { queue.async { self.core.nudge(now: JamClock.now) } }
     func remove(_ id: JamPeerID) { queue.async { self.core.remove(id, now: JamClock.now) } }
 
@@ -123,6 +160,7 @@ final class JamLinkDriver: @unchecked Sendable {
             timer = nil
             sockets.values.forEach { $0.close() }
             sockets.removeAll()
+            sides.removeAll()
         }
     }
 

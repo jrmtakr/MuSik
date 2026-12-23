@@ -238,6 +238,118 @@ final class JamLinkCoreTests: XCTestCase {
         }
     }
 
+    // MARK: - Side by side
+
+    func testPhonesSideBySideLinkWithoutAnyNetwork() {
+        let net = FakeNet()
+        let host = net.phone("Host", isHost: true, wall: .remembersWho)
+        let guest = net.phone("Guest", wall: .remembersWho)
+        net.block(host, guest)
+        net.putSideBySide(guest, host)
+        net.run(1)
+        XCTAssertTrue(net.linked(host, guest))
+        host.core.publish(Data("play".utf8), now: net.now)
+        net.run(0.5)
+        XCTAssertEqual(guest.messages, ["play"])
+        XCTAssertFalse(host.core.ownEndpoints.contains { $0.bytes[0] == 1 }, "side links mean nothing to anyone else")
+        net.takeApart(guest, host)
+        net.run(1)
+        XCTAssertFalse(net.linked(host, guest))
+    }
+
+    func testPhonesThatMetSideBySideStayLinkedWhenTheyWalkApart() {
+        let net = FakeNet()
+        let host = net.phone("Host", isHost: true, wall: .remembersWho)
+        let guest = net.phone("Guest", wall: .remembersWho)
+        net.putSideBySide(guest, host)
+        net.run(5)
+        net.takeApart(guest, host)
+        net.run(1)
+        XCTAssertTrue(net.linked(host, guest), "they swapped addresses while they were close")
+    }
+
+    func testAFriendNextToSomebodyInTheJamHearsTheFarAwayHost() {
+        let net = FakeNet()
+        let host = net.phone("Host", isHost: true, wall: .remembersWho)
+        let near = net.phone("Near", wall: .remembersWho)
+        let offline = net.phone("Offline", wall: .remembersWho)
+        net.block(host, offline)
+        net.swapLinks(host, near)
+        net.putSideBySide(offline, near)
+        net.run(5)
+        host.core.publish(Data("play".utf8), now: net.now)
+        net.run(1)
+        XCTAssertEqual(offline.messages, ["play"])
+    }
+
+    func testASleepingPhoneIsLeftAloneUntilTheMusicStarts() {
+        let net = FakeNet()
+        let host = net.phone("Host", isHost: true, wall: .remembersWho)
+        let guest = net.phone("Guest", wall: .remembersWho)
+        net.putSideBySide(guest, host)
+        net.run(5)
+        guest.core.setResting(true, now: net.now)
+        net.run(1)
+        guest.sidePackets = 0
+        for i in 0..<600 {
+            if i % 4 == 0 { host.core.publishLive(Data("paused".utf8), now: net.now) }
+            net.run(1)
+        }
+        XCTAssertEqual(guest.sidePackets, 0, "every packet would wake the phone and cost battery")
+        XCTAssertTrue(host.core.peerList[0].isDirect)
+
+        host.core.publishLive(Data("playing".utf8), wakes: true, now: net.now)
+        net.run(0.3)
+        XCTAssertEqual(guest.live.last, "playing")
+        host.core.publish(Data("skip".utf8), now: net.now)
+        net.run(0.3)
+        XCTAssertEqual(guest.messages, ["skip"])
+
+        guest.core.setResting(false, now: net.now)
+        net.run(3)
+        host.core.publishLive(Data("0:07".utf8), now: net.now)
+        net.run(0.3)
+        XCTAssertEqual(guest.live.last, "0:07")
+    }
+
+    func testBluetoothPiecesFitTogetherAgain() {
+        var out = JamFraming.Outbox()
+        var inbox = JamFraming.Inbox()
+        let long = Data((0..<1100).map { UInt8($0 % 251) }), short = Data("ping".utf8)
+        out.add(long)
+        var got: [Data] = []
+        var pieces = 0
+        while let piece = out.next(size: 180) {
+            XCTAssertLessThanOrEqual(piece.count, 180)
+            out.sent(piece)
+            pieces += 1
+            if pieces == 2 { out.add(short) }
+            if let packet = inbox.add(piece) { got.append(packet) }
+        }
+        XCTAssertEqual(got, [short, long], "a ping doesn't wait behind a long packet")
+
+        // A piece goes missing: that packet is lost, the next one isn't.
+        out.add(long)
+        let first = out.next(size: 500)!
+        out.sent(first)
+        _ = inbox.add(first)
+        let missing = out.next(size: 500)!
+        out.sent(missing)
+        let last = out.next(size: 500)!
+        out.sent(last)
+        XCTAssertNil(inbox.add(last))
+        out.add(short)
+        let next = out.next(size: 500)!
+        out.sent(next)
+        XCTAssertEqual(inbox.add(next), short)
+        XCTAssertTrue(out.isEmpty)
+
+        for _ in 0..<500 { out.add(long) }
+        var bytes = 0
+        while let piece = out.next(size: 500) { out.sent(piece); bytes += piece.count }
+        XCTAssertLessThan(bytes, 20_000, "a slow link never builds up a long line")
+    }
+
     // MARK: - Links and addresses
 
     func testInviteLinksSurviveBeingSentAndStayShort() throws {
@@ -302,6 +414,9 @@ private final class FakeNet {
         var sentTo: [String: TimeInterval] = [:]
         var messages: [String] = []
         var live: [String] = []
+        /// Bluetooth links by the name this phone gave them, and who's at the other end.
+        var sides: [JamEndpoint: Phone] = [:]
+        var sidePackets = 0
 
         init(name: String, core: JamLinkCore, key: Data, clockError: TimeInterval, endpoint: JamEndpoint, wall: Wall) {
             self.name = name
@@ -321,6 +436,7 @@ private final class FakeNet {
         let from: JamEndpoint
         let to: JamEndpoint
         let data: Data
+        var side: Phone?
     }
 
     /// Phone clocks are off by `clockError`, so nothing may depend on them agreeing.
@@ -361,6 +477,11 @@ private final class FakeNet {
         core.onMessage = { [unowned phone] in phone.messages.append(String(decoding: $0, as: UTF8.self)) }
         core.onLive = { [unowned phone] in phone.live.append(String(decoding: $0, as: UTF8.self)) }
         core.send = { [unowned self, unowned phone] port, to, data in
+            if port >= JamLinkCore.firstSidePort {
+                guard let other = phone.sides[to], let back = other.sides.first(where: { $0.value === phone })?.key else { return }
+                self.wire.append(Packet(due: self.time + 0.04, from: back, to: to, data: data, side: other))
+                return
+            }
             guard phone.awake, port < phone.endpoints.count else { return }
             let from = phone.endpoints[port]
             phone.sentTo["\(port)|\(to)"] = self.time
@@ -374,6 +495,23 @@ private final class FakeNet {
     func swapLinks(_ a: Phone, _ b: Phone) {
         b.core.add(a.invite, now: time + b.clockError)
         a.core.add(b.reply, now: time + a.clockError)
+    }
+
+    func putSideBySide(_ a: Phone, _ b: Phone) {
+        nextAddress += 1
+        let name = JamEndpoint(bytes: [1] + [UInt8](repeating: 0, count: 15), port: UInt16(nextAddress))!
+        a.sides[name] = b
+        b.sides[name] = a
+        a.core.openSide(to: b.core.selfID, port: JamLinkCore.bluetoothPort, remote: name, now: time + a.clockError)
+    }
+
+    func takeApart(_ a: Phone, _ b: Phone) {
+        for (x, y) in [(a, b), (b, a)] {
+            for name in x.sides.filter({ $0.value === y }).keys {
+                x.sides[name] = nil
+                x.core.closeSide(port: JamLinkCore.bluetoothPort, remote: name, now: time + x.clockError)
+            }
+        }
     }
 
     func block(_ a: Phone, _ b: Phone) { blocked.insert([a.name, b.name]) }
@@ -425,6 +563,12 @@ private final class FakeNet {
     }
 
     private func deliver(_ packet: Packet) {
+        if let to = packet.side {
+            guard to.sides[packet.from] != nil else { return }
+            to.sidePackets += 1
+            to.core.receive(packet.data, port: JamLinkCore.bluetoothPort, from: packet.from, now: time + to.clockError)
+            return
+        }
         guard let to = phones.first(where: { $0.endpoints.contains(packet.to) }), to.awake,
               let from = phones.first(where: { $0.endpoints.contains(packet.from) }),
               !blocked.contains([from.name, to.name]),
