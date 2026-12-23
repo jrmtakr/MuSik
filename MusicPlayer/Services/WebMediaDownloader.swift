@@ -186,6 +186,30 @@ final class WebMediaDownloader {
         var didRetryAlternateClients: Bool = false
         var didRetryBrowserResolver: Bool = false
         var attemptedURLs: Set<String> = []
+        /// Song name lookup still running while the audio downloads; read just before the file is saved.
+        var nameTask: Task<SongIdentificationService.ResolvedYouTubeName, Never>?
+    }
+
+    struct ImportNames: Equatable {
+        let title: String?
+        let artist: String?
+        let uploader: String?
+        let releaseTags: [String]?
+    }
+
+    /// The names to save a finished download under: the looked-up ones when a lookup was started, else the given ones.
+    nonisolated static func importNames(
+        from nameTask: Task<SongIdentificationService.ResolvedYouTubeName, Never>?,
+        otherwise given: ImportNames
+    ) async -> ImportNames {
+        guard let nameTask else { return given }
+        let name = await nameTask.value
+        return ImportNames(
+            title: name.title.isEmpty ? given.title : name.title,
+            artist: name.artist,
+            uploader: name.uploader,
+            releaseTags: name.smallLabels.isEmpty ? nil : name.smallLabels
+        )
     }
 
     @ObservationIgnored private var taskToDownloadID: [Int: UUID] = [:]
@@ -263,17 +287,12 @@ final class WebMediaDownloader {
         return config
     }
 
-    @ObservationIgnored private lazy var ephemeralDataSession: URLSession = {
-        let config = Self.makeCookieIsolatedSessionConfiguration(
-            timeoutRequest: 25,
-            timeoutResource: 900,
-            maxConnections: WebMediaDownloader.piecesAtOnce * 2
-        )
-        return URLSession(configuration: config)
-    }()
+    /// The same session the first request of every download uses, so follow-up requests (more pieces, HLS playlists
+    /// and segments) go out on the already-open connection instead of paying for a second DNS + TCP + TLS setup.
+    @ObservationIgnored private var ephemeralDataSession: URLSession { Self.streamingProbeSession }
 
     nonisolated private static let streamingProbeRelay = StreamingTempMultiplexer()
-    nonisolated private static let streamingProbeSession: URLSession = {
+    nonisolated static let streamingProbeSession: URLSession = {
         let config = makeCookieIsolatedSessionConfiguration(
             timeoutRequest: 25,
             timeoutResource: 900,
@@ -284,6 +303,12 @@ final class WebMediaDownloader {
 
     nonisolated static let downloadPieceBytes: Int64 = 1_048_576
     nonisolated static let piecesAtOnce = 6
+    /// Song segments fetched at once on the first, quick pass. Audio segments are tiny, so the time goes on round
+    /// trips; anything refused is fetched again at the older, gentler pace of `piecesAtOnce`.
+    nonisolated static let audioSegmentsAtOnce = 12
+    /// Largest single request made to googlevideo. A whole song fits in one, so it needs one round trip instead of
+    /// five or more. Kept under 10 MiB, the request size yt-dlp stays within because YouTube slows larger ones.
+    nonisolated static let wholeSongPieceBytes: Int64 = 8 * 1_048_576
 
     @ObservationIgnored private lazy var hlsSession: AVAssetDownloadURLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: "com.personal.musicplayer.hls.bg")
@@ -432,7 +457,8 @@ final class WebMediaDownloader {
         youTubeVideoID: String? = nil,
         allowAlternateFallback: Bool = false,
         isFallbackAttempt: Bool = false,
-        isVerifiedCatalogMetadata: Bool = false
+        isVerifiedCatalogMetadata: Bool = false,
+        nameTask: Task<SongIdentificationService.ResolvedYouTubeName, Never>? = nil
     ) {
         let preferAudioOnly = AppSettings.shouldCacheAudioOnly(isOnCellular: NetworkStatus.shared.isOnCellular)
         let resolvedChoice = Self.preferredStreamForCaching(
@@ -463,6 +489,9 @@ final class WebMediaDownloader {
                 )
             if isVerifiedCatalogMetadata {
                 ctx.isVerifiedCatalogMetadata = true
+            }
+            if let nameTask {
+                ctx.nameTask = nameTask
             }
             ctx.attemptedURLs.insert(media.url.absoluteString)
             ctx.attemptedURLs.insert(cleanMainURL.absoluteString)
@@ -579,11 +608,16 @@ final class WebMediaDownloader {
                 // Keep finalization active while handing off placeholder to AVAssetDownloadURLSession fallback
                 beginFinalization()
                 defer { endFinalization() }
+                let names = await Self.importNames(
+                    from: (youtubeFallbackContextByURL[url] ?? youtubeFallbackContextByURL[targetURL])?.nameTask,
+                    otherwise: ImportNames(title: cleanTitle, artist: artist, uploader: uploaderName, releaseTags: releaseTags)
+                )
+                let saveTitle = sanitizedTitle(names.title, fallbackURL: url, defaultTitle: "Stream Video")
                 activeDownloads.removeAll { $0.id == downloadID }
                 startAppleAVAssetHLSDownload(
                     from: targetURL,
-                    cleanTitle: cleanTitle,
-                    artist: artist,
+                    cleanTitle: saveTitle,
+                    artist: names.artist,
                     minimumBitrate: minimumBitrate,
                     headers: mergedHeaders,
                     knownDurationSeconds: knownDurationSeconds,
@@ -651,13 +685,13 @@ final class WebMediaDownloader {
 
             let tracker = AdaptiveProgressTracker()
             let pageRef = pageURL ?? headers?["Referer"].flatMap(URL.init(string:))
-            async let videoData = fetchTempFile(from: cleanVideo, ext: "mp4", headers: mergedHeaders, using: session, pageURL: pageRef) { frac in
+            async let videoData = fetchTempFile(from: cleanVideo, ext: "mp4", headers: mergedHeaders, using: session, pageURL: pageRef, hasOtherStreams: !fallbackStreams.isEmpty) { frac in
                 let combined = tracker.update(video: frac)
                 Task { @MainActor [weak self] in
                     self?.updateProgress(downloadID: downloadID, fraction: combined)
                 }
             }
-            async let audioData = fetchTempFile(from: cleanAudio, ext: "m4a", headers: mergedHeaders, using: session, pageURL: pageRef) { frac in
+            async let audioData = fetchTempFile(from: cleanAudio, ext: "m4a", headers: mergedHeaders, using: session, pageURL: pageRef, hasOtherStreams: !fallbackStreams.isEmpty) { frac in
                 let combined = tracker.update(audio: frac)
                 Task { @MainActor [weak self] in
                     self?.updateProgress(downloadID: downloadID, fraction: combined)
@@ -721,13 +755,18 @@ final class WebMediaDownloader {
                 }
                 let cleanVID = youtubeFallbackContextByURL[cleanVideo]?.videoID
                     ?? youtubeFallbackContextByURL[videoURL]?.videoID
+                let names = await Self.importNames(
+                    from: (youtubeFallbackContextByURL[cleanVideo] ?? youtubeFallbackContextByURL[videoURL])?.nameTask,
+                    otherwise: ImportNames(title: title ?? cleanTitle, artist: artist, uploader: uploaderName, releaseTags: releaseTags)
+                )
+                let saveTitle = sanitizedTitle(names.title, fallbackURL: cleanVideo, defaultTitle: "Video")
                 if let saved = MediaManager.shared.fastImportDownloadedFile(
                     from: muxedTemp,
-                    preferredFileName: "\(cleanTitle).mp4",
-                    title: title ?? cleanTitle,
-                    artist: artist,
-                    uploaderName: uploaderName,
-                    releaseTags: releaseTags,
+                    preferredFileName: "\(saveTitle).mp4",
+                    title: names.title ?? cleanTitle,
+                    artist: names.artist,
+                    uploaderName: names.uploader,
+                    releaseTags: names.releaseTags,
                     durationSeconds: validated.durationSeconds > 0 ? validated.durationSeconds : knownDurationSeconds,
                     sourceVideoID: cleanVID,
                     playlistID: nil,
@@ -829,14 +868,21 @@ final class WebMediaDownloader {
         headers: [String: String],
         using session: URLSession,
         pageURL: URL? = nil,
+        hasOtherStreams: Bool = false,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async -> URL? {
         if Self.isSABROrUMPURL(url) {
             return nil
         }
-        if let first = await performTempDownload(from: url, ext: ext, headers: headers, using: session, onProgress: onProgress) {
+        let verdict = StreamVerdict()
+        if let first = await performTempDownload(
+            from: url, ext: ext, headers: headers, using: session,
+            verdict: hasOtherStreams ? verdict : nil, onProgress: onProgress
+        ) {
             return first
         }
+        // YouTube serves only the first 1 MB of this stream. Retrying can't help, so go straight to the next stream.
+        if verdict.isLocked { return nil }
         let minimalHeaders: [String: String] = [
             "User-Agent": headers["User-Agent"] ?? Self.browserUserAgent,
             "Accept": "*/*"
@@ -1045,11 +1091,76 @@ final class WebMediaDownloader {
         }
     }
 
+    /// Streams `url` to `handle` from byte 0 in pieces of up to `wholeSongPieceBytes`, one after another. Stops at the
+    /// first refused or cut-off piece; `written` is then the length of the good beginning of the file.
+    nonisolated static func streamLargePieces(
+        from url: URL,
+        headers: [String: String],
+        handle: FileHandle,
+        expectedTotal: Int64?,
+        pieceBytes: Int64 = WebMediaDownloader.wholeSongPieceBytes,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) async -> (written: Int64, total: Int64?, requests: Int, status: Int) {
+        var written: Int64 = 0
+        var status = 0
+        var total = expectedTotal
+        var requests = 0
+        while !Task.isCancelled {
+            if let total, written >= total { break }
+            let end = min(written + pieceBytes, total ?? Int64.max) - 1
+            var req = URLRequest(url: url)
+            headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
+            req.httpShouldHandleCookies = false
+            req.timeoutInterval = 25
+            req.setValue("bytes=\(written)-\(end)", forHTTPHeaderField: "Range")
+            requests += 1
+            let piece = await streamingProbeRelay.streamRange(
+                request: req, session: streamingProbeSession, handle: handle,
+                start: written, end: end, knownTotal: total, onProgress: onProgress
+            )
+            written += piece.written
+            total = piece.total ?? total
+            status = piece.status
+            guard piece.finished, piece.written > 0, (total ?? .max) <= 45_000_000 else { break }
+        }
+        return (written, total, requests, status)
+    }
+
+    /// True when YouTube refuses a small read past the first 1 MB: the same check the stream resolver uses to rule a
+    /// stream out. Costs one round trip.
+    nonisolated static func isLockedPastFirstMegabyte(_ url: URL, headers: [String: String], total: Int64) async -> Bool {
+        guard let mid = YouTubeStreamResolver.reachabilityProbeMidOffset(forContentLength: total) else { return false }
+        var req = URLRequest(url: url)
+        headers.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
+        req.httpShouldHandleCookies = false
+        req.timeoutInterval = 4.5
+        req.setValue("bytes=\(mid)-\(mid + 1023)", forHTTPHeaderField: "Range")
+        guard let (_, resp) = try? await streamingProbeSession.data(for: req) else { return false }
+        return (resp as? HTTPURLResponse)?.statusCode == 403
+    }
+
+    /// Set when YouTube refuses the middle of a file, so callers with another stream to try don't retry this one.
+    private final class StreamVerdict: @unchecked Sendable {
+        private let lock = NSLock()
+        private var locked = false
+        var isLocked: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return locked
+        }
+        func markLocked() {
+            lock.lock()
+            locked = true
+            lock.unlock()
+        }
+    }
+
     nonisolated private func performTempDownload(
         from url: URL,
         ext: String,
         headers: [String: String],
         using session: URLSession,
+        verdict: StreamVerdict? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async -> URL? {
         // 1 MB pieces, six at a time: twice the old size and half again as many at once, so a song downloads
@@ -1088,80 +1199,110 @@ final class WebMediaDownloader {
         firstReq.timeoutInterval = 25
         firstReq.setValue("bytes=0-\(firstEnd)", forHTTPHeaderField: "Range")
 
-        let probeOutcome = await Self.streamingProbeRelay.probeOrStreamToFile(
-            request: firstReq,
-            session: Self.streamingProbeSession,
-            handle: handle,
-            expectedTotal: expectedTotal,
-            onProgress: onProgress
-        )
-
-        switch probeOutcome {
-        case .rejectedMIME:
-            DebugLogBuffer.shared.append("MJRM dl probe rejected MIME host=\(url.host ?? "-")")
-            return nil
-        case .failed:
-            DebugLogBuffer.shared.append("MJRM dl probe failed host=\(url.host ?? "-")")
-            if isGooglevideo {
-                useQueryRange = true
-                skipConcurrentPool = true
-            } else {
-                return nil
-            }
-        case .streamed200(let written):
-            guard written >= 1024 else { return nil }
-            if let expectedTotal, expectedTotal > 0, written < expectedTotal {
-                return nil
-            }
-            try? handle.synchronize()
-            if let rf = try? FileHandle(forReadingFrom: dest),
-               let head = try? rf.read(upToCount: 512) {
-                try? rf.close()
-                if Self.isInvalidMediaPayloadHeader(head) {
-                    DebugLogBuffer.shared.append("MJRM dl rejected streamed200 payload host=\(url.host ?? "-") bytes=\(written)")
-                    return nil
-                }
-            }
-            if ["mp4", "m4a", "m4v", "mov"].contains(ext.lowercased()),
-               !FFmpegMediaService.isMP4BoxStructureComplete(at: dest) {
-                DebugLogBuffer.shared.append("MJRM dl rejected incomplete MP4 streamed200 host=\(url.host ?? "-") bytes=\(written)")
-                return nil
-            }
-            onProgress?(1.0)
-            succeeded = true
-            return dest
-        case .otherStatus(let statusCode):
-            DebugLogBuffer.shared.append("MJRM dl probe status=\(statusCode) host=\(url.host ?? "-")")
-            if isGooglevideo && statusCode == 403 {
-                useQueryRange = true
-                skipConcurrentPool = true
-            } else if !isGooglevideo || (statusCode != 403 && statusCode != 404) {
-                if await downloadFullGetToTemp(from: url, dest: dest, handle: handle, headers: headers, using: session, expectedTotal: expectedTotal) {
-                    onProgress?(1.0)
-                    succeeded = true
-                    return dest
-                }
-                return nil
-            } else {
-                return nil
-            }
-        case .probe206(let firstChunkData, let contentRange):
-            if let parsedTotal = Self.parseTotalLength(fromContentRange: contentRange) {
-                expectedTotal = parsedTotal
-            }
-            guard !firstChunkData.isEmpty, !Self.isInvalidMediaPayloadHeader(firstChunkData) else {
-                DebugLogBuffer.shared.append("MJRM dl rejected probe206 payload host=\(url.host ?? "-")")
+        // Fast lane: ask googlevideo for the whole song (up to 8 MB) in one streamed request. Any refusal or cut-off
+        // keeps the bytes that arrived and hands over to the careful piece-by-piece path below.
+        let startedAt = Date()
+        if isGooglevideo, (expectedTotal ?? 0) <= 45_000_000 {
+            let lane = await Self.streamLargePieces(
+                from: url, headers: headers, handle: handle, expectedTotal: expectedTotal, onProgress: onProgress
+            )
+            if Task.isCancelled { return nil }
+            offset = lane.written
+            expectedTotal = lane.total ?? expectedTotal
+            DebugLogBuffer.shared.append(
+                "MJRM dl fast lane got=\(offset) of=\(expectedTotal ?? -1) requests=\(lane.requests) status=\(lane.status) ms=\(Int(Date().timeIntervalSince(startedAt) * 1000))"
+            )
+            if let verdict, lane.status == 403, let total = expectedTotal,
+               await Self.isLockedPastFirstMegabyte(url, headers: headers, total: total) {
+                DebugLogBuffer.shared.append("MJRM dl locked past 1 MB, trying the next stream")
+                verdict.markLocked()
                 return nil
             }
             do {
-                try handle.write(contentsOf: firstChunkData)
+                try handle.truncate(atOffset: UInt64(offset))
+                try handle.seek(toOffset: UInt64(offset))
             } catch {
                 return nil
             }
-            offset += Int64(firstChunkData.count)
-            if let expectedTotal, expectedTotal > 0 {
-                onProgress?(min(0.99, Double(offset) / Double(expectedTotal)))
+        }
+
+        if offset == 0 {
+            let probeOutcome = await Self.streamingProbeRelay.probeOrStreamToFile(
+                request: firstReq,
+                session: Self.streamingProbeSession,
+                handle: handle,
+                expectedTotal: expectedTotal,
+                onProgress: onProgress
+            )
+
+            switch probeOutcome {
+            case .rejectedMIME:
+                DebugLogBuffer.shared.append("MJRM dl probe rejected MIME host=\(url.host ?? "-")")
+                return nil
+            case .failed:
+                DebugLogBuffer.shared.append("MJRM dl probe failed host=\(url.host ?? "-")")
+                if isGooglevideo {
+                    useQueryRange = true
+                    skipConcurrentPool = true
+                } else {
+                    return nil
+                }
+            case .streamed200(let written):
+                guard written >= 1024 else { return nil }
+                if let expectedTotal, expectedTotal > 0, written < expectedTotal {
+                    return nil
+                }
+                try? handle.synchronize()
+                if let rf = try? FileHandle(forReadingFrom: dest),
+                   let head = try? rf.read(upToCount: 512) {
+                    try? rf.close()
+                    if Self.isInvalidMediaPayloadHeader(head) {
+                        DebugLogBuffer.shared.append("MJRM dl rejected streamed200 payload host=\(url.host ?? "-") bytes=\(written)")
+                        return nil
+                    }
+                }
+                if ["mp4", "m4a", "m4v", "mov"].contains(ext.lowercased()),
+                   !FFmpegMediaService.isMP4BoxStructureComplete(at: dest) {
+                    DebugLogBuffer.shared.append("MJRM dl rejected incomplete MP4 streamed200 host=\(url.host ?? "-") bytes=\(written)")
+                    return nil
+                }
+                onProgress?(1.0)
+                succeeded = true
+                return dest
+            case .otherStatus(let statusCode):
+                DebugLogBuffer.shared.append("MJRM dl probe status=\(statusCode) host=\(url.host ?? "-")")
+                if isGooglevideo && statusCode == 403 {
+                    useQueryRange = true
+                    skipConcurrentPool = true
+                } else if !isGooglevideo || (statusCode != 403 && statusCode != 404) {
+                    if await downloadFullGetToTemp(from: url, dest: dest, handle: handle, headers: headers, using: session, expectedTotal: expectedTotal) {
+                        onProgress?(1.0)
+                        succeeded = true
+                        return dest
+                    }
+                    return nil
+                } else {
+                    return nil
+                }
+            case .probe206(let firstChunkData, let contentRange):
+                if let parsedTotal = Self.parseTotalLength(fromContentRange: contentRange) {
+                    expectedTotal = parsedTotal
+                }
+                guard !firstChunkData.isEmpty, !Self.isInvalidMediaPayloadHeader(firstChunkData) else {
+                    DebugLogBuffer.shared.append("MJRM dl rejected probe206 payload host=\(url.host ?? "-")")
+                    return nil
+                }
+                do {
+                    try handle.write(contentsOf: firstChunkData)
+                } catch {
+                    return nil
+                }
+                offset += Int64(firstChunkData.count)
+                if let expectedTotal, expectedTotal > 0 {
+                    onProgress?(min(0.99, Double(offset) / Double(expectedTotal)))
+                }
             }
+
         }
 
         // Concurrent Range worker pool for non-googlevideo or very large assets (> 45 MB).
@@ -1530,13 +1671,18 @@ final class WebMediaDownloader {
                         )
                         return
                     }
+                    let names = await Self.importNames(
+                        from: (youtubeFallbackContextByURL[normalizedURL] ?? youtubeFallbackContextByURL[url])?.nameTask,
+                        otherwise: ImportNames(title: title ?? cleanTitle, artist: artist, uploader: uploaderName, releaseTags: releaseTags)
+                    )
+                    let saveTitle = sanitizedTitle(names.title, fallbackURL: normalizedURL, defaultTitle: "Media")
                     if let saved = MediaManager.shared.fastImportDownloadedFile(
                         from: tempCopy,
-                        preferredFileName: "\(cleanTitle).\(inferredExt)",
-                        title: title ?? cleanTitle,
-                        artist: artist,
-                        uploaderName: uploaderName,
-                        releaseTags: releaseTags,
+                        preferredFileName: "\(saveTitle).\(inferredExt)",
+                        title: names.title ?? cleanTitle,
+                        artist: names.artist,
+                        uploaderName: names.uploader,
+                        releaseTags: names.releaseTags,
                         durationSeconds: validated.durationSeconds > 0 ? validated.durationSeconds : knownDurationSeconds,
                         sourceVideoID: cleanVID,
                         playlistID: nil,
@@ -1577,7 +1723,7 @@ final class WebMediaDownloader {
                     endFinalization()
                 }
                 let pageRef = pageURL ?? headers?["Referer"].flatMap(URL.init(string:))
-                guard let tempFile = await fetchTempFile(from: normalizedURL, ext: inferredExt, headers: mergedHeaders, using: session, pageURL: pageRef, onProgress: { frac in
+                guard let tempFile = await fetchTempFile(from: normalizedURL, ext: inferredExt, headers: mergedHeaders, using: session, pageURL: pageRef, hasOtherStreams: !fallbackStreams.isEmpty, onProgress: { frac in
                     Task { @MainActor [weak self] in
                         self?.updateProgress(downloadID: downloadID, fraction: min(0.95, 0.02 + frac * 0.93))
                     }
@@ -1623,13 +1769,18 @@ final class WebMediaDownloader {
                 updateProgress(downloadID: downloadID, fraction: 0.98)
                 let cleanVID = youtubeFallbackContextByURL[normalizedURL]?.videoID
                     ?? youtubeFallbackContextByURL[url]?.videoID
+                let names = await Self.importNames(
+                    from: (youtubeFallbackContextByURL[normalizedURL] ?? youtubeFallbackContextByURL[url])?.nameTask,
+                    otherwise: ImportNames(title: title ?? cleanTitle, artist: artist, uploader: uploaderName, releaseTags: releaseTags)
+                )
+                let saveTitle = sanitizedTitle(names.title, fallbackURL: normalizedURL, defaultTitle: "Media")
                 if let saved = MediaManager.shared.fastImportDownloadedFile(
                     from: tempFile,
-                    preferredFileName: "\(cleanTitle).\(inferredExt)",
-                    title: title ?? cleanTitle,
-                    artist: artist,
-                    uploaderName: uploaderName,
-                    releaseTags: releaseTags,
+                    preferredFileName: "\(saveTitle).\(inferredExt)",
+                    title: names.title ?? cleanTitle,
+                    artist: names.artist,
+                    uploaderName: names.uploader,
+                    releaseTags: names.releaseTags,
                     durationSeconds: validated.durationSeconds > 0 ? validated.durationSeconds : knownDurationSeconds,
                     sourceVideoID: cleanVID,
                     playlistID: nil,
@@ -1806,23 +1957,30 @@ final class WebMediaDownloader {
                         }
                         return primary.title ?? "YouTube Video"
                     }()
-                    let resolvedName = await SongIdentificationService.resolveYouTubeTrackName(
-                        rawTitle: rawYTTitle,
-                        rawChannel: ytResult.author ?? primary.author,
-                        shortDescription: ytResult.shortDescription,
-                        durationSeconds: ytResult.durationSeconds ?? primary.durationSeconds,
-                        videoID: videoID,
-                        allowNetwork: true
-                    )
+                    // The name lookup (up to several web requests) runs while the audio downloads instead of before
+                    // it. The name is only needed when the finished file is saved.
+                    let rawChannel = ytResult.author ?? primary.author
+                    let songDuration = ytResult.durationSeconds ?? primary.durationSeconds
+                    let shortDescription = ytResult.shortDescription
+                    let nameTask = Task.detached(priority: .userInitiated) {
+                        await SongIdentificationService.resolveYouTubeTrackName(
+                            rawTitle: rawYTTitle,
+                            rawChannel: rawChannel,
+                            shortDescription: shortDescription,
+                            durationSeconds: songDuration,
+                            videoID: videoID,
+                            allowNetwork: true
+                        )
+                    }
                     let patchedPrimary = DetectedBrowserMedia(
                         url: primary.url,
                         pairedAudioURL: primary.pairedAudioURL,
                         isHLS: primary.isHLS,
                         isAudio: primary.isAudio,
-                        title: resolvedName.title,
-                        author: resolvedName.artist,
-                        uploader: resolvedName.uploader,
-                        releaseTags: resolvedName.smallLabels.isEmpty ? nil : resolvedName.smallLabels,
+                        title: rawYTTitle,
+                        author: rawChannel,
+                        uploader: nil,
+                        releaseTags: nil,
                         qualityLabel: primary.qualityLabel,
                         referer: primary.referer,
                         customHeaders: primary.customHeaders,
@@ -1835,7 +1993,8 @@ final class WebMediaDownloader {
                         maxDurationMinutes: maxDurationMinutes,
                         destinationFolder: destinationFolder,
                         youTubeVideoID: videoID,
-                        allowAlternateFallback: false
+                        allowAlternateFallback: false,
+                        nameTask: nameTask
                     )
                     return
                 }
@@ -2014,15 +2173,20 @@ final class WebMediaDownloader {
 
         beginFinalization()
         defer { endFinalization() }
+        let names = await Self.importNames(
+            from: youtubeFallbackContextByURL[playlistURL]?.nameTask,
+            otherwise: ImportNames(title: cleanTitle, artist: artist, uploader: uploaderName, releaseTags: releaseTags)
+        )
+        let saveTitle = sanitizedTitle(names.title, fallbackURL: playlistURL, defaultTitle: "Stream Video")
         activeDownloads.removeAll { $0.id == downloadID }
         let cleanVID = youtubeFallbackContextByURL[playlistURL]?.videoID
         if let saved = MediaManager.shared.fastImportDownloadedFile(
             from: tempURL,
-            preferredFileName: "\(cleanTitle).\(output.ext)",
-            title: cleanTitle,
-            artist: artist,
-            uploaderName: uploaderName,
-            releaseTags: releaseTags,
+            preferredFileName: "\(saveTitle).\(output.ext)",
+            title: saveTitle,
+            artist: names.artist,
+            uploaderName: names.uploader,
+            releaseTags: names.releaseTags,
             durationSeconds: validated.durationSeconds > 0 ? validated.durationSeconds : knownDurationSeconds,
             sourceVideoID: cleanVID,
             playlistID: nil,
@@ -2127,7 +2291,8 @@ final class WebMediaDownloader {
                 headers: headers,
                 downloadID: downloadID,
                 progressBase: 0,
-                progressSpan: 0.9
+                progressSpan: 0.9,
+                quickConcurrency: Self.audioSegmentsAtOnce
             ) else {
                 // Separate audio download failed — abort instead of falling through to silent video-only!
                 return nil
@@ -2272,7 +2437,8 @@ final class WebMediaDownloader {
         filePrefix: String,
         headers: [String: String],
         session: URLSession,
-        fallbackPageURL: URL?
+        fallbackPageURL: URL?,
+        quick: Bool = false
     ) async -> (Int, URL?) {
         let requestedByteRange: (start: Int64, end: Int64)? = {
             guard let len = seg.byteRangeLength, len > 0, let off = seg.byteRangeOffset, off >= 0 else { return nil }
@@ -2303,7 +2469,7 @@ final class WebMediaDownloader {
                 if !badMime && lenOK && byteRangeOK && !Self.isInvalidMediaPayloadHeader(data) {
                     fetchedData = data
                 }
-            } else if requestedByteRange == nil, seg.url.host?.lowercased().contains("googlevideo.com") == true {
+            } else if !quick, requestedByteRange == nil, seg.url.host?.lowercased().contains("googlevideo.com") == true {
                 if let browserData = await BrowserYouTubeResolver.shared.fetchDataInBrowser(url: seg.url, pageURL: fallbackPageURL),
                    !browserData.isEmpty,
                    !Self.isInvalidMediaPayloadHeader(browserData) {
@@ -2311,7 +2477,7 @@ final class WebMediaDownloader {
                 }
             }
             guard let rawData = fetchedData, !rawData.isEmpty else {
-                if attempt == 0 {
+                if attempt == 0, !quick {
                     try? await Task.sleep(for: .milliseconds(200))
                     continue
                 }
@@ -2347,6 +2513,7 @@ final class WebMediaDownloader {
         progressBase: Double,
         progressSpan: Double,
         concurrency maxConcurrency: Int = 6,
+        quickConcurrency: Int = 0,
         onFractionProgress: (@Sendable (Double) -> Void)? = nil
     ) async -> (url: URL, ext: String)? {
         var initData: Data?
@@ -2376,55 +2543,20 @@ final class WebMediaDownloader {
         var completedCount = 0
         let session = ephemeralDataSession
 
-        let concurrency = min(max(1, maxConcurrency), totalCount)
-        var nextIdx = 0
         var lastReportedCompleted = 0
         let fallbackPageURL = headers["Referer"].flatMap(URL.init(string:))
 
-        let allSegmentsOK = await withTaskGroup(of: (Int, URL?).self) { group -> Bool in
-            while nextIdx < concurrency {
-                let i = nextIdx
-                nextIdx += 1
-                let seg = segments[i]
-                let keyData = seg.keyURI.flatMap { keyCache[$0] }
-                group.addTask {
-                    await Self.downloadSingleHLSSegment(
-                        index: i,
-                        seg: seg,
-                        keyData: keyData,
-                        workDir: workDir,
-                        filePrefix: filePrefix,
-                        headers: headers,
-                        session: session,
-                        fallbackPageURL: fallbackPageURL
-                    )
-                }
-            }
-            for await (idx, fileURL) in group {
-                if Task.isCancelled {
-                    activeDownloads.removeAll { $0.id == downloadID }
-                    group.cancelAll()
-                    return false
-                }
-                guard let fileURL else {
-                    group.cancelAll()
-                    return false
-                }
-                segmentFiles[idx] = fileURL
-                completedCount += 1
-                if completedCount - lastReportedCompleted >= 2 || completedCount == totalCount {
-                    lastReportedCompleted = completedCount
-                    let rawFrac = Double(completedCount) / Double(max(1, totalCount))
-                    if let onFractionProgress {
-                        onFractionProgress(rawFrac)
-                    } else {
-                        let frac = progressBase + rawFrac * progressSpan
-                        updateProgress(downloadID: downloadID, fraction: frac)
-                    }
-                }
-                if !Task.isCancelled && nextIdx < totalCount {
-                    let i = nextIdx
-                    nextIdx += 1
+        /// Fetches every segment still missing. A quick pass stops asking for more at the first refusal.
+        func runPass(width: Int, quick: Bool) async -> Bool {
+            let missing = segmentFiles.indices.filter { segmentFiles[$0] == nil }
+            guard !missing.isEmpty else { return true }
+            return await withTaskGroup(of: (Int, URL?).self) { group -> Bool in
+                var next = 0
+                var allOK = true
+                func addNext() {
+                    guard next < missing.count else { return }
+                    let i = missing[next]
+                    next += 1
                     let seg = segments[i]
                     let keyData = seg.keyURI.flatMap { keyCache[$0] }
                     group.addTask {
@@ -2436,12 +2568,48 @@ final class WebMediaDownloader {
                             filePrefix: filePrefix,
                             headers: headers,
                             session: session,
-                            fallbackPageURL: fallbackPageURL
+                            fallbackPageURL: fallbackPageURL,
+                            quick: quick
                         )
                     }
                 }
+                for _ in 0..<max(1, width) { addNext() }
+                for await (idx, fileURL) in group {
+                    if Task.isCancelled {
+                        activeDownloads.removeAll { $0.id == downloadID }
+                        group.cancelAll()
+                        return false
+                    }
+                    guard let fileURL else {
+                        allOK = false
+                        if quick { continue }
+                        group.cancelAll()
+                        return false
+                    }
+                    segmentFiles[idx] = fileURL
+                    completedCount += 1
+                    if completedCount - lastReportedCompleted >= 2 || completedCount == totalCount {
+                        lastReportedCompleted = completedCount
+                        let rawFrac = Double(completedCount) / Double(max(1, totalCount))
+                        if let onFractionProgress {
+                            onFractionProgress(rawFrac)
+                        } else {
+                            updateProgress(downloadID: downloadID, fraction: progressBase + rawFrac * progressSpan)
+                        }
+                    }
+                    if allOK { addNext() }
+                }
+                return allOK
             }
-            return true
+        }
+
+        var allSegmentsOK = false
+        if quickConcurrency > 0 {
+            allSegmentsOK = await runPass(width: quickConcurrency, quick: true)
+            if Task.isCancelled { return nil }
+        }
+        if !allSegmentsOK {
+            allSegmentsOK = await runPass(width: maxConcurrency, quick: false)
         }
 
         if !allSegmentsOK {
@@ -3302,7 +3470,8 @@ final class WebMediaDownloader {
                             didTryAlternate: ctx.didTryAlternate,
                             didRetryAlternateClients: nextDidAltClients,
                             didRetryBrowserResolver: nextDidBrowser,
-                            attemptedURLs: updatedAttempted
+                            attemptedURLs: updatedAttempted,
+                            nameTask: ctx.nameTask
                         )
                         self.youtubeFallbackContextByURL[first.url] = marked
                         self.youtubeFallbackContextByURL[cleanFirst] = marked
@@ -3330,7 +3499,8 @@ final class WebMediaDownloader {
                         didTryAlternate: false,
                         didRetryAlternateClients: nextDidAltClients,
                         didRetryBrowserResolver: nextDidBrowser,
-                        attemptedURLs: attempted
+                        attemptedURLs: attempted,
+                        nameTask: ctx.nameTask
                     )
                     let syntheticKey = URL(string: "https://www.youtube.com/watch?v=\(ctx.videoID)") ?? sourceURL
                     if let key = syntheticKey {
@@ -3680,29 +3850,26 @@ final class WebMediaDownloader {
         }
         let candidates = Self.prioritizeCandidatesForImport(rawCandidates, preferAudioOnly: preferAudioOnly)
         let maxSec = maxDurationMinutes > 0 ? Double(maxDurationMinutes * 60) : nil
-        let resolvedYTName: SongIdentificationService.ResolvedYouTubeName?
+        // The name lookup runs while the audio downloads; it is only needed when the finished file is saved.
+        let nameTask: Task<SongIdentificationService.ResolvedYouTubeName, Never>?
         if !isVerifiedCatalogMetadata,
            let vid = sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !vid.isEmpty,
            targetPlaylistID == nil || (media.uploader == nil && media.releaseTags == nil && (media.author.map { ArtistDatabase.looksLikeUploaderChannel($0) } ?? false)) {
-            resolvedYTName = await SongIdentificationService.resolveYouTubeTrackName(
-                rawTitle: media.title ?? (media.url.deletingPathExtension().lastPathComponent),
-                rawChannel: media.uploader ?? media.author,
-                durationSeconds: media.durationSeconds,
-                videoID: vid,
-                allowNetwork: true
-            )
+            nameTask = Task.detached(priority: .userInitiated) {
+                await SongIdentificationService.resolveYouTubeTrackName(
+                    rawTitle: media.title ?? (media.url.deletingPathExtension().lastPathComponent),
+                    rawChannel: media.uploader ?? media.author,
+                    durationSeconds: media.durationSeconds,
+                    videoID: vid,
+                    allowNetwork: true
+                )
+            }
         } else {
-            resolvedYTName = nil
+            nameTask = nil
         }
-        let resolvedTitleForImport = resolvedYTName?.title ?? media.title
-        let resolvedArtistForImport: String? = resolvedYTName != nil ? resolvedYTName?.artist : media.author
-        let resolvedUploaderForImport = resolvedYTName?.uploader ?? media.uploader
-        let resolvedTagsForImport: [String]? = {
-            if let tags = resolvedYTName?.smallLabels, !tags.isEmpty { return tags }
-            return media.releaseTags
-        }()
-        let cleanTitle = sanitizedTitle(resolvedTitleForImport, fallbackURL: media.url, defaultTitle: "Track")
+        defer { nameTask?.cancel() }
+        let cleanTitle = sanitizedTitle(media.title, fallbackURL: media.url, defaultTitle: "Track")
 
         if let maxSec,
            let known = media.durationSeconds,
@@ -3729,7 +3896,20 @@ final class WebMediaDownloader {
             }
         }
 
-        func attemptCandidate(_ candidate: DetectedBrowserMedia) async -> (item: MediaItem?, exceedMax: Bool) {
+        func finalNames() async -> (names: ImportNames, file: String) {
+            var names = ImportNames(title: media.title, artist: media.author, uploader: media.uploader, releaseTags: media.releaseTags)
+            if let looked = await nameTask?.value {
+                names = ImportNames(
+                    title: looked.title,
+                    artist: looked.artist,
+                    uploader: looked.uploader ?? media.uploader,
+                    releaseTags: looked.smallLabels.isEmpty ? media.releaseTags : looked.smallLabels
+                )
+            }
+            return (names, sanitizedTitle(names.title, fallbackURL: media.url, defaultTitle: "Track"))
+        }
+
+        func attemptCandidate(_ candidate: DetectedBrowserMedia, hasOtherStreams: Bool = false) async -> (item: MediaItem?, exceedMax: Bool) {
             if Task.isCancelled { return (nil, false) }
             let primaryHeaders = enrichedHeaders(candidate.customHeaders, for: candidate.url)
             let expectedDur = candidate.durationSeconds ?? media.durationSeconds
@@ -3756,13 +3936,14 @@ final class WebMediaDownloader {
                         try? FileManager.default.removeItem(at: tempURL)
                         return (nil, true)
                     }
+                    let names = await finalNames()
                     if let saved = MediaManager.shared.fastImportDownloadedFile(
                         from: tempURL,
-                        preferredFileName: "\(cleanTitle).\(hlsOut.ext)",
-                        title: resolvedTitleForImport ?? candidate.title ?? cleanTitle,
-                        artist: resolvedArtistForImport,
-                        uploaderName: resolvedUploaderForImport,
-                        releaseTags: resolvedTagsForImport,
+                        preferredFileName: "\(names.file).\(hlsOut.ext)",
+                        title: names.names.title ?? candidate.title ?? cleanTitle,
+                        artist: names.names.artist,
+                        uploaderName: names.names.uploader,
+                        releaseTags: names.names.releaseTags,
                         durationSeconds: validated.durationSeconds > 0 ? validated.durationSeconds : expectedDur,
                         sourceVideoID: sourceVideoID,
                         playlistID: targetPlaylistID,
@@ -3783,7 +3964,7 @@ final class WebMediaDownloader {
             if let pairedAudio = candidate.pairedAudioURL {
                 if preferAudioOnly {
                     let cleanAudio = cleanedStreamURLIfRangeFragment(pairedAudio)
-                    guard let aURL = await fetchTempFile(from: cleanAudio, ext: "m4a", headers: primaryHeaders, using: ephemeralDataSession, pageURL: pageRef) else {
+                    guard let aURL = await fetchTempFile(from: cleanAudio, ext: "m4a", headers: primaryHeaders, using: ephemeralDataSession, pageURL: pageRef, hasOtherStreams: hasOtherStreams) else {
                         return (nil, false)
                     }
                     guard let validated = await validateDownloadedFileForImport(
@@ -3798,13 +3979,14 @@ final class WebMediaDownloader {
                         try? FileManager.default.removeItem(at: aURL)
                         return (nil, true)
                     }
+                    let names = await finalNames()
                     if let saved = MediaManager.shared.fastImportDownloadedFile(
                         from: aURL,
-                        preferredFileName: "\(cleanTitle).m4a",
-                        title: resolvedTitleForImport ?? candidate.title ?? cleanTitle,
-                        artist: resolvedArtistForImport ?? candidate.author,
-                        uploaderName: resolvedUploaderForImport ?? candidate.uploader,
-                        releaseTags: resolvedTagsForImport ?? candidate.releaseTags,
+                        preferredFileName: "\(names.file).m4a",
+                        title: names.names.title ?? candidate.title ?? cleanTitle,
+                        artist: names.names.artist ?? candidate.author,
+                        uploaderName: names.names.uploader ?? candidate.uploader,
+                        releaseTags: names.names.releaseTags ?? candidate.releaseTags,
                         durationSeconds: validated.durationSeconds > 0 ? validated.durationSeconds : expectedDur,
                         sourceVideoID: sourceVideoID,
                         playlistID: targetPlaylistID,
@@ -3822,8 +4004,8 @@ final class WebMediaDownloader {
 
                 let cleanVideo = cleanedStreamURLIfRangeFragment(candidate.url)
                 let cleanAudio = cleanedStreamURLIfRangeFragment(pairedAudio)
-                async let videoTemp = fetchTempFile(from: cleanVideo, ext: "mp4", headers: primaryHeaders, using: ephemeralDataSession, pageURL: pageRef)
-                async let audioTemp = fetchTempFile(from: cleanAudio, ext: "m4a", headers: primaryHeaders, using: ephemeralDataSession, pageURL: pageRef)
+                async let videoTemp = fetchTempFile(from: cleanVideo, ext: "mp4", headers: primaryHeaders, using: ephemeralDataSession, pageURL: pageRef, hasOtherStreams: hasOtherStreams)
+                async let audioTemp = fetchTempFile(from: cleanAudio, ext: "m4a", headers: primaryHeaders, using: ephemeralDataSession, pageURL: pageRef, hasOtherStreams: hasOtherStreams)
                 let resolvedV = await videoTemp
                 let resolvedA = await audioTemp
                 guard let vURL = resolvedV, let aURL = resolvedA else {
@@ -3859,13 +4041,14 @@ final class WebMediaDownloader {
                     return (nil, true)
                 }
                 updateProgress(downloadID: downloadID, fraction: 0.95)
+                let names = await finalNames()
                 if let saved = MediaManager.shared.fastImportDownloadedFile(
                     from: muxedTemp,
-                    preferredFileName: "\(cleanTitle).mp4",
-                    title: resolvedTitleForImport ?? candidate.title ?? cleanTitle,
-                    artist: resolvedArtistForImport,
-                    uploaderName: resolvedUploaderForImport,
-                    releaseTags: resolvedTagsForImport,
+                    preferredFileName: "\(names.file).mp4",
+                    title: names.names.title ?? candidate.title ?? cleanTitle,
+                    artist: names.names.artist,
+                    uploaderName: names.names.uploader,
+                    releaseTags: names.names.releaseTags,
                     durationSeconds: validated.durationSeconds > 0 ? validated.durationSeconds : expectedDur,
                     sourceVideoID: sourceVideoID,
                     playlistID: targetPlaylistID,
@@ -3886,7 +4069,7 @@ final class WebMediaDownloader {
                         || candidate.qualityLabel?.lowercased().contains("mp3") == true
                 )
                 let ext = candidate.isAudio ? (isMP3Audio ? "mp3" : "m4a") : "mp4"
-                guard let downloadedURL = await fetchTempFile(from: cleanURL, ext: ext, headers: primaryHeaders, using: ephemeralDataSession, pageURL: pageRef) else {
+                guard let downloadedURL = await fetchTempFile(from: cleanURL, ext: ext, headers: primaryHeaders, using: ephemeralDataSession, pageURL: pageRef, hasOtherStreams: hasOtherStreams) else {
                     return (nil, false)
                 }
                 if Task.isCancelled {
@@ -3924,13 +4107,14 @@ final class WebMediaDownloader {
                 }
 
                 updateProgress(downloadID: downloadID, fraction: 0.92)
+                let names = await finalNames()
                 if let saved = MediaManager.shared.fastImportDownloadedFile(
                     from: finalTemp,
-                    preferredFileName: "\(cleanTitle).\(finalExt)",
-                    title: resolvedTitleForImport ?? candidate.title ?? cleanTitle,
-                    artist: resolvedArtistForImport,
-                    uploaderName: resolvedUploaderForImport,
-                    releaseTags: resolvedTagsForImport,
+                    preferredFileName: "\(names.file).\(finalExt)",
+                    title: names.names.title ?? candidate.title ?? cleanTitle,
+                    artist: names.names.artist,
+                    uploaderName: names.names.uploader,
+                    releaseTags: names.names.releaseTags,
                     durationSeconds: validated.durationSeconds > 0 ? validated.durationSeconds : expectedDur,
                     sourceVideoID: sourceVideoID,
                     playlistID: targetPlaylistID,
@@ -3947,8 +4131,8 @@ final class WebMediaDownloader {
             return (nil, false)
         }
 
-        for candidate in candidates {
-            let outcome = await attemptCandidate(candidate)
+        for (index, candidate) in candidates.enumerated() {
+            let outcome = await attemptCandidate(candidate, hasOtherStreams: index < candidates.count - 1)
             if outcome.exceedMax || Task.isCancelled { return nil }
             if let item = outcome.item { return item }
         }
@@ -4135,6 +4319,13 @@ private enum TempProbeOutcome: Sendable {
     case failed
 }
 
+private struct RangeStreamOutcome: Sendable {
+    let written: Int64
+    let total: Int64?
+    let finished: Bool
+    let status: Int
+}
+
 private struct URLSniffOutcome: Sendable {
     let mime: String
     let finalURL: URL
@@ -4288,6 +4479,93 @@ private final class StreamingTempMultiplexer: NSObject, URLSessionDataDelegate, 
         }
     }
 
+    /// Writes one 206 reply straight to disk as it arrives. Anything but the exact range asked for is refused.
+    private final class RangeStreamState: TaskState {
+        private let lock = NSLock()
+        private let handle: FileHandle
+        private let start: Int64
+        private let end: Int64
+        private var total: Int64?
+        private let onProgress: (@Sendable (Double) -> Void)?
+        private var continuation: CheckedContinuation<RangeStreamOutcome, Never>?
+        private var written: Int64 = 0
+        private var lastReported: Int64 = 0
+        private var refused = false
+        private var status = 0
+
+        init(
+            handle: FileHandle, start: Int64, end: Int64, total: Int64?,
+            onProgress: (@Sendable (Double) -> Void)?,
+            continuation: CheckedContinuation<RangeStreamOutcome, Never>
+        ) {
+            self.handle = handle
+            self.start = start
+            self.end = end
+            self.total = total
+            self.onProgress = onProgress
+            self.continuation = continuation
+        }
+
+        func markCancelledByCaller() {
+            lock.lock()
+            refused = true
+            lock.unlock()
+        }
+
+        func didReceive(response: URLResponse, task: URLSessionDataTask) -> URLSession.ResponseDisposition {
+            lock.lock()
+            defer { lock.unlock() }
+            status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let mime = response.mimeType?.lowercased() ?? ""
+            let range = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Range")?.lowercased() ?? ""
+            guard !refused, status == 206,
+                  range.replacingOccurrences(of: "bytes", with: "").trimmingCharacters(in: .whitespaces).hasPrefix("\(start)-"),
+                  !["html", "json", "xml", "mpegurl", "yt-ump", "sabr"].contains(where: { mime.contains($0) }) else {
+                refused = true
+                return .cancel
+            }
+            if let slash = range.lastIndex(of: "/"), let parsed = Int64(range[range.index(after: slash)...]), parsed > 0 {
+                total = parsed
+            }
+            return .allow
+        }
+
+        func didReceive(data: Data, task: URLSessionDataTask) {
+            var report: Double?
+            lock.lock()
+            if !refused {
+                if (start == 0 && written == 0 && WebMediaDownloader.isInvalidMediaPayloadHeader(data))
+                    || start + written + Int64(data.count) > end + 1
+                    || (try? handle.write(contentsOf: data)) == nil {
+                    refused = true
+                } else {
+                    written += Int64(data.count)
+                    if let total, written - lastReported >= 131_072 {
+                        lastReported = written
+                        report = min(0.99, Double(start + written) / Double(total))
+                    }
+                }
+            }
+            let stop = refused
+            lock.unlock()
+            if stop { task.cancel() }
+            if let report { onProgress?(report) }
+        }
+
+        func didComplete(error: Error?) {
+            lock.lock()
+            let expected = min(end + 1, total ?? (end + 1)) - start
+            let outcome = RangeStreamOutcome(
+                written: written, total: total, finished: error == nil && !refused && written == expected,
+                status: status
+            )
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: outcome)
+        }
+    }
+
     private final class SniffTaskState: TaskState {
         private let lock = NSLock()
         private let fallbackURL: URL
@@ -4431,6 +4709,34 @@ private final class StreamingTempMultiplexer: NSObject, URLSessionDataDelegate, 
         }
     }
 
+    func streamRange(
+        request: URLRequest,
+        session: URLSession,
+        handle: FileHandle,
+        start: Int64,
+        end: Int64,
+        knownTotal: Int64?,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) async -> RangeStreamOutcome {
+        let cancelBox = CancelBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let task = session.dataTask(with: request)
+                let state = RangeStreamState(
+                    handle: handle, start: start, end: end, total: knownTotal,
+                    onProgress: onProgress, continuation: continuation
+                )
+                lock.lock()
+                statesByTaskID[task.taskIdentifier] = state
+                lock.unlock()
+                cancelBox.attach(task: task, state: state)
+                task.resume()
+            }
+        } onCancel: {
+            cancelBox.cancel()
+        }
+    }
+
     func sniffURL(
         request: URLRequest,
         session: URLSession,
@@ -4467,7 +4773,8 @@ private final class StreamingTempMultiplexer: NSObject, URLSessionDataDelegate, 
         let state = statesByTaskID[dataTask.taskIdentifier]
         lock.unlock()
         guard let state else {
-            completionHandler(.cancel)
+            // A plain `data(for:)` request sharing this session: let it run.
+            completionHandler(.allow)
             return
         }
         completionHandler(state.didReceive(response: response, task: dataTask))
