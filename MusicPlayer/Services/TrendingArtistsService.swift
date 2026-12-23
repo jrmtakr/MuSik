@@ -1117,6 +1117,19 @@ final class TrendingArtistsService {
         }
     }
 
+    /// A prewarmed stream address that is still good on this network, left in place for a later tap.
+    @MainActor
+    private func freshPrewarmedStream(title: String, artist: String) -> YouTubeResolvedResult? {
+        guard let cached = prewarmedStreamsByTrackKey[Self.prewarmKey(title: title, artist: artist)],
+              cached.pathGen == NetworkStatus.shared.pathGeneration,
+              Date().timeIntervalSince(cached.at) < 15 * 60,
+              !cached.result.streams.isEmpty,
+              cached.result.streams.allSatisfy({ YouTubeStreamResolver.isStreamURLUnexpired($0.url) }) else {
+            return nil
+        }
+        return cached.result
+    }
+
     /// Resolves a track as fast as possible by running Official Audio lookup and YouTube search in parallel.
     @MainActor
     private func resolveFastTrackStream(
@@ -1373,11 +1386,7 @@ final class TrendingArtistsService {
                 if NetworkStatus.shared.isOnCellular {
                     await NetworkStatus.waitForPlaybackHeadStart()
                 } else {
-                    let startDeadline = Date().addingTimeInterval(2.2)
-                    while Date() < startDeadline {
-                        if MediaManager.shared.currentTime > 0.4 { break }
-                        try? await Task.sleep(nanoseconds: 250_000_000)
-                    }
+                    await NetworkStatus.waitUntilSongIsPlaying()
                 }
                 // Re-check offline & in-flight download status after the head-start delay so duplicate taps never re-cache.
                 let nowOffline = isSavedOffline()
@@ -1496,13 +1505,19 @@ final class TrendingArtistsService {
         if let exactUpload {
             found = await LookupOtherResultsService.resolveStreams(for: exactUpload, interactive: false)
         } else {
-            found = await resolveOfficialAudioStream(
-                title: title,
-                artist: artist,
-                expectedDurationSeconds: safeExpected
-            )
+            // Same upload a tap would play: the address already looked up for the top results when there is one,
+            // otherwise both searches at once instead of one after the other.
+            found = freshPrewarmedStream(title: title, artist: artist)
+            if found == nil {
+                found = await resolveFastTrackStream(
+                    title: title,
+                    artist: artist,
+                    isVideo: false,
+                    expectedDurationSeconds: safeExpected
+                )
+            }
         }
-        if found == nil, exactUpload == nil {
+        if found?.streams.isEmpty ?? true, exactUpload == nil {
             let hits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 8)
             if let best = Self.pickBestYouTubeHit(hits, title: title, artist: artist, expectedDurationSeconds: safeExpected),
                let watchURL = URL(string: "https://www.youtube.com/watch?v=\(best.videoID)") {
@@ -1523,7 +1538,9 @@ final class TrendingArtistsService {
         let audioOnlyPreferred = AppSettings.shouldCacheAudioOnly(isOnCellular: NetworkStatus.shared.isOnCellular)
         let audioOnly = resolved.streams.filter { $0.isAudio }
         let videoDirect = resolved.streams.filter { !$0.isHLS && !$0.isAudio }
-        let ordered = audioOnly.isEmpty ? videoDirect : (audioOnly + videoDirect)
+        // Segmented streams go last: some songs have nothing else, and they used to fail here.
+        let segmented = resolved.streams.filter { $0.isHLS && !$0.isAudio }
+        let ordered = audioOnly + videoDirect + segmented
         guard let primary = ordered.first else { return nil }
 
         let sourceVideoID: String? = resolved.videoID.isEmpty ? nil : resolved.videoID
