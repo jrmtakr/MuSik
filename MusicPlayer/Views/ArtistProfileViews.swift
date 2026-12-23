@@ -17,6 +17,15 @@ struct ArtistProfileView: View {
     @State private var downloadingKeys: Set<String> = []
     @State private var busyStreamKey: String?
     @State private var localPlayerSheet = false
+    @State private var songQuery = ""
+    @State private var songSearch = ArtistSongSearchModel()
+    @FocusState private var isSongSearchFocused: Bool
+
+    private static let songSearchAnchor = "artistSongSearch"
+
+    private var isSearchingSongs: Bool {
+        !songQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var playerSheetBinding: Binding<Bool> {
         showPlayerSheet ?? $localPlayerSheet
@@ -39,80 +48,63 @@ struct ArtistProfileView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                if let profile {
-                    ArtistHeroBannerView(
-                        profile: profile,
-                        offlineCount: offlineArtistTracks.count,
-                        onPlayTop: { Task { await playArtistHero(profile: profile, shuffled: false) } },
-                        onShuffleTop: { Task { await playArtistHero(profile: profile, shuffled: true) } }
-                    )
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    if let profile {
+                        ArtistHeroBannerView(
+                            profile: profile,
+                            offlineCount: offlineArtistTracks.count,
+                            onPlayTop: { Task { await playArtistHero(profile: profile, shuffled: false) } },
+                            onShuffleTop: { Task { await playArtistHero(profile: profile, shuffled: true) } }
+                        )
 
-                    personalStatsSection(profile: profile)
-                        .padding(.horizontal, 16)
-
-                    if let latest = profile.latestRelease {
-                        LatestReleaseBannerView(release: latest, showPlayerSheet: playerSheetBinding)
+                        songSearchBar(profile: profile)
                             .padding(.horizontal, 16)
-                    }
+                            .id(Self.songSearchAnchor)
 
-                    if !profile.topSongs.isEmpty {
-                        topSongsSection(songs: profile.topSongs)
-                            .padding(.horizontal, 16)
-                    }
-
-                    if !profile.albums.isEmpty {
-                        ArtistReleasesShelfView(
-                            title: "Albums",
-                            releases: profile.albums,
-                            showPlayerSheet: playerSheetBinding
+                        if isSearchingSongs {
+                            songSearchResults(profile: profile)
+                                .padding(.horizontal, 16)
+                                // Keeps the page tall enough for the search bar to stay at the top while results change.
+                                .frame(minHeight: 560, alignment: .top)
+                        } else {
+                            profileSections(profile: profile)
+                        }
+                    } else if isLoading {
+                        VStack(spacing: 14) {
+                            ProgressView()
+                                .scaleEffect(1.2)
+                            Text("Loading artist profile & releases...")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 90)
+                    } else {
+                        ContentUnavailableView(
+                            "Artist Profile Unavailable",
+                            systemImage: "music.mic",
+                            description: Text("Check your internet connection to load \(artistName)'s catalog.")
                         )
                     }
-
-                    if !profile.singlesAndEPs.isEmpty {
-                        ArtistReleasesShelfView(
-                            title: "Singles & EPs",
-                            releases: profile.singlesAndEPs,
-                            showPlayerSheet: playerSheetBinding
-                        )
-                    }
-
-                    if !profile.musicVideos.isEmpty {
-                        ArtistMusicVideosShelfView(
-                            videos: profile.musicVideos,
-                            busyVideoID: busyStreamKey,
-                            onPlayVideo: { mv in
-                                Task { await playMusicVideo(mv) }
-                            }
-                        )
-                    }
-
-                    if !profile.similarArtists.isEmpty {
-                        SimilarArtistsShelfView(
-                            artists: profile.similarArtists,
-                            showPlayerSheet: playerSheetBinding
-                        )
-                    }
-                } else if isLoading {
-                    VStack(spacing: 14) {
-                        ProgressView()
-                            .scaleEffect(1.2)
-                        Text("Loading artist profile & releases...")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 90)
-                } else {
-                    ContentUnavailableView(
-                        "Artist Profile Unavailable",
-                        systemImage: "music.mic",
-                        description: Text("Check your internet connection to load \(artistName)'s catalog.")
-                    )
+                }
+                .padding(.bottom, 28)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: isSongSearchFocused) { _, focused in
+                guard focused else { return }
+                if let profile { songSearch.prepare(for: profile) }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(Self.songSearchAnchor, anchor: .top)
                 }
             }
-            .padding(.bottom, 28)
+        }
+        .onChange(of: songQuery) { _, newValue in
+            if let profile { songSearch.search(newValue, in: profile) }
+        }
+        .onChange(of: artistName) {
+            songQuery = ""
         }
         .applyAppTheme()
         .navigationTitle(profile?.canonicalName ?? artistName)
@@ -130,6 +122,146 @@ struct ArtistProfileView: View {
         .sheet(isPresented: $localPlayerSheet) {
             if showPlayerSheet == nil {
                 NowPlayingView()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func profileSections(profile: ArtistProfileBundle) -> some View {
+        personalStatsSection(profile: profile)
+            .padding(.horizontal, 16)
+
+        if let latest = profile.latestRelease {
+            LatestReleaseBannerView(release: latest, showPlayerSheet: playerSheetBinding)
+                .padding(.horizontal, 16)
+        }
+
+        if !profile.topSongs.isEmpty {
+            topSongsSection(songs: profile.topSongs)
+                .padding(.horizontal, 16)
+        }
+
+        if !profile.albums.isEmpty {
+            ArtistReleasesShelfView(
+                title: "Albums",
+                releases: profile.albums,
+                showPlayerSheet: playerSheetBinding
+            )
+        }
+
+        if !profile.singlesAndEPs.isEmpty {
+            ArtistReleasesShelfView(
+                title: "Singles & EPs",
+                releases: profile.singlesAndEPs,
+                showPlayerSheet: playerSheetBinding
+            )
+        }
+
+        if !profile.musicVideos.isEmpty {
+            ArtistMusicVideosShelfView(
+                videos: profile.musicVideos,
+                busyVideoID: busyStreamKey,
+                onPlayVideo: { mv in
+                    Task { await playMusicVideo(mv) }
+                }
+            )
+        }
+
+        if !profile.similarArtists.isEmpty {
+            SimilarArtistsShelfView(
+                artists: profile.similarArtists,
+                showPlayerSheet: playerSheetBinding
+            )
+        }
+    }
+
+    private func songSearchBar(profile: ArtistProfileBundle) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("Search \(profile.canonicalName) songs", text: $songQuery)
+                    .textInputAutocapitalization(.words)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .focused($isSongSearchFocused)
+                    .onSubmit { isSongSearchFocused = false }
+                    .accessibilityIdentifier("artistSongSearchField")
+                if !songQuery.isEmpty {
+                    Button {
+                        songQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            if isSongSearchFocused || !songQuery.isEmpty {
+                Button("Cancel") {
+                    songQuery = ""
+                    isSongSearchFocused = false
+                }
+                .font(.subheadline.weight(.medium))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func songSearchResults(profile: ArtistProfileBundle) -> some View {
+        let trimmed = songQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(alignment: .leading, spacing: 10) {
+            if !songSearch.results.isEmpty {
+                HStack(spacing: 8) {
+                    Text("Songs")
+                        .font(.title3.weight(.bold))
+                    if songSearch.isSearching {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+                LazyVStack(spacing: 8) {
+                    ForEach(Array(songSearch.results.enumerated()), id: \.element.id) { idx, song in
+                        // Songs that only feature this artist are found under the main artist's name.
+                        songRow(
+                            song,
+                            number: idx + 1,
+                            artist: ArtistDatabase.areArtistsCompatible(song.artistName, profile.canonicalName)
+                                ? profile.canonicalName
+                                : song.artistName
+                        )
+                    }
+                }
+            } else if songSearch.isSearching {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Searching \(profile.canonicalName) songs…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 40)
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: songSearch.couldNotLoad ? "wifi.slash" : "magnifyingglass")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
+                    Text(songSearch.couldNotLoad ? "Couldn't load songs" : "No songs match \"\(trimmed)\"")
+                        .font(.subheadline.weight(.semibold))
+                    Text(songSearch.couldNotLoad
+                        ? "Check your connection and try again."
+                        : "Only official releases show up here.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 40)
             }
         }
     }
@@ -167,96 +299,7 @@ struct ArtistProfileView: View {
 
             LazyVStack(spacing: 8) {
                 ForEach(Array(songs.prefix(12).enumerated()), id: \.element.id) { idx, song in
-                    let isDownloading = downloadingKeys.contains(song.id)
-                    let isPlayingThis = busyStreamKey == song.id
-                    let localMatch = offlineMatch(
-                        title: song.title,
-                        artist: profile?.canonicalName ?? song.artistName,
-                        expectedDuration: song.durationSeconds
-                    )
-
-                    HStack(spacing: 12) {
-                        AsyncImage(url: song.artworkURL) { img in
-                            img.resizable().scaledToFill()
-                        } placeholder: {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.accentColor.opacity(0.14))
-                                .overlay {
-                                    Text("\(idx + 1)")
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                        }
-                        .frame(width: 46, height: 46)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                        Button {
-                            if let localMatch {
-                                if mediaManager.play(localMatch) && localMatch.isVideo {
-                                    playerSheetBinding.wrappedValue = true
-                                }
-                            } else {
-                                if busyStreamKey == song.id {
-                                    playerSheetBinding.wrappedValue = true
-                                    return
-                                }
-                                Task { await streamSongAdFree(song) }
-                            }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(song.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                HStack(spacing: 5) {
-                                    if localMatch != nil {
-                                        Image(systemName: "arrow.down.circle.fill")
-                                            .font(.caption2)
-                                            .foregroundStyle(.green)
-                                    }
-                                    Text(song.albumTitle ?? song.artistName)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                    if let d = song.durationSeconds, d > 0 {
-                                        Text("• \(MediaTimeFormatter.format(d))")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        CatalogSongMenuButton(
-                            title: song.title,
-                            artist: song.artistName,
-                            artworkURL: song.artworkURL,
-                            durationSeconds: song.durationSeconds,
-                            localMatch: localMatch,
-                            isBusy: isPlayingThis || isDownloading,
-                            onStartRadio: {
-                                playerSheetBinding.wrappedValue = true
-                                busyStreamKey = song.id
-                                Task {
-                                    _ = await trendingService.startRadioFromCatalogTrack(
-                                        title: song.title,
-                                        artist: song.artistName,
-                                        artworkURL: song.artworkURL,
-                                        durationSeconds: song.durationSeconds
-                                    )
-                                    busyStreamKey = nil
-                                }
-                            },
-                            onGoToArtist: nil,
-                            onSaveOffline: {
-                                Task { await saveSongOffline(song) }
-                            }
-                        )
-                    }
-                    .padding(.vertical, 2)
+                    songRow(song, number: idx + 1, artist: profile?.canonicalName ?? song.artistName)
                 }
             }
             .onAppear {
@@ -264,6 +307,103 @@ struct ArtistProfileView: View {
                 trendingService.prewarmTopTracks(toWarm)
             }
         }
+    }
+
+    /// `artist` is the name used to find the recording, which can differ from the credit on the song.
+    private func songRow(_ song: ArtistTopSongItem, number: Int, artist: String) -> some View {
+        let isDownloading = downloadingKeys.contains(song.id)
+        let isPlayingThis = busyStreamKey == song.id
+        let localMatch = offlineMatch(
+            title: song.title,
+            artist: artist,
+            expectedDuration: song.durationSeconds
+        )
+
+        return HStack(spacing: 12) {
+            Button {
+                isSongSearchFocused = false
+                if let localMatch {
+                    if mediaManager.play(localMatch) && localMatch.isVideo {
+                        playerSheetBinding.wrappedValue = true
+                    }
+                } else {
+                    if busyStreamKey == song.id {
+                        playerSheetBinding.wrappedValue = true
+                        return
+                    }
+                    Task { await streamSongAdFree(song, artist: artist) }
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    AsyncImage(url: song.artworkURL) { img in
+                        img.resizable().scaledToFill()
+                    } placeholder: {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.14))
+                            .overlay {
+                                Text("\(number)")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                    }
+                    .frame(width: 46, height: 46)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(song.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        HStack(spacing: 5) {
+                            if localMatch != nil {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            }
+                            Text(song.albumTitle ?? song.artistName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            if let d = song.durationSeconds, d > 0 {
+                                Text("• \(MediaTimeFormatter.format(d))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            CatalogSongMenuButton(
+                title: song.title,
+                artist: song.artistName,
+                artworkURL: song.artworkURL,
+                durationSeconds: song.durationSeconds,
+                localMatch: localMatch,
+                isBusy: isPlayingThis || isDownloading,
+                onStartRadio: {
+                    playerSheetBinding.wrappedValue = true
+                    busyStreamKey = song.id
+                    Task {
+                        _ = await trendingService.startRadioFromCatalogTrack(
+                            title: song.title,
+                            artist: song.artistName,
+                            artworkURL: song.artworkURL,
+                            durationSeconds: song.durationSeconds
+                        )
+                        busyStreamKey = nil
+                    }
+                },
+                onGoToArtist: nil,
+                onSaveOffline: {
+                    Task { await saveSongOffline(song, artist: artist) }
+                }
+            )
+        }
+        .padding(.vertical, 2)
     }
 
     private func offlineMatch(title: String, artist: String?, expectedDuration: Double?) -> MediaItem? {
@@ -293,12 +433,12 @@ struct ArtistProfileView: View {
         }
     }
 
-    private func streamSongAdFree(_ song: ArtistTopSongItem) async {
+    private func streamSongAdFree(_ song: ArtistTopSongItem, artist: String? = nil) async {
         guard busyStreamKey != song.id else {
             playerSheetBinding.wrappedValue = true
             return
         }
-        let artistName = profile?.canonicalName ?? song.artistName
+        let artistName = artist ?? profile?.canonicalName ?? song.artistName
         mediaManager.preparePendingRemoteTrack(
             title: song.title,
             artist: artistName,
@@ -335,11 +475,11 @@ struct ArtistProfileView: View {
         }
     }
 
-    private func saveSongOffline(_ song: ArtistTopSongItem) async {
+    private func saveSongOffline(_ song: ArtistTopSongItem, artist: String) async {
         downloadingKeys.insert(song.id)
         _ = await trendingService.downloadArtistTrackOffline(
             title: song.title,
-            artist: profile?.canonicalName ?? song.artistName,
+            artist: artist,
             downloader: downloader,
             expectedDurationSeconds: song.durationSeconds
         )
