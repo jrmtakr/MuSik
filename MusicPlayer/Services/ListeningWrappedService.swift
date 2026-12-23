@@ -187,6 +187,7 @@ final class ListeningWrappedService {
     }
 
     private init() {
+        _ = LibraryRestore.recoverAtLaunch
         loadFromDisk()
         evaluateDecemberPremiereIfNeeded()
     }
@@ -1137,6 +1138,14 @@ final class ListeningWrappedService {
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(db) else { return }
         try? data.write(to: storageFileURL, options: [.atomic])
+    }
+
+    /// Used after a backup was restored.
+    func reloadFromDisk() {
+        pendingDiskSaveTask?.cancel()
+        pendingDiskSaveTask = nil
+        loadFromDisk()
+        lastUpdatedTick = .now
     }
 
     private func loadFromDisk() {

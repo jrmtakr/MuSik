@@ -75,7 +75,7 @@ final class MediaManager {
         var userEditedAt: Date?
     }
 
-    private struct LibraryPersistedState: Codable, Sendable {
+    struct LibraryPersistedState: Codable, Sendable {
         var likedPaths: [String] = []
         var recentPaths: [String] = []
         var upNextPaths: [String] = []
@@ -87,6 +87,7 @@ final class MediaManager {
         var lastPlayedTimestamp: Double? = nil
         var listeningHistory: [ListeningHistoryEntry]? = nil
         var lastPlayedAtByPath: [String: Date]? = nil
+        var likedStreams: [LikedStream]? = nil
     }
 
     enum OfflinePlaybackScope: Equatable, Sendable {
@@ -129,6 +130,8 @@ final class MediaManager {
     var activeOfflineScope: OfflinePlaybackScope?
 
     var likedPaths: Set<String> = []
+    /// Likes given to songs that aren't saved on the phone, newest first.
+    var likedStreams: [LikedStream] = []
     var recentPaths: [String] = []
     var upNextPaths: [String] = []
     var manualQueuePaths: [String] = []
@@ -397,6 +400,12 @@ final class MediaManager {
     @ObservationIgnored private var spotlightIndexTask: Task<Void, Never>?
     @ObservationIgnored private var pendingAutoDiscoverTask: Task<Void, Never>?
     @ObservationIgnored private var pendingLibraryStateSaveTask: Task<Void, Never>?
+    @ObservationIgnored private let playlistsFile = RecordFile<[Playlist]>(
+        url: LibraryRestore.appLibrary.appSupport.appendingPathComponent("playlists.json")
+    )
+    @ObservationIgnored private let libraryStateFile = RecordFile<LibraryPersistedState>(
+        url: LibraryRestore.appLibrary.appSupport.appendingPathComponent("library_state.json")
+    )
     @ObservationIgnored private let libraryStateSaveQueue = DispatchQueue(label: "com.personal.musicplayer.libraryStateSave", qos: .utility)
     @ObservationIgnored private var lockScreenTransitionTaskID: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var lockScreenTransitionGeneration: UInt64 = 0
@@ -445,6 +454,7 @@ final class MediaManager {
         setupForegroundTracking()
         setupRemoteCommands()
         setupEqualizerCallbacks()
+        _ = LibraryRestore.recoverAtLaunch
         loadPlaylists()
         loadPlaylistCovers()
         loadLibraryState()
@@ -632,6 +642,7 @@ final class MediaManager {
             self.lockScreenGuardTask?.cancel()
             self.lockScreenGuardTask = nil
             SongIdentificationService.shared.notifyImportStateChanged()
+            self.retryUnreadableRecords()
             if self.needsProtectionRepairRetry {
                 self.repairLibraryFileProtectionIfNeeded(urls: self.items.filter { !$0.relativePath.hasPrefix("__remote__/") }.map(\.fileURL))
             }
@@ -654,7 +665,9 @@ final class MediaManager {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self, self.needsProtectionRepairRetry else { return }
+            guard let self else { return }
+            self.retryUnreadableRecords()
+            guard self.needsProtectionRepairRetry else { return }
             self.repairLibraryFileProtectionIfNeeded(urls: self.items.filter { !$0.relativePath.hasPrefix("__remote__/") }.map(\.fileURL))
         }
     }
@@ -1416,6 +1429,12 @@ final class MediaManager {
         let previousPathSet = Set(items.map(\.relativePath))
         items = loadedItems
         rebuildMediaLookupIndexes()
+        for like in likedStreams {
+            if let videoID = like.videoID, let path = videoIDToRelativePath[videoID],
+               confirmedVideoID(forPath: path) != nil, let saved = itemsByPath[path] {
+                moveStreamLike(to: saved)
+            }
+        }
         otherFiles = loadedOthers
         folders = loadedFolders
 
@@ -2729,6 +2748,7 @@ final class MediaManager {
     @MainActor
     func adoptSavedCopy(_ saved: MediaItem, forRemotePath remotePath: String, sourceVideoID: String? = nil) async {
         guard isPlayableCachedMediaItem(saved) else { return }
+        moveStreamLike(to: saved)
         let isSameRemoteTrack: Bool = {
             guard let activePath = currentItem?.relativePath, activePath.hasPrefix("__remote__/") else { return false }
             if activePath == remotePath { return true }
@@ -2759,10 +2779,6 @@ final class MediaManager {
             DebugLogBuffer.shared.append(String(format: "MJRM saved copy is a different version (%.1fs, playing %.1fs); kept for next time",
                                                 savedSeconds, playing))
             return
-        }
-        if likedPaths.remove(activePath) != nil || likedPaths.remove(remotePath) != nil {
-            likedPaths.insert(saved.relativePath)
-            saveLibraryState()
         }
         // Preserve cleaner streaming title/artist onto the saved copy if the saved file didn't have verified metadata.
         var adoptedItem = saved
@@ -4422,22 +4438,115 @@ final class MediaManager {
     }
 
     func isFavorite(_ item: MediaItem) -> Bool {
-        likedPaths.contains(item.relativePath)
+        guard item.relativePath.hasPrefix("__remote__/") else { return likedPaths.contains(item.relativePath) }
+        return likedStreams.contains { isLike($0, for: item) }
+            || savedPath(ofStream: item).map(likedPaths.contains) == true
     }
 
     func toggleFavorite(_ item: MediaItem) {
         AppHaptics.selection()
-        if likedPaths.contains(item.relativePath) {
-            likedPaths.remove(item.relativePath)
+        let isStream = item.relativePath.hasPrefix("__remote__/")
+        // A stream of a song that's already saved is liked as the saved song.
+        let savedPath = isStream ? savedPath(ofStream: item) : item.relativePath
+        if isFavorite(item) {
+            if let savedPath { likedPaths.remove(savedPath) }
+            if isStream { likedStreams.removeAll { isLike($0, for: item) } }
             statusMessage = "Removed from Favorites"
         } else {
-            likedPaths.insert(item.relativePath)
+            if let savedPath {
+                likedPaths.insert(savedPath)
+            } else {
+                likedStreams.insert(streamLike(for: item), at: 0)
+            }
             statusMessage = "Added to Favorites"
         }
         saveLibraryState()
         if currentItem?.relativePath == item.relativePath {
             updateNowPlayingInfo(for: item)
         }
+    }
+
+    func removeStreamLike(_ like: LikedStream) {
+        likedStreams.removeAll { $0.id == like.id }
+        saveLibraryState()
+        if let currentItem { updateNowPlayingInfo(for: currentItem) }
+    }
+
+    /// Stream likes that can be shown by name.
+    var unsavedLikes: [LikedStream] { likedStreams.filter { !$0.title.isEmpty } }
+
+    private func streamVideoID(of item: MediaItem) -> String? {
+        customMetadataByPath[item.relativePath]?.sourceVideoID
+            ?? (currentItem?.relativePath == item.relativePath ? remoteTrackSourceVideoID : nil)
+    }
+
+    /// Read while drawing the heart, so it only uses the index and never opens the file.
+    private func savedPath(ofStream item: MediaItem) -> String? {
+        guard let videoID = streamVideoID(of: item) else { return nil }
+        if !videoIDIndexValid { rebuildMediaLookupIndexes() }
+        return videoIDToRelativePath[videoID]
+    }
+
+    /// A stream with no known artist carries its server's name instead.
+    private func streamArtist(of item: MediaItem) -> String {
+        guard let artist = item.artist, !item.relativePath.contains("://\(artist)/") else { return "" }
+        return artist
+    }
+
+    private func isLike(_ like: LikedStream, for item: MediaItem) -> Bool {
+        like.isSameSong(
+            videoID: streamVideoID(of: item), title: item.displayTitle, artist: streamArtist(of: item),
+            durationSeconds: item.durationSeconds
+        )
+    }
+
+    private func streamLike(for item: MediaItem) -> LikedStream {
+        let videoID = streamVideoID(of: item)
+        let played = listeningHistory.first { videoID != nil && $0.sourceVideoID == videoID }
+        return LikedStream(
+            videoID: videoID, title: item.displayTitle, artist: streamArtist(of: item), durationSeconds: item.durationSeconds,
+            artworkURLString: played?.artworkURLString, isVideo: item.isVideo
+        )
+    }
+
+    /// A liked stream was saved: the like now belongs to the file, which also keeps cleanup from deleting it.
+    private func moveStreamLike(to saved: MediaItem) {
+        guard !likedStreams.isEmpty, !saved.relativePath.hasPrefix("__remote__/") else { return }
+        let videoID = confirmedVideoID(forPath: saved.relativePath)
+        let remaining = likedStreams.filter {
+            !$0.isSameSong(videoID: videoID, title: saved.displayTitle, artist: saved.artist, durationSeconds: saved.durationSeconds)
+        }
+        guard remaining.count != likedStreams.count else { return }
+        likedStreams = remaining
+        likedPaths.insert(saved.relativePath)
+        saveLibraryState()
+    }
+
+    /// Older versions stored a stream's like under its temporary link. The song is looked up again from what was
+    /// saved about that link, so those likes aren't lost.
+    nonisolated static func recoveringStreamLikes(in state: LibraryPersistedState) -> LibraryPersistedState {
+        let links = state.likedPaths.filter { $0.hasPrefix("__remote__/") }
+        guard !links.isEmpty else { return state }
+        var state = state
+        state.likedPaths.removeAll { $0.hasPrefix("__remote__/") }
+        var likes = state.likedStreams ?? []
+        for link in links {
+            guard let videoID = state.customMetadataByPath[link]?.sourceVideoID, !videoID.isEmpty,
+                  !likes.contains(where: { $0.videoID == videoID }) else { continue }
+            if let saved = state.customMetadataByPath.first(where: { path, entry in
+                !path.hasPrefix("__remote__/") && confirmedVideoID(in: entry) == videoID
+            }) {
+                if !state.likedPaths.contains(saved.key) { state.likedPaths.append(saved.key) }
+                continue
+            }
+            let played = state.listeningHistory?.first { $0.sourceVideoID == videoID }
+            likes.append(LikedStream(
+                videoID: videoID, title: played?.title ?? "", artist: played?.artist ?? "",
+                durationSeconds: played?.durationSeconds, artworkURLString: played?.artworkURLString
+            ))
+        }
+        state.likedStreams = likes
+        return state
     }
 
     var upcomingContextTitle: String {
@@ -6015,6 +6124,7 @@ final class MediaManager {
         if let cleanArtist, !cleanArtist.isEmpty { artistsByPath[relPath] = cleanArtist }
         items.insert(newItem, at: 0)
         itemsByPath[relPath] = newItem
+        moveStreamLike(to: newItem)
         fileNameIndexValid = false
         if videoIDIndexValid, let cleanVID, !cleanVID.isEmpty,
            videoIDToRelativePath[cleanVID].map({ confirmedVideoID(forPath: $0) == nil }) ?? true {
@@ -6866,6 +6976,7 @@ final class MediaManager {
     /// Songs the app has no record of downloading might be the person's own files, which can't be downloaded
     /// again, so they're left out unless asked for.
     func clearableUnlikedItems(includingPossibleImports: Bool) -> [MediaItem] {
+        guard hasLoadedLibraryRecords else { return [] }
         let playlistSet = allPlaylistMemberPaths
         let protectedSet = activeProtectedStoragePaths
         return items.filter { item in
@@ -6898,6 +7009,7 @@ final class MediaManager {
         maxBytes: Int64? = nil,
         automaticOnly: Bool = false
     ) -> (removedCount: Int, freedBytes: Int64) {
+        guard hasLoadedLibraryRecords else { return (0, 0) }
         let playlistSet = allPlaylistMemberPaths
         let protectedSet = activeProtectedStoragePaths
         let activePath = currentItem?.relativePath
@@ -6941,7 +7053,7 @@ final class MediaManager {
     }
 
     func runAutoStorageCleanupIfNeeded() {
-        guard AppSettings.isAutoCleanUnlikedEnabled else { return }
+        guard AppSettings.isAutoCleanUnlikedEnabled, hasLoadedLibraryRecords else { return }
         let lastKey = "musicplayer.storage.lastAutoCleanAt"
         let lastRun = UserDefaults.standard.double(forKey: lastKey)
         if lastRun > 0 && Date().timeIntervalSince1970 - lastRun < 12 * 3600 {
@@ -7407,43 +7519,65 @@ final class MediaManager {
         appSupportDirectory.appendingPathComponent("Covers", isDirectory: true)
     }
 
-    private var playlistsFileURL: URL {
-        appSupportDirectory.appendingPathComponent("playlists.json")
-    }
-
-    private var libraryStateFileURL: URL {
-        appSupportDirectory.appendingPathComponent("library_state.json")
-    }
+    /// Playlists and likes were both read. Until then, songs that belong to them can't be told apart from clutter,
+    /// so nothing may be cleaned up.
+    var hasLoadedLibraryRecords: Bool { playlistsFile.isLoaded && libraryStateFile.isLoaded }
 
     private func loadPlaylists() {
-        guard let data = try? Data(contentsOf: playlistsFileURL),
-              let decoded = try? JSONDecoder().decode([Playlist].self, from: data) else {
+        let wasLoaded = playlistsFile.isLoaded
+        let loaded: [Playlist]
+        switch playlistsFile.load() {
+        case .none:
+            return
+        case .value(let value):
+            loaded = value
+        case .spareCopy(let value):
+            loaded = value
+            DebugLogBuffer.shared.append("MJRM playlists.json was damaged, loaded the spare copy")
+        case .lost:
+            reportLostRecords("playlists")
+            return
+        case .unavailable:
+            DebugLogBuffer.shared.append("MJRM playlists.json can't be opened yet, saving is off")
             return
         }
-        playlists = decoded
+        // Playlists made while the file couldn't be opened are added to the ones in it.
+        playlists = wasLoaded ? loaded : Self.merging(playlists, into: loaded)
+    }
+
+    private func reportLostRecords(_ what: String) {
+        DebugLogBuffer.shared.append("MJRM \(what) couldn't be read and there was no spare copy")
+        UserDefaults.standard.set(false, forKey: AppSettings.autoCleanUnlikedEnabledKey)
+        errorMessage = "Your \(what) couldn't be read. The damaged file was kept, and Auto-Clean was turned off so none of your songs are deleted. If you have a backup, restore it with Merge."
+    }
+
+    /// Tries again when playlists or likes couldn't be opened at launch, as happens before the phone's first unlock.
+    func retryUnreadableRecords() {
+        guard !hasLoadedLibraryRecords else { return }
+        if !playlistsFile.isLoaded {
+            loadPlaylists()
+            loadPlaylistCovers()
+        }
+        if !libraryStateFile.isLoaded { loadLibraryState() }
+        guard hasLoadedLibraryRecords else { return }
+        loadLocalFiles()
+        savePlaylists()
+        saveLibraryState()
     }
 
     private func savePlaylists(updateSiriShortcuts: Bool = true, synchronous: Bool = false) {
         let snapshot = playlists
-        let url = playlistsFileURL
+        let file = playlistsFile
         let queue = libraryStateSaveQueue
         pendingPlaylistsSaveTask?.cancel()
         if synchronous {
             pendingPlaylistsSaveTask = nil
-            queue.sync {
-                if let data = try? JSONEncoder().encode(snapshot) {
-                    try? data.write(to: url, options: [.atomic])
-                }
-            }
+            queue.sync { _ = file.save(snapshot) }
         } else {
             pendingPlaylistsSaveTask = Task(priority: .utility) {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled else { return }
-                queue.async {
-                    if let data = try? JSONEncoder().encode(snapshot) {
-                        try? data.write(to: url, options: [.atomic])
-                    }
-                }
+                queue.async { file.save(snapshot) }
             }
         }
         if updateSiriShortcuts {
@@ -7478,11 +7612,28 @@ final class MediaManager {
     }
 
     private func loadLibraryState() {
-        guard let data = try? Data(contentsOf: libraryStateFileURL),
-              let state = try? JSONDecoder().decode(LibraryPersistedState.self, from: data) else {
+        let wasLoaded = libraryStateFile.isLoaded
+        var state: LibraryPersistedState
+        switch libraryStateFile.load() {
+        case .none:
+            return
+        case .value(let value):
+            state = value
+        case .spareCopy(let value):
+            state = value
+            DebugLogBuffer.shared.append("MJRM library_state.json was damaged, loaded the spare copy")
+        case .lost:
+            reportLostRecords("likes and history")
+            return
+        case .unavailable:
+            DebugLogBuffer.shared.append("MJRM library_state.json can't be opened yet, saving is off")
             return
         }
+        // Likes given while the file couldn't be opened are added to the ones in it.
+        if !wasLoaded { state = Self.merging(snapshotLibraryState(), into: state) }
+        state = Self.recoveringStreamLikes(in: state)
         likedPaths = Set(state.likedPaths)
+        likedStreams = state.likedStreams ?? []
         var seenUpNext = Set<String>()
         upNextPaths = state.upNextPaths.filter { seenUpNext.insert($0).inserted }
         var seenManual = Set<String>()
@@ -7506,9 +7657,91 @@ final class MediaManager {
         albumsByPath.removeAll()
         metadataLoadedPaths.removeAll()
         thumbnails.removeAll()
+        playlistCovers.removeAll()
         loadPlaylists()
+        loadPlaylistCovers()
         loadLibraryState()
         loadLocalFiles()
+    }
+
+    // MARK: - Restoring a backup
+
+    nonisolated static func canLoadRecord(name: String, data: Data) -> Bool {
+        name == "playlists.json"
+            ? (try? JSONDecoder().decode([Playlist].self, from: data)) != nil
+            : (try? JSONDecoder().decode(LibraryPersistedState.self, from: data)) != nil
+    }
+
+    /// Moves a restored library into place without a delayed save writing the old playlists and likes over it.
+    @MainActor
+    func installRestoredLibrary(replacing: Bool, records: [String: Data], moveFiles: () throws -> Void) throws {
+        // Saves whatever is pending and waits for it, so nothing is left to write during the move.
+        flushStateBeforeTermination()
+        try moveFiles()
+        if replacing {
+            reloadAllFromDisk()
+            MusicPlayerShortcuts.updateAppShortcutParameters()
+            return
+        }
+        let decoder = JSONDecoder()
+        if let data = records["library_state.json"], let backup = try? decoder.decode(LibraryPersistedState.self, from: data) {
+            let merged = Self.merging(Self.recoveringStreamLikes(in: backup), into: snapshotLibraryState())
+            likedPaths = Set(merged.likedPaths)
+            likedStreams = merged.likedStreams ?? []
+            recentPaths = merged.recentPaths
+            customMetadataByPath = merged.customMetadataByPath
+            listeningHistory = merged.listeningHistory ?? []
+            lastPlayedAtByPath = merged.lastPlayedAtByPath ?? [:]
+            videoIDIndexValid = false
+        }
+        if let data = records["playlists.json"], let backup = try? decoder.decode([Playlist].self, from: data) {
+            playlists = Self.merging(backup, into: playlists)
+            loadPlaylistCovers()
+        }
+        loadLocalFiles()
+        flushStateBeforeTermination()
+        scheduleSpotlightReindex()
+        MusicPlayerShortcuts.updateAppShortcutParameters()
+    }
+
+    /// Adds the backup's playlists, and the songs missing from the ones that are still here. Nothing is taken out.
+    nonisolated static func merging(_ backup: [Playlist], into current: [Playlist]) -> [Playlist] {
+        var merged = current
+        for playlist in backup {
+            guard let index = merged.firstIndex(where: { $0.id == playlist.id })
+                ?? merged.firstIndex(where: { $0.name.caseInsensitiveCompare(playlist.name) == .orderedSame }) else {
+                merged.append(playlist)
+                continue
+            }
+            // Older playlists list a song by its file name alone instead of its full path.
+            var present = Set(merged[index].itemFileNames)
+            present.formUnion(merged[index].itemFileNames.map { ($0 as NSString).lastPathComponent })
+            for path in playlist.itemFileNames where !merged[index].itemFileNames.contains(path) {
+                if !path.contains("/"), present.contains(path) { continue }
+                merged[index].itemFileNames.append(path)
+            }
+            if merged[index].customCoverFileName == nil { merged[index].customCoverFileName = playlist.customCoverFileName }
+        }
+        return merged
+    }
+
+    /// Adds the backup's likes, song details and history. What's set now wins where both have something, and the
+    /// queue stays as it is.
+    nonisolated static func merging(_ backup: LibraryPersistedState, into current: LibraryPersistedState) -> LibraryPersistedState {
+        var merged = current
+        merged.likedPaths = Array(Set(current.likedPaths).union(backup.likedPaths))
+        let streams = current.likedStreams ?? []
+        merged.likedStreams = streams + (backup.likedStreams ?? []).filter { like in !streams.contains { $0.id == like.id } }
+        let recent = Set(current.recentPaths)
+        merged.recentPaths = Array((current.recentPaths + backup.recentPaths.filter { !recent.contains($0) }).prefix(2000))
+        merged.customMetadataByPath.merge(backup.customMetadataByPath) { now, _ in now }
+        merged.lastPlayedAtByPath = (current.lastPlayedAtByPath ?? [:]).merging(backup.lastPlayedAtByPath ?? [:]) { max($0, $1) }
+        let history = current.listeningHistory ?? []
+        let known = Set(history.map(\.id))
+        merged.listeningHistory = Array((history + (backup.listeningHistory ?? []).filter { !known.contains($0.id) })
+            .sorted { $0.playedAt > $1.playedAt }
+            .prefix(35))
+        return merged
     }
 
     /// Saves state asynchronously on `libraryStateSaveQueue` under a background task assertion so
@@ -7517,10 +7750,10 @@ final class MediaManager {
         pendingLibraryStateSaveTask?.cancel()
         pendingLibraryStateSaveTask = nil
         let state = snapshotLibraryState()
-        let url = libraryStateFileURL
+        let stateFile = libraryStateFile
         let queue = libraryStateSaveQueue
         let playlistsSnapshot = playlists
-        let playlistsURL = playlistsFileURL
+        let playlistsFile = self.playlistsFile
         var taskID: UIBackgroundTaskIdentifier = .invalid
         taskID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.FlushStateBackground") {
             if taskID != .invalid {
@@ -7529,10 +7762,8 @@ final class MediaManager {
             }
         }
         queue.async {
-            Self.writeLibraryState(state, to: url)
-            if let data = try? JSONEncoder().encode(playlistsSnapshot) {
-                try? data.write(to: playlistsURL, options: [.atomic])
-            }
+            stateFile.save(state)
+            playlistsFile.save(playlistsSnapshot)
             DispatchQueue.main.async {
                 if taskID != .invalid {
                     UIApplication.shared.endBackgroundTask(taskID)
@@ -7546,9 +7777,7 @@ final class MediaManager {
         pendingLibraryStateSaveTask?.cancel()
         pendingLibraryStateSaveTask = nil
         let state = snapshotLibraryState()
-        libraryStateSaveQueue.sync {
-            Self.writeLibraryState(state, to: libraryStateFileURL)
-        }
+        libraryStateSaveQueue.sync { _ = libraryStateFile.save(state) }
         savePlaylists(updateSiriShortcuts: false, synchronous: true)
     }
 
@@ -7569,26 +7798,20 @@ final class MediaManager {
             lastPlayedRelativePath: savedRelPath,
             lastPlayedTimestamp: savedTime,
             listeningHistory: Array(listeningHistory.prefix(35)),
-            lastPlayedAtByPath: lastPlayedAtByPath
+            lastPlayedAtByPath: lastPlayedAtByPath,
+            likedStreams: likedStreams
         )
-    }
-
-    private nonisolated static func writeLibraryState(_ state: LibraryPersistedState, to url: URL) {
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        try? data.write(to: url, options: [.atomic])
     }
 
     private func saveLibraryState() {
         let state = snapshotLibraryState()
-        let url = libraryStateFileURL
+        let file = libraryStateFile
         let queue = libraryStateSaveQueue
         pendingLibraryStateSaveTask?.cancel()
         pendingLibraryStateSaveTask = Task {
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled else { return }
-            queue.async {
-                Self.writeLibraryState(state, to: url)
-            }
+            queue.async { file.save(state) }
         }
     }
 
@@ -8565,7 +8788,7 @@ final class MediaManager {
             onTogglePlayPause: { [weak self] in self?.togglePlayPause() },
             onSeek: { [weak self] time in self?.seek(to: time) },
             onLikeToggle: { [weak self] in
-                guard let self, let item = self.currentItem, !item.relativePath.hasPrefix("__remote__/") else { return }
+                guard let self, let item = self.currentItem else { return }
                 self.toggleFavorite(item)
             },
             onChangeRate: { [weak self] rate in

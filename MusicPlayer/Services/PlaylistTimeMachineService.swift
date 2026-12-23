@@ -146,11 +146,16 @@ final class PlaylistTimeMachineService {
 
     @ObservationIgnored private var saveTask: Task<Void, Never>?
 
-    private var storageFileURL: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("playlist_snapshots.json")
-    }
+    @ObservationIgnored private let snapshotsFile: RecordFile<[PlaylistSnapshot]> = {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return RecordFile(
+            url: LibraryRestore.appLibrary.appSupport.appendingPathComponent("playlist_snapshots.json"),
+            encoder: encoder, decoder: decoder
+        )
+    }()
 
     private init() {
         if UserDefaults.standard.object(forKey: Self.autoEnabledKey) == nil {
@@ -158,6 +163,7 @@ final class PlaylistTimeMachineService {
         } else {
             self.autoSnapshotsEnabled = UserDefaults.standard.bool(forKey: Self.autoEnabledKey)
         }
+        _ = LibraryRestore.recoverAtLaunch
         loadFromDisk()
     }
 
@@ -795,22 +801,18 @@ final class PlaylistTimeMachineService {
     }
 
     private func writeToDisk(synchronous: Bool = false) {
+        // If the history couldn't be opened at launch, what's in it is added first instead of being replaced.
+        if !snapshotsFile.isLoaded { loadFromDisk() }
         let snapshotCopy = snapshots
-        let url = storageFileURL
+        let file = snapshotsFile
         if synchronous {
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            guard let data = try? encoder.encode(snapshotCopy) else { return }
-            try? data.write(to: url, options: [.atomic])
-            storageSizeBytes = Int64(data.count)
+            file.save(snapshotCopy)
+            storageSizeBytes = file.sizeOnDisk
             return
         }
         Task.detached(priority: .utility) { [weak self] in
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            guard let data = try? encoder.encode(snapshotCopy) else { return }
-            try? data.write(to: url, options: [.atomic])
-            let count = Int64(data.count)
+            file.save(snapshotCopy)
+            let count = file.sizeOnDisk
             await MainActor.run {
                 self?.storageSizeBytes = count
             }
@@ -818,17 +820,39 @@ final class PlaylistTimeMachineService {
     }
 
     private func loadFromDisk() {
-        let url = storageFileURL
-        guard let data = try? Data(contentsOf: url) else {
-            storageSizeBytes = 0
-            return
+        let wasLoaded = snapshotsFile.isLoaded
+        switch snapshotsFile.load() {
+        case .value(let saved), .spareCopy(let saved):
+            let known = Set(saved.map(\.id))
+            let added = wasLoaded ? [] : snapshots.filter { !known.contains($0.id) }
+            snapshots = (saved + added).sorted { $0.createdAt > $1.createdAt }
+        case .none, .lost, .unavailable:
+            break
         }
-        storageSizeBytes = Int64(data.count)
+        storageSizeBytes = snapshotsFile.sizeOnDisk
+    }
+
+    static func decodeSnapshots(_ data: Data) -> [PlaylistSnapshot]? {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode([PlaylistSnapshot].self, from: data) {
-            snapshots = decoded.sorted { $0.createdAt > $1.createdAt }
-        }
+        return try? decoder.decode([PlaylistSnapshot].self, from: data)
+    }
+
+    // MARK: - Restoring a backup
+
+    func reloadFromDisk() {
+        saveTask?.cancel()
+        saveTask = nil
+        loadFromDisk()
+    }
+
+    func addMissing(fromBackup data: Data) {
+        guard let backup = Self.decodeSnapshots(data) else { return }
+        let known = Set(snapshots.map(\.id))
+        let missing = backup.filter { !known.contains($0.id) }
+        guard !missing.isEmpty else { return }
+        snapshots = (snapshots + missing).sorted { $0.createdAt > $1.createdAt }
+        flushDiskSave()
     }
 
     static let shortDateFormatter: DateFormatter = {

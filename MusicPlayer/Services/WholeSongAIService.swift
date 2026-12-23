@@ -49,6 +49,7 @@ final class WholeSongAIService {
     }
 
     private init() {
+        _ = LibraryRestore.recoverAtLaunch
         loadFromDisk()
     }
 
@@ -685,6 +686,13 @@ final class WholeSongAIService {
             return
         }
         resultsByPath = decoded
+    }
+
+    /// Used after a backup was restored.
+    func reloadFromDisk() {
+        pendingSaveTask?.cancel()
+        pendingSaveTask = nil
+        loadFromDisk()
     }
 
     private func scheduleSave() {

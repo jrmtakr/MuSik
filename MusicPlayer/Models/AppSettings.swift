@@ -343,6 +343,7 @@ final class AppSettings {
         }
     }
 
+    static var autoCleanUnlikedEnabledKey: String { Keys.autoCleanUnlikedEnabled }
     static var isAutoCleanUnlikedEnabled: Bool {
         (UserDefaults.standard.object(forKey: Keys.autoCleanUnlikedEnabled) as? Bool) ?? true
     }

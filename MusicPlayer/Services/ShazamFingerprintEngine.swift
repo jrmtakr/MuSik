@@ -73,12 +73,22 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
         let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
         self.dbURL = supportDir.appendingPathComponent("shazam_fingerprints.json")
+        _ = LibraryRestore.recoverAtLaunch
         if let data = try? Data(contentsOf: dbURL),
            let decoded = try? JSONDecoder().decode(DatabaseSnapshot.self, from: data) {
             self.snapshot = decoded
         } else {
             self.snapshot = DatabaseSnapshot()
         }
+    }
+
+    /// Used after a backup was restored.
+    func reloadFromDisk() {
+        guard let data = try? Data(contentsOf: dbURL),
+              let decoded = try? JSONDecoder().decode(DatabaseSnapshot.self, from: data) else { return }
+        lock.lock()
+        snapshot = decoded
+        lock.unlock()
     }
 
     // MARK: - SongRecognitionEngine

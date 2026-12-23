@@ -223,7 +223,7 @@ struct PlaylistsView: View {
                 if trimmedSearch.isEmpty {
                     Section("Library Collections") {
                         smartPlaylistRow(.lastPlayed, count: mediaManager.recentItems.count)
-                        smartPlaylistRow(.liked, count: mediaManager.favoriteItems.count)
+                        smartPlaylistRow(.liked, count: mediaManager.favoriteItems.count + mediaManager.unsavedLikes.count)
                         smartPlaylistRow(.offline, count: mediaManager.audioItems.count)
                         if !mediaManager.videoItems.isEmpty {
                             smartPlaylistRow(.offlineVideos, count: mediaManager.videoItems.count)
@@ -894,9 +894,74 @@ private struct SmartPlaylistDetailView: View {
         }
     }
 
+    private var unsavedLikes: [LikedStream] {
+        kind == .liked ? mediaManager.unsavedLikes : []
+    }
+
+    private var unsavedLikesSection: some View {
+        Section {
+            ForEach(unsavedLikes) { like in
+                Button {
+                    play(like)
+                } label: {
+                    HStack(spacing: 12) {
+                        AsyncImage(url: like.artworkURL) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: {
+                            Color.secondary.opacity(0.15)
+                                .overlay(Image(systemName: "music.note").foregroundStyle(.secondary))
+                        }
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(like.title)
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(1)
+                            Text(like.artist)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .swipeActions {
+                    Button("Unlike", systemImage: "heart.slash", role: .destructive) {
+                        mediaManager.removeStreamLike(like)
+                    }
+                }
+            }
+        } header: {
+            Text("Not saved on this phone")
+        }
+    }
+
+    private func play(_ like: LikedStream) {
+        let item = DiscoverQueueItem(
+            id: "liked_\(like.id)",
+            videoID: like.videoID,
+            title: like.title,
+            artist: like.artist,
+            album: nil,
+            artworkURL: like.artworkURL,
+            durationSeconds: like.durationSeconds,
+            durationText: nil,
+            kind: like.isVideo == true ? .video : .song,
+            localRelativePath: nil,
+            relationReason: "Liked"
+        )
+        Task {
+            await DiscoverQueueService.shared.playItem(
+                item, userTapped: true, autoAdvanceOnFailure: false, reseedDiscoverQueue: true
+            )
+        }
+    }
+
     var body: some View {
         Group {
-            if tracks.isEmpty {
+            if tracks.isEmpty && unsavedLikes.isEmpty {
                 ContentUnavailableView(
                     "No \(kind.rawValue)",
                     systemImage: kind.systemImage,
@@ -904,68 +969,71 @@ private struct SmartPlaylistDetailView: View {
                 )
             } else {
                 List {
-                    Section {
-                        HStack(spacing: 12) {
-                            Button {
-                                if mediaManager.playOfflineCollection(kind.offlineScope, shuffled: false),
-                                   mediaManager.currentItem?.isVideo == true {
-                                    showPlayerSheet = true
-                                }
-                            } label: {
-                                Label("Play All", systemImage: "play.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
-                            }
-                            .buttonStyle(.borderedProminent)
-
-                            Button {
-                                if mediaManager.playOfflineCollection(kind.offlineScope, shuffled: true),
-                                   mediaManager.currentItem?.isVideo == true {
-                                    showPlayerSheet = true
-                                }
-                            } label: {
-                                Label("Shuffle Play", systemImage: "shuffle")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                        .listRowSeparator(.hidden)
-                    }
-
-                    Section {
-                        ForEach(tracks) { item in
-                            MediaRowView(
-                                item: item,
-                                onPlay: {
-                                    if mediaManager.currentItem?.relativePath == item.relativePath {
-                                        if item.isVideo {
-                                            showPlayerSheet = true
-                                            if !mediaManager.isPlaying { mediaManager.resume() }
-                                        } else {
-                                            mediaManager.togglePlayPause()
-                                        }
-                                    } else {
-                                        if mediaManager.playOfflineCollection(kind.offlineScope, startingAt: item, shuffled: nil) && item.isVideo {
-                                            showPlayerSheet = true
-                                        }
+                    if !tracks.isEmpty {
+                        Section {
+                            HStack(spacing: 12) {
+                                Button {
+                                    if mediaManager.playOfflineCollection(kind.offlineScope, shuffled: false),
+                                       mediaManager.currentItem?.isVideo == true {
+                                        showPlayerSheet = true
                                     }
-                                },
-                                onQuickLook: {
-                                    quickLookTarget = QuickLookTarget(title: item.displayTitle, fileURL: item.fileURL)
-                                },
-                                onRename: {
-                                    renameText = item.name
-                                    itemToRename = item
-                                },
-                                onEditInfo: {
-                                    editingInfoItem = item
+                                } label: {
+                                    Label("Play All", systemImage: "play.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
                                 }
-                            )
+                                .buttonStyle(.borderedProminent)
+
+                                Button {
+                                    if mediaManager.playOfflineCollection(kind.offlineScope, shuffled: true),
+                                       mediaManager.currentItem?.isVideo == true {
+                                        showPlayerSheet = true
+                                    }
+                                } label: {
+                                    Label("Shuffle Play", systemImage: "shuffle")
+                                        .font(.subheadline.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            .listRowSeparator(.hidden)
+                        }
+
+                        Section {
+                            ForEach(tracks) { item in
+                                MediaRowView(
+                                    item: item,
+                                    onPlay: {
+                                        if mediaManager.currentItem?.relativePath == item.relativePath {
+                                            if item.isVideo {
+                                                showPlayerSheet = true
+                                                if !mediaManager.isPlaying { mediaManager.resume() }
+                                            } else {
+                                                mediaManager.togglePlayPause()
+                                            }
+                                        } else {
+                                            if mediaManager.playOfflineCollection(kind.offlineScope, startingAt: item, shuffled: nil) && item.isVideo {
+                                                showPlayerSheet = true
+                                            }
+                                        }
+                                    },
+                                    onQuickLook: {
+                                        quickLookTarget = QuickLookTarget(title: item.displayTitle, fileURL: item.fileURL)
+                                    },
+                                    onRename: {
+                                        renameText = item.name
+                                        itemToRename = item
+                                    },
+                                    onEditInfo: {
+                                        editingInfoItem = item
+                                    }
+                                )
+                            }
                         }
                     }
+                    if !unsavedLikes.isEmpty { unsavedLikesSection }
                 }
                 .listStyle(.plain)
             }

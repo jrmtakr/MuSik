@@ -834,9 +834,8 @@ struct LikeCurrentSongIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let message: String = await MainActor.run {
-            guard let item = MediaManager.shared.currentItem,
-                  !item.relativePath.hasPrefix("__remote__/") else {
-                return "No offline track is currently playing."
+            guard let item = MediaManager.shared.currentItem else {
+                return "Nothing is playing right now."
             }
             MediaManager.shared.toggleFavorite(item)
             let liked = MediaManager.shared.isFavorite(item)
