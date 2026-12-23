@@ -3914,7 +3914,11 @@ final class WebMediaDownloader {
             return (names, sanitizedTitle(names.title, fallbackURL: media.url, defaultTitle: "Track"))
         }
 
-        func attemptCandidate(_ candidate: DetectedBrowserMedia, hasOtherStreams: Bool = false) async -> (item: MediaItem?, exceedMax: Bool) {
+        func attemptCandidate(
+            _ candidate: DetectedBrowserMedia,
+            hasOtherStreams: Bool = false,
+            mayUseStreamedCopy: Bool = true
+        ) async -> (item: MediaItem?, exceedMax: Bool) {
             if Task.isCancelled { return (nil, false) }
             let primaryHeaders = enrichedHeaders(candidate.customHeaders, for: candidate.url)
             let expectedDur = candidate.durationSeconds ?? media.durationSeconds
@@ -4074,7 +4078,16 @@ final class WebMediaDownloader {
                         || candidate.qualityLabel?.lowercased().contains("mp3") == true
                 )
                 let ext = candidate.isAudio ? (isMP3Audio ? "mp3" : "m4a") : "mp4"
-                guard let downloadedURL = await fetchTempFile(from: cleanURL, ext: ext, headers: primaryHeaders, using: ephemeralDataSession, pageURL: pageRef, hasOtherStreams: hasOtherStreams) else {
+                // A song that's playing is already being downloaded by the player, so that copy is saved when it can be.
+                var streamedCopy: URL?
+                if mayUseStreamedCopy {
+                    streamedCopy = await LocalMediaCacheProxy.takeStreamedCopy(of: candidate.url, ext: ext)
+                }
+                var freshDownload: URL?
+                if streamedCopy == nil {
+                    freshDownload = await fetchTempFile(from: cleanURL, ext: ext, headers: primaryHeaders, using: ephemeralDataSession, pageURL: pageRef, hasOtherStreams: hasOtherStreams)
+                }
+                guard let downloadedURL = streamedCopy ?? freshDownload else {
                     return (nil, false)
                 }
                 if Task.isCancelled {
@@ -4104,6 +4117,10 @@ final class WebMediaDownloader {
                     requireAudio: true
                 ) else {
                     try? FileManager.default.removeItem(at: finalTemp)
+                    if streamedCopy != nil, !Task.isCancelled {
+                        LocalMediaCacheProxy.removeCachedEntry(for: candidate.url)
+                        return await attemptCandidate(candidate, hasOtherStreams: hasOtherStreams, mayUseStreamedCopy: false)
+                    }
                     return (nil, false)
                 }
                 if let maxSec, validated.durationSeconds > maxSec {

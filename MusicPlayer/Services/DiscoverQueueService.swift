@@ -886,6 +886,10 @@ final class DiscoverQueueService {
             } else {
                 await NetworkStatus.waitUntilSongIsPlaying()
             }
+            // The player is already downloading this song; let it finish and save that copy.
+            if !primaryIsVideo, stream.isAudio, !stream.isHLS {
+                await LocalMediaCacheProxy.waitForStreamedCopy(of: stream.url)
+            }
             guard !Task.isCancelled else { return }
 
             if let alreadySaved = MediaManager.shared.existingMediaItem(forVideoID: videoID) {

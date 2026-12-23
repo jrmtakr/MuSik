@@ -747,10 +747,10 @@ final class LocalMediaCacheProxy {
                 dataTask: task
             )
             upstreamRelay.register(task: task, context: context)
-            connection.stateUpdateHandler = { [weak task] state in
+            connection.stateUpdateHandler = { [weak context] state in
                 switch state {
                 case .cancelled, .failed:
-                    task?.cancel()
+                    context?.playerDidLeave()
                 default:
                     break
                 }
@@ -965,6 +965,8 @@ private final class ProxyStreamContext: @unchecked Sendable {
     var tempCacheURL: URL?
     var tempHandle: FileHandle?
     var writtenBytes: Int64 = 0
+    private let transferID = UUID()
+    private var playerLeft = false
     private static let maxCacheBytes: Int64 = 250 * 1024 * 1024
 
     init(
@@ -981,6 +983,22 @@ private final class ProxyStreamContext: @unchecked Sendable {
         self.cacheBin = cacheBin
         self.cacheMeta = cacheMeta
         self.dataTask = dataTask
+    }
+
+    /// The player closed its connection (it has enough for now, or another song started). The download stops too,
+    /// unless the song is being saved: then it carries on, so the save doesn't start over from the beginning.
+    func playerDidLeave() {
+        queue.async {
+            guard !self.playerLeft else { return }
+            self.playerLeft = true
+            self.stopUnlessSaving()
+        }
+    }
+
+    private func stopUnlessSaving() {
+        if !canCache || !StreamedCopyTracker.shared.isSaveWaiting(key: cacheKey) {
+            dataTask?.cancel()
+        }
     }
 
     func handleResponse(_ httpResp: HTTPURLResponse) {
@@ -1019,6 +1037,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
                         self.tempCacheURL = tmp
                         self.tempHandle = handle
                         self.canCache = true
+                        StreamedCopyTracker.shared.began(self.transferID, key: self.cacheKey, expected: expected)
                     } else {
                         try? FileManager.default.removeItem(at: tmp)
                     }
@@ -1046,6 +1065,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
                     do {
                         try handle.write(contentsOf: data)
                         self.writtenBytes += Int64(data.count)
+                        StreamedCopyTracker.shared.progressed(self.transferID, key: self.cacheKey, written: self.writtenBytes)
                     } catch {
                         self.discardTempCache()
                     }
@@ -1053,9 +1073,13 @@ private final class ProxyStreamContext: @unchecked Sendable {
                     self.discardTempCache()
                 }
             }
+            if self.playerLeft {
+                self.stopUnlessSaving()
+                return
+            }
             self.connection.send(content: data, completion: .contentProcessed { [weak self] sendError in
                 guard let self, sendError != nil else { return }
-                self.dataTask?.cancel()
+                self.playerDidLeave()
                 self.connection.cancel()
             })
         }
@@ -1063,6 +1087,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
 
     func handleCompletion(error: Error?) {
         queue.async {
+            defer { StreamedCopyTracker.shared.ended(self.transferID, key: self.cacheKey) }
             let tmp = self.tempCacheURL
             let expectedFromQuery = WebMediaDownloader.queryContentLength(from: self.targetURL)
             let lengthMatches: Bool = {
@@ -1143,6 +1168,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
 
     private func discardTempCache() {
         canCache = false
+        StreamedCopyTracker.shared.ended(transferID, key: cacheKey)
         try? tempHandle?.close()
         tempHandle = nil
         if let tmp = tempCacheURL {

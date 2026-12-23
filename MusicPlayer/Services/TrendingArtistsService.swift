@@ -1411,6 +1411,10 @@ final class TrendingArtistsService {
                 } else {
                     await NetworkStatus.waitUntilSongIsPlaying()
                 }
+                // The player is already downloading this song; let it finish and save that copy.
+                if stream.isAudio, !stream.isHLS, stream.pairedAudioURL == nil {
+                    await LocalMediaCacheProxy.waitForStreamedCopy(of: stream.url)
+                }
                 // Re-check offline & in-flight download status after the head-start delay so duplicate taps never re-cache.
                 let nowOffline = isSavedOffline()
                 guard !nowOffline,

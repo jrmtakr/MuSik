@@ -1888,6 +1888,98 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertTrue(TrendingArtistsService.isWrongLength(100, expected: 200))
     }
 
+    /// A file shaped like a finished m4a, as the player's proxy only keeps complete ones.
+    private func fakeM4A(_ audioBytes: Int) -> Data {
+        func box(_ name: String, _ content: Data) -> Data {
+            let size = UInt32(content.count + 8).bigEndian
+            return withUnsafeBytes(of: size) { Data($0) } + Data(name.utf8) + content
+        }
+        return box("ftyp", Data("M4A 0000".utf8)) + box("moov", Data(count: 64)) + box("mdat", fakeSong(audioBytes))
+    }
+
+    @MainActor
+    private func startedProxy() async throws {
+        LocalMediaCacheProxy.shared.start()
+        for _ in 0..<100 where LocalMediaCacheProxy.currentPort == nil {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertNotNil(LocalMediaCacheProxy.currentPort)
+    }
+
+    private func playerRequest(for song: URL, bytes: Int) -> URLRequest {
+        var request = URLRequest(url: LocalMediaCacheProxy.proxiedURL(for: song))
+        request.setValue("bytes=0-\(bytes - 1)", forHTTPHeaderField: "Range")
+        return request
+    }
+
+    func testSavingAPlayingSongUsesTheCopyThePlayerDownloaded() async throws {
+        try await startedProxy()
+        let song = fakeM4A(3_000_000)
+        let server = try RangeTestServer(body: song, mode: .normal)
+        defer { server.stop() }
+        let port = try await server.start()
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/playing-\(UUID().uuidString)"))
+        defer { LocalMediaCacheProxy.removeCachedEntry(for: url) }
+
+        let (played, _) = try await URLSession.shared.data(for: playerRequest(for: url, bytes: song.count))
+        XCTAssertEqual(played, song)
+        let taken = await LocalMediaCacheProxy.takeStreamedCopy(of: url, ext: "m4a")
+        let copy = try XCTUnwrap(taken)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        XCTAssertEqual(try Data(contentsOf: copy), song)
+        XCTAssertEqual(server.requestCount, 1)
+    }
+
+    func testSaveFinishesTheCopyWhenThePlayerStopsLoading() async throws {
+        try await startedProxy()
+        let song = fakeM4A(20_000_000)
+        let server = try RangeTestServer(body: song, mode: .normal)
+        defer { server.stop() }
+        let port = try await server.start()
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/skipped-\(UUID().uuidString)"))
+        defer { LocalMediaCacheProxy.removeCachedEntry(for: url) }
+
+        let request = playerRequest(for: url, bytes: song.count)
+        let player = Task {
+            let (bytes, _) = try await URLSession.shared.bytes(for: request)
+            for try await _ in bytes { try await Task.sleep(nanoseconds: 1_000_000) }
+        }
+        let key = LocalMediaCacheProxy.cacheKey(for: url.absoluteString)
+        for _ in 0..<500 {
+            if StreamedCopyTracker.shared.isLoading(key: key) || LocalMediaCacheProxy.cachedDataURL(for: url) != nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        // The save starts while the player is loading, then the player goes away.
+        let save = Task { await LocalMediaCacheProxy.takeStreamedCopy(of: url, ext: "m4a") }
+        for _ in 0..<50 {
+            if StreamedCopyTracker.shared.isSaveWaiting(key: key) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        player.cancel()
+        let taken = await save.value
+        let copy = try XCTUnwrap(taken)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        XCTAssertEqual(try Data(contentsOf: copy), song)
+        XCTAssertEqual(server.requestCount, 1)
+    }
+
+    func testSaveDoesNotWaitForACopyThatIsNotComing() async throws {
+        let nothingPlaying = try XCTUnwrap(URL(string: "https://example.com/\(UUID().uuidString)"))
+        let start = Date()
+        let taken = await LocalMediaCacheProxy.takeStreamedCopy(of: nothingPlaying, ext: "m4a")
+        XCTAssertNil(taken)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+
+        let now = Date()
+        func transfer(written: Int64, seconds: Double, silentFor silence: Double = 0) -> StreamedCopyTracker.Transfer {
+            .init(written: written, expected: 10_000_000, startedAt: now.addingTimeInterval(-seconds), lastByteAt: now.addingTimeInterval(-silence))
+        }
+        XCTAssertTrue(StreamedCopyTracker.isWorthWaiting(for: transfer(written: 0, seconds: 1), now: now))
+        XCTAssertTrue(StreamedCopyTracker.isWorthWaiting(for: transfer(written: 5_000_000, seconds: 20), now: now))
+        XCTAssertFalse(StreamedCopyTracker.isWorthWaiting(for: transfer(written: 9_000_000, seconds: 20, silentFor: 7), now: now))
+        XCTAssertFalse(StreamedCopyTracker.isWorthWaiting(for: transfer(written: 500_000, seconds: 10), now: now))
+    }
+
     func testLongFileIsJoinedFromSeveralPiecesExactly() async throws {
         let song = fakeSong(1_000_001)
         let out = try await streamFromLoopback(.normal, body: song, pieceBytes: 300_000)
