@@ -94,7 +94,6 @@ final class SongMenuTests: XCTestCase {
         defer { window.isHidden = true }
         Self.settle(1.5)
         XCTAssertEqual(Self.navigationDepth(in: window), 1)
-        Self.dumpForReview(window)
     }
 
     // MARK: - Helpers
@@ -159,21 +158,6 @@ final class SongMenuTests: XCTestCase {
             queue.append(contentsOf: controller.children)
         }
         return 0
-    }
-
-    @MainActor
-    private static func dumpForReview(_ window: UIWindow) {
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
-            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
-        }
-        let text = image.jpegData(compressionQuality: 0.6)?.base64EncodedString() ?? ""
-        var rest = Substring(text)
-        while !rest.isEmpty {
-            print("REVIEWIMG:\(rest.prefix(800))")
-            rest = rest.dropFirst(800)
-        }
     }
 }
 

@@ -1812,7 +1812,10 @@ final class PartyQueueService {
 
         case .reorderBlendEntries:
             if let orderedIDs = event.orderedEntryIDs, !orderedIDs.isEmpty {
-                let orderMap = Dictionary(uniqueKeysWithValues: orderedIDs.enumerated().map { ($1, $0) })
+                let orderMap = Dictionary(
+                    orderedIDs.enumerated().map { ($1, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 parties[idx].upNext.sort { lhs, rhs in
                     let li = orderMap[lhs.id] ?? Int.max
                     let ri = orderMap[rhs.id] ?? Int.max
@@ -1874,8 +1877,12 @@ final class PartyQueueService {
             }
         }
 
+        // Copy the lookup tables out first. Reading `parties` inside a closure that is mutating `parties`
+        // is an exclusivity violation, which aborts the app as soon as the queue holds one song.
+        let removedIDs = parties[idx].removedTimestamps
+        let consumedIDs = parties[idx].consumedEntryIDs
         parties[idx].upNext.removeAll { entry in
-            parties[idx].removedTimestamps[entry.id] != nil || parties[idx].consumedEntryIDs[entry.id] != nil
+            removedIDs[entry.id] != nil || consumedIDs[entry.id] != nil
         }
 
         parties[idx].lastSyncedAt = .now
