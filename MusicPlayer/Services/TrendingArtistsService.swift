@@ -174,6 +174,8 @@ struct LookupSongMatch: Identifiable, Hashable, Sendable {
     let artworkURL: URL?
     /// Set when the song exists only as this official upload, so a tap plays it and never a lookalike.
     var exactUpload: LookupOtherUpload? = nil
+    /// The store's 30-second sample. Never played: Lookup compares it with a saved copy to spot a replaced song.
+    var sampleURL: URL? = nil
 }
 
 struct LookupGenreMatch: Identifiable, Hashable, Sendable {
@@ -1130,6 +1132,56 @@ final class TrendingArtistsService {
         return cached.result
     }
 
+    /// The YouTube upload that a tap on a song plays, found with Official Audio lookup and YouTube search in parallel.
+    @MainActor
+    func findAudioUpload(
+        title: String,
+        artist: String,
+        expectedDurationSeconds: Double?
+    ) async -> (videoID: String, durationSeconds: Double?)? {
+        let safeExpectedDuration = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
+        async let officialHitTask: (videoID: String, durationSeconds: Double?)? = AppSettings.prefersOfficialAudio
+            ? PlaylistURLImporter.findOfficialAudio(
+                title: title,
+                artist: artist,
+                expectedDurationSeconds: safeExpectedDuration
+            )
+            : nil
+        async let ytHitsTask = PlaylistURLImporter.searchYouTubeTracks(
+            query: "\(artist) \(title) official audio",
+            limit: 8
+        )
+        let (officialHit, ytHits) = await (officialHitTask, ytHitsTask)
+
+        // Prefer official audio if duration matches; otherwise immediately use the already-fetched YouTube search hit.
+        var chosenVideoID: String?
+        var chosenDuration: Double?
+        if let official = officialHit {
+            let durMismatch: Bool = {
+                guard let expected = safeExpectedDuration,
+                      let officialDur = official.durationSeconds, officialDur > 10 else { return false }
+                return officialDur > expected * 1.45 || officialDur > expected + 120 || officialDur < expected * 0.65
+            }()
+            if !durMismatch {
+                chosenVideoID = official.videoID
+                chosenDuration = official.durationSeconds
+            }
+        }
+        if chosenVideoID == nil,
+           let best = Self.pickBestYouTubeHit(ytHits, title: title, artist: artist, expectedDurationSeconds: safeExpectedDuration) {
+            chosenVideoID = best.videoID
+            chosenDuration = best.durationSeconds
+        }
+        if chosenVideoID == nil {
+            let fallbackHits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 8)
+            if let best = Self.pickBestYouTubeHit(fallbackHits, title: title, artist: artist, expectedDurationSeconds: safeExpectedDuration) {
+                chosenVideoID = best.videoID
+                chosenDuration = best.durationSeconds
+            }
+        }
+        return chosenVideoID.map { ($0, chosenDuration) }
+    }
+
     /// Resolves a track as fast as possible by running Official Audio lookup and YouTube search in parallel.
     @MainActor
     private func resolveFastTrackStream(
@@ -1139,54 +1191,14 @@ final class TrendingArtistsService {
         expectedDurationSeconds: Double?
     ) async -> YouTubeResolvedResult? {
         if !isVideo {
-            let safeExpectedDuration = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
-            async let officialHitTask: (videoID: String, durationSeconds: Double?)? = AppSettings.prefersOfficialAudio
-                ? PlaylistURLImporter.findOfficialAudio(
-                    title: title,
-                    artist: artist,
-                    expectedDurationSeconds: safeExpectedDuration
-                )
-                : nil
-            async let ytHitsTask = PlaylistURLImporter.searchYouTubeTracks(
-                query: "\(artist) \(title) official audio",
-                limit: 8
-            )
-            let (officialHit, ytHits) = await (officialHitTask, ytHitsTask)
-
-            // Prefer official audio if duration matches; otherwise immediately use the already-fetched YouTube search hit.
-            var chosenVideoID: String?
-            var chosenDuration: Double?
-            if let official = officialHit {
-                let durMismatch: Bool = {
-                    guard let expected = safeExpectedDuration,
-                          let officialDur = official.durationSeconds, officialDur > 10 else { return false }
-                    return officialDur > expected * 1.45 || officialDur > expected + 120 || officialDur < expected * 0.65
-                }()
-                if !durMismatch {
-                    chosenVideoID = official.videoID
-                    chosenDuration = official.durationSeconds
-                }
-            }
-            if chosenVideoID == nil,
-               let best = Self.pickBestYouTubeHit(ytHits, title: title, artist: artist, expectedDurationSeconds: safeExpectedDuration) {
-                chosenVideoID = best.videoID
-                chosenDuration = best.durationSeconds
-            }
-            if chosenVideoID == nil {
-                let fallbackHits = await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title)", limit: 8)
-                if let best = Self.pickBestYouTubeHit(fallbackHits, title: title, artist: artist, expectedDurationSeconds: safeExpectedDuration) {
-                    chosenVideoID = best.videoID
-                    chosenDuration = best.durationSeconds
-                }
-            }
-            if let videoID = chosenVideoID,
-               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(videoID)") {
+            if let upload = await findAudioUpload(title: title, artist: artist, expectedDurationSeconds: expectedDurationSeconds),
+               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(upload.videoID)") {
                 let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
                     for: watchURL,
-                    videoID: videoID,
+                    videoID: upload.videoID,
                     titleHint: title,
                     authorHint: artist,
-                    durationHint: chosenDuration ?? safeExpectedDuration,
+                    durationHint: upload.durationSeconds ?? Self.trustworthyExpectedTrackDuration(expectedDurationSeconds),
                     interactiveFast: true,
                     preferAudio: true
                 )
@@ -1227,6 +1239,7 @@ final class TrendingArtistsService {
         expectedDurationSeconds: Double? = nil,
         fromDiscoverQueue: Bool = false,
         exactUpload: LookupOtherUpload? = nil,
+        otherSavedVersions: Set<String> = [],
         onTerminalFailure: (@MainActor () -> Bool)? = nil
     ) async -> Bool {
         let requestKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))|\(isVideo)|\(exactUpload?.id ?? "")"
@@ -1364,7 +1377,8 @@ final class TrendingArtistsService {
                 title: title,
                 artist: artist,
                 expectedDuration: safeExpectedDuration,
-                videoID: resolvedVID
+                videoID: resolvedVID,
+                excluding: otherSavedVersions
             ) != nil
         }
         let alreadyOffline = isSavedOffline()
@@ -1414,7 +1428,8 @@ final class TrendingArtistsService {
         playNext: Bool,
         downloader: WebMediaDownloader,
         expectedDurationSeconds: Double? = nil,
-        exactUpload: LookupOtherUpload? = nil
+        exactUpload: LookupOtherUpload? = nil,
+        otherSavedVersions: Set<String> = []
     ) {
         let mm = MediaManager.shared
         let safeExpected = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
@@ -1422,7 +1437,9 @@ final class TrendingArtistsService {
         if let exactUpload {
             savedMatch = LookupOtherResultsService.savedCopy(of: exactUpload)
         } else {
-            savedMatch = mm.findVerifiedLocalMatch(title: title, artist: artist, expectedDuration: safeExpected)
+            savedMatch = mm.findVerifiedLocalMatch(
+                title: title, artist: artist, expectedDuration: safeExpected, excluding: otherSavedVersions
+            )
         }
         if let local = savedMatch {
             if playNext {
@@ -3387,7 +3404,8 @@ final class TrendingArtistsService {
                     artistName: prev.artistName,
                     albumName: upgradedAlbum,
                     durationSeconds: upgradedDur,
-                    artworkURL: upgradedArt
+                    artworkURL: upgradedArt,
+                    sampleURL: prev.sampleURL ?? song.sampleURL
                 )
                 continue
             }
@@ -3782,7 +3800,8 @@ final class TrendingArtistsService {
                 artistName: artist,
                 albumName: album,
                 durationSeconds: dur,
-                artworkURL: artStr.flatMap(URL.init(string:))
+                artworkURL: artStr.flatMap(URL.init(string:)),
+                sampleURL: (row["preview"] as? String).flatMap(URL.init(string:))
             ))
         }
         return out
@@ -3972,7 +3991,8 @@ final class TrendingArtistsService {
                 artistName: artist,
                 albumName: album,
                 durationSeconds: dur,
-                artworkURL: art.flatMap(URL.init(string:))
+                artworkURL: art.flatMap(URL.init(string:)),
+                sampleURL: (row["previewUrl"] as? String).flatMap(URL.init(string:))
             )
         }
     }
