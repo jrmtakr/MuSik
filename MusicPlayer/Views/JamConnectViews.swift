@@ -1,0 +1,361 @@
+import CoreImage.CIFilterBuiltins
+import MessageUI
+import SwiftUI
+import UIKit
+
+enum JamQRCode {
+    private static let context = CIContext()
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 8
+        return cache
+    }()
+
+    static func image(for text: String) -> UIImage? {
+        if let cached = cache.object(forKey: text as NSString) { return cached }
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        // The link is long. Less spare detail means bigger squares, which scan more easily off a screen.
+        filter.correctionLevel = "L"
+        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)),
+              let cgImage = context.createCGImage(output, from: output.extent) else { return nil }
+        let image = UIImage(cgImage: cgImage)
+        cache.setObject(image, forKey: text as NSString)
+        return image
+    }
+}
+
+/// Opens Messages with the text filled in, without leaving MuseJRM. Leaving would pause the app and drop the link.
+private struct JamMessageComposer: UIViewControllerRepresentable {
+    let text: String
+    let onDone: (_ sent: Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onDone: onDone) }
+
+    func makeUIViewController(context: Context) -> MFMessageComposeViewController {
+        let controller = MFMessageComposeViewController()
+        controller.body = text
+        controller.messageComposeDelegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ controller: MFMessageComposeViewController, context: Context) {}
+
+    final class Coordinator: NSObject, MFMessageComposeViewControllerDelegate {
+        let onDone: (Bool) -> Void
+        init(onDone: @escaping (Bool) -> Void) { self.onDone = onDone }
+
+        func messageComposeViewController(
+            _ controller: MFMessageComposeViewController,
+            didFinishWith result: MessageComposeResult
+        ) {
+            onDone(result == .sent)
+        }
+    }
+}
+
+/// A green button that sends a Jam link in Messages, with the share sheet for every other app.
+struct JamSendLinkButton: View {
+    let title: String
+    let text: String?
+    var onSent: () -> Void = {}
+
+    private struct Draft: Identifiable {
+        let id = UUID()
+        let text: String
+    }
+
+    @State private var draft: Draft?
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if MFMessageComposeViewController.canSendText() {
+                Button {
+                    if let text { draft = Draft(text: text) }
+                } label: {
+                    JamBigButton(title: title, systemImage: "message.fill")
+                }
+                .buttonStyle(.plain)
+                shareLink { Text("Send another way").font(.subheadline.weight(.semibold)) }
+                    .tint(.green)
+            } else {
+                shareLink { JamBigButton(title: title, systemImage: "square.and.arrow.up") }
+                    .buttonStyle(.plain)
+            }
+        }
+        .disabled(text == nil)
+        .opacity(text == nil ? 0.5 : 1)
+        .sheet(item: $draft) { draft in
+            JamMessageComposer(text: draft.text) { sent in
+                self.draft = nil
+                if sent { onSent() }
+            }
+            .ignoresSafeArea()
+        }
+    }
+
+    private func shareLink<Label: View>(@ViewBuilder label: () -> Label) -> some View {
+        ShareLink(item: text ?? "", label: label)
+            .simultaneousGesture(TapGesture().onEnded { if text != nil { onSent() } })
+    }
+}
+
+private struct JamCard<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) { content }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+private struct JamSteps: View {
+    let steps: [String]
+    var done = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                HStack(spacing: 12) {
+                    Text("\(index + 1)")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(index < done ? JamStyle.onGreen : .primary)
+                        .frame(width: 24, height: 24)
+                        .background(index < done ? Color.green : Color(.tertiarySystemFill), in: Circle())
+                    Text(step)
+                        .font(.subheadline)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+}
+
+struct JamInviteSheet: View {
+    @Environment(PartyQueueService.self) private var partyService
+    @Environment(\.dismiss) private var dismiss
+
+    let party: PartyQueueSession
+
+    @State private var inviteLink: String?
+    @State private var replyNote: String?
+
+    private var message: String? {
+        inviteLink.map {
+            "Join my Jam \"\(party.name)\" in MuseJRM:\n\($0)\n\nIf the link doesn't open, copy this message, then in MuseJRM tap Join a Jam and paste it."
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    JamCard {
+                        VStack(spacing: 14) {
+                            Group {
+                                if let qr = inviteLink.flatMap(JamQRCode.image) {
+                                    Image(uiImage: qr)
+                                        .interpolation(.none)
+                                        .resizable()
+                                        .accessibilityLabel("Invite code to scan")
+                                } else {
+                                    ProgressView()
+                                }
+                            }
+                            .frame(width: 210, height: 210)
+                            .padding(12)
+                            .background(.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            Text("In the same room? They scan this with their camera. On the same Wi-Fi, the code \(party.formattedCode) works too.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+
+                    JamCard {
+                        Text("Somewhere else?")
+                            .font(.headline)
+                        Text("Send them a link. They tap it, then send one back for you to tap.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        JamSendLinkButton(title: "Invite in Messages", text: message)
+                            .frame(maxWidth: .infinity)
+                    }
+
+                    JamCard {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Got a reply you can't tap?")
+                                    .font(.subheadline.weight(.semibold))
+                                Text(replyNote ?? "Copy their message, then paste it here.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            PasteButton(payloadType: String.self) { strings in
+                                guard let text = strings.first else { return }
+                                Task { @MainActor in
+                                    let joined = await partyService.joinParty(input: text, opensScreen: false)
+                                    replyNote = joined?.id == party.id
+                                        ? "Got it. They'll be in within a few seconds."
+                                        : partyService.lastSyncError ?? "That link is for another Jam."
+                                }
+                            }
+                            .labelStyle(.titleOnly)
+                            .tint(.green)
+                        }
+                    }
+
+                    Text("Keep MuseJRM open or playing until they're in. Your friend's phone can see your internet address.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                }
+                .padding(16)
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("Invite to \(party.name)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .task(id: party.id) {
+            // The link says where this phone is, so it changes with the network.
+            while !Task.isCancelled {
+                inviteLink = partyService.inviteLink(for: party.id)
+                try? await Task.sleep(for: .seconds(inviteLink == nil ? 0.5 : 3))
+            }
+        }
+    }
+}
+
+/// What a guest sees until their phone reaches the host's.
+struct JamConnectView: View {
+    @Environment(PartyQueueService.self) private var partyService
+
+    let party: PartyQueueSession
+
+    enum Step { case trying, reply, waiting, stuck }
+
+    @State private var step: Step
+    @State private var sentAt: Date?
+    @State private var replyLink: String?
+
+    init(party: PartyQueueSession, step: Step = .trying) {
+        self.party = party
+        _step = State(initialValue: step)
+    }
+
+    private var host: String { party.hostName ?? "your friend" }
+    private var hostAtStart: String { party.hostName ?? "Your friend" }
+
+    private var reply: String? {
+        replyLink.map {
+            "Tap this to let me into \"\(party.name)\":\n\($0)\n\nIf it doesn't open, copy this message, then in your Jam tap Invite and paste it."
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                JamCard {
+                    VStack(spacing: 14) {
+                        badge
+                        Text(title)
+                            .font(.title3.weight(.bold))
+                            .multilineTextAlignment(.center)
+                        Text(detail)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        if step == .reply {
+                            JamSendLinkButton(title: "Send reply to \(host)", text: reply) { sentAt = .now; step = .waiting }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+
+                if step == .stuck {
+                    JamCard {
+                        JamSteps(steps: [
+                            "Ask \(host) if they tapped your reply",
+                            "Turn off Wi-Fi and use mobile data",
+                            "Turn off any VPN",
+                            "Swap links with someone else already in the Jam"
+                        ])
+                        JamSendLinkButton(title: "Send a new link", text: reply) { sentAt = .now; step = .waiting }
+                            .padding(.top, 6)
+                    }
+                } else {
+                    JamCard {
+                        JamSteps(
+                            steps: ["Opened \(party.hostName.map { "\($0)'s" } ?? "the") link", "Send your reply", "\(hostAtStart) taps it, and you're in"],
+                            done: step == .waiting ? 2 : 1
+                        )
+                    }
+                    if step == .waiting {
+                        Button("Send it again") { step = .reply }
+                            .font(.subheadline.weight(.semibold))
+                            .tint(.green)
+                    }
+                }
+
+                Text("Keep MuseJRM open until you're in. \(hostAtStart) can see your phone's internet address.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+            }
+            .padding(16)
+        }
+        .background(Color(.systemGroupedBackground))
+        .task(id: party.id) {
+            let started = Date()
+            while !Task.isCancelled {
+                replyLink = partyService.inviteLink(for: party.id, isReply: true)
+                // Phones that can already reach each other link within a second or two and never see the reply step.
+                if step == .trying, Date().timeIntervalSince(started) > 5 { step = .reply }
+                if step == .waiting, let sentAt, Date().timeIntervalSince(sentAt) > 120 { step = .stuck }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private var title: String {
+        switch step {
+        case .trying: "Connecting to \(host)..."
+        case .reply: "One more tap"
+        case .waiting: "Waiting for \(host)"
+        case .stuck: "Your phones haven't connected yet"
+        }
+    }
+
+    private var detail: String {
+        switch step {
+        case .trying: "This only takes a moment."
+        case .reply: "\(hostAtStart)'s phone needs to know it's you. Send your reply and you'll be in as soon as they tap it."
+        case .waiting: "You'll go in by yourself as soon as they tap your reply."
+        case .stuck: "If \(host) tapped your reply, this Wi-Fi or mobile network is blocking the connection."
+        }
+    }
+
+    private var badge: some View {
+        let color: Color = step == .stuck ? .orange : .green
+        return ZStack {
+            Circle().stroke(color, lineWidth: 4)
+            switch step {
+            case .trying, .waiting: ProgressView().controlSize(.large)
+            case .reply: Image(systemName: "arrow.right").font(.title.weight(.semibold)).foregroundStyle(color)
+            case .stuck: Image(systemName: "exclamationmark").font(.title.weight(.semibold)).foregroundStyle(color)
+            }
+        }
+        .frame(width: 76, height: 76)
+        .accessibilityHidden(true)
+    }
+}

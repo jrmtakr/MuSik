@@ -727,6 +727,8 @@ struct CollaborativeAddSongsSheet: View {
     let onSendSearched: (String, String, String?, Double?, String?) -> Void
     var allowOptionalNoteComposer: Bool = false
     var targetGroupID: UUID? = nil
+    /// Bigger green buttons and a count at the bottom, for adding several songs in a row.
+    var jamStyle = false
 
     private struct SearchSongHitRow: Identifiable, Hashable {
         let id = UUID()
@@ -834,17 +836,10 @@ struct CollaborativeAddSongsSheet: View {
                                         sentKeys.insert(item.relativePath)
                                         onSendLocal(item)
                                     } label: {
-                                        Text(alreadySent ? "Sent" : actionTitle)
-                                            .font(.caption.weight(.bold))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(
-                                                (alreadySent ? Color.green : Color.accentColor).opacity(0.16),
-                                                in: Capsule()
-                                            )
-                                            .foregroundStyle(alreadySent ? .green : Color.accentColor)
+                                        sendLabel(alreadySent: alreadySent)
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(jamStyle && alreadySent)
                                 }
                             }
                         }
@@ -996,23 +991,30 @@ struct CollaborativeAddSongsSheet: View {
                                             hit.artworkURL?.absoluteString
                                         )
                                     } label: {
-                                        Text(alreadySent ? "Sent" : actionTitle)
-                                            .font(.caption.weight(.bold))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(
-                                                (alreadySent ? Color.green : Color.accentColor).opacity(0.16),
-                                                in: Capsule()
-                                            )
-                                            .foregroundStyle(alreadySent ? .green : Color.accentColor)
+                                        sendLabel(alreadySent: alreadySent)
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(jamStyle && alreadySent)
                                 }
                             }
                             .listStyle(.plain)
                             .scrollDismissesKeyboard(.interactively)
                         }
                     }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if jamStyle && !sentKeys.isEmpty {
+                    VStack(spacing: 2) {
+                        Text("\(sentKeys.count) \(sentKeys.count == 1 ? "song" : "songs") added")
+                            .font(.subheadline.weight(.bold))
+                        Text("They play after what's already in line.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(.bar)
                 }
             }
             .applyAppTheme()
@@ -1031,6 +1033,25 @@ struct CollaborativeAddSongsSheet: View {
                     pendingComposerSentKey = nil
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func sendLabel(alreadySent: Bool) -> some View {
+        if jamStyle {
+            Label(alreadySent ? "Added" : actionTitle, systemImage: alreadySent ? "checkmark" : "plus")
+                .font(.subheadline.weight(.bold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.green.opacity(alreadySent ? 0.16 : 1), in: Capsule())
+                .foregroundStyle(alreadySent ? Color.green : JamStyle.onGreen)
+        } else {
+            Text(alreadySent ? "Sent" : actionTitle)
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background((alreadySent ? Color.green : Color.accentColor).opacity(0.16), in: Capsule())
+                .foregroundStyle(alreadySent ? .green : Color.accentColor)
         }
     }
 

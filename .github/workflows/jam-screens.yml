@@ -1,0 +1,32 @@
+name: Jam screens
+
+# Draws the Jam screens on a simulator and prints the pictures into the log. Only for the Jam branch; not for main.
+on:
+  push:
+    branches: [ 'claude/project-thread-69dnty' ]
+    paths:
+      - 'MusicPlayer/Views/Jam*.swift'
+      - 'MusicPlayerTests/JamScreenTests.swift'
+      - '.github/workflows/jam-screens.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  screens:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen generate
+      - run: |
+          mkdir -p /tmp/jam-shots && chmod 777 /tmp/jam-shots
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; devs=[x['udid'] for k,v in sorted(d.items(), reverse=True) for x in v if 'iPhone' in x.get('name','')]; print(devs[0])")
+          xcodebuild -project MusicPlayer.xcodeproj -scheme MusicPlayer -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_ID" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            -only-testing:MusicPlayerTests/JamScreenTests -only-testing:MusicPlayerTests/CollabQueueTests test
+      - name: Print pictures
+        if: always()
+        run: |
+          for f in /tmp/jam-shots/*.jpg; do
+            echo "SHOT-BEGIN $(basename "$f")"; base64 -b 4000 -i "$f"; echo "SHOT-END"
+          done
