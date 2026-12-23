@@ -246,6 +246,7 @@ final class PlaylistImportManager {
         activeJobs.contains(where: { !$0.isPaused && !$0.isCancelled })
             || !activeDownloadTasksByTrackID.isEmpty
             || !activeResolvingTrackIDs.isEmpty
+            || !inAppDownloadTrackIDs.isEmpty
     }
 
     private func syncImportActivityState() {
@@ -277,6 +278,11 @@ final class PlaylistImportManager {
         didSet { syncImportActivityState() }
     }
     @ObservationIgnored private var activeResolvingTrackIDs = Set<UUID>() {
+        didSet { syncImportActivityState() }
+    }
+    /// Songs whose stream was found and that the app itself is downloading now (not a background URLSession task).
+    /// Kept apart from the songs still being found, so a download doesn't hold up finding the next song.
+    @ObservationIgnored private var inAppDownloadTrackIDs = Set<UUID>() {
         didSet { syncImportActivityState() }
     }
     @ObservationIgnored private var discoveryTasksByJobID: [UUID: Task<Void, Never>] = [:]
@@ -311,7 +317,18 @@ final class PlaylistImportManager {
     nonisolated static let minimumFreeStorageForVideoUpgradeBytes: Int64 = 5_000_000_000
 
     @ObservationIgnored private var rateLimitedUntil: Date = .distantPast
+    @ObservationIgnored private var inAppDownloadTroubleUntil: Date = .distantPast
     @ObservationIgnored private var videoUpgradeTask: Task<Void, Never>?
+
+    /// After a song's streams all failed to download, imports go back to two songs at a time for a minute, in case
+    /// YouTube is pushing back. An explicit block drops to one, through `noteRateLimitHit`.
+    func noteInAppDownloadTrouble(now: Date = .now) {
+        inAppDownloadTroubleUntil = max(inAppDownloadTroubleUntil, now.addingTimeInterval(Self.rateLimitBackoffDuration))
+    }
+
+    func hadInAppDownloadTrouble(at now: Date = .now) -> Bool {
+        now < inAppDownloadTroubleUntil
+    }
 
     func noteRateLimitHit(now: Date = .now) {
         let target = now.addingTimeInterval(Self.rateLimitBackoffDuration)
@@ -342,6 +359,30 @@ final class PlaylistImportManager {
         // Wi-Fi and unconstrained 5G/cellular (foreground & background): 2 resolvers + 4 parallel downloads.
         let downloads = isBackgrounded ? maxConcurrentDownloadsBackground : maxConcurrentDownloadsForeground
         return (maxConcurrentForegroundResolvers, downloads)
+    }
+
+    /// Whether the import may start another song. While the app downloads songs itself, at most `maxDownloads` songs
+    /// are in progress in all, or two after recent trouble. In the careful states (Low Power Mode, a hot phone, data
+    /// saver, a YouTube block) a song being downloaded counts as one being found, so it stays one at a time.
+    nonisolated static func mayStartAnotherSong(
+        finding: Int,
+        downloadingInApp: Int,
+        downloadingInBackground: Int,
+        limits: (maxResolvers: Int, maxDownloads: Int),
+        recentTrouble: Bool
+    ) -> Bool {
+        guard finding < limits.maxResolvers,
+              finding + downloadingInApp + downloadingInBackground < limits.maxDownloads + lookaheadResolveBuffer else {
+            return false
+        }
+        guard downloadingInApp > 0 else { return true }
+        let inAppLimit: Int
+        if limits.maxResolvers < maxConcurrentForegroundResolvers {
+            inAppLimit = limits.maxResolvers
+        } else {
+            inAppLimit = recentTrouble ? maxConcurrentForegroundResolvers : limits.maxDownloads
+        }
+        return finding + downloadingInApp < inAppLimit
     }
 
     /// On cellular, Video-format playlist imports download Audio-Only (`.m4a`) first so every song is
@@ -671,6 +712,7 @@ final class PlaylistImportManager {
             task.cancel()
         }
         activeResolvingTrackIDs.remove(trackID)
+        inAppDownloadTrackIDs.remove(trackID)
         resolveAttemptByTrackID.removeValue(forKey: trackID)
         resolveStartedAtByTrackID.removeValue(forKey: trackID)
         lastDownloadProgressAtByTrackID.removeValue(forKey: trackID)
@@ -1168,15 +1210,20 @@ final class PlaylistImportManager {
                 isBackgrounded: UIApplication.shared.applicationState == .background,
                 isRateLimited: isRateLimited()
             )
-            let maxDownloads = limits.maxDownloads
-            let maxResolvers = limits.maxResolvers
-            let maxTotalInFlight = maxDownloads + Self.lookaheadResolveBuffer
+            func mayStartAnother() -> Bool {
+                Self.mayStartAnotherSong(
+                    finding: activeResolvingTrackIDs.count,
+                    downloadingInApp: inAppDownloadTrackIDs.count,
+                    downloadingInBackground: activeDownloadTasksByTrackID.count,
+                    limits: limits,
+                    recentTrouble: hadInAppDownloadTrouble()
+                )
+            }
 
             var startedWork = false
             // Pipeline resolving + parallel downloading up to safe thermal/network limits so
             // both foreground and background (locked-screen) playlist imports run at full speed.
-            while activeResolvingTrackIDs.count < maxResolvers,
-                  (activeResolvingTrackIDs.count + activeDownloadTasksByTrackID.count) < maxTotalInFlight,
+            while mayStartAnother(),
                   let nextPair = nextResolvableTrack() {
                 let (jobID, trackID) = nextPair
                 setTrackStatus(jobID: jobID, trackID: trackID, status: .resolving)
@@ -1194,7 +1241,7 @@ final class PlaylistImportManager {
 
             if nextResolvableTrack() == nil {
                 finalizeCompletedJobsIfNeeded()
-                if activeDownloadTasksByTrackID.isEmpty && activeResolvingTrackIDs.isEmpty {
+                if activeDownloadTasksByTrackID.isEmpty && activeResolvingTrackIDs.isEmpty && inAppDownloadTrackIDs.isEmpty {
                     BrowserYouTubeResolver.shared.releaseIdleWebView()
                     BackgroundWorkCoordinator.shared.refreshBackgroundState()
                     if let bgTask = pendingBGProcessingTask {
@@ -1205,9 +1252,7 @@ final class PlaylistImportManager {
                 }
             }
 
-            let slotsFull = activeResolvingTrackIDs.count >= maxResolvers
-                || (activeResolvingTrackIDs.count + activeDownloadTasksByTrackID.count) >= maxTotalInFlight
-            if !startedWork || slotsFull || nextResolvableTrack() == nil {
+            if !startedWork || !mayStartAnother() || nextResolvableTrack() == nil {
                 await waitForQueueEvent()
             }
         }
@@ -1222,6 +1267,16 @@ final class PlaylistImportManager {
         return nil
     }
 
+    /// Moves a song from "being found" to "being downloaded by the app", so the next song can be looked for meanwhile.
+    private func beginInAppDownload(jobID: UUID, trackID: UUID) {
+        setTrackStatus(jobID: jobID, trackID: trackID, status: .downloading)
+        // Long downloads are exempt from the resolve timeout.
+        resolveStartedAtByTrackID.removeValue(forKey: trackID)
+        inAppDownloadTrackIDs.insert(trackID)
+        activeResolvingTrackIDs.remove(trackID)
+        ensurePumping()
+    }
+
     private func resolveAndScheduleTrack(jobID: UUID, trackID: UUID, attempt: UUID) async {
         defer {
             // Only release the slot if this attempt still owns it (pause/stop/watchdog may have
@@ -1230,6 +1285,7 @@ final class PlaylistImportManager {
                 resolveAttemptByTrackID.removeValue(forKey: trackID)
                 resolveStartedAtByTrackID.removeValue(forKey: trackID)
                 activeResolvingTrackIDs.remove(trackID)
+                inAppDownloadTrackIDs.remove(trackID)
             }
             ensurePumping()
         }
@@ -1425,8 +1481,7 @@ final class PlaylistImportManager {
         let deferVideoUpgrade = downloadDecision.deferVideoUpgrade
 
         if track.retryCount > 0 || UIApplication.shared.applicationState == .active {
-            setTrackStatus(jobID: jobID, trackID: trackID, status: .downloading)
-            resolveStartedAtByTrackID.removeValue(forKey: trackID)
+            beginInAppDownload(jobID: jobID, trackID: trackID)
             if let primaryCandidate = resolvedResult.streams.first {
                 let labeledPrimary = DetectedBrowserMedia(
                     url: primaryCandidate.url,
@@ -1469,15 +1524,14 @@ final class PlaylistImportManager {
                 }
             }
             guard stillValid() else { return }
+            noteInAppDownloadTrouble()
         }
 
         // Select best stream & enqueue into URLSession
         guard let picked = selectBestStream(from: resolvedResult.streams, format: effectiveFormat) else {
             // HLS-only fallback via foreground WebMediaDownloader if available
             if let rawHLS = resolvedResult.streams.first(where: { $0.isHLS }) {
-                setTrackStatus(jobID: jobID, trackID: trackID, status: .downloading)
-                // Long HLS downloads are exempt from the resolve timeout.
-                resolveStartedAtByTrackID.removeValue(forKey: trackID)
+                beginInAppDownload(jobID: jobID, trackID: trackID)
                 let labeledHLS = DetectedBrowserMedia(
                     url: rawHLS.url,
                     pairedAudioURL: rawHLS.pairedAudioURL,

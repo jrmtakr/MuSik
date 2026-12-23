@@ -1798,6 +1798,50 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertEqual(out.served, 1)
     }
 
+    func testPlaylistImportDownloadsFourSongsAtOnceAndBacksOffWhenItShould() {
+        func songsAtOnce(_ limits: (maxResolvers: Int, maxDownloads: Int), trouble: Bool = false) -> Int {
+            var downloading = 0
+            // Every song that starts is found and then downloads while the next one is looked for.
+            while downloading < 20, PlaylistImportManager.mayStartAnotherSong(
+                finding: 0, downloadingInApp: downloading, downloadingInBackground: 0,
+                limits: limits, recentTrouble: trouble
+            ) { downloading += 1 }
+            return downloading
+        }
+        func limits(
+            constrained: Bool = false, lowPower: Bool = false,
+            heat: ProcessInfo.ThermalState = .nominal, blocked: Bool = false
+        ) -> (maxResolvers: Int, maxDownloads: Int) {
+            PlaylistImportManager.concurrencyLimits(
+                isConstrained: constrained, isLowPowerMode: lowPower, thermalState: heat,
+                isBackgrounded: false, isRateLimited: blocked
+            )
+        }
+        XCTAssertEqual(songsAtOnce(limits()), 4)
+        XCTAssertEqual(songsAtOnce(limits(), trouble: true), 2)
+        XCTAssertEqual(songsAtOnce(limits(blocked: true)), 1)
+        XCTAssertEqual(songsAtOnce(limits(lowPower: true)), 1)
+        XCTAssertEqual(songsAtOnce(limits(heat: .serious)), 1)
+        XCTAssertEqual(songsAtOnce(limits(heat: .critical)), 1)
+        XCTAssertEqual(songsAtOnce(limits(constrained: true)), 1)
+        // Never more than two songs being looked for, and background downloads still count.
+        XCTAssertFalse(PlaylistImportManager.mayStartAnotherSong(
+            finding: 2, downloadingInApp: 0, downloadingInBackground: 0, limits: limits(), recentTrouble: false
+        ))
+        XCTAssertFalse(PlaylistImportManager.mayStartAnotherSong(
+            finding: 0, downloadingInApp: 0, downloadingInBackground: 5, limits: limits(), recentTrouble: false
+        ))
+    }
+
+    @MainActor
+    func testImportTroubleWearsOffAfterAMinute() {
+        let manager = PlaylistImportManager.shared
+        let now = Date.now
+        manager.noteInAppDownloadTrouble(now: now)
+        XCTAssertTrue(manager.hadInAppDownloadTrouble(at: now.addingTimeInterval(30)))
+        XCTAssertFalse(manager.hadInAppDownloadTrouble(at: now.addingTimeInterval(61)))
+    }
+
     func testLongFileIsJoinedFromSeveralPiecesExactly() async throws {
         let song = fakeSong(1_000_001)
         let out = try await streamFromLoopback(.normal, body: song, pieceBytes: 300_000)
