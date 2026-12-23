@@ -33,9 +33,22 @@ private final class ProxyRuntimeState: @unchecked Sendable {
         lock.unlock()
     }
 
-    func setPort(_ port: UInt16?) {
+    private var portOwner: ObjectIdentifier?
+
+    func setPort(_ port: UInt16, owner: ObjectIdentifier) {
         lock.lock()
         self.port = port
+        portOwner = owner
+        lock.unlock()
+    }
+
+    /// A listener that was replaced says goodbye after the new one is up, and must not take the new port with it.
+    func clearPort(owner: ObjectIdentifier) {
+        lock.lock()
+        if portOwner == owner {
+            port = nil
+            portOwner = nil
+        }
         lock.unlock()
     }
 
@@ -399,14 +412,20 @@ final class LocalMediaCacheProxy {
     func start() {
         // If an existing listener is wedged in `.waiting` (port == nil) after background suspension, tear it down first.
         if let existing = listener, port == nil {
-            existing.cancel()
-            listener = nil
+            switch existing.state {
+            case .setup, .ready:
+                return // On its way.
+            default:
+                existing.cancel()
+                listener = nil
+            }
         }
         guard listener == nil else { return }
         pendingRestartTask?.cancel()
         pendingRestartTask = nil
         do {
             let newListener = try Self.makeLoopbackListener(preferredPort: lastBoundPort)
+            let owner = ObjectIdentifier(newListener)
             newListener.newConnectionHandler = { connection in
                 Self.handle(connection: connection)
             }
@@ -414,7 +433,7 @@ final class LocalMediaCacheProxy {
                 switch state {
                 case .ready:
                     if let actualPort = newListener?.port?.rawValue {
-                        Self.runtimeState.setPort(actualPort)
+                        Self.runtimeState.setPort(actualPort, owner: owner)
                         Task { @MainActor [weak self] in
                             guard let self else { return }
                             self.port = actualPort
@@ -423,14 +442,14 @@ final class LocalMediaCacheProxy {
                         }
                     }
                 case .waiting:
-                    Self.runtimeState.setPort(nil)
+                    Self.runtimeState.clearPort(owner: owner)
                     Task { @MainActor [weak self, weak newListener] in
                         guard let self, self.listener === newListener else { return }
                         self.port = nil
                         self.scheduleRestartIfNeeded()
                     }
                 case .failed, .cancelled:
-                    Self.runtimeState.setPort(nil)
+                    Self.runtimeState.clearPort(owner: owner)
                     Task { @MainActor [weak self, weak newListener] in
                         guard let self else { return }
                         if self.listener === newListener {
