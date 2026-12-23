@@ -115,14 +115,23 @@ final class JamPlaybackTests: XCTestCase {
         defer { server.stop() }
         LocalMediaCacheProxy.shared.start()
         for _ in 0..<50 where LocalMediaCacheProxy.currentPort == nil { try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertNotNil(LocalMediaCacheProxy.currentPort)
 
         func start(_ song: URL) async throws -> TimeInterval {
+            let url = LocalMediaCacheProxy.proxiedURL(for: song)
+            XCTAssertEqual(url.path, "/proxy")
+            let port = try XCTUnwrap(url.port.flatMap { NWEndpoint.Port(rawValue: UInt16($0)) })
+            let connection = NWConnection(host: "127.0.0.1", port: port, using: .tcp)
+            defer { connection.cancel() }
             let began = Date()
-            let (bytes, _) = try await URLSession.shared.bytes(from: LocalMediaCacheProxy.proxiedURL(for: song))
-            var count = 0
-            for try await _ in bytes {
-                count += 1
-                if count == 48_000 { break }
+            connection.start(queue: .global())
+            let ask = "GET /proxy?\(url.query(percentEncoded: true) ?? "") HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\n\r\n"
+            connection.send(content: Data(ask.utf8), completion: .idempotent)
+            await withCheckedContinuation { done in
+                connection.receive(minimumIncompleteLength: 48_000, maximumLength: 1_000_000) { data, _, _, _ in
+                    XCTAssertGreaterThanOrEqual(data?.count ?? 0, 48_000)
+                    done.resume()
+                }
             }
             return Date().timeIntervalSince(began)
         }
@@ -200,10 +209,16 @@ private final class SlowServer: @unchecked Sendable {
 
     func url(_ name: String, size: Int) -> URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/\(name)/\(size)/song.m4a")! }
 
+    /// The same 251 bytes over and over, so a gap or a doubled piece shows. The start looks like a music file.
     static func bytes(_ range: Range<Int>) -> Data {
-        let head: [UInt8] = [0, 0, 0, 0x20] + Array("ftypM4A ".utf8)
-        return Data(range.map { $0 < head.count ? head[$0] : UInt8(truncatingIfNeeded: $0 &* 13 >> 3) })
+        let from = range.lowerBound / 251 * 251
+        var data = Data()
+        while from + data.count < range.upperBound { data.append(pattern) }
+        data = data.subdata(in: range.lowerBound - from..<range.upperBound - from)
+        if range.lowerBound == 0 { data.replaceSubrange(0..<12, with: [0, 0, 0, 0x20] + Array("ftypM4A ".utf8)) }
+        return data
     }
+    private static let pattern = Data((0..<251).map { UInt8($0) })
 
     private func serve(_ connection: NWConnection) {
         connection.start(queue: queue)
