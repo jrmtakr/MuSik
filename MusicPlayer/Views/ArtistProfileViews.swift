@@ -1026,7 +1026,7 @@ struct ArtistReleaseDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: release.collectionId) {
             isLoadingTracks = true
-            tracks = await trendingService.fetchReleaseTracks(collectionId: release.collectionId)
+            tracks = await trendingService.fetchReleaseTracks(for: release)
             isLoadingTracks = false
             let toWarm = tracks.prefix(2).map {
                 ($0.title, $0.artistName.isEmpty ? release.artistName : $0.artistName, $0.durationSeconds)
@@ -1866,7 +1866,8 @@ struct LookupTabView: View {
 
                 VStack(spacing: 0) {
                     ForEach(Array(results.songs.enumerated()), id: \.element.id) { idx, song in
-                        let localMatch = offlineSongMatch(title: song.title, artist: song.artistName, expectedDuration: song.durationSeconds)
+                        let localMatch = song.exactUpload.flatMap { LookupOtherResultsService.savedCopy(of: $0) }
+                            ?? offlineSongMatch(title: song.title, artist: song.artistName, expectedDuration: song.durationSeconds)
                         HStack(spacing: 8) {
                             Button {
                                 if let localMatch {
@@ -1891,7 +1892,8 @@ struct LookupTabView: View {
                                         title: song.title,
                                         artist: song.artistName,
                                         artworkURL: song.artworkURL,
-                                        expectedDurationSeconds: song.durationSeconds
+                                        expectedDurationSeconds: song.durationSeconds,
+                                        exactUpload: song.exactUpload
                                     )
                                     if busySongID == song.id {
                                         busySongID = nil
@@ -1944,6 +1946,7 @@ struct LookupTabView: View {
                                 durationSeconds: song.durationSeconds,
                                 localMatch: localMatch,
                                 isBusy: busySongID == song.id,
+                                exactUpload: song.exactUpload,
                                 onStartRadio: {
                                     showPlayerSheet = true
                                     busySongID = song.id
@@ -1952,7 +1955,8 @@ struct LookupTabView: View {
                                             title: song.title,
                                             artist: song.artistName,
                                             artworkURL: song.artworkURL,
-                                            durationSeconds: song.durationSeconds
+                                            durationSeconds: song.durationSeconds,
+                                            exactUpload: song.exactUpload
                                         )
                                         if busySongID == song.id {
                                             busySongID = nil
@@ -1970,7 +1974,8 @@ struct LookupTabView: View {
                                             title: song.title,
                                             artist: song.artistName,
                                             downloader: downloader,
-                                            expectedDurationSeconds: song.durationSeconds
+                                            expectedDurationSeconds: song.durationSeconds,
+                                            exactUpload: song.exactUpload
                                         )
                                         if busySongID == song.id {
                                             busySongID = nil
@@ -2316,7 +2321,10 @@ struct LookupTabView: View {
         otherQuery = query
         isSearchingOther = true
         isSearching = false
-        await LookupOtherResultsService.search(query: query, officialSongs: officialSongs) { sections in
+        await LookupOtherResultsService.search(query: query, officialSongs: officialSongs, onOfficialSongs: { songs in
+            guard !Task.isCancelled else { return }
+            results = results.addingOfficialUploads(songs, query: query)
+        }) { sections in
             guard !Task.isCancelled else { return }
             otherSections = sections
         }

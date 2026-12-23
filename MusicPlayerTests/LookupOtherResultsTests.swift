@@ -69,6 +69,37 @@ final class LookupOtherResultsTests: XCTestCase {
         )
     }
 
+    /// What YouTube returns for "see you again ye", a popular unreleased Kanye West song.
+    func testArtistNamedInTheSearchComesFirstUnderAnyName() {
+        let uploads = [
+            upload("Tyler, The Creator - SEE YOU AGAIN (ft. Kali Uchis)", by: "Minimal Sounds", plays: 80_830_792),
+            upload("See you again by Charlie Puth Lyrics Full Version No Rap", by: "Jed Baylen", plays: 16_215_709),
+            upload("Kanye West - Never See Me Again [V1]", by: "profiles", plays: 3_129_644),
+            upload("Yes - Going for the One", by: "yes archive", plays: 9_000_000)
+        ]
+        let wiz = song("See You Again (feat. Charlie Puth)", "Wiz Khalifa")
+        XCTAssertEqual(titles(uploads, query: "see you again ye", songs: [wiz]).first, "Kanye West - Never See Me Again [V1]")
+        XCTAssertFalse(titles(uploads, query: "see you again ye", songs: [wiz]).contains("Yes - Going for the One"))
+        // Without an artist, the most played match still leads.
+        XCTAssertEqual(
+            titles(uploads, query: "see you again", songs: [wiz]).first,
+            "Tyler, The Creator - SEE YOU AGAIN (ft. Kali Uchis)"
+        )
+        XCTAssertNil(LookupOtherResultsService.artistNamed(in: "playboi carti"))
+        XCTAssertNil(LookupOtherResultsService.artistNamed(in: "see you again"))
+    }
+
+    func testOtherArtistNamesWorkForSlowedVersionsAndReuploads() {
+        let slowed = upload("Kanye West - Heartless (Slowed + Reverb)", plays: 500)
+        let medley = upload("Kanye West - Heartless Flashing Lights Stronger Mega Medley (Slowed)", plays: 9_000)
+        XCTAssertEqual(titles([medley, slowed], query: "heartless ye slowed").first, slowed.rawTitle)
+
+        let reupload = upload("Kanye West - Heartless (Lyrics)")
+        XCTAssertTrue(LookupOtherResultsService.isReupload(reupload, of: song("Heartless", "Ye")))
+        XCTAssertTrue(LookupOtherResultsService.isReupload(upload("Ye - Heartless"), of: song("Heartless", "Kanye West")))
+        XCTAssertFalse(LookupOtherResultsService.isReupload(upload("Yes - Heartless"), of: song("Heartless", "Ye")))
+    }
+
     func testReuploadIsRecognizedWhenChannelNameHasNoSpace() {
         let released = song("NOSTYLIST", "Destroy Lonely")
         XCTAssertTrue(LookupOtherResultsService.isReupload(upload("NOSTYLIST", by: "Destroylonely"), of: released))

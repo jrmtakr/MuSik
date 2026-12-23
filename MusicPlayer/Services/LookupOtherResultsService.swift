@@ -110,11 +110,13 @@ enum LookupOtherResultsService {
     static func search(
         query: String,
         officialSongs: [LookupSongMatch],
+        onOfficialSongs: @MainActor @escaping ([LookupSongMatch]) -> Void = { _ in },
         onUpdate: @MainActor @escaping ([LookupOtherSection]) -> Void
     ) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2 else { return }
         var bySource: [LookupOtherSource: [LookupOtherUpload]] = [:]
+        var officialSongs = officialSongs
         await withTaskGroup(of: (LookupOtherSource, [LookupOtherUpload]).self) { group in
             for source in LookupOtherSource.allCases {
                 group.addTask {
@@ -129,6 +131,12 @@ enum LookupOtherResultsService {
             }
             for await (source, found) in group {
                 guard !Task.isCancelled else { return }
+                // A song that is only on the artist's own channel is official, so it moves up into Songs.
+                let promoted = OfficialCatalogSearch.songsFromOfficialUploads(found, query: trimmed, existing: officialSongs)
+                if !promoted.isEmpty {
+                    officialSongs += promoted
+                    await onOfficialSongs(promoted)
+                }
                 bySource[source] = selectUploads(
                     found,
                     query: trimmed,
@@ -163,6 +171,7 @@ enum LookupOtherResultsService {
 
         let isVersionSearch = Self.isVersionSearch(query)
         let wantedEdits = isVersionSearch ? speedEdits(in: query) : []
+        let searchedArtist = artistNamed(in: isVersionSearch ? removingSpeedEditWords(from: query) : query)
 
         var kept: [(upload: LookupOtherUpload, rank: Int, offset: Int)] = []
         for (offset, upload) in uploads.enumerated() {
@@ -170,14 +179,19 @@ enum LookupOtherResultsService {
             if hasUnwantedKind(title: upload.rawTitle, uploader: upload.uploader, query: query) { continue }
             // "blinding lights slowed" is asking for that edit, so the normal version isn't an answer.
             guard wantedEdits.isEmpty || !wantedEdits.isDisjoint(with: speedEdits(in: upload.rawTitle)) else { continue }
-            let coverage = queryCoverage(query: query, text: "\(upload.uploader) \(upload.rawTitle)")
+            let text = "\(upload.uploader) \(upload.rawTitle)"
+            var coverage = queryCoverage(query: query, text: text)
+            let isBySearchedArtist = searchedArtist?.isMentioned(in: text) ?? false
+            if isBySearchedArtist, let searchedArtist { coverage = max(coverage, searchedArtist.coverage(in: text)) }
             let rank: Int
             if isVersionSearch {
-                guard let versionRank = versionMatchRank(upload, query: query, coverage: coverage) else { continue }
+                // "heartless ye slowed" is compared as "heartless kanye west" when the upload says Kanye West.
+                let wanted = searchedArtist?.query(as: text) ?? query
+                guard let versionRank = versionMatchRank(upload, query: wanted, coverage: coverage) else { continue }
                 rank = versionRank
             } else {
                 guard coverage >= 0.75 else { continue }
-                rank = coverage >= 0.999 ? 1 : 0
+                rank = coverage >= 0.999 ? 2 : (isBySearchedArtist ? 1 : 0)
             }
             if !wantsAlternateRelease,
                officialSongs.contains(where: { isReupload(upload, of: $0) }) {
@@ -226,6 +240,54 @@ enum LookupOtherResultsService {
         return extraWords == 0 ? 1 : (coverage >= 0.75 ? 0 : nil)
     }
 
+    /// An artist named at the start or end of a search, under any of the names they go by.
+    struct SearchedArtist {
+        /// Normalized names, such as "ye" and "kanye west".
+        let names: Set<String>
+        let nameWordCount: Int
+        let otherWords: String
+
+        func isMentioned(in text: String) -> Bool { mentionedName(in: text) != nil }
+
+        /// The search rewritten with the name that `text` uses; nil when it doesn't mention the artist.
+        func query(as text: String) -> String? {
+            mentionedName(in: text).map { "\(otherWords) \($0)" }
+        }
+
+        /// Whole words only, so "ye" never matches "yes".
+        private func mentionedName(in text: String) -> String? {
+            let padded = " \(ArtistDatabase.normalizeLookupKey(text)) "
+            return names.sorted { $0.count > $1.count }.first {
+                padded.contains(" \($0) ") || padded.contains(" \($0.replacingOccurrences(of: " ", with: "")) ")
+            }
+        }
+
+        /// Like `queryCoverage`, for a text that names the artist, possibly under another name than the one typed.
+        func coverage(in text: String) -> Double {
+            let otherCount = Double(otherWords.split(separator: " ").count)
+            let covered = LookupOtherResultsService.queryCoverage(query: otherWords, text: text) * otherCount
+            return (covered + Double(nameWordCount)) / (otherCount + Double(nameWordCount))
+        }
+    }
+
+    /// "see you again ye" names Ye, whose uploads are usually titled "Kanye West". Nil when the search is only a
+    /// name or names nobody known.
+    static func artistNamed(in query: String) -> SearchedArtist? {
+        let tokens = words(query).filter { !fillerQueryWords.contains($0) && !unreleasedWords.contains($0) }
+        guard tokens.count >= 2, ArtistDatabase.lookup(tokens.joined(separator: " ")) == nil else { return nil }
+        for count in stride(from: min(4, tokens.count - 1), through: 1, by: -1) {
+            for (name, others) in [(tokens.suffix(count), tokens.dropLast(count)), (tokens.prefix(count), tokens.dropFirst(count))] {
+                let typed = name.joined(separator: " ")
+                guard let entry = ArtistDatabase.lookup(typed) else { continue }
+                let names = ([typed, entry.canonicalName] + entry.aliases)
+                    .map { ArtistDatabase.normalizeLookupKey($0) }
+                    .filter { !$0.isEmpty }
+                return SearchedArtist(names: Set(names), nameWordCount: count, otherWords: others.joined(separator: " "))
+            }
+        }
+        return nil
+    }
+
     /// Share of the meaningful search words found in `text`, tolerating split or joined words
     /// ("no stylist" and "NOSTYLIST"), half-typed words and single-letter typos.
     static func queryCoverage(query: String, text: String) -> Double {
@@ -265,7 +327,10 @@ enum LookupOtherResultsService {
 
     /// True when the upload is just a copy of a song already listed under Songs.
     static func isReupload(_ upload: LookupOtherUpload, of song: LookupSongMatch) -> Bool {
-        let artistKeys = ([song.artistName] + ArtistDatabase.splitAndCanonicalize(song.artistName))
+        // Songs may credit "Ye" while the upload says "Kanye West", or the other way round.
+        let credited = [song.artistName] + ArtistDatabase.splitAndCanonicalize(song.artistName)
+        let otherNames = credited.compactMap { ArtistDatabase.lookup($0) }.flatMap { [$0.canonicalName] + $0.aliases }
+        let artistKeys = (credited + otherNames)
             .map { ArtistDatabase.normalizeLookupKey($0) }
             .filter { !$0.isEmpty }
         let haystack = " \(ArtistDatabase.normalizeLookupKey("\(upload.uploader) \(upload.rawTitle)")) "
