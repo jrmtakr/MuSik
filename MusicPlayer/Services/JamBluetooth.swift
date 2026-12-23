@@ -6,7 +6,7 @@ import Foundation
 // Bluetooth is also the only thing that can wake a locked phone whose app iOS put to sleep.
 
 /// What a nearby phone reads before it joins.
-struct JamCard: Codable, Equatable, Sendable {
+struct JamBeacon: Codable, Equatable, Sendable {
     var code: String
     var name: String
     var host: String
@@ -32,7 +32,7 @@ struct JamCard: Codable, Equatable, Sendable {
     }
 
     init?(encoded: Data) {
-        guard let card = try? JSONDecoder().decode(JamCard.self, from: encoded), !card.code.isEmpty else { return nil }
+        guard let card = try? JSONDecoder().decode(JamBeacon.self, from: encoded), !card.code.isEmpty else { return nil }
         self = card
     }
 }
@@ -57,18 +57,18 @@ final class JamBluetoothHost: NSObject, CBPeripheralManagerDelegate, @unchecked 
     private let queue = DispatchQueue(label: "musejrm.jam-bluetooth-host", qos: .userInitiated)
     private let driver: JamLinkDriver
     private var manager: CBPeripheralManager?
-    private var card: JamCard
+    private var card: JamBeacon
     private var toGuest: CBMutableCharacteristic?
     private var guests: [UUID: Guest] = [:]
 
-    init(card: JamCard, driver: JamLinkDriver) {
+    init(card: JamBeacon, driver: JamLinkDriver) {
         self.card = card
         self.driver = driver
         super.init()
         manager = CBPeripheralManager(delegate: self, queue: queue)
     }
 
-    func update(_ card: JamCard) { queue.async { self.card = card } }
+    func update(_ card: JamBeacon) { queue.async { self.card = card } }
 
     func stop() {
         queue.async { [self] in
@@ -159,7 +159,7 @@ final class JamBluetoothHost: NSObject, CBPeripheralManagerDelegate, @unchecked 
 final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, @unchecked Sendable {
     private struct Phone {
         let peripheral: CBPeripheral
-        var card: JamCard?
+        var card: JamBeacon?
         var lastSeen: Date
         var toHost: CBCharacteristic?
         var side: JamEndpoint?
@@ -177,7 +177,7 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
     private var round = 0
 
     /// Jams around this phone. Called on Bluetooth's own queue.
-    var onFound: ([JamCard]) -> Void = { _ in }
+    var onFound: ([JamBeacon]) -> Void = { _ in }
 
     /// Shows Jams nearby for as long as the join screen is open.
     func setBrowsing(_ on: Bool) {
@@ -348,7 +348,7 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
             joined?.driver.sideReceived(packet, from: side)
             return
         }
-        guard characteristic.uuid == JamGATT.card, let card = JamCard(encoded: value) else { return }
+        guard characteristic.uuid == JamGATT.card, let card = JamBeacon(encoded: value) else { return }
         phones[id]?.card = card
         report()
         guard let joined, joined.code == card.code, phones[id]?.side == nil,

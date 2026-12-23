@@ -269,6 +269,8 @@ final class PartyQueueService {
     /// The Jam is playing, and this phone is about to join in as soon as its song has loaded.
     @ObservationIgnored private(set) var isWaitingForSong = false
 
+    @ObservationIgnored private var hasLookedForLastJam = false
+    private static let lastJamKey = "musicplayer.party.last"
     private static let senderIDDefaultsKey = "musicplayer.party.senderID"
     private static let autoSaveDefaultsKey = "musicplayer.party.autoSave"
     private static let listenTogetherDefaultsKey = "musicplayer.party.listenTogether"
@@ -1663,7 +1665,7 @@ final class PartyQueueService {
     private func showToPhonesNearby(_ party: PartyQueueSession) {
         #if !targetEnvironment(simulator)
         guard let link, link.partyID == party.id, isHost(of: party.id) else { return }
-        let card = JamCard(code: party.code, name: party.name, host: currentMemberName,
+        let card = JamBeacon(code: party.code, name: party.name, host: currentMemberName,
                            link: link.driver.invite(isReply: false).encoded)
         if let bluetoothHost {
             bluetoothHost.update(card)
@@ -1848,9 +1850,28 @@ final class PartyQueueService {
 
     /// The app is back on screen. iOS may have paused it, which cuts every link.
     func appBecameActive() {
+        rejoinLastJam()
         checkWakefulness()
         link?.driver.nudge()
         bluetoothGuest?.lookAgain()
+    }
+
+    /// iOS closed the app in the middle of a Jam: opening it again soon after goes right back in.
+    private func rejoinLastJam() {
+        guard !hasLookedForLastJam else { return }
+        hasLookedForLastJam = true
+        guard activePartyID == nil, link == nil, !MediaManager.shared.isPlaying,
+              let last = UserDefaults.standard.dictionary(forKey: Self.lastJamKey),
+              let id = (last["id"] as? String).flatMap(UUID.init(uuidString:)), let at = last["at"] as? TimeInterval,
+              Self.shouldRejoin(lastSeen: at, now: Date().timeIntervalSince1970),
+              parties.contains(where: { $0.id == id && $0.isEnded != true }) else { return }
+        activePartyID = id
+        startObservingParty(id: id)
+    }
+
+    /// Half an hour later nobody expects the music to start by itself.
+    nonisolated static func shouldRejoin(lastSeen: TimeInterval, now: TimeInterval) -> Bool {
+        (0..<1800).contains(now - lastSeen)
     }
 
     private func startLink(for party: PartyQueueSession) {
@@ -2070,6 +2091,9 @@ final class PartyQueueService {
         guard let idx = parties.firstIndex(where: { $0.id == partyID }) else { return }
         let here = Set(linkPeers.filter { $0.reach != .lost }.map(\.id))
         let now = Date().timeIntervalSince1970
+        if activePartyID == partyID, !here.isEmpty {
+            UserDefaults.standard.set(["id": partyID.uuidString, "at": now], forKey: Self.lastJamKey)
+        }
         var list = parties[idx].participants ?? []
         for i in list.indices where list[i].id == deviceSenderID || JamLinkID.make(from: list[i].id).map(here.contains) == true {
             list[i].lastSeenAt = now

@@ -1,3 +1,4 @@
+import Network
 import XCTest
 @testable import MusicPlayer
 
@@ -101,6 +102,49 @@ final class JamPlaybackTests: XCTestCase {
         XCTAssertEqual(end, song[399_000...])
     }
 
+    func testGoesBackIntoAJamOnlySoonAfter() {
+        XCTAssertTrue(PartyQueueService.shouldRejoin(lastSeen: 1000, now: 1060))
+        XCTAssertFalse(PartyQueueService.shouldRejoin(lastSeen: 1000, now: 9000))
+        XCTAssertFalse(PartyQueueService.shouldRejoin(lastSeen: 1000, now: 900))
+    }
+
+    /// Ten quick skips through songs of 3, 6 and 12 minutes, on a connection that takes 0.2 s to answer and carries
+    /// 10 Mbps. Prints how long each start waits for its first three seconds of music.
+    func testQuickSkipsPlayRightAwayWhateverTheLength() async throws {
+        let server = try SlowServer(delay: 0.2, bytesPerSecond: 1_250_000)
+        defer { server.stop() }
+        LocalMediaCacheProxy.shared.start()
+        for _ in 0..<50 where LocalMediaCacheProxy.currentPort == nil { try await Task.sleep(for: .milliseconds(100)) }
+
+        func start(_ song: URL) async throws -> TimeInterval {
+            let began = Date()
+            let (bytes, _) = try await URLSession.shared.bytes(from: LocalMediaCacheProxy.proxiedURL(for: song))
+            var count = 0
+            for try await _ in bytes {
+                count += 1
+                if count == 48_000 { break }
+            }
+            return Date().timeIntervalSince(began)
+        }
+
+        for (minutes, size) in [(3, 2_880_000), (6, 5_760_000), (12, 11_520_000)] {
+            let songs = (0..<10).map { server.url("\(minutes)-\($0)", size: size) }
+            let cold = try await start(server.url("\(minutes)-cold", size: size))
+            for song in songs { await LocalMediaCacheProxy.prepareOpening(of: song, headers: nil, bytes: JamSongs.openingBytes) }
+            var waits: [TimeInterval] = []
+            for song in songs { waits.append(try await start(song)) }
+            print(String(format: "JAM SKIPS: %d min songs, not prepared %.0f ms, prepared: slowest of 10 skips %.0f ms", minutes, cold * 1000, waits.max()! * 1000))
+            XCTAssertLessThan(waits.max()!, 0.15)
+            XCTAssertLessThan(cold, 1.5)
+        }
+        // The rest of the song follows on without a missing or doubled byte.
+        let song = server.url("whole", size: 300_000)
+        await LocalMediaCacheProxy.prepareOpening(of: song, headers: nil, bytes: JamSongs.openingBytes)
+        let (all, _) = try await URLSession.shared.data(from: LocalMediaCacheProxy.proxiedURL(for: song))
+        XCTAssertEqual(all, SlowServer.bytes(0..<300_000))
+        LocalMediaCacheProxy.dropOpenings()
+    }
+
     func testAFinishedJamKeepsItsSongsAndNothingElse() async throws {
         let quiet = await jams.createParty(name: "Quiet")
         jams.leaveParty(id: quiet.id)
@@ -131,5 +175,61 @@ final class JamPlaybackTests: XCTestCase {
         XCTAssertEqual(media.listeningHistory.count, before)
         media.externalQueueNextHandler = nil
         XCTAssertFalse(media.isPlayingJam)
+    }
+}
+
+/// A small web server that answers late and slowly, like a song from the internet.
+private final class SlowServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "test.slow-server")
+    private let delay: TimeInterval
+    private let bytesPerSecond: Double
+
+    init(delay: TimeInterval, bytesPerSecond: Double) throws {
+        self.delay = delay
+        self.bytesPerSecond = bytesPerSecond
+        listener = try NWListener(using: .tcp)
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [weak self] in self?.serve($0) }
+        listener.start(queue: queue)
+        _ = ready.wait(timeout: .now() + 5)
+    }
+
+    func stop() { listener.cancel() }
+
+    func url(_ name: String, size: Int) -> URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/\(name)/\(size)/song.m4a")! }
+
+    static func bytes(_ range: Range<Int>) -> Data {
+        let head: [UInt8] = [0, 0, 0, 0x20] + Array("ftypM4A ".utf8)
+        return Data(range.map { $0 < head.count ? head[$0] : UInt8(truncatingIfNeeded: $0 &* 13 >> 3) })
+    }
+
+    private func serve(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [self] data, _, _, _ in
+            guard let text = data.map({ String(decoding: $0, as: UTF8.self) }),
+                  let size = text.components(separatedBy: "/").dropFirst(2).first.flatMap(Int.init) else { return connection.cancel() }
+            let asked = text.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("range:") }
+                .flatMap { LocalMediaCacheProxy.parseByteRange($0.dropFirst(6).trimmingCharacters(in: .whitespaces), totalLength: Int64(size)) }
+            let start = Int(asked?.start ?? 0), end = Int(asked?.end ?? Int64(size - 1))
+            var header = "HTTP/1.1 \(asked == nil ? "200 OK" : "206 Partial Content")\r\nContent-Type: audio/mp4\r\nContent-Length: \(end - start + 1)\r\n"
+            if asked != nil { header += "Content-Range: bytes \(start)-\(end)/\(size)\r\n" }
+            queue.asyncAfter(deadline: .now() + delay) {
+                connection.send(content: Data((header + "Connection: close\r\n\r\n").utf8), completion: .idempotent)
+                self.send(from: start, to: end, on: connection)
+            }
+        }
+    }
+
+    private func send(from start: Int, to end: Int, on connection: NWConnection) {
+        guard start <= end else {
+            return connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in connection.cancel() })
+        }
+        let next = min(end + 1, start + 25_000)
+        connection.send(content: Self.bytes(start..<next), completion: .contentProcessed { [self] error in
+            guard error == nil else { return connection.cancel() }
+            queue.asyncAfter(deadline: .now() + Double(next - start) / bytesPerSecond) { self.send(from: next, to: end, on: connection) }
+        })
     }
 }
