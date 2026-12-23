@@ -1,0 +1,1 @@
+../../../../MusicPlayerTests/JamTogetherTests.swift

@@ -60,6 +60,8 @@ final class EqualizerAudioPlayer {
     var currentTime: Double = 0
     var duration: Double = 0
     var playbackRate: Float = 1.0
+    /// A touch faster or slower for a moment, to line up with the other phones in a Jam.
+    private(set) var pace: Float = 1.0
 
     var onPlaybackEnded: (() -> Void)?
     var onProgressUpdate: ((Double, Double) -> Void)?
@@ -144,7 +146,7 @@ final class EqualizerAudioPlayer {
             band.gain = index < bandGains.count ? bandGains[index] : 0
             band.bypass = !isEnabled
         }
-        timePitchNode.rate = playbackRate
+        timePitchNode.rate = playbackRate * pace
         deckA.volume = 1.0
         deckB.volume = 1.0
     }
@@ -453,7 +455,7 @@ final class EqualizerAudioPlayer {
             try connectDeck(isDeckA: incomingDeckIsA, format: format, forceReconnect: true)
         }
 
-        timePitchNode.rate = playbackRate
+        timePitchNode.rate = playbackRate * pace
         if !engine.isRunning {
             engine.prepare()
             try engine.start()
@@ -691,7 +693,23 @@ final class EqualizerAudioPlayer {
 
     func setPlaybackRate(_ rate: Float) {
         playbackRate = rate
-        timePitchNode.rate = rate
+        timePitchNode.rate = rate * pace
+    }
+
+    func setPace(_ pace: Float) {
+        guard pace != self.pace else { return }
+        self.pace = pace
+        timePitchNode.rate = playbackRate * pace
+    }
+
+    /// The moment of the song coming out of the speaker or headphones right now. Nil while nothing is playing.
+    func audibleTime() -> Double? {
+        guard isEngineActive, let at = activeNode.lastRenderTime, at.isHostTimeValid, at.isSampleTimeValid,
+              let played = activeNode.playerTime(forNodeTime: at), played.sampleRate > 0, played.sampleTime > 0 else { return nil }
+        let sinceRender = AVAudioTime.seconds(forHostTime: mach_absolute_time()) - AVAudioTime.seconds(forHostTime: at.hostTime)
+        let onTheWay = timePitchNode.latency + AVAudioSession.sharedInstance().outputLatency
+        let rate = Double(playbackRate * pace)
+        return seekOffsetSeconds + Double(played.sampleTime) / played.sampleRate + (sinceRender - onTheWay) * rate
     }
 
     /// Reads the live CoreAudio render clock directly (safe to call from Lock Screen / background when

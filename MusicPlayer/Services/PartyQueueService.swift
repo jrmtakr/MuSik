@@ -43,6 +43,16 @@ struct JamPlaybackState: Hashable, Codable, Sendable {
     var playbackRate: Float
     var updatedAt: TimeInterval
     var updatedBy: String
+    /// When exactly the host's speaker was at `positionSeconds`, on `JamClock`. Nil while nothing comes out of it.
+    var measuredAt: TimeInterval? = nil
+    /// The host plays a file of its own.
+    var isOwnFile: Bool? = nil
+
+    /// Where the host is in the song at a moment on this phone's `JamClock`.
+    func measuredPosition(at now: TimeInterval) -> Double? {
+        guard isPlaying, let measuredAt else { return nil }
+        return positionSeconds + (now - measuredAt) * Double(max(0.25, playbackRate))
+    }
 
     func estimatedPosition(at now: Date = .now) -> Double {
         guard isPlaying else { return max(0, positionSeconds) }
@@ -232,6 +242,19 @@ final class PartyQueueService {
     @ObservationIgnored private var lastGuestSyncedSignature: String?
     @ObservationIgnored private var lastGuestSyncedTrackID: UUID?
     @ObservationIgnored private var lastGuestHostWasPlaying: Bool?
+    @ObservationIgnored private let songs = JamSongs()
+    @ObservationIgnored private let shelf = JamShelf()
+    @ObservationIgnored private var sync = JamSync()
+    @ObservationIgnored private var syncTask: Task<Void, Never>?
+    @ObservationIgnored private var recordingCheckedEntryID: UUID?
+    @ObservationIgnored private var friendSongID: UUID?
+    /// The saved song this phone plays for the Jam.
+    @ObservationIgnored private var jamCopyPath: String?
+    @ObservationIgnored private var lastPreparedQueue: [String]?
+    @ObservationIgnored private var lookupTask: Task<Void, Never>?
+    @ObservationIgnored private var lookedUp: Set<UUID> = []
+    /// Songs of a Jam that are being saved to the library right now.
+    private(set) var savingEntryIDs: Set<UUID> = []
     @ObservationIgnored private var bonjourListener: NWListener?
     @ObservationIgnored private var bonjourBrowser: NWBrowser?
     @ObservationIgnored private var bluetoothHost: JamBluetoothHost?
@@ -246,6 +269,8 @@ final class PartyQueueService {
     /// The Jam is playing, and this phone is about to join in as soon as its song has loaded.
     @ObservationIgnored private(set) var isWaitingForSong = false
 
+    @ObservationIgnored private var hasLookedForLastJam = false
+    private static let lastJamKey = "musicplayer.party.last"
     private static let senderIDDefaultsKey = "musicplayer.party.senderID"
     private static let autoSaveDefaultsKey = "musicplayer.party.autoSave"
     private static let listenTogetherDefaultsKey = "musicplayer.party.listenTogether"
@@ -471,8 +496,7 @@ final class PartyQueueService {
         if isHost(of: id) {
             stopBonjourAdvertising()
         }
-        parties.removeAll { $0.id == id }
-        saveParties()
+        finishParty(id)
         if activePartyID == id {
             activePartyID = nil
             hostSyncLoopTask?.cancel()
@@ -480,6 +504,37 @@ final class PartyQueueService {
             MediaManager.shared.externalQueueNextHandler = nil
             MediaManager.shared.externalQueuePreviousHandler = nil
         }
+    }
+
+    /// Jams that are over and had music, newest first. Their songs are only names here, never audio.
+    var pastJams: [PartyQueueSession] {
+        parties.filter { $0.isEnded == true && !$0.playedHistory.isEmpty }.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    /// Keeps what was played and who was there, and forgets everything that only a running Jam needs.
+    private func finishParty(_ id: UUID) {
+        guard let idx = parties.firstIndex(where: { $0.id == id }) else { return }
+        var party = parties[idx]
+        if let last = party.nowPlayingEntry, !party.playedHistory.contains(where: { $0.id == last.id }) {
+            party.playedHistory.insert(last, at: 0)
+        }
+        party.nowPlayingEntry = nil
+        party.livePlayback = nil
+        party.upNext = []
+        party.appliedEventIDs = []
+        party.removedTimestamps = [:]
+        party.consumedEntryIDs = [:]
+        party.linkKey = nil
+        party.isEnded = true
+        if party.playedHistory.isEmpty { parties.remove(at: idx) } else { parties[idx] = party }
+        let old = Set(pastJams.dropFirst(100).map(\.id))
+        if !old.isEmpty { parties.removeAll { old.contains($0.id) } }
+        saveParties()
+    }
+
+    func deletePastJam(_ id: UUID) {
+        parties.removeAll { $0.id == id && $0.isEnded == true }
+        saveParties()
     }
 
     func endJamForEveryone(id: UUID) {
@@ -844,17 +899,20 @@ final class PartyQueueService {
         startObservingParty(id: partyID)
 
         let now = Date().timeIntervalSince1970
+        // The host's own copy is what everyone is going to hear, so its length and upload go along.
+        let ownCopy = isHost(of: partyID) ? matchingLocalItem(for: targetEntry) : nil
         let newState = JamPlaybackState(
             entryID: targetEntry.id,
             title: targetEntry.title,
             artist: targetEntry.artist,
-            youtubeVideoID: targetEntry.youtubeVideoID,
-            durationSeconds: targetEntry.durationSeconds,
+            youtubeVideoID: ownCopy.map { MediaManager.shared.sourceVideoID(for: $0) } ?? targetEntry.youtubeVideoID,
+            durationSeconds: ownCopy?.durationSeconds ?? targetEntry.durationSeconds,
             isPlaying: true,
             positionSeconds: 0,
             playbackRate: MediaManager.shared.playbackRate,
             updatedAt: now,
-            updatedBy: currentMemberName
+            updatedBy: currentMemberName,
+            isOwnFile: isHost(of: partyID) && ownCopy != nil
         )
 
         if party.upNext.contains(where: { $0.id == targetEntry.id }) || isHost(of: partyID) {
@@ -890,7 +948,8 @@ final class PartyQueueService {
             return true
         }
 
-        let ok = await loadAndPlayEntryLocally(targetEntry, in: partyID, downloader: downloader)
+        let ok = await loadAndPlayEntryLocally(targetEntry, in: partyID, downloader: downloader,
+                                               matching: isHost(of: partyID) ? nil : newState)
         if ok && isHost(of: partyID) {
             await broadcastHostPlaybackState(for: partyID)
         }
@@ -902,14 +961,16 @@ final class PartyQueueService {
             guard let self,
                   self.activePartyID == partyID,
                   let party = self.parties.first(where: { $0.id == partyID }),
-                  party.isEnded != true,
-                  !party.upNext.isEmpty else {
+                  party.isEnded != true else {
                 return false
             }
+            // Next on the lock screen skips for everyone, or does nothing when the host turned that off.
+            guard self.canControlPlayback(in: partyID) else { return true }
+            guard !party.upNext.isEmpty else { return !self.isHost(of: partyID) }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let started = await self.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
-                if !started && !MediaManager.shared.isUserPaused {
+                if !started && self.resolvingEntryID == nil && !MediaManager.shared.isUserPaused {
                     MediaManager.shared.pause()
                 }
             }
@@ -917,177 +978,143 @@ final class PartyQueueService {
         }
         MediaManager.shared.externalQueuePreviousHandler = { [weak self] in
             guard let self, self.activePartyID == partyID else { return false }
-            MediaManager.shared.seek(to: 0)
-            Task { @MainActor in
-                await PartyQueueService.shared.broadcastHostPlaybackState(for: partyID)
-            }
+            Task { @MainActor [weak self] in await self?.seekJam(to: 0, in: partyID) }
             return true
         }
+        MediaManager.shared.isPlayingJam = true
     }
 
+    private enum SongSource {
+        case friend(JamIncomingSong)
+        case internet(YouTubeResolvedResult)
+    }
+
+    /// Starts a song on this phone. `state` is what the host plays, so that a guest gets the very same recording.
+    /// Nothing is saved: a song this phone doesn't have plays while it's still arriving.
     private func loadAndPlayEntryLocally(
         _ targetEntry: PartyQueueEntry,
         in partyID: UUID,
         downloader: WebMediaDownloader,
-        initialSeekTime: Double = 0,
-        respectUserPause: Bool = false
+        matching state: JamPlaybackState? = nil
     ) async -> Bool {
         partyPlayGeneration &+= 1
         let gen = partyPlayGeneration
+        if let friendSongID, friendSongID != targetEntry.id { dropFriendSong() }
 
-        if let localMatch = matchingLocalItem(for: targetEntry) {
-            if respectUserPause && MediaManager.shared.isUserPaused { return false }
-            let started = MediaManager.shared.play(localMatch, inPlaylist: nil, keepExternalQueue: true)
-            if started && initialSeekTime > 1.5 {
-                MediaManager.shared.seek(to: initialSeekTime, resumeAfterSeek: true)
-            }
-            lastGuestSyncedTrackID = targetEntry.id
-            return started
+        let anyCopy = matchingLocalItem(for: targetEntry)
+        if let anyCopy, state.map({ isSameRecording(anyCopy, entry: targetEntry, state: $0) }) ?? true {
+            return playSavedCopy(anyCopy, of: targetEntry, in: partyID)
         }
 
         resolvingEntryID = targetEntry.id
         defer {
-            if resolvingEntryID == targetEntry.id {
+            if resolvingEntryID == targetEntry.id, partyPlayGeneration == gen {
                 resolvingEntryID = nil
             }
         }
 
         var videoID = targetEntry.youtubeVideoID
         let safeExpectedDur = TrendingArtistsService.trustworthyExpectedTrackDuration(targetEntry.durationSeconds)
-        if videoID == nil {
-            videoID = await PlaylistURLImporter.findBestYouTubeVideoID(
-                title: targetEntry.title,
-                artist: targetEntry.artist,
-                expectedDurationSeconds: safeExpectedDur
-            )
+        let hostHasFile = state?.isOwnFile == true
+        if (videoID ?? "").isEmpty, !hostHasFile {
+            videoID = await findVideoID(of: targetEntry, in: partyID)
             guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
-            if let videoID {
-                let updateEvt = PartyQueueEventPayload(
-                    id: UUID(),
-                    senderID: deviceSenderID,
-                    senderName: currentMemberName,
-                    timestamp: Date().timeIntervalSince1970,
-                    kind: .updateEntryVideoID,
-                    entryID: targetEntry.id,
-                    youtubeVideoID: videoID
-                )
-                applyEvent(updateEvt, serverTime: nil, toPartyID: partyID)
-                if let currentParty = parties.first(where: { $0.id == partyID }) {
-                    publishEvent(updateEvt, in: partyID)
-                }
-            }
+        }
+        if let vid = videoID, !vid.isEmpty,
+           let localByVID = MediaManager.shared.existingMediaItem(forVideoID: vid),
+           state.map({ isSameRecording(localByVID, entry: targetEntry, state: $0) }) ?? true {
+            return playSavedCopy(localByVID, of: targetEntry, in: partyID)
         }
 
-        guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
-        if let vid = videoID, !vid.isEmpty,
-           let localByVID = MediaManager.shared.existingMediaItem(forVideoID: vid) {
-            if respectUserPause && MediaManager.shared.isUserPaused { return false }
-            let started = MediaManager.shared.play(localByVID, inPlaylist: nil, keepExternalQueue: true)
-            if started && initialSeekTime > 1.5 {
-                MediaManager.shared.seek(to: initialSeekTime, resumeAfterSeek: true)
+        // A friend on the same Wi-Fi is quicker than the internet, unless the song's opening is ready already.
+        // Whoever answers first wins.
+        let song = videoID.flatMap { $0.isEmpty ? nil : JamSongs.Song(videoID: $0, title: targetEntry.title, artist: targetEntry.artist, duration: safeExpectedDur) }
+        let driver = link?.partyID == partyID ? link?.driver : nil
+        let isReady = song.map { songs.isReady($0.videoID) } ?? false
+        var searches: [@MainActor () async -> SongSource?] = []
+        if let song {
+            searches.append { [songs] in
+                guard let result = await songs.streams(for: song), !JamSongs.playable(result).isEmpty else { return nil }
+                // The upload isn't what the host is listening to, so ask for the host's own file instead.
+                if hostHasFile, let theirs = state?.durationSeconds, let found = result.durationSeconds,
+                   theirs > 10, found > 10, abs(theirs - found) > 1.5 { return nil }
+                return .internet(result)
             }
-            lastGuestSyncedTrackID = targetEntry.id
-            return started
         }
-        guard let vid = videoID,
-              let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)"),
-              let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
-                  for: watchURL,
-                  videoID: vid,
-                  titleHint: targetEntry.title,
-                  authorHint: targetEntry.artist,
-                  durationHint: safeExpectedDur
-              ),
-              !resolved.streams.isEmpty else {
+        if let driver, !isReady {
+            searches.append { await driver.song(targetEntry.id, onlyIfQuick: true).map(SongSource.friend) }
+        }
+        var source = await FirstFound<SongSource>().of(searches)
+        guard partyPlayGeneration == gen, !Task.isCancelled else {
+            driver?.stopSong(targetEntry.id)
+            return false
+        }
+        if source == nil, let driver {
+            source = await driver.song(targetEntry.id, onlyIfQuick: false).map(SongSource.friend)
+            guard partyPlayGeneration == gen, !Task.isCancelled else {
+                driver.stopSong(targetEntry.id)
+                return false
+            }
+        }
+        // Another recording of the song still beats silence.
+        if source == nil, let anyCopy { return playSavedCopy(anyCopy, of: targetEntry, in: partyID) }
+        if source == nil, let song, let result = await songs.streams(for: song) { source = .internet(result) }
+        guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
+        guard let source else {
             MediaManager.shared.errorMessage = "Could not load \"\(targetEntry.title)\"."
             return false
         }
 
-        guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
-        if respectUserPause && MediaManager.shared.isUserPaused { return false }
-
-        // Keep HLS streams as valid fallback (prioritizedPlayableStreams already orders audio -> direct -> HLS).
-        let orderedRemote = DiscoverQueueService.prioritizedPlayableStreams(
-            from: resolved.streams,
-            preferVideo: false
-        )
-        guard let primary = orderedRemote.first else { return false }
-
-        let verifiedDur = (resolved.durationSeconds ?? 0) > 10 ? resolved.durationSeconds : safeExpectedDur
-        let resolvedArtwork = targetEntry.artworkURLString.flatMap(URL.init(string:))
-            ?? URL(string: "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg")
-        let taggedPrimary = DetectedBrowserMedia(
-            url: primary.url,
-            pairedAudioURL: primary.pairedAudioURL,
-            isHLS: primary.isHLS,
-            isAudio: primary.isAudio,
-            title: targetEntry.title,
-            author: targetEntry.artist.isEmpty ? resolved.author : targetEntry.artist,
-            qualityLabel: primary.qualityLabel,
-            referer: primary.referer,
-            customHeaders: primary.customHeaders,
-            durationSeconds: verifiedDur ?? primary.durationSeconds,
-            isActivelyPlaying: true
-        )
-
-        let audioOnlyPreferred = AppSettings.shouldCacheAudioOnly(isOnCellular: NetworkStatus.shared.isOnCellular)
-        if autoSavePartyTracks,
-           !downloader.isDownloadAlreadyActive(url: taggedPrimary.url, videoID: vid, title: targetEntry.title),
-           let saved = await downloader.downloadGroupTrackOffline(
-               taggedPrimary,
-               fallbackStreams: Array(orderedRemote.dropFirst()),
-               sourceVideoID: vid,
-               preferAudioOnly: audioOnlyPreferred,
-               isVerifiedCatalogMetadata: !targetEntry.artist.isEmpty
-           ) {
-            guard partyPlayGeneration == gen, !Task.isCancelled else { return false }
-            if respectUserPause && MediaManager.shared.isUserPaused { return false }
-            let started = MediaManager.shared.play(saved, inPlaylist: nil, keepExternalQueue: true)
-            if started && initialSeekTime > 1.5 {
-                MediaManager.shared.seek(to: initialSeekTime, resumeAfterSeek: true)
+        var candidates: [RemoteStreamCandidate]
+        var author = targetEntry.artist
+        var length = safeExpectedDur
+        switch source {
+        case .friend(let incoming):
+            JamSongServer.add(incoming)
+            friendSongID = incoming.id
+            candidates = [RemoteStreamCandidate(url: incoming.url, headers: nil, isVideo: false)]
+            if let theirs = state?.durationSeconds, theirs > 10 { length = theirs }
+        case .internet(let result):
+            driver?.stopSong(targetEntry.id)
+            let streams = JamSongs.playable(result)
+            candidates = Self.candidates(from: streams)
+            if author.isEmpty { author = result.author ?? "" }
+            if let found = result.durationSeconds, found > 10 { length = found }
+            if autoSavePartyTracks, let first = streams.first {
+                // Saving comes second. The song plays right away either way.
+                Task { await self.save(first, others: Array(streams.dropFirst()), of: targetEntry, videoID: videoID, downloader: downloader) }
             }
-            lastGuestSyncedTrackID = targetEntry.id
-            return started
         }
+        guard let primary = candidates.first else { return false }
 
-        let primaryRemote = orderedRemote.first ?? taggedPrimary
-        let remoteFallbacks = orderedRemote.dropFirst().map {
-            RemoteStreamCandidate(
-                url: $0.url,
-                headers: $0.customHeaders,
-                isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false)
-            )
-        }
+        startsJamSong(targetEntry, in: partyID)
         MediaManager.shared.playRemoteStream(
-            url: primaryRemote.url,
+            url: primary.url,
             title: targetEntry.title,
-            artist: taggedPrimary.author,
-            headers: primaryRemote.customHeaders,
-            isVideo: DiscoverQueueService.candidateIsVideo(primaryRemote, preferVideo: false),
+            artist: author,
+            headers: primary.headers,
+            isVideo: primary.isVideo,
             keepExternalQueue: true,
-            sourceVideoID: vid,
-            artworkURL: resolvedArtwork,
-            durationSeconds: verifiedDur,
-            fallbackCandidates: remoteFallbacks,
-            onRetryResolve: {
+            sourceVideoID: videoID,
+            artworkURL: targetEntry.artworkURLString.flatMap(URL.init(string:))
+                ?? videoID.flatMap { URL(string: "https://i.ytimg.com/vi/\($0)/hqdefault.jpg") },
+            durationSeconds: length,
+            fallbackCandidates: Array(candidates.dropFirst()),
+            onRetryResolve: { [songs] in
+                guard let song, let page = URL(string: "https://www.youtube.com/watch?v=\(song.videoID)") else { return nil }
+                songs.forget(song.videoID)
                 guard let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
-                    for: watchURL,
-                    videoID: vid,
-                    titleHint: targetEntry.title,
-                    authorHint: targetEntry.artist,
-                    durationHint: verifiedDur,
+                    for: page,
+                    videoID: song.videoID,
+                    titleHint: song.title,
+                    authorHint: song.artist,
+                    durationHint: length,
                     bypassCache: true,
                     interactiveFast: true,
                     preferAudio: true,
                     preferAlternateClients: true
                 ) else { return nil }
-                return DiscoverQueueService.prioritizedPlayableStreams(from: fresh.streams, preferVideo: false).map {
-                    RemoteStreamCandidate(
-                        url: $0.url,
-                        headers: $0.customHeaders,
-                        isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false)
-                    )
-                }
+                return Self.candidates(from: JamSongs.playable(fresh))
             },
             onTerminalFailure: { [weak self] in
                 guard let self,
@@ -1098,15 +1125,215 @@ final class PartyQueueService {
                       !party.upNext.isEmpty else {
                     return false
                 }
+                // A guest whose song won't load tries again with the host's next message, a few seconds later, instead
+                // of skipping it for everybody.
+                guard self.isHost(of: partyID) else {
+                    self.lastGuestSyncedTrackID = nil
+                    return true
+                }
                 Task { @MainActor [weak self] in
                     _ = await self?.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
                 }
                 return true
             },
-            initialSeekTime: initialSeekTime
+            initialSeekTime: startPosition(of: targetEntry.id, in: partyID)
         )
-        lastGuestSyncedTrackID = targetEntry.id
         return true
+    }
+
+    private static func candidates(from streams: [DetectedBrowserMedia]) -> [RemoteStreamCandidate] {
+        streams.map {
+            RemoteStreamCandidate(url: $0.url, headers: $0.customHeaders,
+                                  isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false))
+        }
+    }
+
+    private func playSavedCopy(_ item: MediaItem, of entry: PartyQueueEntry, in partyID: UUID) -> Bool {
+        if resolvingEntryID != nil { resolvingEntryID = nil }
+        startsJamSong(entry, in: partyID)
+        jamCopyPath = item.relativePath
+        let started = MediaManager.shared.play(item, inPlaylist: nil, keepExternalQueue: true)
+        let position = startPosition(of: entry.id, in: partyID)
+        if started && position > 0.5 {
+            MediaManager.shared.seek(to: position, resumeAfterSeek: true, exact: true)
+        }
+        return started
+    }
+
+    private func startsJamSong(_ entry: PartyQueueEntry, in partyID: UUID) {
+        lastGuestSyncedTrackID = entry.id
+        jamCopyPath = nil
+        sync.reset()
+        MediaManager.shared.setPace(1)
+        installJamExternalQueueHandlers(for: partyID)
+    }
+
+    /// Where the host is in the song by now. Finding a song takes a moment, so this is asked right before it starts.
+    private func startPosition(of entryID: UUID, in partyID: UUID) -> Double {
+        guard !isHost(of: partyID), let state = parties.first(where: { $0.id == partyID })?.livePlayback,
+              state.entryID == entryID else { return 0 }
+        if let now = state.measuredPosition(at: JamClock.now) { return now + 0.15 }
+        // The host is still loading it too.
+        return state.positionSeconds > 1.5 ? state.positionSeconds : 0
+    }
+
+    private func dropFriendSong() {
+        guard let id = friendSongID else { return }
+        friendSongID = nil
+        link?.driver.stopSong(id)
+        JamSongServer.remove(id)
+    }
+
+    /// The upload a song without one stands for. Everyone gets told, so all phones play the same one.
+    private func findVideoID(of entry: PartyQueueEntry, in partyID: UUID) async -> String? {
+        let videoID = await PlaylistURLImporter.findBestYouTubeVideoID(
+            title: entry.title,
+            artist: entry.artist,
+            expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(entry.durationSeconds)
+        )
+        guard let videoID, !videoID.isEmpty else { return nil }
+        // Somebody else was quicker.
+        if let party = parties.first(where: { $0.id == partyID }),
+           let known = ([party.nowPlayingEntry] + party.upNext).compactMap({ $0 }).first(where: { $0.id == entry.id })?.youtubeVideoID,
+           !known.isEmpty { return known }
+        let event = PartyQueueEventPayload(
+            id: UUID(),
+            senderID: deviceSenderID,
+            senderName: currentMemberName,
+            timestamp: Date().timeIntervalSince1970,
+            kind: .updateEntryVideoID,
+            entryID: entry.id,
+            youtubeVideoID: videoID
+        )
+        applyEvent(event, serverTime: nil, toPartyID: partyID)
+        if parties.contains(where: { $0.id == partyID }) { publishEvent(event, in: partyID) }
+        return videoID
+    }
+
+    // MARK: - Saving a song somebody liked
+
+    /// Saves one song of a Jam to the library. Playing it never does.
+    func saveSong(_ entry: PartyQueueEntry, downloader: WebMediaDownloader) async -> Bool {
+        if matchingLocalItem(for: entry) != nil { return true }
+        savingEntryIDs.insert(entry.id)
+        defer { savingEntryIDs.remove(entry.id) }
+        var videoID = entry.youtubeVideoID
+        if (videoID ?? "").isEmpty {
+            videoID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                title: entry.title, artist: entry.artist,
+                expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(entry.durationSeconds))
+        }
+        guard let videoID, let result = await songs.streams(for: .init(
+            videoID: videoID, title: entry.title, artist: entry.artist,
+            duration: TrendingArtistsService.trustworthyExpectedTrackDuration(entry.durationSeconds))),
+            case let streams = JamSongs.playable(result), let first = streams.first else {
+            MediaManager.shared.errorMessage = "Could not save \"\(entry.title)\"."
+            return false
+        }
+        let isSaved = await save(first, others: Array(streams.dropFirst()), of: entry, videoID: videoID, downloader: downloader)
+        if isSaved {
+            MediaManager.shared.statusMessage = "Saved \"\(entry.title)\""
+        } else {
+            MediaManager.shared.errorMessage = "Could not save \"\(entry.title)\"."
+        }
+        return isSaved
+    }
+
+    @discardableResult
+    private func save(_ stream: DetectedBrowserMedia, others: [DetectedBrowserMedia], of entry: PartyQueueEntry,
+                      videoID: String?, downloader: WebMediaDownloader) async -> Bool {
+        guard !downloader.isDownloadAlreadyActive(url: stream.url, videoID: videoID, title: entry.title) else { return true }
+        let media = DetectedBrowserMedia(
+            url: stream.url,
+            pairedAudioURL: stream.pairedAudioURL,
+            isHLS: stream.isHLS,
+            isAudio: stream.isAudio,
+            title: entry.title,
+            author: entry.artist.isEmpty ? stream.author : entry.artist,
+            qualityLabel: stream.qualityLabel,
+            referer: stream.referer,
+            customHeaders: stream.customHeaders,
+            durationSeconds: stream.durationSeconds ?? entry.durationSeconds,
+            isActivelyPlaying: true
+        )
+        return await downloader.downloadGroupTrackOffline(
+            media,
+            fallbackStreams: others,
+            sourceVideoID: videoID,
+            preferAudioOnly: AppSettings.shouldCacheAudioOnly(isOnCellular: NetworkStatus.shared.isOnCellular),
+            isVerifiedCatalogMetadata: !entry.artist.isEmpty
+        ) != nil
+    }
+
+    // MARK: - Getting the queue ready
+
+    /// Keeps the openings of the next songs in memory so that a skip plays at once, and lists the songs this phone can
+    /// pass on. Runs only when the queue really changed.
+    private func queueChanged(in partyID: UUID) {
+        guard activePartyID == partyID, link?.partyID == partyID,
+              let party = parties.first(where: { $0.id == partyID }), party.isEnded != true else { return }
+        let queue = [party.nowPlayingEntry].compactMap { $0 } + party.upNext
+        let signature = queue.map { "\($0.id)\($0.youtubeVideoID ?? "")" }
+        guard signature != lastPreparedQueue else { return }
+        lastPreparedQueue = signature
+        let isHost = isHost(of: partyID)
+
+        var saved: [UUID: JamSongShare.Saved] = [:]
+        var missing: [PartyQueueEntry] = []
+        for entry in queue.prefix(JamSongs.songsReady + 1) {
+            guard let item = matchingLocalItem(for: entry), !item.isVideo else {
+                if entry.id != party.nowPlayingEntry?.id { missing.append(entry) }
+                continue
+            }
+            // The host's copy is what everyone listens to. Anyone else's only counts when it's the same recording.
+            if isHost || Self.isSameRecording(videoID: MediaManager.shared.sourceVideoID(for: item), duration: item.durationSeconds,
+                                              asVideoID: entry.youtubeVideoID, duration: entry.durationSeconds) {
+                let size = (try? item.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                saved[entry.id] = .init(url: item.fileURL, size: size, fileExtension: item.fileURL.pathExtension.lowercased())
+            }
+        }
+        shelf.set(saved)
+
+        guard listenOnThisDevice || isHost else { return }
+        songs.prepare(missing.compactMap { entry in
+            guard let id = entry.youtubeVideoID, !id.isEmpty else { return nil }
+            return .init(videoID: id, title: entry.title, artist: entry.artist,
+                         duration: TrendingArtistsService.trustworthyExpectedTrackDuration(entry.durationSeconds))
+        })
+        // One phone looks up the uploads ahead of time, for the whole Jam.
+        guard isHost, lookupTask == nil,
+              let next = missing.first(where: { ($0.youtubeVideoID ?? "").isEmpty && !lookedUp.contains($0.id) }) else { return }
+        lookedUp.insert(next.id)
+        lookupTask = Task { [weak self] in
+            _ = await self?.findVideoID(of: next, in: partyID)
+            self?.lookupTask = nil
+            self?.lastPreparedQueue = nil
+            self?.queueChanged(in: partyID)
+        }
+    }
+
+    // MARK: - The same recording for everyone
+
+    /// Two uploads of a song can have different openings, which would put the phones out of step for the whole song.
+    nonisolated static func isSameRecording(videoID: String?, duration: Double?, asVideoID other: String?, duration otherDuration: Double?) -> Bool {
+        let gap: Double? = if let duration, let otherDuration, duration > 10, otherDuration > 10 { abs(duration - otherDuration) } else { nil }
+        if let videoID, !videoID.isEmpty, videoID == other { return (gap ?? 0) <= 1.5 }
+        return gap.map { $0 <= 0.5 } ?? false
+    }
+
+    private func isSameRecording(_ item: MediaItem, entry: PartyQueueEntry, state: JamPlaybackState) -> Bool {
+        // Until the host's own length is known, there's only the catalog's, which is often rounded.
+        Self.isSameRecording(videoID: MediaManager.shared.sourceVideoID(for: item), duration: item.durationSeconds,
+                             asVideoID: state.youtubeVideoID ?? entry.youtubeVideoID,
+                             duration: state.durationSeconds ?? entry.durationSeconds)
+    }
+
+    /// The host turned out to play another recording than this phone does.
+    private func playsAnotherRecording(than state: JamPlaybackState) -> Bool {
+        let media = MediaManager.shared
+        guard state.measuredAt != nil, media.isPlaying, state.entryID != recordingCheckedEntryID, media.duration > 10,
+              let theirs = state.durationSeconds, theirs > 10 else { return false }
+        return abs(media.duration - theirs) > 1.5
     }
 
     func matchingLocalItem(for entry: PartyQueueEntry) -> MediaItem? {
@@ -1125,22 +1352,28 @@ final class PartyQueueService {
         guard isHost(of: partyID) else { return }
         hostSyncLoopTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2.5))
-                guard let self, !Task.isCancelled else { break }
-                guard self.activePartyID == partyID, self.isHost(of: partyID) else { break }
+                guard let self, self.activePartyID == partyID, self.isHost(of: partyID) else { break }
                 await self.broadcastHostPlaybackState(for: partyID)
+                // A song that just started: the others want to know the exact moment it's heard.
+                let isStarting = MediaManager.shared.isPlaying && MediaManager.shared.audibleTime() == nil
+                    || self.resolvingEntryID != nil
+                try? await Task.sleep(for: .seconds(isStarting ? 0.2 : 1))
             }
         }
     }
 
     func broadcastHostPlaybackState(for partyID: UUID) async {
         guard isHost(of: partyID), let idx = parties.firstIndex(where: { $0.id == partyID }) else { return }
-        guard let item = MediaManager.shared.currentItem else { return }
+        // While the next song is loading, the player still holds the last one.
+        guard resolvingEntryID == nil, let item = MediaManager.shared.currentItem else { return }
 
         let now = Date().timeIntervalSince1970
         let existingEntry = parties[idx].nowPlayingEntry
         let entryID: UUID
-        if let existingEntry, normalizedComparable(existingEntry.title) == normalizedComparable(item.displayTitle) {
+        // A saved copy may be titled a little differently and still be the Jam's song.
+        let isJamSong = item.relativePath == jamCopyPath && existingEntry?.id == lastGuestSyncedTrackID
+        if let existingEntry, isJamSong || normalizedComparable(MediaManager.stripYouTubeTagNoise(from: existingEntry.title))
+            == normalizedComparable(MediaManager.stripYouTubeTagNoise(from: item.displayTitle)) {
             entryID = existingEntry.id
         } else {
             let freshEntry = PartyQueueEntry(
@@ -1158,28 +1391,29 @@ final class PartyQueueService {
             entryID = freshEntry.id
         }
 
+        let heard = MediaManager.shared.audibleTime()
         let state = JamPlaybackState(
             entryID: entryID,
-            title: item.displayTitle,
-            artist: (item.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            title: parties[idx].nowPlayingEntry?.title ?? item.displayTitle,
+            artist: parties[idx].nowPlayingEntry?.artist ?? (item.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
             youtubeVideoID: MediaManager.shared.sourceVideoID(for: item),
             durationSeconds: MediaManager.shared.duration > 0 ? MediaManager.shared.duration : item.durationSeconds,
             isPlaying: MediaManager.shared.isPlaying,
-            positionSeconds: MediaManager.shared.currentTime,
+            positionSeconds: heard ?? MediaManager.shared.currentTime,
             playbackRate: MediaManager.shared.playbackRate,
             updatedAt: now,
-            updatedBy: currentMemberName
+            updatedBy: currentMemberName,
+            measuredAt: heard == nil ? nil : JamClock.now,
+            isOwnFile: !item.relativePath.hasPrefix("__remote__/")
         )
 
-        // Only broadcast when track/playState changes OR >4s since last network push to keep bandwidth light.
+        // Only when something changed, or every few seconds for whoever missed the last one.
         let prev = parties[idx].livePlayback
-        let trackChanged = prev?.title != state.title || prev?.isPlaying != state.isPlaying
-        let driftFromExpected = prev.map { abs($0.estimatedPosition() - state.positionSeconds) > 2.2 } ?? true
-        let age = now - (prev?.updatedAt ?? 0)
-        guard trackChanged || driftFromExpected || age >= 4.0 else { return }
+        let changed = prev?.entryID != state.entryID || prev?.isPlaying != state.isPlaying
+        guard Self.isWorthSending(state, after: prev) else { return }
 
         parties[idx].livePlayback = state
-        saveParties()
+        if changed { saveParties() }
 
         let evt = PartyQueueEventPayload(
             id: UUID(),
@@ -1190,7 +1424,45 @@ final class PartyQueueService {
             nowPlayingEntry: parties[idx].nowPlayingEntry,
             playbackState: state
         )
-        publishEvent(evt, in: partyID)
+        publishEvent(evt, in: partyID, wakes: changed)
+    }
+
+    nonisolated static func isWorthSending(_ state: JamPlaybackState, after last: JamPlaybackState?) -> Bool {
+        guard let last, last.entryID == state.entryID, last.isPlaying == state.isPlaying, last.playbackRate == state.playbackRate,
+              state.updatedAt - last.updatedAt < 4 else { return true }
+        if let measuredAt = state.measuredAt {
+            guard let expected = last.measuredPosition(at: measuredAt) else { return true }
+            return abs(expected - state.positionSeconds) > 0.06
+        }
+        return abs(last.estimatedPosition(at: Date(timeIntervalSince1970: state.updatedAt)) - state.positionSeconds) > 2.2
+    }
+
+    /// Once a second, a guest's phone checks that it's on the same moment as the host's and corrects itself.
+    private func keepInStep(in partyID: UUID) {
+        guard activePartyID == partyID, !isHost(of: partyID), listenOnThisDevice else { return }
+        let media = MediaManager.shared
+        guard resolvingEntryID == nil, media.isPlayingJam,
+              let state = parties.first(where: { $0.id == partyID })?.livePlayback, state.entryID == lastGuestSyncedTrackID,
+              let measuredAt = state.measuredAt, let own = media.audibleTime() else {
+            sync.reset()
+            media.setPace(1)
+            return
+        }
+        let now = JamClock.now
+        // Nothing heard from the host for a while. It just plays on, at normal speed.
+        guard now - measuredAt < 15, let host = state.measuredPosition(at: now),
+              media.duration <= 0 || host < media.duration - 4 else {
+            media.setPace(1)
+            return
+        }
+        switch sync.step(gap: own - host, now: now) {
+        case .hold: break
+        case .pace(let pace):
+            media.setPace(pace * Double(max(0.25, state.playbackRate) / max(0.25, media.playbackRate)))
+        case .jump(let lead):
+            media.setPace(1)
+            media.seek(to: host + lead, resumeAfterSeek: true, exact: true)
+        }
     }
 
     private func scheduleGuestSync(_ state: JamPlaybackState, in party: PartyQueueSession, serverTime: TimeInterval? = nil) {
@@ -1207,7 +1479,7 @@ final class PartyQueueService {
     private func applyRemotePlaybackToGuestDevice(_ state: JamPlaybackState, in party: PartyQueueSession, serverTime: TimeInterval? = nil) async {
         guard !isHost(of: party.id), listenOnThisDevice, party.isEnded != true else { return }
 
-        let sig = "\(state.entryID?.uuidString ?? state.title)|\(state.isPlaying)|\(Int(state.updatedAt))"
+        let sig = "\(state.entryID?.uuidString ?? state.title)|\(state.isPlaying)|\(state.updatedAt)"
         if sig == lastGuestSyncedSignature { return }
         lastGuestSyncedSignature = sig
 
@@ -1227,7 +1499,7 @@ final class PartyQueueService {
             if let eid = state.entryID, eid == lastGuestSyncedTrackID, MediaManager.shared.currentItem != nil {
                 return true
             }
-            if let cur = MediaManager.shared.currentItem,
+            if state.entryID == nil, let cur = MediaManager.shared.currentItem,
                normalizedComparable(cur.displayTitle) == normalizedComparable(state.title) {
                 return true
             }
@@ -1237,13 +1509,16 @@ final class PartyQueueService {
         let prevHostPlaying = lastGuestHostWasPlaying
         lastGuestHostWasPlaying = state.isPlaying
 
-        if !isSameTrack {
+        let isOtherRecording = isSameTrack && playsAnotherRecording(than: state)
+        if isOtherRecording { recordingCheckedEntryID = state.entryID }
+        if !isSameTrack || isOtherRecording {
             // Respect guest's local pause if host is also paused; otherwise load new track seeking once ready.
             // Only reuse `party.nowPlayingEntry` when its ID matches `state.entryID` so stale metadata never wins.
             let entry: PartyQueueEntry = {
-                if let existing = party.nowPlayingEntry,
+                if var existing = party.nowPlayingEntry,
                    let stateEntryID = state.entryID,
                    existing.id == stateEntryID {
+                    existing.youtubeVideoID = state.youtubeVideoID ?? existing.youtubeVideoID
                     return existing
                 }
                 return PartyQueueEntry(
@@ -1262,9 +1537,11 @@ final class PartyQueueService {
                 entry,
                 in: party.id,
                 downloader: WebMediaDownloader.shared,
-                initialSeekTime: desiredPos > 1.5 ? desiredPos : 0
+                matching: state
             )
-            if ok && !state.isPlaying {
+            // The host may have paused or gone on while this was loading.
+            let latest = parties.first(where: { $0.id == party.id })?.livePlayback
+            if ok, latest?.entryID == entry.id, latest?.isPlaying == false {
                 MediaManager.shared.pause()
             }
             return
@@ -1280,7 +1557,12 @@ final class PartyQueueService {
         }
 
         let localPos = MediaManager.shared.currentTime
-        if state.isPlaying && MediaManager.shared.isPlaying && abs(localPos - desiredPos) > 3.5 {
+        if !state.isPlaying, abs(localPos - desiredPos) > 0.1 {
+            // Everyone waits on the same spot, so they carry on together.
+            MediaManager.shared.seek(to: desiredPos, exact: true)
+        }
+        // With an exact time from the host, `keepInStep` does this far more precisely.
+        if state.measuredAt == nil, state.isPlaying && MediaManager.shared.isPlaying && abs(localPos - desiredPos) > 3.5 {
             MediaManager.shared.seek(to: desiredPos)
         }
     }
@@ -1383,7 +1665,7 @@ final class PartyQueueService {
     private func showToPhonesNearby(_ party: PartyQueueSession) {
         #if !targetEnvironment(simulator)
         guard let link, link.partyID == party.id, isHost(of: party.id) else { return }
-        let card = JamCard(code: party.code, name: party.name, host: currentMemberName,
+        let card = JamBeacon(code: party.code, name: party.name, host: currentMemberName,
                            link: link.driver.invite(isReply: false).encoded)
         if let bluetoothHost {
             bluetoothHost.update(card)
@@ -1522,6 +1804,13 @@ final class PartyQueueService {
         participantHeartbeatTask = nil
         guestSyncTask?.cancel()
         guestSyncTask = nil
+        syncTask?.cancel()
+        syncTask = nil
+        sync.reset()
+        MediaManager.shared.setPace(1)
+        songs.stop()
+        shelf.set([:])
+        lastPreparedQueue = nil
         if activePartyID == nil {
             hostSyncLoopTask?.cancel()
             hostSyncLoopTask = nil
@@ -1561,9 +1850,28 @@ final class PartyQueueService {
 
     /// The app is back on screen. iOS may have paused it, which cuts every link.
     func appBecameActive() {
+        rejoinLastJam()
         checkWakefulness()
         link?.driver.nudge()
         bluetoothGuest?.lookAgain()
+    }
+
+    /// iOS closed the app in the middle of a Jam: opening it again soon after goes right back in.
+    private func rejoinLastJam() {
+        guard !hasLookedForLastJam else { return }
+        hasLookedForLastJam = true
+        guard activePartyID == nil, link == nil, !MediaManager.shared.isPlaying,
+              let last = UserDefaults.standard.dictionary(forKey: Self.lastJamKey),
+              let id = (last["id"] as? String).flatMap(UUID.init(uuidString:)), let at = last["at"] as? TimeInterval,
+              Self.shouldRejoin(lastSeen: at, now: Date().timeIntervalSince1970),
+              parties.contains(where: { $0.id == id && $0.isEnded != true }) else { return }
+        activePartyID = id
+        startObservingParty(id: id)
+    }
+
+    /// Half an hour later nobody expects the music to start by itself.
+    nonisolated static func shouldRejoin(lastSeen: TimeInterval, now: TimeInterval) -> Bool {
+        (0..<1800).contains(now - lastSeen)
     }
 
     private func startLink(for party: PartyQueueSession) {
@@ -1597,8 +1905,17 @@ final class PartyQueueService {
         }
         link = (partyID, driver)
         liveConnectedPartyID = isHost(of: partyID) ? partyID : nil
-        driver.start(network: linkNetwork)
+        driver.shareSongs { [shelf] in shelf.song($0) }
+        driver.start(network: linkNetwork, port: Self.jamPort)
         watchNetwork()
+        lastPreparedQueue = nil
+        queueChanged(in: partyID)
+        syncTask = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.keepInStep(in: partyID)
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
         if isHost(of: partyID) {
             showToPhonesNearby(party)
         } else {
@@ -1661,6 +1978,15 @@ final class PartyQueueService {
         return JamEndpoint(bytes: Array(address.rawValue), port: 5351)
     }
 
+    /// Picked once per phone, so that a link still works after the app was closed and opened again.
+    private static var jamPort: UInt16 {
+        let key = "musicplayer.party.port"
+        if let saved = UInt16(exactly: UserDefaults.standard.integer(forKey: key)), saved >= 49152 { return saved }
+        let port = UInt16.random(in: 49152...65000)
+        UserDefaults.standard.set(Int(port), forKey: key)
+        return port
+    }
+
     private func linkNetworkChanged() {
         // Only needed next to Wi-Fi. Without Wi-Fi the main link already runs over mobile data.
         linkNetwork.mobileInterface = linkNetwork.isOnMobileOnly ? nil : mobileInterface
@@ -1679,9 +2005,12 @@ final class PartyQueueService {
         guard event.senderID != deviceSenderID else { return }
         var event = event
         // The host's clock and this phone's never agree exactly. Shift the time so both play the same moment.
-        if let hostID = parties.first(where: { $0.id == partyID })?.hostSenderID, event.senderID == hostID,
-           let ahead = link?.driver.hostClockOffset(), abs(ahead) < 120 {
+        let ahead = event.playbackState == nil ? nil : link?.driver.hostClockOffset()
+        if let hostID = parties.first(where: { $0.id == partyID })?.hostSenderID, event.senderID == hostID, let ahead, abs(ahead) < 120 {
             event.playbackState?.updatedAt -= ahead
+            if let measuredAt = event.playbackState?.measuredAt { event.playbackState?.measuredAt = measuredAt - ahead }
+        } else {
+            event.playbackState?.measuredAt = nil
         }
         applyEvent(event, serverTime: nil, toPartyID: partyID)
 
@@ -1762,6 +2091,9 @@ final class PartyQueueService {
         guard let idx = parties.firstIndex(where: { $0.id == partyID }) else { return }
         let here = Set(linkPeers.filter { $0.reach != .lost }.map(\.id))
         let now = Date().timeIntervalSince1970
+        if activePartyID == partyID, !here.isEmpty {
+            UserDefaults.standard.set(["id": partyID.uuidString, "at": now], forKey: Self.lastJamKey)
+        }
         var list = parties[idx].participants ?? []
         for i in list.indices where list[i].id == deviceSenderID || JamLinkID.make(from: list[i].id).map(here.contains) == true {
             list[i].lastSeenAt = now
@@ -1787,7 +2119,7 @@ final class PartyQueueService {
 
     func linkedName(_ id: JamPeerID) -> String? { linkPeers.first { $0.id == id }?.name }
 
-    private func publishEvent(_ event: PartyQueueEventPayload, in partyID: UUID) {
+    private func publishEvent(_ event: PartyQueueEventPayload, in partyID: UUID, wakes: Bool = false) {
         guard let body = try? JSONEncoder().encode(event) else { return }
         #if DEBUG
         onPublishForTesting?(body, partyID)
@@ -1797,13 +2129,13 @@ final class PartyQueueService {
         // The playing position goes out every few seconds and only the newest matters. Everything else must arrive.
         if event.kind == .playbackSync {
             if body.count <= JamLinkCore.chunk {
-                link.driver.publishLive(body)
+                link.driver.publishLive(body, wakes: wakes)
                 return
             }
             var short = event
             short.nowPlayingEntry?.artworkURLString = nil
             if let shorter = try? JSONEncoder().encode(short), shorter.count <= JamLinkCore.chunk {
-                link.driver.publishLive(shorter)
+                link.driver.publishLive(shorter, wakes: wakes)
                 return
             }
         }
@@ -2021,8 +2353,8 @@ final class PartyQueueService {
             if let previousPlaying = parties[idx].nowPlayingEntry, previousPlaying.id != entryID {
                 if !parties[idx].playedHistory.contains(where: { $0.id == previousPlaying.id }) {
                     parties[idx].playedHistory.insert(previousPlaying, at: 0)
-                    if parties[idx].playedHistory.count > 40 {
-                        parties[idx].playedHistory.removeLast(parties[idx].playedHistory.count - 40)
+                    if parties[idx].playedHistory.count > 300 {
+                        parties[idx].playedHistory.removeLast(parties[idx].playedHistory.count - 300)
                     }
                 }
             }
@@ -2167,7 +2499,9 @@ final class PartyQueueService {
         }
 
         parties[idx].lastSyncedAt = .now
-        saveParties()
+        // The playing position comes every few seconds. Writing all of it down each time would only cost battery.
+        if event.kind != .playbackSync { saveParties() }
+        if parties[idx].isEnded == true { finishParty(partyID) } else { queueChanged(in: partyID) }
     }
 
     private func fifoPrecedes(_ lhs: PartyQueueEntry, _ rhs: PartyQueueEntry) -> Bool {

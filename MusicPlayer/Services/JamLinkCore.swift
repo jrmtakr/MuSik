@@ -35,11 +35,12 @@ struct JamEndpoint: Hashable, Sendable, CustomStringConvertible {
         bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xff && bytes[11] == 0xff
     }
 
-    var description: String {
-        if isIPv4 { return bytes[12...].map(String.init).joined(separator: ".") + ":\(port)" }
-        let groups = stride(from: 0, to: 16, by: 2).map { String(Int(bytes[$0]) << 8 | Int(bytes[$0 + 1]), radix: 16) }
-        return "[" + groups.joined(separator: ":") + "]:\(port)"
+    var address: String {
+        if isIPv4 { return bytes[12...].map(String.init).joined(separator: ".") }
+        return stride(from: 0, to: 16, by: 2).map { String(Int(bytes[$0]) << 8 | Int(bytes[$0 + 1]), radix: 16) }.joined(separator: ":")
     }
+
+    var description: String { isIPv4 ? "\(address):\(port)" : "[\(address)]:\(port)" }
 
     /// An address that means something outside the phone's own network.
     var isPublic: Bool {
@@ -75,6 +76,13 @@ struct JamInvite: Equatable, Sendable {
     var peerID: JamPeerID
     var isReply: Bool
     var endpoints: [JamEndpoint]
+    /// Others in the Jam who are easy to reach from outside. Getting through to any one of them is enough.
+    var others: [Friend] = []
+
+    struct Friend: Equatable, Sendable {
+        var id: JamPeerID
+        var endpoints: [JamEndpoint]
+    }
 
     var encoded: String {
         var w = JamWriter()
@@ -83,13 +91,21 @@ struct JamInvite: Equatable, Sendable {
         w.raw(key)
         w.u64(peerID)
         w.endpoints(Array(endpoints.prefix(Self.maxEndpoints)))
+        if !others.isEmpty {
+            w.u8(UInt8(clamping: others.count))
+            for friend in others.prefix(255) {
+                w.u64(friend.id)
+                w.endpoints(friend.endpoints)
+            }
+        }
         return w.data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
     }
 
-    init(key: Data, peerID: JamPeerID, isReply: Bool, endpoints: [JamEndpoint]) {
+    init(key: Data, peerID: JamPeerID, isReply: Bool, endpoints: [JamEndpoint], others: [Friend] = []) {
+        self.others = others
         self.key = key
         self.peerID = peerID
         self.isReply = isReply
@@ -104,6 +120,10 @@ struct JamInvite: Equatable, Sendable {
         guard r.u8() == 1, let flags = r.u8(), let key = r.raw(JamSealer.keyLength),
               let id = r.u64(), let endpoints = r.endpoints() else { return nil }
         self.init(key: key, peerID: id, isReply: flags & 1 == 1, endpoints: endpoints)
+        for _ in 0..<min(r.u8() ?? 0, 4) {
+            guard let id = r.u64(), let endpoints = r.endpoints() else { break }
+            others.append(Friend(id: id, endpoints: endpoints))
+        }
     }
 }
 
@@ -166,6 +186,8 @@ final class JamLinkCore {
     var onMessage: (Data) -> Void = { _ in }
     /// Short-lived state such as the playing position. Only the newest matters.
     var onLive: (Data) -> Void = { _ in }
+    /// Straight from one phone, sent once and never passed on. Pieces of songs go this way.
+    var onDirect: (JamPeerID, Data) -> Void = { _, _ in }
     var onPeersChanged: () -> Void = {}
 
     let selfID: JamPeerID
@@ -283,15 +305,26 @@ final class JamLinkCore {
     /// Adds the phone behind an invite or a reply and starts knocking.
     func add(_ invite: JamInvite, now: TimeInterval) {
         self.now = now
-        guard invite.peerID != selfID, !banned.contains(invite.peerID) else { return }
-        var entry = roster[invite.peerID] ?? RosterEntry(version: 0, name: "", removed: false, endpoints: [])
-        entry.removed = false
-        entry.endpoints = Array((invite.endpoints + entry.endpoints.filter { !invite.endpoints.contains($0) })
-            .prefix(JamInvite.maxEndpoints))
-        roster[invite.peerID] = entry
-        ensurePeer(invite.peerID)
-        peers[invite.peerID]?.urgentUntil = now + 90
+        for friend in [JamInvite.Friend(id: invite.peerID, endpoints: invite.endpoints)] + invite.others {
+            guard friend.id != selfID, !banned.contains(friend.id) else { continue }
+            var entry = roster[friend.id] ?? RosterEntry(version: 0, name: "", removed: false, endpoints: [])
+            entry.removed = false
+            entry.endpoints = Array((friend.endpoints + entry.endpoints.filter { !friend.endpoints.contains($0) })
+                .prefix(JamInvite.maxEndpoints))
+            roster[friend.id] = entry
+            ensurePeer(friend.id)
+            peers[friend.id]?.urgentUntil = now + 90
+        }
         tick(now: now)
+    }
+
+    /// Friends whose home router lets others in. A link that names them works even when this phone can't be reached.
+    var openFriends: [JamInvite.Friend] {
+        linkedIDs().compactMap { id in
+            let known = roster[id]?.endpoints ?? []
+            guard let open = known.first(where: { $0.isIPv4 && $0.isPublic }) else { return nil }
+            return .init(id: id, endpoints: [open] + known.filter { !$0.isIPv4 && $0.isPublic }.prefix(1))
+        }.sorted { $0.id < $1.id }.prefix(2).map { $0 }
     }
 
     /// A link to a phone right next to this one opened.
@@ -325,6 +358,21 @@ final class JamLinkCore {
         let seq = logs[origin]!.have
         for id in linkedIDs() { sendMessage(origin: origin, seq: seq, body: body, to: id) }
     }
+
+    func sendDirect(_ body: Data, to id: JamPeerID, now: TimeInterval) {
+        self.now = now
+        guard body.count <= Self.chunk, !left, let key = bestPath(id)?.key else { return }
+        var w = packet(Kind.direct)
+        w.raw(body)
+        transmit(w, key)
+    }
+
+    /// How long a packet takes to a friend and back, for friends this phone reaches without anyone in between.
+    func directLink(to id: JamPeerID) -> (trip: TimeInterval, isBluetooth: Bool)? {
+        bestPath(id).map { (peers[id]!.paths[$0.key]?.samples.map(\.rtt).min() ?? $0.rtt, $0.key.port == Self.bluetoothPort) }
+    }
+
+    var directFriends: [JamPeerID] { linkedIDs() }
 
     /// Bodies over `chunk` bytes don't fit in one packet and are refused. `wakes` is for what a sleeping phone has to
     /// know right away, such as the music starting. It misses the rest until it's awake.
@@ -489,6 +537,7 @@ final class JamLinkCore {
         case Kind.roster: receiveRoster(&r)
         case Kind.message: receiveMessage(&r, sender)
         case Kind.live: receiveLive(&r, sender)
+        case Kind.direct: onDirect(sender, r.rest())
         default: break
         }
     }
@@ -500,6 +549,7 @@ final class JamLinkCore {
         static let roster: UInt8 = 2
         static let message: UInt8 = 3
         static let live: UInt8 = 4
+        static let direct: UInt8 = 5
     }
 
     private func ping(_ id: JamPeerID, _ key: PathKey, wantReply: Bool) {

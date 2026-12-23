@@ -297,7 +297,11 @@ final class MediaManager {
     private(set) var isUsingEqualizerBackend = false
     @ObservationIgnored private var crossfadeTriggeredForCurrentTrack = false
 
-    @ObservationIgnored var externalQueueNextHandler: (() -> Bool)?
+    @ObservationIgnored var externalQueueNextHandler: (() -> Bool)? {
+        didSet { isPlayingJam = false }
+    }
+    /// The song belongs to a Jam, which keeps its own history. It stays out of the app's history, stats and suggestions.
+    @ObservationIgnored var isPlayingJam = false
     /// Asked first when a song ends. True means somebody else picks the next song: the host of a Jam.
     @ObservationIgnored var songEndedHandler: (() -> Bool)?
     /// A Jam may have to start the music while the phone is locked. iOS allows that only for sound that can mix.
@@ -4132,7 +4136,35 @@ final class MediaManager {
         seek(to: seconds)
     }
 
-    func seek(to seconds: Double, resumeAfterSeek: Bool = false) {
+    /// The moment of the song people hear from this phone right now. Nil while nothing comes out yet.
+    func audibleTime() -> Double? {
+        guard isPlaying, !userDidPause, seekStartedAt == nil else { return nil }
+        if isUsingEqualizerBackend { return equalizerPlayer.audibleTime() }
+        if isUsingFFmpegBackend {
+            guard let ks = ffmpegPlayer, ks.isPlaying, ks.currentPlaybackTime > 0 else { return nil }
+            return ks.currentPlaybackTime
+        }
+        // AVPlayer's clock already allows for the delay of headphones and speakers.
+        guard let player, player.timeControlStatus == .playing else { return nil }
+        let time = player.currentTime().seconds
+        return time.isFinite && time > 0 ? time : nil
+    }
+
+    /// Plays a touch faster or slower without changing the speed the user picked. Every new song starts at 1.
+    func setPace(_ pace: Double) {
+        let pace = Float(pace)
+        if isUsingEqualizerBackend { return equalizerPlayer.setPace(pace) }
+        guard isPlaying else { return }
+        let rate = Self.effectivePlaybackRate(playbackRate) * pace
+        if isUsingFFmpegBackend {
+            if let ks = ffmpegPlayer, abs(ks.playbackRate - rate) > 0.002 { ks.playbackRate = rate }
+        } else if let player, player.timeControlStatus == .playing, abs(player.rate - rate) > 0.002 {
+            player.rate = rate
+        }
+    }
+
+    /// `exact` lands on the very moment asked for, even in a stream.
+    func seek(to seconds: Double, resumeAfterSeek: Bool = false, exact: Bool = false) {
         crossfadeTriggeredForCurrentTrack = false
         let upperBound = max(duration, 0)
         let clamped = min(max(seconds, 0), upperBound > 0 ? upperBound : max(seconds, 0))
@@ -4240,7 +4272,7 @@ final class MediaManager {
         // A streamed song lands on the nearest spot it can play right away (within half a second) instead of
         // waiting to download the exact frame.
         let isStream = isActivePlayerRemote || (currentItem?.relativePath.hasPrefix("__remote__/") == true)
-        let tolerance = (isStream && clamped > 0.1) ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
+        let tolerance = (isStream && clamped > 0.1 && !exact) ? CMTime(seconds: 0.5, preferredTimescale: 600) : .zero
         player.seek(to: cmTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self, weak player] finished in
             DispatchQueue.main.async {
                 guard let self,
@@ -7568,6 +7600,7 @@ final class MediaManager {
         artworkURL: URL? = nil,
         durationSeconds: Double? = nil
     ) {
+        guard !isPlayingJam else { return }
         let cleanTitle = Self.stripYouTubeTagNoise(from: title).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return }
         let cleanArtist = (artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -7599,6 +7632,7 @@ final class MediaManager {
     }
 
     private func recordRecent(_ relativePath: String) {
+        guard !isPlayingJam else { return }
         lastPlayedAtByPath[relativePath] = Date()
         recentPaths.removeAll { $0 == relativePath }
         recentPaths.insert(relativePath, at: 0)
@@ -8490,6 +8524,7 @@ final class MediaManager {
     }
 
     private func syncWrappedSessionStart(for item: MediaItem) {
+        guard !isPlayingJam else { return }
         let meta = resolvedTitleAndRawArtist(for: item)
         ListeningWrappedService.shared.beginOrResumeSession(
             for: item,
@@ -8500,7 +8535,7 @@ final class MediaManager {
     }
 
     private func syncWrappedHeartbeat() {
-        guard isPlaying, let item = currentItem else { return }
+        guard isPlaying, !isPlayingJam, let item = currentItem else { return }
         let nowUptime = ProcessInfo.processInfo.systemUptime
         guard nowUptime - lastWrappedHeartbeatUptime >= 0.50 else { return }
         lastWrappedHeartbeatUptime = nowUptime

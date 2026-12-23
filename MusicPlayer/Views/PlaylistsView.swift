@@ -375,12 +375,12 @@ struct PlaylistsView: View {
                         }
                         .padding(.vertical, 2)
 
-                        if partyService.parties.isEmpty {
+                        if !partyService.parties.contains(where: { $0.isEnded != true }) {
                             Text("Listen and queue songs together with friends in real time. Share a QR code, link, or join nearby over Wi-Fi.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            ForEach(partyService.parties) { party in
+                            ForEach(partyService.parties.filter { $0.isEnded != true }) { party in
                                 NavigationLink {
                                     PartyQueueDetailView(partyID: party.id, showPlayerSheet: $showPlayerSheet)
                                 } label: {
