@@ -14,7 +14,9 @@ def addr(n,i,*x):
     for y in x: sh(f"ip -n {n} addr add {y} dev {i} "+("nodad" if ":" in y else ""))
 FW="""table inet fw { chain f { type filter hook forward priority 0; policy drop;
  ct state established,related accept
- iifname "lan" accept }}"""
+ iifname "lan" accept
+ }
+}"""
 def site(r,c,k,v6=True,nat=True,fw=True,ci="wlan0"):
     link("inet",f"to{r}",r,"wan"); link(r,"lan",c,ci)
     addr("inet",f"to{r}",f"198.51.{k}.1/24",f"2001:db8:{k}::1/64"); addr(r,"wan",f"198.51.{k}.2/24",f"2001:db8:{k}::2/64")
@@ -23,7 +25,7 @@ def site(r,c,k,v6=True,nat=True,fw=True,ci="wlan0"):
     sh(f"ip -n {c} route add default via 192.168.{k}.1 dev {ci}")
     if v6: addr(c,ci,f"2001:db8:{k}:1::10/64"); sh(f"ip -n {c} -6 route add default via 2001:db8:{k}:1::1 dev {ci}")
     rules=FW if fw else ""
-    if nat: rules+=f'\ntable ip nat {{ chain p {{ type nat hook postrouting priority 100; oifname "wan" masquerade }}}}'
+    if nat: rules+=f'\ntable ip nat {{ chain p {{ type nat hook postrouting priority 100; oifname "wan" masquerade; }}\n}}'
     sp.run(["ip","netns","exec",r,"nft","-f","-"],input=rules,text=True,check=True)
 site("rh","h",1); site("rg","g",2); site("rf","f",4,v6=False)
 # m: a second, mobile-data style connection for phone g is added later as interface cell0
@@ -61,9 +63,15 @@ conf="ext_ifname=wan\nlistening_ip=lan\nenable_natpmp=yes\nenable_upnp=no\nenabl
 open("/tmp/mu.conf","w").write(conf)
 F=None
 if sp.run("which miniupnpd",shell=True,capture_output=True).returncode==0:
-    sh("ip netns exec rf nft add table inet filter",True)
-    init='''table inet filter { chain miniupnpd { } chain forward { type filter hook forward priority -1; policy accept; jump miniupnpd } chain prerouting_miniupnpd { } chain postrouting_miniupnpd { }
- chain prerouting { type nat hook prerouting priority -100; jump prerouting_miniupnpd } }'''
+    init='''table inet filter {
+ chain miniupnpd { }
+ chain prerouting_miniupnpd { }
+ chain postrouting_miniupnpd { }
+ chain forward { type filter hook forward priority -1; policy accept; jump miniupnpd; }
+ chain prerouting { type nat hook prerouting priority -100; policy accept; jump prerouting_miniupnpd; }
+ chain postrouting { type nat hook postrouting priority 99; policy accept; jump postrouting_miniupnpd; }
+}
+'''
     sp.run(["ip","netns","exec","rf","nft","-f","-"],input=init,text=True)
     # let packets for opened ports through the router's own firewall
     sh('ip netns exec rf nft insert rule inet fw f ct status dnat accept')
