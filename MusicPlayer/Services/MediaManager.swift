@@ -132,6 +132,8 @@ final class MediaManager {
     var customMetadataByPath: [String: CustomTrackMetadata] = [:]
     @ObservationIgnored private var lastPlayedAtByPath: [String: Date] = [:]
     @ObservationIgnored private var didUserClearQueueThisSession = false
+    /// Second copies of a song that Shuffle All left out, each with the copy it queued instead.
+    @ObservationIgnored private var shuffleAllSkippedCopies: [String: String] = [:]
 
     var currentItem: MediaItem? {
         didSet {
@@ -2118,12 +2120,14 @@ final class MediaManager {
         } else {
             resumePlaylistTrackPath = nil
         }
-        if isShuffleEnabled && !fromDiscoverQueue && resetExhaustedShuffle {
+        if isShuffleEnabled && !fromDiscoverQueue {
             let queuePaths = activeQueue.map(\.relativePath)
             let key = shuffleContextKey
-            if shuffleBag.contextKey != key || shuffleBag.isCycleExhausted(forContextKey: key) {
+            if resetExhaustedShuffle,
+               shuffleBag.contextKey != key || shuffleBag.isCycleExhausted(forContextKey: key) {
                 shuffleBag.reset()
             }
+            // Songs played from Playing Next count as played too, so shuffle doesn't deal them again afterwards.
             shuffleBag.sync(queue: queuePaths, current: item.relativePath, contextKey: key)
         }
         recordRecent(item.relativePath)
@@ -2789,6 +2793,11 @@ final class MediaManager {
             }
         }
         currentItem = adoptedItem
+        // It's playing now, so it shouldn't also be waiting in Playing Next, unless it was put there by hand.
+        if upNextPaths.contains(adoptedItem.relativePath), !manualQueuePaths.contains(adoptedItem.relativePath) {
+            upNextPaths.removeAll { $0 == adoptedItem.relativePath }
+            saveLibraryState()
+        }
         updateNowPlayingInfo(for: adoptedItem)
         // The saved song is analyzed before library songs waiting in the background.
         SongIdentificationService.shared.prioritize(adoptedItem)
@@ -4317,7 +4326,12 @@ final class MediaManager {
                 return scoped
             }
         }
-        return items
+        guard !shuffleAllSkippedCopies.isEmpty else { return items }
+        let currentPath = currentItem?.relativePath
+        return items.filter { item in
+            guard item.relativePath != currentPath, let kept = shuffleAllSkippedCopies[item.relativePath] else { return true }
+            return itemsByPath[kept] == nil
+        }
     }
 
     var upNextItems: [MediaItem] {
@@ -4394,7 +4408,19 @@ final class MediaManager {
         return nil
     }
 
+    /// What plays after Playing Next. Songs still waiting in Playing Next aren't listed a second time.
     var continuePlayingItems: [MediaItem] {
+        let upcoming = upcomingContextItems
+        guard !upNextPaths.isEmpty else { return upcoming }
+        let queued = Set(upNextPaths)
+        return upcoming.filter { item in
+            if queued.contains(item.relativePath) { return false }
+            guard let kept = shuffleAllSkippedCopies[item.relativePath] else { return true }
+            return !queued.contains(kept)
+        }
+    }
+
+    private var upcomingContextItems: [MediaItem] {
         let queue = activeQueue
         guard !queue.isEmpty else { return [] }
         if isShuffleEnabled {
@@ -4439,9 +4465,61 @@ final class MediaManager {
         saveLibraryState()
     }
 
+    /// Files that are the same song as another file in `items` (same title and artist, lengths within 2 s), each
+    /// mapped to the copy to keep. Remixes, live takes, sped-up edits and clean versions keep their own place.
+    static func repeatedCopies(
+        in items: [MediaItem],
+        duration: (MediaItem) -> Double?,
+        rank: (MediaItem) -> Int
+    ) -> [String: String] {
+        let maxLengthGap = 2.0
+        typealias Song = (item: MediaItem, seconds: Double)
+        var byArtist: [String: [Song]] = [:]
+        for item in items {
+            guard let artist = item.artist, !ArtistDatabase.isUnknownArtistPlaceholder(artist),
+                  let seconds = duration(item), seconds.isFinite, seconds > 0 else { continue }
+            let key = ArtistDatabase.normalizeLookupKey(artist)
+            if !key.isEmpty { byArtist[key, default: []].append((item, seconds)) }
+        }
+
+        var result: [String: String] = [:]
+        for group in byArtist.values where group.count > 1 {
+            // Cleaning titles is slow, so only songs with a near-identical length to another one are compared.
+            let sorted = group.sorted { $0.seconds < $1.seconds }
+            let close = sorted.indices.filter { i in
+                (i > 0 && sorted[i].seconds - sorted[i - 1].seconds <= maxLengthGap)
+                    || (i + 1 < sorted.count && sorted[i + 1].seconds - sorted[i].seconds <= maxLengthGap)
+            }.map { sorted[$0] }
+
+            var keptByTitle: [String: [Song]] = [:]
+            for song in close.sorted(by: { rank($0.item) > rank($1.item) }) {
+                let core = ArtistDatabase.normalizedMatchCoreTitle(song.item.displayTitle)
+                guard !core.isEmpty else { continue }
+                let words = ArtistDatabase.normalizeLookupKey(song.item.displayTitle).split(separator: " ")
+                let title = words.contains("clean") ? core + "|clean" : core
+                if let kept = keptByTitle[title]?.first(where: { abs($0.seconds - song.seconds) <= maxLengthGap }) {
+                    result[song.item.relativePath] = kept.item.relativePath
+                } else {
+                    keptByTitle[title, default: []].append(song)
+                }
+            }
+        }
+        return result
+    }
+
     func reshuffleQueueWithAllCachedMedia() {
         let currentRel = currentItem?.relativePath
-        let pool = items.map(\.relativePath).filter { $0 != currentRel }.shuffled()
+        shuffleAllSkippedCopies = Self.repeatedCopies(
+            in: items,
+            duration: { $0.durationSeconds ?? durationsByPath[$0.relativePath] },
+            rank: { item in
+                if item.relativePath == currentRel { return 4 }
+                return (likedPaths.contains(item.relativePath) ? 2 : 0) + (item.isVideo ? 0 : 1)
+            }
+        )
+        let pool = items.map(\.relativePath)
+            .filter { $0 != currentRel && shuffleAllSkippedCopies[$0] == nil }
+            .shuffled()
         manualQueuePaths = []
         didUserClearQueueThisSession = false
         upNextPaths = pool
@@ -4554,9 +4632,18 @@ final class MediaManager {
 
     func clearUpNext() {
         didUserClearQueueThisSession = true
+        shuffleAllSkippedCopies = [:]
         upNextPaths.removeAll()
         manualQueuePaths.removeAll()
         saveLibraryState()
+    }
+
+    /// True for the song that's streaming now or one streamed just before it. Its saved copy shouldn't be queued:
+    /// it would play a second time.
+    func wasJustStreamed(videoID: String?) -> Bool {
+        guard let videoID, !videoID.isEmpty else { return false }
+        if currentItem?.relativePath.hasPrefix("__remote__/") == true, remoteTrackSourceVideoID == videoID { return true }
+        return listeningHistory.prefix(5).contains { $0.relativePath == nil && $0.sourceVideoID == videoID }
     }
 
     private func popNextQueuedItem() -> MediaItem? {
@@ -5872,7 +5959,8 @@ final class MediaManager {
            activeOfflineScope == nil,
            !DiscoverQueueService.isPlayingFromDiscoverQueueSync,
            !upNextPaths.contains(relPath),
-           currentItem?.relativePath != relPath {
+           currentItem?.relativePath != relPath,
+           !wasJustStreamed(videoID: cleanVID) {
             upNextPaths.append(relPath)
         }
 
@@ -8298,7 +8386,7 @@ final class MediaManager {
             if activePlaylistID != nil {
                 resumePlaylistTrackPath = nextItem.relativePath
             }
-            if isShuffleEnabled && !candidate.fromUserQueue {
+            if isShuffleEnabled {
                 shuffleBag.sync(
                     queue: activeQueue.map(\.relativePath),
                     current: nextItem.relativePath,

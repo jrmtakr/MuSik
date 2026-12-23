@@ -186,6 +186,9 @@ final class DiscoverQueueService {
     @ObservationIgnored private var playedNormKeys: Set<String> = []
     @ObservationIgnored private var playedDiscoverStack: [DiscoverQueueItem] = []
     @ObservationIgnored private var usedSeedVideoIDs: Set<String> = []
+    /// Songs Discover More has already listed since the queue last changed vibe or ran out of new ones.
+    @ObservationIgnored private var shownIDs: Set<String> = []
+    @ObservationIgnored private var shownNorms: Set<String> = []
     @ObservationIgnored private var lastSeedItem: MediaItem?
     @ObservationIgnored private var videoIDCacheByNormKey: [String: String] = [:]
     @ObservationIgnored private var pendingHistorySaveTask: Task<Void, Never>?
@@ -301,6 +304,7 @@ final class DiscoverQueueService {
         isLoading = false
         statusMessage = nil
 
+        forgetShownSongs()
         seedKey = "genre-radio::\(genre.id)"
         seedTitle = "\(genre.displayName) Radio"
         seedArtist = genre.displayName
@@ -462,6 +466,7 @@ final class DiscoverQueueService {
         }
 
         refreshTask?.cancel()
+        forgetShownSongs()
         seedKey = key
         lastSeedItem = item
         let cleanMeta = cleanedMetadata(for: item)
@@ -512,6 +517,40 @@ final class DiscoverQueueService {
         }
     }
 
+    nonisolated static let minimumNewSongs = 5
+
+    nonisolated static func shownKeys(for item: DiscoverQueueItem) -> Set<String> {
+        var keys: Set<String> = [item.id]
+        if let vid = item.videoID, !vid.isEmpty { keys.insert(vid) }
+        if let rel = item.localRelativePath, !rel.isEmpty { keys.insert("local:\(rel)") }
+        return keys
+    }
+
+    /// The songs in `candidates` that weren't listed before, whichever upload or saved copy they came from.
+    nonisolated static func newSongs(
+        in candidates: [DiscoverQueueItem],
+        shownIDs: Set<String>,
+        shownNorms: Set<String>
+    ) -> [DiscoverQueueItem] {
+        candidates.filter { item in
+            shownKeys(for: item).isDisjoint(with: shownIDs)
+                && !shownNorms.contains(normalizedTrackKey(title: item.title, artist: item.artist))
+        }
+    }
+
+    private func rememberShown(_ shown: [DiscoverQueueItem]) {
+        for item in shown {
+            shownIDs.formUnion(Self.shownKeys(for: item))
+            let norm = Self.normalizedTrackKey(title: item.title, artist: item.artist)
+            if !norm.isEmpty { shownNorms.insert(norm) }
+        }
+    }
+
+    private func forgetShownSongs() {
+        shownIDs.removeAll()
+        shownNorms.removeAll()
+    }
+
     /// Reloads fresh related songs and music videos while strictly excluding everything that played prior.
     func discoverMore() async {
         let anchorItem = MediaManager.shared.currentItem ?? lastSeedItem
@@ -533,26 +572,34 @@ final class DiscoverQueueService {
         }
 
         let clean = cleanedMetadata(for: anchorItem)
-        let offlineMatches = buildLocalRelatedItems(for: anchorItem, cleanArtist: clean.artist, cleanTitle: clean.song)
-        let priorShownIDs = Set(items.map(\.id)).union(items.compactMap(\.videoID))
+        let previousItems = items
+        rememberShown(previousItems)
         let baseExcludedIDs = currentExclusionIDs(including: anchorItem)
         let baseExcludedNorms = currentExclusionNorms(including: anchorItem)
-        let snapshotHistory = baseExcludedIDs.union(priorShownIDs)
 
-        var fetched = await Self.fetchOnlineRelatedItems(
+        let fetched = await Self.fetchOnlineRelatedItems(
             for: anchorItem,
             seedVideoID: chosenSeedVid,
             cleanSong: clean.song,
             cleanArtist: clean.artist,
             videoCache: videoIDCacheByNormKey,
-            excludedIDs: snapshotHistory,
-            excludedNorms: baseExcludedNorms
+            excludedIDs: baseExcludedIDs.union(shownIDs),
+            excludedNorms: baseExcludedNorms.union(shownNorms)
         )
 
-        // If rotating from the previous wave excluded too many, widen once while still strictly keeping
-        // the currently playing song AND all played songs excluded.
-        if fetched.items.count < 5 {
-            fetched = await Self.fetchOnlineRelatedItems(
+        // New songs only, from online and from the library.
+        let newOffline = buildLocalRelatedItems(
+            for: anchorItem, cleanArtist: clean.artist, cleanTitle: clean.song, skippingShown: true
+        )
+        var merged = Self.newSongs(
+            in: mergeOnline(fetched.items, withOffline: newOffline, seedItem: anchorItem),
+            shownIDs: shownIDs,
+            shownNorms: shownNorms
+        )
+
+        // Too few new ones left: songs listed before come back after them, still never the playing song or played ones.
+        if merged.count < Self.minimumNewSongs {
+            let widened = await Self.fetchOnlineRelatedItems(
                 for: anchorItem,
                 seedVideoID: unusedFromQueue ?? fallbackVid ?? chosenSeedVid,
                 cleanSong: clean.song,
@@ -561,9 +608,14 @@ final class DiscoverQueueService {
                 excludedIDs: baseExcludedIDs,
                 excludedNorms: baseExcludedNorms
             )
+            let offline = buildLocalRelatedItems(for: anchorItem, cleanArtist: clean.artist, cleanTitle: clean.song)
+            merged = mergeOnline(
+                merged + widened.items + previousItems,
+                withOffline: offline,
+                seedItem: anchorItem
+            )
+            forgetShownSongs()
         }
-
-        let merged = mergeOnline(fetched.items, withOffline: offlineMatches, seedItem: anchorItem)
         items = merged
         isLoading = false
         statusMessage = nil
@@ -1682,7 +1734,12 @@ final class DiscoverQueueService {
         )
     }
 
-    private func buildLocalRelatedItems(for seed: MediaItem, cleanArtist: String, cleanTitle: String) -> [DiscoverQueueItem] {
+    private func buildLocalRelatedItems(
+        for seed: MediaItem,
+        cleanArtist: String,
+        cleanTitle: String,
+        skippingShown: Bool = false
+    ) -> [DiscoverQueueItem] {
         let mm = MediaManager.shared
         let seedGenre = ArtistDatabase.genre(forArtist: cleanArtist)
         let seedArtistKey = ArtistDatabase.normalizeLookupKey(cleanArtist)
@@ -1695,6 +1752,7 @@ final class DiscoverQueueService {
         for cand in mm.items where cand.relativePath != seed.relativePath && cand.relativePath != activeCurrent?.relativePath {
             if let candVid = mm.sourceVideoID(for: cand), exclusionIDs.contains(candVid) { continue }
             if exclusionIDs.contains("local:\(cand.relativePath)") { continue }
+            if skippingShown, shownIDs.contains("local:\(cand.relativePath)") { continue }
             if !canonicalKeys(for: cand).isDisjoint(with: exclusionNorms) { continue }
             let meta = cleanedMetadata(for: cand)
             let candArtistKey = ArtistDatabase.normalizeLookupKey(meta.artist)

@@ -1,0 +1,207 @@
+import XCTest
+@testable import MusicPlayer
+
+/// A song shows once across the queue: Shuffle All, Continue Playing, streamed songs and Discover More.
+final class QueueRepeatTests: XCTestCase {
+
+    // MARK: - Two saved copies of one song
+
+    func testCopiesOfTheSameSongAreFoundAndTheBestOneIsKept() {
+        let video = Self.song("Espresso (Official Video)", artist: "Sabrina Carpenter", seconds: 175.4)
+        let audio = Self.song("Espresso", artist: "Sabrina Carpenter", seconds: 175)
+        let copies = MediaManager.repeatedCopies(
+            in: [video, audio],
+            duration: { $0.durationSeconds },
+            rank: { $0.relativePath == audio.relativePath ? 1 : 0 }
+        )
+        XCTAssertEqual(copies, [video.relativePath: audio.relativePath])
+    }
+
+    func testDifferentVersionsAndDifferentSongsAreNotCopies() {
+        let songs = [
+            Self.song("Hello", artist: "Adele", seconds: 295),
+            Self.song("Hello", artist: "Lionel Richie", seconds: 295),
+            Self.song("Hello (Live)", artist: "Adele", seconds: 295),
+            Self.song("Hello (Remix)", artist: "Adele", seconds: 295),
+            Self.song("Hello (Clean)", artist: "Adele", seconds: 295),
+            Self.song("Hello", artist: "Adele", seconds: 340),
+            Self.song("Hello", artist: nil, seconds: 295),
+            Self.song("Hello", artist: "Unknown Artist", seconds: 295),
+            Self.song("Hello", artist: "Adele", seconds: nil)
+        ]
+        let copies = MediaManager.repeatedCopies(in: songs, duration: { $0.durationSeconds }, rank: { _ in 0 })
+        XCTAssertTrue(copies.isEmpty, "\(copies)")
+    }
+
+    // MARK: - Playing Next and Continue Playing
+
+    @MainActor
+    func testShuffleAllQueuesOneCopyAndContinuePlayingDoesNotRepeatIt() throws {
+        let manager = MediaManager.shared
+        let restore = Self.saveState(of: manager)
+        var imported: [MediaItem] = []
+        defer {
+            for item in imported { manager.delete(item) }
+            restore()
+        }
+        let artist = "Queue Artist \(UUID().uuidString)"
+        for title in ["First Song", "Second Song", "Second Song"] {
+            imported.append(try Self.importSong(title, artist: artist, into: manager))
+        }
+        let paths = Set(imported.map(\.relativePath))
+        XCTAssertEqual(paths.count, 3)
+        manager.activePlaylistID = nil
+        manager.activeOfflineScope = nil
+        manager.isShuffleEnabled = false
+        manager.currentItem = nil
+
+        manager.reshuffleQueueWithAllCachedMedia()
+
+        XCTAssertEqual(manager.upNextPaths.filter(paths.contains).count, 2)
+        XCTAssertTrue(manager.continuePlayingItems.allSatisfy { !paths.contains($0.relativePath) })
+
+        manager.clearUpNext()
+        XCTAssertEqual(manager.continuePlayingItems.filter { paths.contains($0.relativePath) }.count, 3)
+    }
+
+    @MainActor
+    func testAQueuedSongIsLeftOutOfContinuePlaying() throws {
+        let manager = MediaManager.shared
+        let restore = Self.saveState(of: manager)
+        var imported: [MediaItem] = []
+        defer {
+            for item in imported { manager.delete(item) }
+            restore()
+        }
+        for title in ["One", "Two", "Three"] {
+            imported.append(try Self.importSong(title, artist: "Queue Artist", into: manager))
+        }
+        manager.upNextPaths = []
+        manager.manualQueuePaths = []
+        manager.isShuffleEnabled = false
+        manager.currentItem = imported[0]
+        manager.activePlaylistID = nil
+        manager.activeOfflineScope = .customPaths(title: "Queue Test", paths: imported.map(\.relativePath))
+        XCTAssertEqual(manager.continuePlayingItems.map(\.relativePath), [imported[1].relativePath, imported[2].relativePath])
+
+        manager.addToQueue(imported[1])
+        XCTAssertEqual(manager.continuePlayingItems.map(\.relativePath), [imported[2].relativePath])
+    }
+
+    // MARK: - Streamed songs
+
+    @MainActor
+    func testSavedCopyOfAStreamedSongIsNotQueued() throws {
+        let manager = MediaManager.shared
+        let restore = Self.saveState(of: manager)
+        let savedHistory = manager.listeningHistory
+        var imported: [MediaItem] = []
+        defer {
+            for item in imported { manager.delete(item) }
+            manager.listeningHistory = savedHistory
+            restore()
+        }
+        DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: false)
+        manager.activePlaylistID = nil
+        manager.activeOfflineScope = nil
+        manager.currentItem = nil
+        // Adding a song by hand undoes an earlier Clear, which would also stop saved songs from being queued.
+        let other = try Self.importSong("Other", artist: "Queue Artist", into: manager)
+        imported.append(other)
+        manager.addToQueue(other)
+
+        let streamedID = "streamed-\(UUID().uuidString)"
+        manager.recordListeningHistory(title: "Streamed \(streamedID)", artist: "Queue Artist", sourceVideoID: streamedID)
+        XCTAssertTrue(manager.wasJustStreamed(videoID: streamedID))
+        XCTAssertFalse(manager.wasJustStreamed(videoID: "another"))
+        XCTAssertFalse(manager.wasJustStreamed(videoID: nil))
+
+        let streamed = try Self.importSong("Streamed", artist: "Queue Artist", videoID: streamedID, queues: true, into: manager)
+        let downloaded = try Self.importSong("Downloaded", artist: "Queue Artist", videoID: UUID().uuidString, queues: true, into: manager)
+        imported += [streamed, downloaded]
+        XCTAssertFalse(manager.upNextPaths.contains(streamed.relativePath))
+        XCTAssertTrue(manager.upNextPaths.contains(downloaded.relativePath))
+    }
+
+    // MARK: - Discover More
+
+    func testDiscoverMoreLeavesOutSongsAlreadyListed() {
+        let listed = Self.discover("a", videoID: "vid-a", title: "Espresso", artist: "Sabrina Carpenter")
+        let sameUpload = Self.discover("b", videoID: "vid-a", title: "Something Else", artist: "Sabrina Carpenter")
+        let otherUpload = Self.discover("c", videoID: "vid-c", title: "Espresso", artist: "Sabrina Carpenter")
+        let savedCopy = Self.discover("d", videoID: nil, title: "Taste", artist: "Sabrina Carpenter", local: "Taste.m4a")
+        let new = Self.discover("e", videoID: "vid-e", title: "Please Please Please", artist: "Sabrina Carpenter")
+        let result = DiscoverQueueService.newSongs(
+            in: [listed, sameUpload, otherUpload, savedCopy, new],
+            shownIDs: DiscoverQueueService.shownKeys(for: listed).union(["local:Taste.m4a"]),
+            shownNorms: [DiscoverQueueService.normalizedTrackKey(title: listed.title, artist: listed.artist)]
+        )
+        XCTAssertEqual(result.map(\.id), ["e"])
+    }
+
+    // MARK: - Helpers
+
+    private static func song(_ title: String, artist: String?, seconds: Double?) -> MediaItem {
+        let file = "\(UUID().uuidString).m4a"
+        return MediaItem(
+            id: UUID(),
+            name: title,
+            fileName: file,
+            relativePath: file,
+            fileSize: 1,
+            dateAdded: .now,
+            durationSeconds: seconds,
+            metadataTitle: title,
+            artist: artist
+        )
+    }
+
+    private static func discover(
+        _ id: String, videoID: String?, title: String, artist: String, local: String? = nil
+    ) -> DiscoverQueueItem {
+        DiscoverQueueItem(
+            id: id, videoID: videoID, title: title, artist: artist, album: nil, artworkURL: nil,
+            durationSeconds: nil, durationText: nil, kind: .song, localRelativePath: local, relationReason: ""
+        )
+    }
+
+    @MainActor
+    private static func importSong(
+        _ title: String, artist: String, videoID: String? = nil, queues: Bool = false, into manager: MediaManager
+    ) throws -> MediaItem {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("queue_\(UUID().uuidString).m4a")
+        try Data("audio".utf8).write(to: url)
+        return try XCTUnwrap(manager.fastImportDownloadedFile(
+            from: url,
+            preferredFileName: "Queue_\(UUID().uuidString).m4a",
+            title: title,
+            artist: artist,
+            durationSeconds: 180,
+            sourceVideoID: videoID,
+            playlistID: nil,
+            recordRecentOnSuccess: queues,
+            enqueueSongID: false,
+            flushState: false
+        ))
+    }
+
+    @MainActor
+    private static func saveState(of manager: MediaManager) -> () -> Void {
+        let upNext = manager.upNextPaths
+        let manual = manager.manualQueuePaths
+        let current = manager.currentItem
+        let playlistID = manager.activePlaylistID
+        let scope = manager.activeOfflineScope
+        let shuffle = manager.isShuffleEnabled
+        let playingDiscover = DiscoverQueueService.isPlayingFromDiscoverQueueSync
+        return {
+            manager.upNextPaths = upNext
+            manager.manualQueuePaths = manual
+            manager.currentItem = current
+            manager.activePlaylistID = playlistID
+            manager.activeOfflineScope = scope
+            manager.isShuffleEnabled = shuffle
+            DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: playingDiscover)
+        }
+    }
+}
