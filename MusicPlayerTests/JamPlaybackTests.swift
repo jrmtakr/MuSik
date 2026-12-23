@@ -140,11 +140,15 @@ final class JamPlaybackTests: XCTestCase {
             let songs = (0..<10).map { server.url("\(minutes)-\($0)", size: size) }
             let cold = try await start(server.url("\(minutes)-cold", size: size))
             for song in songs { await LocalMediaCacheProxy.prepareOpening(of: song, headers: nil, bytes: JamSongs.openingBytes) }
+            // From here on the internet takes 2 s to answer, so a start under 1 s can only come from memory. That holds on a
+            // slow Mac too.
+            server.answers(after: 2)
             var waits: [TimeInterval] = []
             for song in songs { waits.append(try await start(song)) }
             print(String(format: "JAM SKIPS: %d min songs, not prepared %.0f ms, prepared: slowest of 10 skips %.0f ms", minutes, cold * 1000, waits.max()! * 1000))
-            XCTAssertLessThan(waits.max()!, 0.15)
-            XCTAssertLessThan(cold, 1.5)
+            XCTAssertLessThan(waits.max()!, 1)
+            XCTAssertLessThan(cold, 3)
+            server.answers(after: 0.2)
         }
         // The rest of the song follows on without a missing or doubled byte.
         let song = server.url("whole", size: 300_000)
@@ -191,7 +195,7 @@ final class JamPlaybackTests: XCTestCase {
 private final class SlowServer: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "test.slow-server")
-    private let delay: TimeInterval
+    private var delay: TimeInterval
     private let bytesPerSecond: Double
 
     init(delay: TimeInterval, bytesPerSecond: Double) throws {
@@ -206,6 +210,7 @@ private final class SlowServer: @unchecked Sendable {
     }
 
     func stop() { listener.cancel() }
+    func answers(after delay: TimeInterval) { queue.sync { self.delay = delay } }
 
     func url(_ name: String, size: Int) -> URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/\(name)/\(size)/song.m4a")! }
 
