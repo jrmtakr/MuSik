@@ -267,7 +267,7 @@ final class CollabQueueTests: XCTestCase {
         let key = JamSealer.newKey()
         let invite = JamInvite(key: key, peerID: 42, isReply: false,
                                endpoints: [try XCTUnwrap(JamEndpoint(bytes: [192, 0, 2, 7], port: 50000))])
-        let text = "Join my Jam \"Friday\" in MuseJRM:\nmusicplayer://jam?code=QQWW-EERR&name=Friday&link=\(invite.encoded)"
+        let text = "Join my Jam \"Friday\" in MuseJRM:\nmusicplayer://jam?code=QQWW-EERR&name=Friday&from=Dana%20Lee&link=\(invite.encoded)\n\nIf the link doesn't open, copy this."
         XCTAssertEqual(PartyQueueService.jamInvite(in: text), invite)
 
         let joined = await jams.joinParty(input: text)
@@ -276,6 +276,8 @@ final class CollabQueueTests: XCTestCase {
         XCTAssertEqual(try jam(id).linkKey, key)
         XCTAssertFalse(jams.isHost(of: id))
         XCTAssertEqual(jams.activePartyID, id)
+        XCTAssertEqual(try jam(id).hostName, "Dana Lee")
+        XCTAssertTrue(jams.isStillJoining(try jam(id)))
 
         // Tapping a newer link for the same Jam doesn't make a second one.
         let again = await jams.joinParty(input: text)

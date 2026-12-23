@@ -372,7 +372,7 @@ final class PartyQueueService {
 
     /// Takes an invite link, the reply a friend sent back, or the code of a Jam on the same Wi-Fi.
     @discardableResult
-    func joinParty(input: String) async -> PartyQueueSession? {
+    func joinParty(input: String, opensScreen: Bool = true) async -> PartyQueueSession? {
         lastSyncError = nil
         guard let parsed = GroupPlaylistService.parseInviteInput(input) else {
             lastSyncError = "That isn't a Jam link. Ask your friend to send a new one."
@@ -390,7 +390,7 @@ final class PartyQueueService {
                 }
                 setLinkKey(invite.key, partyID: existing.id)
             }
-            pendingOpenPartyID = existing.id
+            if opensScreen { pendingOpenPartyID = existing.id }
             activePartyID = existing.id
             startObservingParty(id: existing.id)
             if let invite, link?.partyID == existing.id { link?.driver.add(invite) }
@@ -414,6 +414,7 @@ final class PartyQueueService {
             code: parsed.code,
             name: name.isEmpty ? "Jam \(parsed.code.prefix(4))" : name,
             knownMembers: [member],
+            hostName: Self.inviteSender(in: input) ?? nearby?.hostName,
             guestsCanControlPlayback: true,
             participants: [JamParticipant(id: deviceSenderID, name: member, isHost: false, lastSeenAt: now)],
             kickedSenderIDs: [],
@@ -422,7 +423,7 @@ final class PartyQueueService {
         )
         parties.insert(party, at: 0)
         saveParties()
-        pendingOpenPartyID = party.id
+        if opensScreen { pendingOpenPartyID = party.id }
         activePartyID = party.id
         startObservingParty(id: party.id)
         link?.driver.add(invite)
@@ -1570,6 +1571,16 @@ final class PartyQueueService {
         return linkPeers.first { $0.id == id }?.reach
     }
 
+    /// Friends this phone reaches right now, directly or through somebody else.
+    func reachedFriends(in partyID: UUID) -> Int {
+        liveConnectedPartyID == partyID ? linkPeers.filter { $0.reach != .lost }.count : 0
+    }
+
+    /// A guest who never reached the host yet: all there is to show is how to get in.
+    func isStillJoining(_ party: PartyQueueSession) -> Bool {
+        !isHost(of: party.id) && (party.hostSenderID ?? "").isEmpty && party.linkKey != nil
+    }
+
     func linkedName(_ id: JamPeerID) -> String? { linkPeers.first { $0.id == id }?.name }
 
     private func publishEvent(_ event: PartyQueueEventPayload, in partyID: UUID) {
@@ -1599,6 +1610,11 @@ final class PartyQueueService {
     /// Lets tests carry messages between two Jams without a network.
     @ObservationIgnored var onPublishForTesting: ((Data, UUID) -> Void)?
 
+    func setPeersForTesting(_ peers: [JamLinkedPeer], partyID: UUID) {
+        linkPeers = peers
+        liveConnectedPartyID = partyID
+    }
+
     func receiveForTesting(_ body: Data, partyID: UUID, evenOwn: Bool = false) {
         guard let event = try? JSONDecoder().decode(PartyQueueEventPayload.self, from: body) else { return }
         if evenOwn { applyEvent(event, serverTime: nil, toPartyID: partyID) } else { receive(event, partyID: partyID) }
@@ -1621,14 +1637,18 @@ final class PartyQueueService {
         comps.queryItems = [
             URLQueryItem(name: "code", value: party.formattedCode),
             URLQueryItem(name: "name", value: party.name),
+            URLQueryItem(name: "from", value: currentMemberName),
             URLQueryItem(name: "link", value: invite.encoded)
         ]
         return comps.string
     }
 
-    func replyMessage(for partyID: UUID) -> String? {
-        guard let link = inviteLink(for: partyID, isReply: true) else { return nil }
-        return "Tap this to let me into the Jam:\n\(link)"
+    /// Who sent the invite, so the join screen can say their name before the phones are linked.
+    nonisolated static func inviteSender(in text: String) -> String? {
+        guard let range = text.range(of: "musicplayer://[^\\s]+", options: .regularExpression),
+              let comps = URLComponents(string: String(text[range])),
+              let name = comps.queryItems?.first(where: { $0.name == "from" })?.value, !name.isEmpty else { return nil }
+        return name
     }
 
     nonisolated static func jamInvite(in text: String) -> JamInvite? {

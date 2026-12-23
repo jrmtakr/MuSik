@@ -129,7 +129,10 @@ final class SystemActionRouter {
 
         case "party", "jam":
             Task { @MainActor in
-                await PartyQueueService.shared.joinParty(input: url.absoluteString)
+                let jams = PartyQueueService.shared
+                if await jams.joinParty(input: url.absoluteString) == nil {
+                    MediaManager.shared.errorMessage = jams.lastSyncError
+                }
             }
             return true
 
