@@ -115,4 +115,81 @@ final class LibraryRecordsTests: XCTestCase {
             try FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         }
     }
+
+    // MARK: - Likes on songs that are streaming
+
+    private func stream(_ title: String, artist: String, videoID: String?, seconds: Double? = 180) -> MediaItem {
+        let path = "__remote__/https://media.example/\(UUID().uuidString)"
+        if let videoID { manager.customMetadataByPath[path] = .init(sourceVideoID: videoID) }
+        return MediaItem(
+            id: UUID(), name: title, fileName: "\(title).m4a", relativePath: path, fileSize: 0, dateAdded: .now,
+            durationSeconds: seconds, metadataTitle: title, artist: artist
+        )
+    }
+
+    private func save(_ title: String, artist: String, videoID: String?, seconds: Double = 180) throws -> MediaItem {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("like_\(UUID().uuidString).m4a")
+        try Data("audio".utf8).write(to: url)
+        return try XCTUnwrap(manager.fastImportDownloadedFile(
+            from: url, preferredFileName: "Like_\(UUID().uuidString).m4a", title: title, artist: artist,
+            durationSeconds: seconds, sourceVideoID: videoID, playlistID: nil
+        ))
+    }
+
+    private func cleanUpLikes(after streams: [MediaItem], saved: [MediaItem] = []) {
+        for item in streams { manager.customMetadataByPath[item.relativePath] = nil }
+        for item in saved { manager.delete(item) }
+        manager.likedStreams = []
+        manager.flushStateBeforeTermination()
+    }
+
+    func testLikeOnAStreamSurvivesANewLinkAndMovesToTheSavedSong() throws {
+        let videoID = "like\(UUID().uuidString)"
+        let first = stream("Night Drive", artist: "Test Artist", videoID: videoID)
+        let sameSongLater = stream("Night Drive", artist: "Test Artist", videoID: videoID)
+        manager.likedStreams = []
+        manager.toggleFavorite(first)
+        XCTAssertTrue(manager.isFavorite(first))
+        XCTAssertTrue(manager.isFavorite(sameSongLater), "a new link for the same song is still liked")
+        XCTAssertEqual(manager.unsavedLikes.map(\.title), ["Night Drive"])
+        XCTAssertFalse(manager.likedPaths.contains { $0.hasPrefix("__remote__/") })
+
+        manager.flushStateBeforeTermination()
+        manager.reloadAllFromDisk()
+        XCTAssertEqual(manager.unsavedLikes.map(\.title), ["Night Drive"], "it's still there after reopening the app")
+
+        let saved = try save("Night Drive", artist: "Test Artist", videoID: videoID)
+        defer { cleanUpLikes(after: [first, sameSongLater], saved: [saved]) }
+        XCTAssertTrue(manager.favoriteItems.contains { $0.relativePath == saved.relativePath })
+        XCTAssertTrue(manager.unsavedLikes.isEmpty)
+        XCTAssertTrue(manager.isFavorite(sameSongLater))
+
+        manager.toggleFavorite(sameSongLater)
+        XCTAssertFalse(manager.isFavorite(saved), "unliking the stream unlikes the saved song")
+        XCTAssertFalse(manager.isFavorite(sameSongLater))
+    }
+
+    func testLikeDoesNotMoveToAnotherVersion() throws {
+        let playing = stream("Circles Test", artist: "Test Artist", videoID: "new\(UUID().uuidString)", seconds: 200)
+        manager.likedStreams = []
+        manager.toggleFavorite(playing)
+        let other = try save("Circles Test", artist: "Test Artist", videoID: "old\(UUID().uuidString)", seconds: 150)
+        defer { cleanUpLikes(after: [playing], saved: [other]) }
+        XCTAssertFalse(manager.isFavorite(other))
+        XCTAssertTrue(manager.isFavorite(playing))
+    }
+
+    func testOldLikesOnTemporaryLinksAreRecovered() {
+        var state = MediaManager.LibraryPersistedState(likedPaths: ["mine.m4a", "__remote__/a", "__remote__/b", "__remote__/c"])
+        state.customMetadataByPath = [
+            "__remote__/a": .init(sourceVideoID: "saved"),
+            "__remote__/b": .init(sourceVideoID: "streamed"),
+            "Saved.m4a": .init(sourceVideoID: "saved", downloadedVideoID: "saved")
+        ]
+        state.listeningHistory = [ListeningHistoryEntry(title: "Streamed", artist: "Artist", sourceVideoID: "streamed")]
+        let recovered = MediaManager.recoveringStreamLikes(in: state)
+        XCTAssertEqual(Set(recovered.likedPaths), ["mine.m4a", "Saved.m4a"])
+        XCTAssertEqual(recovered.likedStreams?.map(\.videoID), ["streamed"])
+        XCTAssertEqual(recovered.likedStreams?.first?.title, "Streamed")
+    }
 }

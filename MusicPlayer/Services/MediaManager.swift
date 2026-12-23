@@ -87,6 +87,7 @@ final class MediaManager {
         var lastPlayedTimestamp: Double? = nil
         var listeningHistory: [ListeningHistoryEntry]? = nil
         var lastPlayedAtByPath: [String: Date]? = nil
+        var likedStreams: [LikedStream]? = nil
     }
 
     enum OfflinePlaybackScope: Equatable, Sendable {
@@ -129,6 +130,8 @@ final class MediaManager {
     var activeOfflineScope: OfflinePlaybackScope?
 
     var likedPaths: Set<String> = []
+    /// Likes given to songs that aren't saved on the phone, newest first.
+    var likedStreams: [LikedStream] = []
     var recentPaths: [String] = []
     var upNextPaths: [String] = []
     var manualQueuePaths: [String] = []
@@ -1418,6 +1421,12 @@ final class MediaManager {
         let previousPathSet = Set(items.map(\.relativePath))
         items = loadedItems
         rebuildMediaLookupIndexes()
+        for like in likedStreams {
+            if let videoID = like.videoID, let path = videoIDToRelativePath[videoID],
+               confirmedVideoID(forPath: path) != nil, let saved = itemsByPath[path] {
+                moveStreamLike(to: saved)
+            }
+        }
         otherFiles = loadedOthers
         folders = loadedFolders
 
@@ -2720,6 +2729,7 @@ final class MediaManager {
     @MainActor
     func adoptSavedCopy(_ saved: MediaItem, forRemotePath remotePath: String, sourceVideoID: String? = nil) async {
         guard isPlayableCachedMediaItem(saved) else { return }
+        moveStreamLike(to: saved)
         let isSameRemoteTrack: Bool = {
             guard let activePath = currentItem?.relativePath, activePath.hasPrefix("__remote__/") else { return false }
             if activePath == remotePath { return true }
@@ -2750,10 +2760,6 @@ final class MediaManager {
             DebugLogBuffer.shared.append(String(format: "MJRM saved copy is a different version (%.1fs, playing %.1fs); kept for next time",
                                                 savedSeconds, playing))
             return
-        }
-        if likedPaths.remove(activePath) != nil || likedPaths.remove(remotePath) != nil {
-            likedPaths.insert(saved.relativePath)
-            saveLibraryState()
         }
         // Preserve cleaner streaming title/artist onto the saved copy if the saved file didn't have verified metadata.
         var adoptedItem = saved
@@ -4385,22 +4391,115 @@ final class MediaManager {
     }
 
     func isFavorite(_ item: MediaItem) -> Bool {
-        likedPaths.contains(item.relativePath)
+        guard item.relativePath.hasPrefix("__remote__/") else { return likedPaths.contains(item.relativePath) }
+        return likedStreams.contains { isLike($0, for: item) }
+            || savedPath(ofStream: item).map(likedPaths.contains) == true
     }
 
     func toggleFavorite(_ item: MediaItem) {
         AppHaptics.selection()
-        if likedPaths.contains(item.relativePath) {
-            likedPaths.remove(item.relativePath)
+        let isStream = item.relativePath.hasPrefix("__remote__/")
+        // A stream of a song that's already saved is liked as the saved song.
+        let savedPath = isStream ? savedPath(ofStream: item) : item.relativePath
+        if isFavorite(item) {
+            if let savedPath { likedPaths.remove(savedPath) }
+            if isStream { likedStreams.removeAll { isLike($0, for: item) } }
             statusMessage = "Removed from Favorites"
         } else {
-            likedPaths.insert(item.relativePath)
+            if let savedPath {
+                likedPaths.insert(savedPath)
+            } else {
+                likedStreams.insert(streamLike(for: item), at: 0)
+            }
             statusMessage = "Added to Favorites"
         }
         saveLibraryState()
         if currentItem?.relativePath == item.relativePath {
             updateNowPlayingInfo(for: item)
         }
+    }
+
+    func removeStreamLike(_ like: LikedStream) {
+        likedStreams.removeAll { $0.id == like.id }
+        saveLibraryState()
+        if let currentItem { updateNowPlayingInfo(for: currentItem) }
+    }
+
+    /// Stream likes that can be shown by name.
+    var unsavedLikes: [LikedStream] { likedStreams.filter { !$0.title.isEmpty } }
+
+    private func streamVideoID(of item: MediaItem) -> String? {
+        customMetadataByPath[item.relativePath]?.sourceVideoID
+            ?? (currentItem?.relativePath == item.relativePath ? remoteTrackSourceVideoID : nil)
+    }
+
+    /// Read while drawing the heart, so it only uses the index and never opens the file.
+    private func savedPath(ofStream item: MediaItem) -> String? {
+        guard let videoID = streamVideoID(of: item) else { return nil }
+        if !videoIDIndexValid { rebuildMediaLookupIndexes() }
+        return videoIDToRelativePath[videoID]
+    }
+
+    /// A stream with no known artist carries its server's name instead.
+    private func streamArtist(of item: MediaItem) -> String {
+        guard let artist = item.artist, !item.relativePath.contains("://\(artist)/") else { return "" }
+        return artist
+    }
+
+    private func isLike(_ like: LikedStream, for item: MediaItem) -> Bool {
+        like.isSameSong(
+            videoID: streamVideoID(of: item), title: item.displayTitle, artist: streamArtist(of: item),
+            durationSeconds: item.durationSeconds
+        )
+    }
+
+    private func streamLike(for item: MediaItem) -> LikedStream {
+        let videoID = streamVideoID(of: item)
+        let played = listeningHistory.first { videoID != nil && $0.sourceVideoID == videoID }
+        return LikedStream(
+            videoID: videoID, title: item.displayTitle, artist: streamArtist(of: item), durationSeconds: item.durationSeconds,
+            artworkURLString: played?.artworkURLString, isVideo: item.isVideo
+        )
+    }
+
+    /// A liked stream was saved: the like now belongs to the file, which also keeps cleanup from deleting it.
+    private func moveStreamLike(to saved: MediaItem) {
+        guard !likedStreams.isEmpty, !saved.relativePath.hasPrefix("__remote__/") else { return }
+        let videoID = confirmedVideoID(forPath: saved.relativePath)
+        let remaining = likedStreams.filter {
+            !$0.isSameSong(videoID: videoID, title: saved.displayTitle, artist: saved.artist, durationSeconds: saved.durationSeconds)
+        }
+        guard remaining.count != likedStreams.count else { return }
+        likedStreams = remaining
+        likedPaths.insert(saved.relativePath)
+        saveLibraryState()
+    }
+
+    /// Older versions stored a stream's like under its temporary link. The song is looked up again from what was
+    /// saved about that link, so those likes aren't lost.
+    nonisolated static func recoveringStreamLikes(in state: LibraryPersistedState) -> LibraryPersistedState {
+        let links = state.likedPaths.filter { $0.hasPrefix("__remote__/") }
+        guard !links.isEmpty else { return state }
+        var state = state
+        state.likedPaths.removeAll { $0.hasPrefix("__remote__/") }
+        var likes = state.likedStreams ?? []
+        for link in links {
+            guard let videoID = state.customMetadataByPath[link]?.sourceVideoID, !videoID.isEmpty,
+                  !likes.contains(where: { $0.videoID == videoID }) else { continue }
+            if let saved = state.customMetadataByPath.first(where: { path, entry in
+                !path.hasPrefix("__remote__/") && confirmedVideoID(in: entry) == videoID
+            }) {
+                if !state.likedPaths.contains(saved.key) { state.likedPaths.append(saved.key) }
+                continue
+            }
+            let played = state.listeningHistory?.first { $0.sourceVideoID == videoID }
+            likes.append(LikedStream(
+                videoID: videoID, title: played?.title ?? "", artist: played?.artist ?? "",
+                durationSeconds: played?.durationSeconds, artworkURLString: played?.artworkURLString
+            ))
+        }
+        state.likedStreams = likes
+        return state
     }
 
     var upcomingContextTitle: String {
@@ -5978,6 +6077,7 @@ final class MediaManager {
         if let cleanArtist, !cleanArtist.isEmpty { artistsByPath[relPath] = cleanArtist }
         items.insert(newItem, at: 0)
         itemsByPath[relPath] = newItem
+        moveStreamLike(to: newItem)
         fileNameIndexValid = false
         if videoIDIndexValid, let cleanVID, !cleanVID.isEmpty,
            videoIDToRelativePath[cleanVID].map({ confirmedVideoID(forPath: $0) == nil }) ?? true {
@@ -7484,7 +7584,9 @@ final class MediaManager {
         }
         // Likes given while the file couldn't be opened are added to the ones in it.
         if !wasLoaded { state = Self.merging(snapshotLibraryState(), into: state) }
+        state = Self.recoveringStreamLikes(in: state)
         likedPaths = Set(state.likedPaths)
+        likedStreams = state.likedStreams ?? []
         var seenUpNext = Set<String>()
         upNextPaths = state.upNextPaths.filter { seenUpNext.insert($0).inserted }
         var seenManual = Set<String>()
@@ -7536,8 +7638,9 @@ final class MediaManager {
         }
         let decoder = JSONDecoder()
         if let data = records["library_state.json"], let backup = try? decoder.decode(LibraryPersistedState.self, from: data) {
-            let merged = Self.merging(backup, into: snapshotLibraryState())
+            let merged = Self.merging(Self.recoveringStreamLikes(in: backup), into: snapshotLibraryState())
             likedPaths = Set(merged.likedPaths)
+            likedStreams = merged.likedStreams ?? []
             recentPaths = merged.recentPaths
             customMetadataByPath = merged.customMetadataByPath
             listeningHistory = merged.listeningHistory ?? []
@@ -7580,6 +7683,8 @@ final class MediaManager {
     nonisolated static func merging(_ backup: LibraryPersistedState, into current: LibraryPersistedState) -> LibraryPersistedState {
         var merged = current
         merged.likedPaths = Array(Set(current.likedPaths).union(backup.likedPaths))
+        let streams = current.likedStreams ?? []
+        merged.likedStreams = streams + (backup.likedStreams ?? []).filter { like in !streams.contains { $0.id == like.id } }
         let recent = Set(current.recentPaths)
         merged.recentPaths = Array((current.recentPaths + backup.recentPaths.filter { !recent.contains($0) }).prefix(2000))
         merged.customMetadataByPath.merge(backup.customMetadataByPath) { now, _ in now }
@@ -7646,7 +7751,8 @@ final class MediaManager {
             lastPlayedRelativePath: savedRelPath,
             lastPlayedTimestamp: savedTime,
             listeningHistory: Array(listeningHistory.prefix(35)),
-            lastPlayedAtByPath: lastPlayedAtByPath
+            lastPlayedAtByPath: lastPlayedAtByPath,
+            likedStreams: likedStreams
         )
     }
 
@@ -8627,7 +8733,7 @@ final class MediaManager {
             onTogglePlayPause: { [weak self] in self?.togglePlayPause() },
             onSeek: { [weak self] time in self?.seek(to: time) },
             onLikeToggle: { [weak self] in
-                guard let self, let item = self.currentItem, !item.relativePath.hasPrefix("__remote__/") else { return }
+                guard let self, let item = self.currentItem else { return }
                 self.toggleFavorite(item)
             },
             onChangeRate: { [weak self] rate in
