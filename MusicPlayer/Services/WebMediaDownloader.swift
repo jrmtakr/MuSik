@@ -3793,7 +3793,8 @@ final class WebMediaDownloader {
         preferAudioOnly: Bool = false,
         flushState: Bool = true,
         publishToActiveDownloads: Bool = true,
-        isVerifiedCatalogMetadata: Bool = false
+        isVerifiedCatalogMetadata: Bool = false,
+        namesTask: Task<ImportNames, Never>? = nil
     ) async -> MediaItem? {
         await downloadResolvedToLibrary(
             media,
@@ -3804,7 +3805,8 @@ final class WebMediaDownloader {
             preferAudioOnly: preferAudioOnly,
             flushState: flushState,
             publishToActiveDownloads: publishToActiveDownloads,
-            isVerifiedCatalogMetadata: isVerifiedCatalogMetadata
+            isVerifiedCatalogMetadata: isVerifiedCatalogMetadata,
+            namesTask: namesTask
         )
     }
 
@@ -3838,7 +3840,8 @@ final class WebMediaDownloader {
         flushState: Bool,
         allowAlternateFallback: Bool = false,
         publishToActiveDownloads: Bool = true,
-        isVerifiedCatalogMetadata: Bool = false
+        isVerifiedCatalogMetadata: Bool = false,
+        namesTask: Task<ImportNames, Never>? = nil
     ) async -> MediaItem? {
         var seenCandidateKeys = Set<String>()
         var rawCandidates: [DetectedBrowserMedia] = []
@@ -3852,7 +3855,7 @@ final class WebMediaDownloader {
         let maxSec = maxDurationMinutes > 0 ? Double(maxDurationMinutes * 60) : nil
         // The name lookup runs while the audio downloads; it is only needed when the finished file is saved.
         let nameTask: Task<SongIdentificationService.ResolvedYouTubeName, Never>?
-        if !isVerifiedCatalogMetadata,
+        if !isVerifiedCatalogMetadata, namesTask == nil,
            let vid = sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !vid.isEmpty,
            targetPlaylistID == nil || (media.uploader == nil && media.releaseTags == nil && (media.author.map { ArtistDatabase.looksLikeUploaderChannel($0) } ?? false)) {
@@ -3898,7 +3901,9 @@ final class WebMediaDownloader {
 
         func finalNames() async -> (names: ImportNames, file: String) {
             var names = ImportNames(title: media.title, artist: media.author, uploader: media.uploader, releaseTags: media.releaseTags)
-            if let looked = await nameTask?.value {
+            if let namesTask {
+                names = await namesTask.value
+            } else if let looked = await nameTask?.value {
                 names = ImportNames(
                     title: looked.title,
                     artist: looked.artist,

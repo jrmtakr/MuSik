@@ -1267,6 +1267,64 @@ final class PlaylistImportManager {
         return nil
     }
 
+    /// The name a YouTube playlist song is saved under.
+    nonisolated private static func lookUpImportNames(
+        rawTitle: String,
+        rawChannel: String?,
+        shortDescription: String?,
+        durationSeconds: Double?,
+        videoID: String,
+        playlistUploader: String?,
+        playlistLabels: [String]
+    ) async -> WebMediaDownloader.ImportNames {
+        let looked = await SongIdentificationService.resolveYouTubeTrackName(
+            rawTitle: rawTitle,
+            rawChannel: rawChannel,
+            shortDescription: shortDescription,
+            durationSeconds: durationSeconds,
+            videoID: videoID,
+            allowNetwork: true
+        )
+        let names = mergedImportNames(
+            looked: looked, rawTitle: rawTitle, playlistUploader: playlistUploader, playlistLabels: playlistLabels
+        )
+        // When what came back as the artist looks like an uploader's channel, look once more with it as the channel.
+        guard names.uploader == nil, names.releaseTags == nil,
+              let artist = names.artist, ArtistDatabase.looksLikeUploaderChannel(artist) else { return names }
+        let again = await SongIdentificationService.resolveYouTubeTrackName(
+            rawTitle: names.title ?? rawTitle,
+            rawChannel: artist,
+            durationSeconds: durationSeconds,
+            videoID: videoID,
+            allowNetwork: true
+        )
+        return WebMediaDownloader.ImportNames(
+            title: again.title,
+            artist: again.artist,
+            uploader: again.uploader,
+            releaseTags: again.smallLabels.isEmpty ? nil : again.smallLabels
+        )
+    }
+
+    /// The looked-up name, filled in with what the playlist itself said about the song.
+    nonisolated static func mergedImportNames(
+        looked: SongIdentificationService.ResolvedYouTubeName,
+        rawTitle: String,
+        playlistUploader: String?,
+        playlistLabels: [String]
+    ) -> WebMediaDownloader.ImportNames {
+        var labels = playlistLabels
+        for tag in looked.smallLabels where !labels.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+            labels.append(tag)
+        }
+        return WebMediaDownloader.ImportNames(
+            title: looked.title.isEmpty ? rawTitle : looked.title,
+            artist: looked.artist,
+            uploader: looked.uploader ?? playlistUploader,
+            releaseTags: labels.isEmpty ? nil : labels
+        )
+    }
+
     /// Moves a song from "being found" to "being downloaded by the app", so the next song can be looked for meanwhile.
     private func beginInAppDownload(jobID: UUID, trackID: UUID) {
         setTrackStatus(jobID: jobID, trackID: trackID, status: .downloading)
@@ -1444,34 +1502,26 @@ final class PlaylistImportManager {
             ?? track.uploader
             ?? (track.artist.isEmpty ? nil : track.artist)
 
-        let ytResolvedName: SongIdentificationService.ResolvedYouTubeName?
-        if isCatalogPlaylist {
-            ytResolvedName = nil
-        } else {
-            ytResolvedName = await SongIdentificationService.resolveYouTubeTrackName(
+        // For YouTube playlists the song's name is looked up while the audio downloads; it is only needed when the
+        // finished file is saved. Spotify and Apple Music playlists already come with proper names.
+        let givenNames = WebMediaDownloader.ImportNames(
+            title: rawTitleForImport,
+            artist: isCatalogPlaylist && !track.artist.isEmpty ? track.artist : nil,
+            uploader: nil,
+            releaseTags: track.smallLabels?.isEmpty == false ? track.smallLabels : nil
+        )
+        let namesTask: Task<WebMediaDownloader.ImportNames, Never>? = isCatalogPlaylist ? nil : Task.detached(priority: .utility) {
+            await Self.lookUpImportNames(
                 rawTitle: rawTitleForImport,
                 rawChannel: rawChannelForImport,
                 shortDescription: resolvedResult.shortDescription,
                 durationSeconds: resolvedResult.durationSeconds,
                 videoID: resolvedVideoID,
-                allowNetwork: true
+                playlistUploader: track.uploader,
+                playlistLabels: track.smallLabels ?? []
             )
-            guard stillValid() else { return }
         }
-        let finalTrackTitle = ytResolvedName?.title.isEmpty == false ? ytResolvedName!.title : rawTitleForImport
-        let finalTrackArtist: String? = isCatalogPlaylist
-            ? (track.artist.isEmpty ? nil : track.artist)
-            : ytResolvedName?.artist
-        let finalUploader: String? = isCatalogPlaylist
-            ? nil
-            : (ytResolvedName?.uploader ?? track.uploader)
-        let finalSmallLabels: [String] = {
-            var merged = track.smallLabels ?? []
-            for tag in ytResolvedName?.smallLabels ?? [] where !merged.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
-                merged.append(tag)
-            }
-            return merged
-        }()
+        defer { namesTask?.cancel() }
 
         let downloadDecision = Self.effectiveDownloadFormat(
             preferred: job.preferredFormat,
@@ -1488,10 +1538,10 @@ final class PlaylistImportManager {
                     pairedAudioURL: primaryCandidate.pairedAudioURL,
                     isHLS: primaryCandidate.isHLS,
                     isAudio: primaryCandidate.isAudio,
-                    title: finalTrackTitle,
-                    author: finalTrackArtist,
-                    uploader: finalUploader,
-                    releaseTags: finalSmallLabels.isEmpty ? nil : finalSmallLabels,
+                    title: givenNames.title,
+                    author: givenNames.artist,
+                    uploader: givenNames.uploader,
+                    releaseTags: givenNames.releaseTags,
                     qualityLabel: primaryCandidate.qualityLabel,
                     referer: primaryCandidate.referer,
                     customHeaders: primaryCandidate.customHeaders,
@@ -1507,14 +1557,16 @@ final class PlaylistImportManager {
                     preferAudioOnly: effectiveFormat == .audioOnly,
                     flushState: false,
                     publishToActiveDownloads: false,
-                    isVerifiedCatalogMetadata: isCatalogPlaylist
+                    isVerifiedCatalogMetadata: isCatalogPlaylist,
+                    namesTask: namesTask
                 ) {
+                    let names = await namesTask?.value ?? givenNames
                     guard stillValid() else { return }
                     recordImportedTrackSuccess(
                         imported: downloaded,
                         videoID: resolvedVideoID,
-                        title: finalTrackTitle,
-                        artist: finalTrackArtist,
+                        title: names.title ?? rawTitleForImport,
+                        artist: names.artist,
                         jobID: jobID,
                         trackID: trackID,
                         usedBrowser: usedBrowser,
@@ -1537,10 +1589,10 @@ final class PlaylistImportManager {
                     pairedAudioURL: rawHLS.pairedAudioURL,
                     isHLS: rawHLS.isHLS,
                     isAudio: rawHLS.isAudio,
-                    title: finalTrackTitle,
-                    author: finalTrackArtist,
-                    uploader: finalUploader,
-                    releaseTags: finalSmallLabels.isEmpty ? nil : finalSmallLabels,
+                    title: givenNames.title,
+                    author: givenNames.artist,
+                    uploader: givenNames.uploader,
+                    releaseTags: givenNames.releaseTags,
                     qualityLabel: rawHLS.qualityLabel,
                     referer: rawHLS.referer,
                     customHeaders: rawHLS.customHeaders,
@@ -1556,14 +1608,16 @@ final class PlaylistImportManager {
                     preferAudioOnly: effectiveFormat == .audioOnly,
                     flushState: false,
                     publishToActiveDownloads: false,
-                    isVerifiedCatalogMetadata: isCatalogPlaylist
+                    isVerifiedCatalogMetadata: isCatalogPlaylist,
+                    namesTask: namesTask
                 ) {
+                    let names = await namesTask?.value ?? givenNames
                     guard stillValid() else { return }
                     recordImportedTrackSuccess(
                         imported: downloaded,
                         videoID: resolvedVideoID,
-                        title: finalTrackTitle,
-                        artist: finalTrackArtist,
+                        title: names.title ?? rawTitleForImport,
+                        artist: names.artist,
                         jobID: jobID,
                         trackID: trackID,
                         usedBrowser: usedBrowser,
@@ -1594,14 +1648,17 @@ final class PlaylistImportManager {
             return
         }
 
+        // iOS finishes this download even if the app is closed, so the name has to be known before it starts.
+        let names = await namesTask?.value ?? givenNames
+        guard stillValid() else { return }
         enqueueBackgroundDownload(
             jobID: jobID,
             track: track,
             videoID: resolvedVideoID,
-            resolvedTitle: finalTrackTitle,
-            resolvedArtist: finalTrackArtist ?? "",
-            resolvedUploader: finalUploader,
-            resolvedSmallLabels: finalSmallLabels.isEmpty ? nil : finalSmallLabels,
+            resolvedTitle: names.title ?? rawTitleForImport,
+            resolvedArtist: names.artist ?? "",
+            resolvedUploader: names.uploader,
+            resolvedSmallLabels: names.releaseTags,
             durationSeconds: resolvedResult.durationSeconds,
             primaryURL: picked.primaryURL,
             pairedAudioURL: picked.pairedAudioURL,

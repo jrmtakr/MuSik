@@ -1842,6 +1842,25 @@ final class MuseJRMTests: XCTestCase {
         XCTAssertFalse(manager.hadInAppDownloadTrouble(at: now.addingTimeInterval(61)))
     }
 
+    func testPlaylistImportNamesKeepWhatThePlaylistSaid() {
+        func names(_ title: String, artist: String?, uploader: String?, labels: [String]) -> WebMediaDownloader.ImportNames {
+            PlaylistImportManager.mergedImportNames(
+                looked: SongIdentificationService.ResolvedYouTubeName(
+                    title: title, artist: artist, uploader: uploader, smallLabels: labels, nameSource: "test", isVerified: true
+                ),
+                rawTitle: "Artist - Song (Official Video)", playlistUploader: "Some Channel", playlistLabels: ["Live"]
+            )
+        }
+        XCTAssertEqual(
+            names("Song", artist: "Artist", uploader: nil, labels: ["live", "Remix"]),
+            .init(title: "Song", artist: "Artist", uploader: "Some Channel", releaseTags: ["Live", "Remix"])
+        )
+        XCTAssertEqual(
+            names("", artist: nil, uploader: "Uploader", labels: []),
+            .init(title: "Artist - Song (Official Video)", artist: nil, uploader: "Uploader", releaseTags: ["Live"])
+        )
+    }
+
     func testLongFileIsJoinedFromSeveralPiecesExactly() async throws {
         let song = fakeSong(1_000_001)
         let out = try await streamFromLoopback(.normal, body: song, pieceBytes: 300_000)
