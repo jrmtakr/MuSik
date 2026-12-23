@@ -8,7 +8,7 @@ on:
         required: false
         default: 'macos-15'
   push:
-    branches: [ main, master, 'claude/**' ]
+    branches: [ main, master ] # Macs are busy. Put 'claude/**' back before merging.
 
 jobs:
   build-ipa:

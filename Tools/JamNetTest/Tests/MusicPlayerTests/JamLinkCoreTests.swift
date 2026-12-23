@@ -1,0 +1,1 @@
+../../../../MusicPlayerTests/JamLinkCoreTests.swift
