@@ -1,0 +1,89 @@
+import XCTest
+@testable import MusicPlayer
+
+/// Playlists and likes: restoring them from a backup, and keeping them when their file can't be read.
+@MainActor
+final class LibraryRecordsTests: XCTestCase {
+    private let manager = MediaManager.shared
+
+    private func playlist(_ name: String, _ songs: [String], id: UUID = UUID()) -> Playlist {
+        Playlist(id: id, name: name, itemFileNames: songs)
+    }
+
+    func testMergingPlaylistsAddsWhatIsMissingAndTakesNothingOut() {
+        let shared = UUID()
+        let merged = MediaManager.merging(
+            [
+                playlist("Gym old name", ["a.m4a", "b.m4a"], id: shared),
+                playlist("ROAD TRIP", ["Folder/c.m4a", "d.m4a"]),
+                playlist("Only in backup", ["e.m4a"])
+            ],
+            into: [
+                playlist("Gym", ["z.m4a", "a.m4a"], id: shared),
+                playlist("Road Trip", ["Folder/d.m4a"])
+            ]
+        )
+        XCTAssertEqual(merged.map(\.name), ["Gym", "Road Trip", "Only in backup"])
+        XCTAssertEqual(merged.map(\.itemFileNames), [
+            ["z.m4a", "a.m4a", "b.m4a"], ["Folder/d.m4a", "Folder/c.m4a"], ["e.m4a"]
+        ])
+    }
+
+    func testMergingLikesKeepsBothAndPrefersCurrentDetails() {
+        var current = MediaManager.LibraryPersistedState(likedPaths: ["a.m4a"], recentPaths: ["a.m4a"], upNextPaths: ["q.m4a"])
+        current.customMetadataByPath["a.m4a"] = .init(title: "Edited")
+        var backup = MediaManager.LibraryPersistedState(likedPaths: ["a.m4a", "b.m4a"], recentPaths: ["b.m4a", "a.m4a"], upNextPaths: ["old.m4a"])
+        backup.customMetadataByPath["a.m4a"] = .init(title: "Before")
+        backup.customMetadataByPath["b.m4a"] = .init(title: "B")
+        let merged = MediaManager.merging(backup, into: current)
+        XCTAssertEqual(Set(merged.likedPaths), ["a.m4a", "b.m4a"])
+        XCTAssertEqual(merged.recentPaths, ["a.m4a", "b.m4a"])
+        XCTAssertEqual(merged.upNextPaths, ["q.m4a"])
+        XCTAssertEqual(merged.customMetadataByPath["a.m4a"]?.title, "Edited")
+        XCTAssertEqual(merged.customMetadataByPath["b.m4a"]?.title, "B")
+    }
+
+    /// Makes a real backup of the app's library, loses things, and gets them back both ways.
+    func testBackupBringsBackSongsPlaylistsAndLikes() async throws {
+        let service = LibraryBackupService.shared
+        let song = "backup \(UUID().uuidString)... live.m4a"
+        let extra = "extra \(UUID().uuidString).m4a"
+        let docs = MediaItem.documentsDirectory
+        func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: docs.appendingPathComponent(name).path) }
+        try Data("song".utf8).write(to: docs.appendingPathComponent(song))
+        let mine = playlist("Backup test", [song])
+        defer {
+            for name in [song, extra] { try? FileManager.default.removeItem(at: docs.appendingPathComponent(name)) }
+            manager.playlists.removeAll { $0.id == mine.id }
+            manager.likedPaths.remove(song)
+            manager.loadLocalFiles()
+            manager.flushStateBeforeTermination()
+        }
+        manager.loadLocalFiles()
+        manager.playlists.append(mine)
+        manager.likedPaths.insert(song)
+
+        let made = await service.createFullBackup()
+        let backup = try XCTUnwrap(made, service.lastError ?? "")
+        XCTAssertNil(service.lastWarning)
+        XCTAssertEqual(service.latestBackupURL, backup)
+
+        for mode in [BackupRestoreMode.merge, .replace] {
+            try? FileManager.default.removeItem(at: docs.appendingPathComponent(song))
+            try Data("extra".utf8).write(to: docs.appendingPathComponent(extra))
+            manager.playlists.removeAll { $0.id == mine.id }
+            manager.likedPaths.remove(song)
+            manager.loadLocalFiles()
+            manager.flushStateBeforeTermination()
+
+            let restored = await service.restoreBackup(from: backup, mode: mode)
+            XCTAssertTrue(restored, service.lastError ?? "")
+            XCTAssertTrue(exists(song), mode.rawValue)
+            XCTAssertEqual(exists(extra), mode == .merge, mode.rawValue)
+            XCTAssertEqual(manager.playlists.first { $0.id == mine.id }?.itemFileNames, [song], mode.rawValue)
+            XCTAssertTrue(manager.likedPaths.contains(song), mode.rawValue)
+            XCTAssertTrue(manager.items.contains { $0.relativePath == song }, mode.rawValue)
+            XCTAssertFalse(service.isWorking)
+        }
+    }
+}

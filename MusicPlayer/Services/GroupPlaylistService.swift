@@ -255,6 +255,7 @@ final class GroupPlaylistService {
         let storedName = d.string(forKey: Self.memberNameDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.userDisplayName = storedName.isEmpty ? UIDevice.current.name : storedName
         self.autoSaveIncomingTracks = d.bool(forKey: Self.autoSaveDefaultsKey)
+        _ = LibraryRestore.recoverAtLaunch
         loadGroups()
     }
 
@@ -1227,5 +1228,21 @@ final class GroupPlaylistService {
             return
         }
         groups = decoded
+    }
+
+    // MARK: - Restoring a backup
+
+    func reloadFromDisk() {
+        loadGroups()
+    }
+
+    func addMissing(fromBackup data: Data) {
+        guard let backup = try? JSONDecoder().decode([GroupPlaylist].self, from: data) else { return }
+        let missing = backup.filter { group in
+            !groups.contains { $0.id == group.id || Self.normalizeCode($0.code) == Self.normalizeCode(group.code) }
+        }
+        guard !missing.isEmpty else { return }
+        groups += missing
+        saveGroups()
     }
 }

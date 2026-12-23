@@ -1,4 +1,3 @@
-import Compression
 import Foundation
 import Observation
 
@@ -46,6 +45,10 @@ final class LibraryBackupService {
     var processedBytes: Int64 = 0
     var totalBytes: Int64 = 0
     var lastError: String?
+    /// Files that were left out of the last backup or restore, for the person to know about.
+    var lastWarning: String?
+    /// Whether `lastError` and `lastWarning` are about a restore instead of a backup.
+    private(set) var lastRunWasRestore = false
     var latestBackupURL: URL?
 
     var lastBackupDate: Date? {
@@ -68,11 +71,14 @@ final class LibraryBackupService {
     }
 
     @ObservationIgnored private var cancelActiveBlock: (() -> Void)?
+    private var isInstalling = false
 
     private static let lastBackupDateKey = "musicplayer.backup.lastDate"
     private static let lastBackupDetailsKey = "musicplayer.backup.lastDetails"
 
-    private init() {}
+    private init() {
+        Self.removeOldBackupFiles(olderThan: 24 * 3600)
+    }
 
     // MARK: - Current Library Stats
 
@@ -92,572 +98,309 @@ final class LibraryBackupService {
         )
     }
 
+    /// Asks the running backup or restore to stop. It ends by itself a moment later, with the library unchanged.
     func cancelActiveOperation() {
-        cancelActiveBlock?()
+        guard let cancel = cancelActiveBlock else { return }
         cancelActiveBlock = nil
+        cancel()
+        statusText = "Cancelling..."
+    }
+
+    var canCancel: Bool { isWorking && !isInstalling }
+
+    private func begin(restoring: Bool, status: String) {
+        isWorking = true
+        isBackingUp = !restoring
+        isRestoring = restoring
+        lastRunWasRestore = restoring
+        progress = 0
+        completedFiles = 0
+        totalFiles = 0
+        processedBytes = 0
+        totalBytes = 0
+        lastError = nil
+        lastWarning = nil
+        statusText = status
+    }
+
+    private func end(status: String) {
         isWorking = false
         isBackingUp = false
         isRestoring = false
-        statusText = "Cancelled"
+        isInstalling = false
+        cancelActiveBlock = nil
+        statusText = status
     }
 
-    // MARK: - Backup Creation (Streaming STORE ZIP — low memory for large video libraries)
+    private static func leftOutWarning(_ names: [String], _ reason: String) -> String? {
+        guard !names.isEmpty else { return nil }
+        let shown = names.prefix(3).map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")
+        let more = names.count > 3 ? " and \(names.count - 3) more" : ""
+        return "\(names.count) \(names.count == 1 ? "file" : "files") \(reason): \(shown)\(more)."
+    }
 
-    /// Creates a complete `.zip` backup containing every song, video, folder, playlist, cover art,
-    /// synced lyrics, and Shazam AI index in a temporary file safe to share or save to Files/USB/Drive.
+    // MARK: - Backup
+
+    /// Creates a `.zip` backup with every song, video, folder, playlist, like, cover, synced lyric and Shazam
+    /// fingerprint, in a temporary file to share or save to Files, a USB drive or a cloud drive.
     @discardableResult
     func createFullBackup() async -> URL? {
         guard !isWorking else { return nil }
-        isWorking = true
-        isBackingUp = true
-        isRestoring = false
-        progress = 0
-        completedFiles = 0
-        totalFiles = 0
-        processedBytes = 0
-        totalBytes = 0
-        lastError = nil
-        statusText = "Scanning songs, videos & metadata..."
+        begin(restoring: false, status: "Scanning songs, videos & metadata...")
+        latestBackupURL = nil
 
-        let task = Task<URL?, Never> {
-            do {
-                let archiveURL = try await Self.buildArchiveOnBackground(progressHandler: { [weak self] done, total, bytesDone, bytesAll, label in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isWorking else { return }
-                        self.completedFiles = done
-                        self.totalFiles = total
-                        self.processedBytes = bytesDone
-                        self.totalBytes = bytesAll
-                        self.statusText = label
-                        if bytesAll > 0 {
-                            self.progress = min(1.0, max(0.0, Double(bytesDone) / Double(bytesAll)))
-                        } else if total > 0 {
-                            self.progress = min(1.0, max(0.0, Double(done) / Double(total)))
-                        }
-                    }
-                })
-                return archiveURL
-            } catch is CancellationError {
-                return nil
-            } catch {
-                await MainActor.run {
-                    self.lastError = error.localizedDescription
+        // The backup is made from the files on disk, so the latest changes have to be there.
+        MediaManager.shared.flushStateBeforeTermination()
+        PlaylistTimeMachineService.shared.flushDiskSave()
+        ListeningWrappedService.shared.flushDiskSave()
+
+        let playlistCount = MediaManager.shared.playlists.count
+        let throttle = ProgressThrottle()
+        let task = Task.detached(priority: .userInitiated) { () throws -> (url: URL, fileCount: Int, leftOut: [String]) in
+            try Self.buildArchive(playlistCount: playlistCount) { [weak self] done, total, bytesDone, bytesAll, name in
+                guard throttle.isDue() else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.isBackingUp, self.cancelActiveBlock != nil else { return }
+                    self.completedFiles = done
+                    self.totalFiles = total
+                    self.processedBytes = bytesDone
+                    self.totalBytes = bytesAll
+                    self.statusText = "Backing up \(name)..."
+                    self.progress = bytesAll > 0 ? min(1, max(0, Double(bytesDone) / Double(bytesAll))) : 0
                 }
-                return nil
             }
         }
         cancelActiveBlock = { task.cancel() }
-        defer { cancelActiveBlock = nil }
 
-        let created = await task.value
-        let wasCancelled = task.isCancelled
-        isWorking = false
-        isBackingUp = false
-        guard !wasCancelled else { return nil }
-        if let created {
-            latestBackupURL = created
+        do {
+            let made = try await task.value
+            latestBackupURL = made.url
             lastBackupDate = .now
-            let sizeStr = (try? created.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+            let size = (try? made.url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
                 .map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? ""
-            lastBackupDetails = "\(completedFiles) files • \(sizeStr)"
-            progress = 1.0
-            statusText = "Backup ready (\(lastBackupDetails ?? ""))"
+            completedFiles = made.fileCount
+            lastBackupDetails = "\(made.fileCount) files • \(size)"
+            lastWarning = Self.leftOutWarning(made.leftOut, "couldn't be read and aren't in this backup")
+            progress = 1
+            end(status: "Backup ready (\(lastBackupDetails ?? ""))")
             AppHaptics.success()
+            return made.url
+        } catch is CancellationError {
+            end(status: "Cancelled")
+        } catch {
+            lastError = "The backup wasn't made. \(error.localizedDescription)"
+            end(status: "Backup failed")
         }
-        return created
+        return nil
     }
 
-    // MARK: - Backup Restore (Streaming ZIP Reader — Merge or Replace)
+    // MARK: - Restore
 
+    /// Merge adds what's missing, playlists and likes included. Replace makes the library match the backup, and only
+    /// starts changing anything once the whole backup has been unpacked and checked.
     func restoreBackup(from archiveURL: URL, mode: BackupRestoreMode) async -> Bool {
         guard !isWorking else { return false }
-        isWorking = true
-        isBackingUp = false
-        isRestoring = true
-        progress = 0
-        completedFiles = 0
-        totalFiles = 0
-        processedBytes = 0
-        totalBytes = 0
-        lastError = nil
-        statusText = "Reading backup archive..."
-
+        begin(restoring: true, status: "Reading backup archive...")
         let didAccess = archiveURL.startAccessingSecurityScopedResource()
         defer {
             if didAccess { archiveURL.stopAccessingSecurityScopedResource() }
         }
 
-        do {
-            let docsURL = MediaItem.documentsDirectory
-            let appSupportURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-
-            let restoreTask = Task.detached(priority: .userInitiated) {
-                try Self.extractBackupStreaming(
-                    archiveURL: archiveURL,
-                    documentsURL: docsURL,
-                    appSupportURL: appSupportURL,
-                    replaceExisting: mode == .replace,
-                    progressHandler: { [weak self] done, total, label in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.isWorking else { return }
-                            self.completedFiles = done
-                            self.totalFiles = total
-                            self.statusText = label
-                            self.progress = total > 0 ? min(1.0, Double(done) / Double(total)) : 0
-                        }
+        let restore = LibraryRestore.appLibrary
+        let throttle = ProgressThrottle()
+        let task = Task.detached(priority: .userInitiated) {
+            try restore.prepare(
+                archiveURL: archiveURL,
+                replacing: mode == .replace,
+                isReadable: Self.canLoadRecord,
+                log: { DebugLogBuffer.shared.append($0) },
+                progress: { [weak self] done, total, fraction, label in
+                    guard throttle.isDue() else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isRestoring, self.cancelActiveBlock != nil else { return }
+                        self.completedFiles = done
+                        self.totalFiles = total
+                        self.statusText = label
+                        self.progress = min(1, max(0, fraction))
                     }
-                )
-            }
-            cancelActiveBlock = { restoreTask.cancel() }
-            defer { cancelActiveBlock = nil }
-            let restoredCount = try await restoreTask.value
-            guard !restoreTask.isCancelled else { return false }
+                }
+            )
+        }
+        cancelActiveBlock = { task.cancel() }
 
-            MediaManager.shared.reloadAllFromDisk()
-            isWorking = false
-            isRestoring = false
-            progress = 1.0
-            statusText = "Restored \(restoredCount) files"
-            MediaManager.shared.statusMessage = "Restored \(restoredCount) backup files"
+        do {
+            let prepared = try await task.value
+            guard !task.isCancelled else {
+                restore.discard(prepared)
+                throw CancellationError()
+            }
+            // The rest is quick, and stopping halfway would leave a mix of both libraries.
+            isInstalling = true
+            statusText = "Putting everything in place..."
+            await Task.yield()
+            try install(prepared, with: restore, replacing: mode == .replace)
+            lastWarning = Self.leftOutWarning(prepared.damaged, "in this backup are damaged and were left out")
+            progress = 1
+            end(status: "Restored \(prepared.fileCount) files")
+            MediaManager.shared.statusMessage = "Restored \(prepared.fileCount) backup files"
             AppHaptics.success()
             return true
+        } catch is CancellationError {
+            end(status: "Cancelled")
         } catch {
-            isWorking = false
-            isRestoring = false
-            lastError = error.localizedDescription
-            statusText = "Restore failed"
-            return false
+            lastError = "Nothing was restored. \(error.localizedDescription)"
+            end(status: "Restore failed")
+        }
+        return false
+    }
+
+    private func install(_ prepared: LibraryRestore.Prepared, with restore: LibraryRestore, replacing: Bool) throws {
+        let groups = GroupPlaylistService.shared
+        let timeMachine = PlaylistTimeMachineService.shared
+        timeMachine.flushDiskSave()
+        ListeningWrappedService.shared.flushDiskSave()
+        try MediaManager.shared.installRestoredLibrary(replacing: replacing, records: prepared.recordsToMerge) {
+            try restore.install(prepared)
+        }
+        if replacing {
+            groups.reloadFromDisk()
+            timeMachine.reloadFromDisk()
+        } else {
+            if let data = prepared.recordsToMerge["group_playlists.json"] { groups.addMissing(fromBackup: data) }
+            if let data = prepared.recordsToMerge["playlist_snapshots.json"] { timeMachine.addMissing(fromBackup: data) }
+        }
+        if prepared.installs("shazam_fingerprints.json") { ShazamFingerprintEngine.shared.reloadFromDisk() }
+        if prepared.installs("whole_song_ai_state.json") { WholeSongAIService.shared.reloadFromDisk() }
+        if prepared.installs("listening_wrapped.json") { ListeningWrappedService.shared.reloadFromDisk() }
+    }
+
+    /// Whether the app can load one of the backup's record files, so a restore never puts an unusable one in place.
+    private nonisolated static func canLoadRecord(name: String, data: Data) -> Bool {
+        switch name {
+        case "playlists.json", "library_state.json": return MediaManager.canLoadRecord(name: name, data: data)
+        case "group_playlists.json": return (try? JSONDecoder().decode([GroupPlaylist].self, from: data)) != nil
+        case "playlist_snapshots.json": return PlaylistTimeMachineService.decodeSnapshots(data) != nil
+        default: return (try? JSONSerialization.jsonObject(with: data)) != nil
         }
     }
 
-    // MARK: - Background ZIP Construction
+    // MARK: - Building the archive
 
-    private struct SourceEntry {
-        let diskURL: URL
-        let archivePath: String
-        let byteSize: Int64
+    private nonisolated static var backupFolder: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("MuseJRMBackups", isDirectory: true)
     }
 
-    private nonisolated static func buildArchiveOnBackground(
-        progressHandler: @escaping @Sendable (Int, Int, Int64, Int64, String) -> Void
-    ) async throws -> URL {
-        return try await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            let docsURL = MediaItem.documentsDirectory
-            let appSupportURL = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    /// A finished backup is as big as the whole library, so it isn't kept around once it's had time to be saved.
+    private nonisolated static func removeOldBackupFiles(olderThan age: TimeInterval) {
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(at: backupFolder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for file in files {
+            let date = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if Date().timeIntervalSince(date) >= age { try? fm.removeItem(at: file) }
+        }
+    }
 
-            var entries: [SourceEntry] = []
+    private nonisolated static func buildArchive(
+        playlistCount: Int,
+        progress: (Int, Int, Int64, Int64, String) -> Void
+    ) throws -> (url: URL, fileCount: Int, leftOut: [String]) {
+        let fm = FileManager.default
+        removeOldBackupFiles(olderThan: 0)
+        try fm.createDirectory(at: backupFolder, withIntermediateDirectories: true)
 
-            func collectDirectory(_ dirURL: URL, prefix: String) {
-                guard fm.fileExists(atPath: dirURL.path),
-                      let enumerator = fm.enumerator(
-                          at: dirURL,
-                          includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                          options: [.skipsHiddenFiles]
-                      ) else { return }
-                let basePath = dirURL.standardizedFileURL.path
-                while let fileURL = enumerator.nextObject() as? URL {
-                    let std = fileURL.standardizedFileURL
-                    guard (try? std.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-                    let rel = String(std.path.dropFirst(basePath.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                    guard !rel.isEmpty else { continue }
-                    let rootComponent = rel.split(separator: "/").first.map(String.init)
-                    if prefix == "media" && (rootComponent == "Inbox" || rootComponent == "huggingface") {
-                        continue
-                    }
-                    let size = Int64((try? std.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                    entries.append(SourceEntry(diskURL: std, archivePath: "\(prefix)/\(rel)", byteSize: size))
-                }
+        // Playlists, likes, covers and lyrics go in first.
+        let library = LibraryRestore.appLibrary
+        var sources: [BackupArchive.Source] = []
+        func add(_ url: URL, as path: String) {
+            let size = ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            sources.append(.init(diskURL: url, archivePath: path, byteSize: size))
+        }
+        for name in LibraryRestore.recordFiles {
+            let url = library.appSupport.appendingPathComponent(name)
+            if fm.fileExists(atPath: url.path) { add(url, as: "metadata/\(name)") }
+        }
+        for folder in LibraryRestore.recordFolders {
+            let url = library.appSupport.appendingPathComponent(folder, isDirectory: true)
+            for path in LibraryRestore.files(in: url) {
+                add(url.appendingPathComponent(path), as: "metadata/\(folder)/\(path)")
             }
+        }
+        for path in LibraryRestore.files(in: library.documents) {
+            let top = path.split(separator: "/", maxSplits: 1).first.map(String.init) ?? path
+            if LibraryRestore.ignoredFolders.contains(top) { continue }
+            add(library.documents.appendingPathComponent(path), as: "media/\(path)")
+        }
 
-            collectDirectory(docsURL, prefix: "media")
+        let total = sources.reduce(Int64(0)) { $0 + $1.byteSize }
+        try BackupArchive.requireFreeSpace(total, at: backupFolder)
 
-            let metaFiles = [
-                "playlists.json",
-                "library_state.json",
-                "shazam_fingerprints.json",
-                "whole_song_ai_state.json"
-            ]
-            for name in metaFiles {
-                let u = appSupportURL.appendingPathComponent(name)
-                if fm.fileExists(atPath: u.path) {
-                    let size = Int64((try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                    entries.append(SourceEntry(diskURL: u, archivePath: "metadata/\(name)", byteSize: size))
-                }
-            }
-            collectDirectory(appSupportURL.appendingPathComponent("Covers", isDirectory: true), prefix: "metadata/Covers")
-            collectDirectory(appSupportURL.appendingPathComponent("LyricsCache", isDirectory: true), prefix: "metadata/LyricsCache")
-
-            // Write manifest into temp and include it
-            let totalSizeBytes = entries.reduce(Int64(0)) { $0 + $1.byteSize }
-            let manifestURL = fm.temporaryDirectory.appendingPathComponent("musejrm_manifest_\(UUID().uuidString).json")
+        let unfinished = backupFolder.appendingPathComponent("unfinished-\(UUID().uuidString)")
+        let manifestURL = backupFolder.appendingPathComponent("manifest-\(UUID().uuidString).json")
+        defer {
+            try? fm.removeItem(at: unfinished)
+            try? fm.removeItem(at: manifestURL)
+        }
+        let leftOut = try BackupArchive.write(sources, to: unfinished, last: { leftOut in
             let manifest = LibraryBackupManifest(
-                formatVersion: 1,
+                formatVersion: 2,
                 appName: "MuseJRM",
                 createdAt: .now,
-                mediaCount: entries.filter { $0.archivePath.hasPrefix("media/") }.count,
-                playlistCount: 0,
-                totalBytes: totalSizeBytes
+                mediaCount: sources.filter { $0.archivePath.hasPrefix("media/") }.count
+                    - leftOut.filter { $0.hasPrefix("media/") }.count,
+                playlistCount: playlistCount,
+                totalBytes: total
             )
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
-            if let manifestData = try? encoder.encode(manifest) {
-                try? manifestData.write(to: manifestURL)
-                entries.append(SourceEntry(diskURL: manifestURL, archivePath: "metadata/manifest.json", byteSize: Int64(manifestData.count)))
-            }
-            defer { try? fm.removeItem(at: manifestURL) }
+            let data = try encoder.encode(manifest)
+            try data.write(to: manifestURL)
+            return .init(diskURL: manifestURL, archivePath: LibraryRestore.manifestPath, byteSize: Int64(data.count))
+        }) { index, bytesDone, name in
+            progress(index, sources.count, bytesDone, total, name)
+        }
 
-            let df = DateFormatter()
-            df.dateFormat = "yyyy-MM-dd_HHmm"
-            let backupDir = fm.temporaryDirectory.appendingPathComponent("MuseJRMBackups", isDirectory: true)
-            try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
-            // Remove older temp backup bundles so repeated exports don't fill phone storage
-            if let oldFiles = try? fm.contentsOfDirectory(at: backupDir, includingPropertiesForKeys: nil) {
-                for old in oldFiles { try? fm.removeItem(at: old) }
-            }
-            let outURL = backupDir.appendingPathComponent("MuseJRM-Backup-\(df.string(from: .now)).zip")
+        // Read it back before calling it ready.
+        let contents = try BackupArchive.readContents(of: unfinished)
+        let fileCount = sources.count - leftOut.count
+        guard !contents.isMissingFiles, contents.entries.count == fileCount + 1 else {
+            throw BackupArchive.ArchiveError.notABackup
+        }
 
-            try StreamingZipArchive.writeStoreZip(entries: entries, to: outURL) { done, total, bytesDone, bytesAll, label in
-                progressHandler(done, total, bytesDone, bytesAll, label)
-            }
-            return outURL
-        }.value
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd_HHmm"
+        let finished = backupFolder.appendingPathComponent("MuseJRM-Backup-\(df.string(from: .now)).zip")
+        try fm.moveItem(at: unfinished, to: finished)
+        return (finished, fileCount, leftOut)
     }
+}
 
-    // MARK: - Streaming Restore
+extension LibraryRestore {
+    static let appLibrary = LibraryRestore(
+        documents: MediaItem.documentsDirectory,
+        appSupport: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    )
 
-    private nonisolated static func extractBackupStreaming(
-        archiveURL: URL,
-        documentsURL: URL,
-        appSupportURL: URL,
-        replaceExisting: Bool,
-        progressHandler: @escaping @Sendable (Int, Int, String) -> Void
-    ) throws -> Int {
-        let fm = FileManager.default
-        let handle = try FileHandle(forReadingFrom: archiveURL)
-        defer { try? handle.close() }
+    /// Runs once, before anything that belongs to the library is read.
+    static let recoverAtLaunch: Bool = {
+        let didUndo = appLibrary.recoverIfInterrupted()
+        if didUndo { DebugLogBuffer.shared.append("MJRM a restore was cut off, the previous library was put back") }
+        return didUndo
+    }()
+}
 
-        let attrs = try fm.attributesOfItem(atPath: archiveURL.path)
-        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        guard fileSize >= 22 else {
-            throw ZipExtractorError.invalidArchive
-        }
+/// Lets a progress update through at most ten times a second.
+private final class ProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = Date.distantPast
 
-        let tailSize = min(fileSize, 66_000)
-        try handle.seek(toOffset: fileSize - tailSize)
-        let tailData = try handle.readToEnd() ?? Data()
-        guard let eocdLocalOffset = findEOCD(in: tailData) else {
-            throw ZipExtractorError.invalidArchive
-        }
-
-        let totalEntries = Int(readU16(tailData, eocdLocalOffset + 10))
-        let cdSize = Int(readU32(tailData, eocdLocalOffset + 12))
-        let cdOffset = UInt64(readU32(tailData, eocdLocalOffset + 16))
-        guard cdOffset + UInt64(cdSize) <= fileSize else {
-            throw ZipExtractorError.invalidArchive
-        }
-
-        try handle.seek(toOffset: cdOffset)
-        let cdData = try handle.read(upToCount: cdSize) ?? Data()
-
-        struct CentralEntry {
-            let path: String
-            let method: UInt16
-            let compressedSize: UInt32
-            let uncompressedSize: UInt32
-            let localHeaderOffset: UInt64
-        }
-
-        var parsed: [CentralEntry] = []
-        var cursor = 0
-        for _ in 0..<totalEntries {
-            guard cursor + 46 <= cdData.count, readU32(cdData, cursor) == 0x02014b50 else { break }
-            let method = readU16(cdData, cursor + 10)
-            let compSize = readU32(cdData, cursor + 20)
-            let uncompSize = readU32(cdData, cursor + 24)
-            let nameLen = Int(readU16(cdData, cursor + 28))
-            let extraLen = Int(readU16(cdData, cursor + 30))
-            let commentLen = Int(readU16(cdData, cursor + 32))
-            let localOff = UInt64(readU32(cdData, cursor + 42))
-            let nameStart = cursor + 46
-            let nameEnd = nameStart + nameLen
-            guard nameEnd <= cdData.count else { break }
-            let name = String(data: cdData[nameStart..<nameEnd], encoding: .utf8) ?? ""
-            cursor = nameEnd + extraLen + commentLen
-            if name.isEmpty || name.hasSuffix("/") || name.hasPrefix("__MACOSX/") || name.contains("..") {
-                continue
-            }
-            parsed.append(CentralEntry(
-                path: name,
-                method: method,
-                compressedSize: compSize,
-                uncompressedSize: uncompSize,
-                localHeaderOffset: localOff
-            ))
-        }
-
-        guard !parsed.isEmpty else {
-            throw ZipExtractorError.invalidArchive
-        }
-
-        if replaceExisting {
-            let docsContents = (try? fm.contentsOfDirectory(at: documentsURL, includingPropertiesForKeys: nil)) ?? []
-            for item in docsContents {
-                let name = item.lastPathComponent
-                if name == "Inbox" || name == "huggingface" { continue }
-                try? fm.removeItem(at: item)
-            }
-            try? fm.removeItem(at: appSupportURL.appendingPathComponent("Covers", isDirectory: true))
-            try? fm.removeItem(at: appSupportURL.appendingPathComponent("LyricsCache", isDirectory: true))
-        }
-
-        var restored = 0
-        let docsRoot = documentsURL.standardizedFileURL.path
-        let appRoot = appSupportURL.standardizedFileURL.path
-
-        for (idx, item) in parsed.enumerated() {
-            try Task.checkCancellation()
-            progressHandler(idx, parsed.count, "Restoring \(URL(fileURLWithPath: item.path).lastPathComponent)...")
-
-            let destURL: URL?
-            if item.path.hasPrefix("media/") {
-                let rel = String(item.path.dropFirst("media/".count))
-                let parts = rel.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
-                guard !parts.isEmpty else { continue }
-                let candidate = parts.reduce(documentsURL) { $0.appendingPathComponent($1) }.standardizedFileURL
-                destURL = candidate.path.hasPrefix(docsRoot + "/") ? candidate : nil
-            } else if item.path.hasPrefix("metadata/") {
-                let rel = String(item.path.dropFirst("metadata/".count))
-                if rel == "manifest.json" { continue }
-                let parts = rel.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
-                guard !parts.isEmpty else { continue }
-                let candidate = parts.reduce(appSupportURL) { $0.appendingPathComponent($1) }.standardizedFileURL
-                destURL = candidate.path.hasPrefix(appRoot + "/") ? candidate : nil
-            } else {
-                // Plain ZIP of songs/videos dropped into Documents
-                let parts = item.path.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
-                guard !parts.isEmpty else { continue }
-                let candidate = parts.reduce(documentsURL) { $0.appendingPathComponent($1) }.standardizedFileURL
-                destURL = candidate.path.hasPrefix(docsRoot + "/") ? candidate : nil
-            }
-
-            guard let targetURL = destURL else { continue }
-            if !replaceExisting && fm.fileExists(atPath: targetURL.path) {
-                continue
-            }
-
-            try handle.seek(toOffset: item.localHeaderOffset)
-            let localHeader = try handle.read(upToCount: 30) ?? Data()
-            guard localHeader.count == 30, readU32(localHeader, 0) == 0x04034b50 else { continue }
-            let localNameLen = Int(readU16(localHeader, 26))
-            let localExtraLen = Int(readU16(localHeader, 28))
-            let payloadOffset = item.localHeaderOffset + 30 + UInt64(localNameLen + localExtraLen)
-
-            try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: targetURL.path) {
-                try fm.removeItem(at: targetURL)
-            }
-
-            try handle.seek(toOffset: payloadOffset)
-
-            if item.method == 0 {
-                // Stream payload in 256 KB chunks directly to disk
-                fm.createFile(atPath: targetURL.path, contents: nil)
-                let outHandle = try FileHandle(forWritingTo: targetURL)
-                defer { try? outHandle.close() }
-                var remaining = Int64(item.uncompressedSize)
-                while remaining > 0 {
-                    let chunkCount = Int(min(remaining, 262_144))
-                    guard let chunk = try handle.read(upToCount: chunkCount), !chunk.isEmpty else { break }
-                    try outHandle.write(contentsOf: chunk)
-                    remaining -= Int64(chunk.count)
-                }
-                restored += 1
-            } else if item.method == 8 {
-                let compData = try handle.read(upToCount: Int(item.compressedSize)) ?? Data()
-                let cap = max(Int(item.uncompressedSize), 1024)
-                var outData = Data(count: cap)
-                let decoded = compData.withUnsafeBytes { srcRaw -> Int in
-                    guard let src = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                    return outData.withUnsafeMutableBytes { dstRaw -> Int in
-                        guard let dst = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                        return compression_decode_buffer(dst, cap, src, compData.count, nil, COMPRESSION_ZLIB)
-                    }
-                }
-                guard decoded > 0 || item.uncompressedSize == 0 else {
-                    throw ZipExtractorError.decompressionFailed
-                }
-                outData.count = item.uncompressedSize == 0 ? 0 : decoded
-                try outData.write(to: targetURL, options: [.atomic])
-                restored += 1
-            }
-        }
-        return restored
-    }
-
-    // MARK: - Streaming STORE ZIP Writer
-
-    private enum StreamingZipArchive {
-        private struct CentralDirectoryEntry {
-            let nameData: Data
-            let crc32: UInt32
-            let byteSize: UInt32
-            let localHeaderOffset: UInt32
-        }
-
-        static func writeStoreZip(
-            entries: [SourceEntry],
-            to destinationURL: URL,
-            progress: (Int, Int, Int64, Int64, String) -> Void
-        ) throws {
-            let fm = FileManager.default
-            if fm.fileExists(atPath: destinationURL.path) {
-                try fm.removeItem(at: destinationURL)
-            }
-            fm.createFile(atPath: destinationURL.path, contents: nil)
-            let out = try FileHandle(forWritingTo: destinationURL)
-            defer { try? out.close() }
-
-            let allBytes = entries.reduce(Int64(0)) { $0 + $1.byteSize }
-            var writtenBytes: Int64 = 0
-            var currentOffset: UInt64 = 0
-            var centralDir: [CentralDirectoryEntry] = []
-
-            for (index, entry) in entries.enumerated() {
-                try Task.checkCancellation()
-                let nameData = Data(entry.archivePath.utf8)
-                guard currentOffset <= UInt64(UInt32.max - 1024),
-                      entry.byteSize <= Int64(UInt32.max) else {
-                    continue
-                }
-                let localHeaderOffset = UInt32(currentOffset)
-                let size32 = UInt32(entry.byteSize)
-
-                progress(index, entries.count, writtenBytes, allBytes, "Packing \(entry.diskURL.lastPathComponent)...")
-
-                // Compute CRC32 in chunks without loading video into memory
-                let crc = try computeCRC32Streaming(of: entry.diskURL)
-
-                var localHeader = Data()
-                appendU32(&localHeader, 0x04034b50) // Local file header signature
-                appendU16(&localHeader, 20)         // Version needed
-                appendU16(&localHeader, 0x0800)     // UTF-8 filename flag
-                appendU16(&localHeader, 0)          // Method: 0 (STORE)
-                appendU16(&localHeader, 0)          // Mod time
-                appendU16(&localHeader, 0)          // Mod date
-                appendU32(&localHeader, crc)
-                appendU32(&localHeader, size32)
-                appendU32(&localHeader, size32)
-                appendU16(&localHeader, UInt16(nameData.count))
-                appendU16(&localHeader, 0)          // Extra length
-                localHeader.append(nameData)
-
-                try out.write(contentsOf: localHeader)
-                currentOffset += UInt64(localHeader.count)
-
-                let inHandle = try FileHandle(forReadingFrom: entry.diskURL)
-                defer { try? inHandle.close() }
-                while let chunk = try inHandle.read(upToCount: 262_144), !chunk.isEmpty {
-                    try Task.checkCancellation()
-                    try out.write(contentsOf: chunk)
-                    currentOffset += UInt64(chunk.count)
-                    writtenBytes += Int64(chunk.count)
-                    progress(index, entries.count, writtenBytes, allBytes, "Backing up \(entry.diskURL.lastPathComponent)...")
-                }
-
-                centralDir.append(CentralDirectoryEntry(
-                    nameData: nameData,
-                    crc32: crc,
-                    byteSize: size32,
-                    localHeaderOffset: localHeaderOffset
-                ))
-            }
-
-            let centralDirOffset = UInt32(min(currentOffset, UInt64(UInt32.max)))
-            var centralDirData = Data()
-            for item in centralDir {
-                appendU32(&centralDirData, 0x02014b50)
-                appendU16(&centralDirData, 20)
-                appendU16(&centralDirData, 20)
-                appendU16(&centralDirData, 0x0800)
-                appendU16(&centralDirData, 0)
-                appendU16(&centralDirData, 0)
-                appendU16(&centralDirData, 0)
-                appendU32(&centralDirData, item.crc32)
-                appendU32(&centralDirData, item.byteSize)
-                appendU32(&centralDirData, item.byteSize)
-                appendU16(&centralDirData, UInt16(item.nameData.count))
-                appendU16(&centralDirData, 0)
-                appendU16(&centralDirData, 0)
-                appendU16(&centralDirData, 0)
-                appendU16(&centralDirData, 0)
-                appendU32(&centralDirData, 0)
-                appendU32(&centralDirData, item.localHeaderOffset)
-                centralDirData.append(item.nameData)
-            }
-            try out.write(contentsOf: centralDirData)
-
-            var eocd = Data()
-            appendU32(&eocd, 0x06054b50)
-            appendU16(&eocd, 0)
-            appendU16(&eocd, 0)
-            appendU16(&eocd, UInt16(min(centralDir.count, Int(UInt16.max))))
-            appendU16(&eocd, UInt16(min(centralDir.count, Int(UInt16.max))))
-            appendU32(&eocd, UInt32(centralDirData.count))
-            appendU32(&eocd, centralDirOffset)
-            appendU16(&eocd, 0)
-            try out.write(contentsOf: eocd)
-        }
-
-        private static let crcTable: [UInt32] = (0..<256).map { i -> UInt32 in
-            var c = UInt32(i)
-            for _ in 0..<8 {
-                c = (c & 1) != 0 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1)
-            }
-            return c
-        }
-
-        private static func computeCRC32Streaming(of url: URL) throws -> UInt32 {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            var crc: UInt32 = 0xFFFFFFFF
-            while let chunk = try handle.read(upToCount: 262_144), !chunk.isEmpty {
-                for byte in chunk {
-                    let idx = Int((crc ^ UInt32(byte)) & 0xFF)
-                    crc = (crc >> 8) ^ crcTable[idx]
-                }
-            }
-            return crc ^ 0xFFFFFFFF
-        }
-
-        private static func appendU16(_ data: inout Data, _ value: UInt16) {
-            var le = value.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-        }
-
-        private static func appendU32(_ data: inout Data, _ value: UInt32) {
-            var le = value.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-        }
-    }
-
-    private nonisolated static func findEOCD(in data: Data) -> Int? {
-        guard data.count >= 22 else { return nil }
-        for i in stride(from: data.count - 22, through: 0, by: -1) {
-            if readU32(data, i) == 0x06054b50 { return i }
-        }
-        return nil
-    }
-
-    private nonisolated static func readU16(_ data: Data, _ offset: Int) -> UInt16 {
-        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
-    }
-
-    private nonisolated static func readU32(_ data: Data, _ offset: Int) -> UInt32 {
-        UInt32(data[offset])
-            | (UInt32(data[offset + 1]) << 8)
-            | (UInt32(data[offset + 2]) << 16)
-            | (UInt32(data[offset + 3]) << 24)
+    func isDue() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = Date()
+        guard now.timeIntervalSince(last) >= 0.1 else { return false }
+        last = now
+        return true
     }
 }

@@ -6,7 +6,6 @@ struct LibraryBackupSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var backupService = LibraryBackupService.shared
-    @State private var exportedDocument: ZipBackupFileDocument?
     @State private var showExporter = false
     @State private var showRestoreImporter = false
     @State private var pendingRestoreURL: URL?
@@ -34,14 +33,12 @@ struct LibraryBackupSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .fileExporter(
-                isPresented: $showExporter,
-                document: exportedDocument,
-                contentType: .zip,
-                defaultFilename: backupService.latestBackupURL?.deletingPathExtension().lastPathComponent ?? "MuseJRM-Backup"
-            ) { result in
-                if case .success(let savedURL) = result {
-                    mediaManager.statusMessage = "Saved backup: \(savedURL.lastPathComponent)"
+            .sheet(isPresented: $showExporter) {
+                if let url = backupService.latestBackupURL {
+                    BackupExportPicker(fileURL: url) { savedURL in
+                        mediaManager.statusMessage = "Saved backup: \(savedURL.lastPathComponent)"
+                    }
+                    .ignoresSafeArea()
                 }
             }
             .fileImporter(
@@ -73,7 +70,7 @@ struct LibraryBackupSheet: View {
                     pendingRestoreURL = nil
                 }
             } message: {
-                Text("Merge keeps any newer songs you downloaded and restores everything missing. Replace resets your library to the backup snapshot.")
+                Text("Merge keeps everything you have and adds what's missing, including playlists and likes. Replace makes your library match the backup and removes anything newer.")
             }
             .sheet(isPresented: $showWiFiTransferSheet) {
                 WiFiTransferView()
@@ -142,9 +139,7 @@ struct LibraryBackupSheet: View {
             } else {
                 Button {
                     Task {
-                        if let url = await backupService.createFullBackup() {
-                            exportedDocument = ZipBackupFileDocument(fileURL: url)
-                        }
+                        await backupService.createFullBackup()
                     }
                 } label: {
                     Label("Create Full Backup (.zip)", systemImage: "archivebox.fill")
@@ -155,7 +150,6 @@ struct LibraryBackupSheet: View {
 
             if let backupURL = backupService.latestBackupURL, !backupService.isWorking {
                 Button {
-                    exportedDocument = ZipBackupFileDocument(fileURL: backupURL)
                     showExporter = true
                 } label: {
                     Label("Save to Files / iCloud / USB Drive", systemImage: "folder.badge.plus")
@@ -166,11 +160,7 @@ struct LibraryBackupSheet: View {
                 }
             }
 
-            if let err = backupService.lastError {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
+            if !backupService.lastRunWasRestore { problemText }
         } header: {
             Text("Export Full Archive")
         } footer: {
@@ -184,9 +174,19 @@ struct LibraryBackupSheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     ProgressView(value: backupService.progress)
                         .progressViewStyle(.linear)
-                    Text(backupService.statusText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        Text(backupService.statusText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        if backupService.canCancel {
+                            Button("Cancel", role: .destructive) {
+                                backupService.cancelActiveOperation()
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                    }
                 }
                 .padding(.vertical, 4)
             } else {
@@ -199,6 +199,8 @@ struct LibraryBackupSheet: View {
                 .disabled(backupService.isWorking)
             }
 
+            if backupService.lastRunWasRestore { problemText }
+
             Button {
                 showWiFiTransferSheet = true
             } label: {
@@ -206,6 +208,22 @@ struct LibraryBackupSheet: View {
             }
         } header: {
             Text("Restore & Computer Sync")
+        } footer: {
+            Text("The whole backup is unpacked and checked before anything changes, so your phone needs free space for the songs being added.")
+        }
+    }
+
+    @ViewBuilder
+    private var problemText: some View {
+        if let error = backupService.lastError {
+            Text(error)
+                .font(.caption)
+                .foregroundStyle(.red)
+        }
+        if let warning = backupService.lastWarning {
+            Text(warning)
+                .font(.caption)
+                .foregroundStyle(.orange)
         }
     }
 
@@ -262,19 +280,31 @@ struct LibraryBackupSheet: View {
     }
 }
 
-struct ZipBackupFileDocument: FileDocument {
-    static var readableContentTypes: [UTType] { [.zip] }
+/// Saves the backup to a place the person picks. The system copies the file itself, so a backup of many gigabytes never
+/// has to fit in memory.
+private struct BackupExportPicker: UIViewControllerRepresentable {
     let fileURL: URL
+    let onSaved: (URL) -> Void
 
-    init(fileURL: URL) {
-        self.fileURL = fileURL
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forExporting: [fileURL], asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
     }
 
-    init(configuration: ReadConfiguration) throws {
-        throw CocoaError(.fileReadUnsupportedScheme)
-    }
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
 
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        try FileWrapper(url: fileURL, options: .immediate)
+    func makeCoordinator() -> Coordinator { Coordinator(onSaved: onSaved) }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let onSaved: (URL) -> Void
+
+        init(onSaved: @escaping (URL) -> Void) {
+            self.onSaved = onSaved
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first { onSaved(url) }
+        }
     }
 }

@@ -75,7 +75,7 @@ final class MediaManager {
         var userEditedAt: Date?
     }
 
-    private struct LibraryPersistedState: Codable, Sendable {
+    struct LibraryPersistedState: Codable, Sendable {
         var likedPaths: [String] = []
         var recentPaths: [String] = []
         var upNextPaths: [String] = []
@@ -437,6 +437,7 @@ final class MediaManager {
         setupForegroundTracking()
         setupRemoteCommands()
         setupEqualizerCallbacks()
+        _ = LibraryRestore.recoverAtLaunch
         loadPlaylists()
         loadPlaylistCovers()
         loadLibraryState()
@@ -7459,9 +7460,88 @@ final class MediaManager {
         albumsByPath.removeAll()
         metadataLoadedPaths.removeAll()
         thumbnails.removeAll()
+        playlistCovers.removeAll()
         loadPlaylists()
+        loadPlaylistCovers()
         loadLibraryState()
         loadLocalFiles()
+    }
+
+    // MARK: - Restoring a backup
+
+    nonisolated static func canLoadRecord(name: String, data: Data) -> Bool {
+        name == "playlists.json"
+            ? (try? JSONDecoder().decode([Playlist].self, from: data)) != nil
+            : (try? JSONDecoder().decode(LibraryPersistedState.self, from: data)) != nil
+    }
+
+    /// Moves a restored library into place without a delayed save writing the old playlists and likes over it.
+    @MainActor
+    func installRestoredLibrary(replacing: Bool, records: [String: Data], moveFiles: () throws -> Void) throws {
+        // Saves whatever is pending and waits for it, so nothing is left to write during the move.
+        flushStateBeforeTermination()
+        try moveFiles()
+        if replacing {
+            reloadAllFromDisk()
+            MusicPlayerShortcuts.updateAppShortcutParameters()
+            return
+        }
+        let decoder = JSONDecoder()
+        if let data = records["library_state.json"], let backup = try? decoder.decode(LibraryPersistedState.self, from: data) {
+            let merged = Self.merging(backup, into: snapshotLibraryState())
+            likedPaths = Set(merged.likedPaths)
+            recentPaths = merged.recentPaths
+            customMetadataByPath = merged.customMetadataByPath
+            listeningHistory = merged.listeningHistory ?? []
+            lastPlayedAtByPath = merged.lastPlayedAtByPath ?? [:]
+            videoIDIndexValid = false
+        }
+        if let data = records["playlists.json"], let backup = try? decoder.decode([Playlist].self, from: data) {
+            playlists = Self.merging(backup, into: playlists)
+            loadPlaylistCovers()
+        }
+        loadLocalFiles()
+        flushStateBeforeTermination()
+        scheduleSpotlightReindex()
+        MusicPlayerShortcuts.updateAppShortcutParameters()
+    }
+
+    /// Adds the backup's playlists, and the songs missing from the ones that are still here. Nothing is taken out.
+    nonisolated static func merging(_ backup: [Playlist], into current: [Playlist]) -> [Playlist] {
+        var merged = current
+        for playlist in backup {
+            guard let index = merged.firstIndex(where: { $0.id == playlist.id })
+                ?? merged.firstIndex(where: { $0.name.caseInsensitiveCompare(playlist.name) == .orderedSame }) else {
+                merged.append(playlist)
+                continue
+            }
+            // Older playlists list a song by its file name alone instead of its full path.
+            var present = Set(merged[index].itemFileNames)
+            present.formUnion(merged[index].itemFileNames.map { ($0 as NSString).lastPathComponent })
+            for path in playlist.itemFileNames where !merged[index].itemFileNames.contains(path) {
+                if !path.contains("/"), present.contains(path) { continue }
+                merged[index].itemFileNames.append(path)
+            }
+            if merged[index].customCoverFileName == nil { merged[index].customCoverFileName = playlist.customCoverFileName }
+        }
+        return merged
+    }
+
+    /// Adds the backup's likes, song details and history. What's set now wins where both have something, and the
+    /// queue stays as it is.
+    nonisolated static func merging(_ backup: LibraryPersistedState, into current: LibraryPersistedState) -> LibraryPersistedState {
+        var merged = current
+        merged.likedPaths = Array(Set(current.likedPaths).union(backup.likedPaths))
+        let recent = Set(current.recentPaths)
+        merged.recentPaths = Array((current.recentPaths + backup.recentPaths.filter { !recent.contains($0) }).prefix(2000))
+        merged.customMetadataByPath.merge(backup.customMetadataByPath) { now, _ in now }
+        merged.lastPlayedAtByPath = (current.lastPlayedAtByPath ?? [:]).merging(backup.lastPlayedAtByPath ?? [:]) { max($0, $1) }
+        let history = current.listeningHistory ?? []
+        let known = Set(history.map(\.id))
+        merged.listeningHistory = Array((history + (backup.listeningHistory ?? []).filter { !known.contains($0.id) })
+            .sorted { $0.playedAt > $1.playedAt }
+            .prefix(35))
+        return merged
     }
 
     /// Saves state asynchronously on `libraryStateSaveQueue` under a background task assertion so

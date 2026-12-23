@@ -158,6 +158,7 @@ final class PlaylistTimeMachineService {
         } else {
             self.autoSnapshotsEnabled = UserDefaults.standard.bool(forKey: Self.autoEnabledKey)
         }
+        _ = LibraryRestore.recoverAtLaunch
         loadFromDisk()
     }
 
@@ -824,11 +825,32 @@ final class PlaylistTimeMachineService {
             return
         }
         storageSizeBytes = Int64(data.count)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode([PlaylistSnapshot].self, from: data) {
+        if let decoded = Self.decodeSnapshots(data) {
             snapshots = decoded.sorted { $0.createdAt > $1.createdAt }
         }
+    }
+
+    static func decodeSnapshots(_ data: Data) -> [PlaylistSnapshot]? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode([PlaylistSnapshot].self, from: data)
+    }
+
+    // MARK: - Restoring a backup
+
+    func reloadFromDisk() {
+        saveTask?.cancel()
+        saveTask = nil
+        loadFromDisk()
+    }
+
+    func addMissing(fromBackup data: Data) {
+        guard let backup = Self.decodeSnapshots(data) else { return }
+        let known = Set(snapshots.map(\.id))
+        let missing = backup.filter { !known.contains($0.id) }
+        guard !missing.isEmpty else { return }
+        snapshots = (snapshots + missing).sorted { $0.createdAt > $1.createdAt }
+        flushDiskSave()
     }
 
     static let shortDateFormatter: DateFormatter = {
