@@ -1132,6 +1132,24 @@ final class TrendingArtistsService {
         return cached.result
     }
 
+    /// Runs both lookups at once and returns as soon as the official one has a match, calling the search off. The
+    /// search's answer is waited for only when there's no official match.
+    nonisolated static func officialFirst<Official: Sendable, Hits: Sendable>(
+        official: @escaping @Sendable () async -> Official?,
+        search: @escaping @Sendable () async -> Hits
+    ) async -> (official: Official?, hits: Hits?) {
+        async let officialTask = official()
+        async let searchTask = search()
+        if let match = await officialTask { return (match, nil) }
+        return (nil, await searchTask)
+    }
+
+    /// Whether an official upload is too long or too short to be the song that was asked for.
+    nonisolated static func isWrongLength(_ found: Double?, expected: Double?) -> Bool {
+        guard let expected, let found, found > 10 else { return false }
+        return found > expected * 1.45 || found > expected + 120 || found < expected * 0.65
+    }
+
     /// The YouTube upload that a tap on a song plays, found with Official Audio lookup and YouTube search in parallel.
     @MainActor
     func findAudioUpload(
@@ -1140,35 +1158,26 @@ final class TrendingArtistsService {
         expectedDurationSeconds: Double?
     ) async -> (videoID: String, durationSeconds: Double?)? {
         let safeExpectedDuration = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
-        async let officialHitTask: (videoID: String, durationSeconds: Double?)? = AppSettings.prefersOfficialAudio
-            ? PlaylistURLImporter.findOfficialAudio(
-                title: title,
-                artist: artist,
-                expectedDurationSeconds: safeExpectedDuration
-            )
-            : nil
-        async let ytHitsTask = PlaylistURLImporter.searchYouTubeTracks(
-            query: "\(artist) \(title) official audio",
-            limit: 8
-        )
-        let (officialHit, ytHits) = await (officialHitTask, ytHitsTask)
-
-        // Prefer official audio if duration matches; otherwise immediately use the already-fetched YouTube search hit.
-        var chosenVideoID: String?
-        var chosenDuration: Double?
-        if let official = officialHit {
-            let durMismatch: Bool = {
-                guard let expected = safeExpectedDuration,
-                      let officialDur = official.durationSeconds, officialDur > 10 else { return false }
-                return officialDur > expected * 1.45 || officialDur > expected + 120 || officialDur < expected * 0.65
-            }()
-            if !durMismatch {
-                chosenVideoID = official.videoID
-                chosenDuration = official.durationSeconds
+        let (official, ytHits) = await Self.officialFirst(
+            official: { () -> (videoID: String, durationSeconds: Double?)? in
+                guard AppSettings.prefersOfficialAudio,
+                      let hit = await PlaylistURLImporter.findOfficialAudio(
+                          title: title,
+                          artist: artist,
+                          expectedDurationSeconds: safeExpectedDuration
+                      ),
+                      !Self.isWrongLength(hit.durationSeconds, expected: safeExpectedDuration) else { return nil }
+                return hit
+            },
+            search: {
+                await PlaylistURLImporter.searchYouTubeTracks(query: "\(artist) \(title) official audio", limit: 8)
             }
-        }
+        )
+
+        var chosenVideoID = official?.videoID
+        var chosenDuration = official?.durationSeconds
         if chosenVideoID == nil,
-           let best = Self.pickBestYouTubeHit(ytHits, title: title, artist: artist, expectedDurationSeconds: safeExpectedDuration) {
+           let best = Self.pickBestYouTubeHit(ytHits ?? [], title: title, artist: artist, expectedDurationSeconds: safeExpectedDuration) {
             chosenVideoID = best.videoID
             chosenDuration = best.durationSeconds
         }

@@ -1861,6 +1861,33 @@ final class MuseJRMTests: XCTestCase {
         )
     }
 
+    func testLookupDoesNotWaitForTheSearchOnceTheOfficialSongIsFound() async {
+        let start = Date()
+        let found = await TrendingArtistsService.officialFirst(
+            official: { () -> String? in "official" },
+            search: { () -> [String] in
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                return ["search"]
+            }
+        )
+        XCTAssertEqual(found.official, "official")
+        XCTAssertNil(found.hits)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+
+        let missed = await TrendingArtistsService.officialFirst(
+            official: { () -> String? in nil },
+            search: { () -> [String] in ["search"] }
+        )
+        XCTAssertNil(missed.official)
+        XCTAssertEqual(missed.hits, ["search"])
+
+        XCTAssertFalse(TrendingArtistsService.isWrongLength(205, expected: 200))
+        XCTAssertFalse(TrendingArtistsService.isWrongLength(nil, expected: 200))
+        XCTAssertFalse(TrendingArtistsService.isWrongLength(400, expected: nil))
+        XCTAssertTrue(TrendingArtistsService.isWrongLength(1500, expected: 760))
+        XCTAssertTrue(TrendingArtistsService.isWrongLength(100, expected: 200))
+    }
+
     func testLongFileIsJoinedFromSeveralPiecesExactly() async throws {
         let song = fakeSong(1_000_001)
         let out = try await streamFromLoopback(.normal, body: song, pieceBytes: 300_000)
