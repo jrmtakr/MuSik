@@ -424,7 +424,11 @@ enum YouTubeStreamResolver {
         let cachedSTS = await stsCache.current()
 
         @Sendable
-        func evaluateCandidate(_ candidate: YouTubeResolvedResult?, forceSkipProbe: Bool = false) async -> Bool {
+        func evaluateCandidate(
+            _ candidate: YouTubeResolvedResult?,
+            forceSkipProbe: Bool = false,
+            probed: [DetectedBrowserMedia]? = nil
+        ) async -> Bool {
             guard !Task.isCancelled, let candidate else { return false }
             if fallbackMeta == nil { fallbackMeta = candidate }
             if let reason = candidate.errorReason, !reason.isEmpty {
@@ -439,11 +443,16 @@ enum YouTubeStreamResolver {
                 workingResults.append(candidate)
                 return true
             }
-            let reachable = await filterReachableStreams(
-                candidate.streams,
-                interactiveFast: interactiveFast,
-                preferAudio: preferAudio
-            )
+            let reachable: [DetectedBrowserMedia]
+            if let probed {
+                reachable = probed
+            } else {
+                reachable = await filterReachableStreams(
+                    candidate.streams,
+                    interactiveFast: interactiveFast,
+                    preferAudio: preferAudio
+                )
+            }
             if !reachable.isEmpty {
                 workingResults.append(
                     YouTubeResolvedResult(
@@ -557,8 +566,10 @@ enum YouTubeStreamResolver {
                     for await (idx, res) in stage1 {
                         if let res { resultsByIndex.append((idx, res)) }
                     }
-                    for (_, res) in resultsByIndex.sorted(by: { $0.0 < $1.0 }) {
-                        _ = await evaluateCandidate(res)
+                    let ordered = resultsByIndex.sorted(by: { $0.0 < $1.0 }).map(\.1)
+                    let probed = skipReachabilityProbe ? nil : await probeAll(ordered.map(\.streams), preferAudio: preferAudio)
+                    for (i, res) in ordered.enumerated() {
+                        _ = await evaluateCandidate(res, probed: probed?[i])
                     }
                 }
             }
@@ -919,6 +930,25 @@ enum YouTubeStreamResolver {
         )
     }
 
+    /// Checks every client's streams at the same time (they used to be checked one client after another).
+    /// Results keep the order of `lists`.
+    static func probeAll(
+        _ lists: [[DetectedBrowserMedia]],
+        preferAudio: Bool,
+        check: @escaping @Sendable ([DetectedBrowserMedia], Bool) async -> [DetectedBrowserMedia] = {
+            await YouTubeStreamResolver.filterReachableStreams($0, preferAudio: $1)
+        }
+    ) async -> [[DetectedBrowserMedia]] {
+        await withTaskGroup(of: (Int, [DetectedBrowserMedia]).self) { group in
+            for (i, list) in lists.enumerated() {
+                group.addTask { (i, await check(list, preferAudio)) }
+            }
+            var out = Array(repeating: [DetectedBrowserMedia](), count: lists.count)
+            for await (i, reachable) in group { out[i] = reachable }
+            return out
+        }
+    }
+
     static func filterReachableStreams(
         _ streams: [DetectedBrowserMedia],
         interactiveFast: Bool = false,
@@ -1068,15 +1098,8 @@ enum YouTubeStreamResolver {
         return URLSession(configuration: config)
     }()
 
-    private static let ephemeralProbeSession: URLSession = {
-        let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
-            timeoutRequest: 4.5,
-            timeoutResource: 5.5,
-            maxConnections: 8,
-            waitsForConnectivity: false
-        )
-        return URLSession(configuration: config)
-    }()
+    /// Probes share the downloader's session, so the connection a probe opens is reused by the download that follows.
+    private static var ephemeralProbeSession: URLSession { WebMediaDownloader.streamingProbeSession }
 
     static func reachabilityProbeMidOffset(forContentLength clen: Int64) -> Int64? {
         guard clen > 1_050_000 else { return nil }
