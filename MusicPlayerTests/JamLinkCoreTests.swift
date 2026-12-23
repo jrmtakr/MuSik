@@ -62,7 +62,12 @@ final class JamLinkCoreTests: XCTestCase {
         XCTAssertEqual(guest.messages, ["play"])
         XCTAssertEqual(host.messages, ["add song"])
         XCTAssertEqual(guest.live.last, "0:42")
-        XCTAssertEqual(guest.core.peerList.first { $0.name == "Host" }?.isDirect, false)
+        XCTAssertEqual(guest.core.peerList.first { $0.name == "Host" }?.reach, .through(bridge.core.selfID))
+        XCTAssertEqual(bridge.core.peerList.map(\.isDirect), [true, true])
+
+        net.sleep(bridge)
+        net.run(30)
+        XCTAssertEqual(guest.core.peerList.map(\.reach), [.lost, .lost])
     }
 
     func testTheJamGoesOnWhenTheHubLeaves() {

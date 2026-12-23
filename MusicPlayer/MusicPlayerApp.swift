@@ -183,6 +183,7 @@ struct MusicPlayerApp: App {
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
                         BackgroundWorkCoordinator.shared.noteScenePhase(isBackground: false)
+                        partyService.appBecameActive()
                         Task {
                             await trendingService.refreshIfDue()
                             trendingService.scheduleDailyMidnightRefresh()

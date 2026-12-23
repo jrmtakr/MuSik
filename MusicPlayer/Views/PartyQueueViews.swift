@@ -334,6 +334,7 @@ struct PartyQueueDetailView: View {
     @State private var showLeaveConfirm = false
     @State private var showQRInviteSheet = false
     @State private var copiedFeedback: String?
+    @State private var inviteLink: String?
 
     private var party: PartyQueueSession? {
         partyService.parties.first(where: { $0.id == partyID })
@@ -403,7 +404,8 @@ struct PartyQueueDetailView: View {
                             }
 
                             Button {
-                                UIPasteboard.general.string = party.inviteLinkString
+                                guard let inviteLink else { return }
+                                UIPasteboard.general.string = inviteLink
                                 copiedFeedback = "Copied Jam invite link"
                             } label: {
                                 Label("Copy Jam Link", systemImage: "link")
@@ -498,8 +500,12 @@ struct PartyQueueDetailView: View {
             }
             partyService.startObservingParty(id: partyID)
         }
-        .onDisappear {
-            partyService.stopObservingParty()
+        .task(id: partyID) {
+            // The link says where this phone is, so it changes with the network.
+            while !Task.isCancelled {
+                inviteLink = partyService.inviteLink(for: partyID)
+                try? await Task.sleep(for: .seconds(inviteLink == nil ? 0.5 : 3))
+            }
         }
         .task(id: copiedFeedback) {
             guard copiedFeedback != nil else { return }
@@ -540,7 +546,7 @@ struct PartyQueueDetailView: View {
                 }
 
                 HStack(spacing: 14) {
-                    if let qrImage = Self.qrCodeImage(for: party.inviteLinkString) {
+                    if let qrImage = inviteLink.flatMap(Self.qrCodeImage) {
                         Button {
                             showQRInviteSheet = true
                         } label: {
@@ -588,13 +594,14 @@ struct PartyQueueDetailView: View {
                     }
                     .buttonStyle(.bordered)
 
-                    ShareLink(item: party.shareMessage) {
+                    ShareLink(item: inviteText(party)) {
                         Label("Invite", systemImage: "square.and.arrow.up")
                             .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.green)
+                    .disabled(inviteLink == nil)
                 }
 
                 if let copiedFeedback {
@@ -897,10 +904,14 @@ struct PartyQueueDetailView: View {
         }
     }
 
+    private func inviteText(_ party: PartyQueueSession) -> String {
+        "Join my Jam \"\(party.name)\" in MuseJRM:\n\(inviteLink ?? "")"
+    }
+
     private func jamQRInviteSheet(_ party: PartyQueueSession) -> some View {
         NavigationStack {
             VStack(spacing: 20) {
-                if let qr = Self.qrCodeImage(for: party.inviteLinkString) {
+                if let qr = inviteLink.flatMap(Self.qrCodeImage) {
                     Image(uiImage: qr)
                         .interpolation(.none)
                         .resizable()
@@ -924,13 +935,14 @@ struct PartyQueueDetailView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 28)
 
-                ShareLink(item: party.shareMessage) {
+                ShareLink(item: inviteText(party)) {
                     Label("Share Invite Link", systemImage: "square.and.arrow.up")
                         .fontWeight(.semibold)
                         .frame(maxWidth: 240)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
+                .disabled(inviteLink == nil)
             }
             .padding()
             .navigationTitle("Invite to Jam")

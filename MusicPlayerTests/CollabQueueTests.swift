@@ -201,70 +201,107 @@ final class CollabQueueTests: XCTestCase {
 
     func testJamSongsReachAFriendAndRemovedOnesStayRemoved() async throws {
         let hostID = makeJam()
-        let code = try jam(hostID).code
-        let topic = PartyQueueService.topicName(forCode: code)
+        var sent: [Data] = []
+        jams.onPublishForTesting = { body, id in if id == hostID { sent.append(body) } }
+        defer { jams.onPublishForTesting = nil }
 
         addToJam("Keep", hostID)
         addToJam("Drop", hostID)
         let dropID = try XCTUnwrap(try jam(hostID).upNext.first { $0.title == "Drop" }?.id)
-        try await waitForMessages(2, topic: topic)
+        try await waitUntil { sent.count >= 2 }
         jams.removeEntry(dropID, from: hostID)
-        try await waitForMessages(3, topic: topic)
+        XCTAssertEqual(sent.count, 3)
 
-        // The host hearing its own messages back must not duplicate or resurrect anything.
-        await jams.refreshParty(id: hostID)
-        await jams.refreshParty(id: hostID)
+        // Hearing its own messages back must not duplicate or resurrect anything.
+        for body in sent + sent { jams.receiveForTesting(body, partyID: hostID, evenOwn: true) }
         XCTAssertEqual(try jam(hostID).upNext.map(\.title), ["Keep"])
 
-        // A second session on the same code only knows what came through the relay.
-        let friendID = makeJam(code: code)
-        await jams.refreshParty(id: friendID)
+        // A friend's phone only knows what came over the link, in whatever order.
+        let friendID = makeJam()
+        for body in sent.reversed() { jams.receiveForTesting(body, partyID: friendID, evenOwn: true) }
         XCTAssertEqual(try jam(friendID).upNext.map(\.title), ["Keep"])
     }
 
-    func testJamAdvancesToNextSongFromAFriendsMessage() async throws {
+    private func waitUntil(_ done: () -> Bool) async throws {
+        for _ in 0..<100 where !done() { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertTrue(done())
+    }
+
+    private func friendSends(_ event: [String: Any], to id: UUID) throws {
+        let all: [String: Any] = [
+            "id": UUID().uuidString,
+            "senderID": "friend",
+            "senderName": "Friend",
+            "timestamp": Date().timeIntervalSince1970
+        ]
+        let data = try JSONSerialization.data(withJSONObject: all.merging(event) { $1 })
+        jams.receiveForTesting(data, partyID: id)
+    }
+
+    func testJamAdvancesToNextSongFromAFriendsMessage() throws {
         let id = makeJam()
-        let topic = PartyQueueService.topicName(forCode: try jam(id).code)
         addToJam("One", id)
         addToJam("Two", id)
         let first = try XCTUnwrap(try jam(id).upNext.first)
 
-        let event: [String: Any] = [
-            "id": UUID().uuidString,
-            "senderID": "friend",
-            "senderName": "Friend",
-            "timestamp": Date().timeIntervalSince1970,
-            "kind": "startPlaybackEntry",
-            "entryID": first.id.uuidString
-        ]
-        let data = try JSONSerialization.data(withJSONObject: event)
-        FakeRelayProtocol.append(String(decoding: data, as: UTF8.self), topic: topic)
-        await jams.refreshParty(id: id)
+        try friendSends(["kind": "startPlaybackEntry", "entryID": first.id.uuidString], to: id)
 
         XCTAssertEqual(try jam(id).nowPlayingEntry?.id, first.id)
         XCTAssertEqual(try jam(id).upNext.count, 1)
         XCTAssertFalse(try jam(id).upNext.contains { $0.id == first.id })
     }
 
-    func testJamReorderMessageWithRepeatedSongDoesNotCrash() async throws {
+    func testJamReorderMessageWithRepeatedSongDoesNotCrash() throws {
         let id = makeJam()
-        let topic = PartyQueueService.topicName(forCode: try jam(id).code)
         addToJam("One", id)
         addToJam("Two", id)
         let ids = try jam(id).upNext.map(\.id.uuidString)
 
-        let event: [String: Any] = [
-            "id": UUID().uuidString,
-            "senderID": "friend",
-            "senderName": "Friend",
-            "timestamp": Date().timeIntervalSince1970,
-            "kind": "reorderBlendEntries",
-            "orderedEntryIDs": [ids[1], ids[0], ids[1]]
-        ]
-        let data = try JSONSerialization.data(withJSONObject: event)
-        FakeRelayProtocol.append(String(decoding: data, as: UTF8.self), topic: topic)
-        await jams.refreshParty(id: id)
+        try friendSends(["kind": "reorderBlendEntries", "orderedEntryIDs": [ids[1], ids[0], ids[1]]], to: id)
         XCTAssertEqual(Set(try jam(id).upNext.map(\.id.uuidString)), Set(ids))
+    }
+
+    // MARK: - Joining a Jam
+
+    func testInviteLinkOpensTheRightJamWithTheRightKey() async throws {
+        let key = JamSealer.newKey()
+        let invite = JamInvite(key: key, peerID: 42, isReply: false,
+                               endpoints: [try XCTUnwrap(JamEndpoint(bytes: [192, 0, 2, 7], port: 50000))])
+        let text = "Join my Jam \"Friday\" in MuseJRM:\nmusicplayer://jam?code=QQWW-EERR&name=Friday&link=\(invite.encoded)"
+        XCTAssertEqual(PartyQueueService.jamInvite(in: text), invite)
+
+        let joined = await jams.joinParty(input: text)
+        let id = try XCTUnwrap(joined?.id)
+        XCTAssertEqual(try jam(id).name, "Friday")
+        XCTAssertEqual(try jam(id).linkKey, key)
+        XCTAssertFalse(jams.isHost(of: id))
+        XCTAssertEqual(jams.activePartyID, id)
+
+        // Tapping a newer link for the same Jam doesn't make a second one.
+        let again = await jams.joinParty(input: text)
+        XCTAssertEqual(again?.id, id)
+        XCTAssertEqual(jams.parties.filter { $0.code == "QQWWEERR" }.count, 1)
+    }
+
+    func testJoiningWithNothingToConnectToExplainsWhy() async {
+        let byCode = await jams.joinParty(input: "ZZXX-CCVV")
+        XCTAssertNil(byCode)
+        XCTAssertNotNil(jams.lastSyncError)
+
+        let reply = JamInvite(key: JamSealer.newKey(), peerID: 42, isReply: true, endpoints: [])
+        let byReply = await jams.joinParty(input: "musicplayer://jam?code=ZZXX-CCVV&link=\(reply.encoded)")
+        XCTAssertNil(byReply)
+        XCTAssertFalse(jams.parties.contains { $0.code == "ZZXXCCVV" })
+        jams.lastSyncError = nil
+    }
+
+    func testAnOldJamCannotTakeOverTheOneThatIsPlaying() async throws {
+        let playing = await jams.createParty(name: "Playing")
+        let old = makeJam()
+        jams.startObservingParty(id: old)
+        XCTAssertEqual(jams.liveConnectedPartyID, playing.id)
+        jams.leaveParty(id: playing.id)
+        XCTAssertNil(jams.liveConnectedPartyID)
     }
 
     // MARK: - Group Playlist

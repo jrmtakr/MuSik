@@ -58,6 +58,15 @@ struct JamEndpoint: Hashable, Sendable, CustomStringConvertible {
 
 typealias JamPeerID = UInt64
 
+enum JamLinkID {
+    /// The same phone always gets the same short ID, made from the longer one Jams already use.
+    static func make(from senderID: String) -> JamPeerID? {
+        guard !senderID.isEmpty else { return nil }
+        let hash = senderID.uppercased().utf8.reduce(0xcbf2_9ce4_8422_2325 as UInt64) { ($0 ^ UInt64($1)) &* 0x100_0000_01b3 }
+        return max(1, hash)
+    }
+}
+
 /// What an invite link carries: the key to the Jam and where to find the phone that sent it.
 struct JamInvite: Equatable, Sendable {
     static let maxEndpoints = 8
@@ -128,11 +137,18 @@ struct JamSealer {
 }
 
 struct JamLinkedPeer: Equatable, Sendable {
+    enum Reach: Equatable, Sendable {
+        case direct
+        /// This friend's phone passes things along.
+        case through(JamPeerID)
+        case lost
+    }
+
     let id: JamPeerID
     let name: String
-    /// This phone reaches them itself. Otherwise a friend passes things along, or nobody reaches them right now.
-    let isDirect: Bool
-    let roundTrip: TimeInterval?
+    let reach: Reach
+
+    var isDirect: Bool { reach == .direct }
 }
 
 final class JamLinkCore {
@@ -182,6 +198,8 @@ final class JamLinkCore {
         var lastAck: TimeInterval = 0
         var resent: [MessageKey: TimeInterval] = [:]
         var hostClock: (hops: UInt8, offset: TimeInterval)?
+        /// Everyone this phone says it can reach, and over how many phones.
+        var reaches: [JamPeerID: UInt8] = [:]
     }
 
     private struct MessageKey: Hashable {
@@ -323,9 +341,26 @@ final class JamLinkCore {
     var peerList: [JamLinkedPeer] {
         roster.compactMap { id, entry in
             guard id != selfID, !entry.removed else { return nil }
-            let best = bestPath(id)
-            return JamLinkedPeer(id: id, name: entry.name, isDirect: best != nil, roundTrip: best?.rtt)
+            return JamLinkedPeer(id: id, name: entry.name, reach: reach(id))
         }.sorted { $0.id < $1.id }
+    }
+
+    private func reach(_ id: JamPeerID) -> JamLinkedPeer.Reach {
+        if isLinked(id) { return .direct }
+        return reachable()[id].map { .through($0.via) } ?? .lost
+    }
+
+    /// Everyone this phone gets through to. What a phone only reaches through `skipped` is left out, so two phones
+    /// can't each believe the other one still reaches somebody who left.
+    private func reachable(excluding skipped: JamPeerID? = nil) -> [JamPeerID: (hops: UInt8, via: JamPeerID)] {
+        var found: [JamPeerID: (hops: UInt8, via: JamPeerID)] = [:]
+        for id in linkedIDs() where id != skipped {
+            found[id] = (1, id)
+            for (far, hops) in peers[id]!.reaches where far != selfID && far != skipped && hops < 6 {
+                if hops + 1 < found[far]?.hops ?? 255 { found[far] = (hops + 1, id) }
+            }
+        }
+        return found
     }
 
     var hasDirectLink: Bool { !linkedIDs().isEmpty }
@@ -448,6 +483,12 @@ final class JamLinkCore {
             w.u64(source)
             w.u32(log.have)
         }
+        let others = reachable(excluding: id).prefix(30)
+        w.u8(UInt8(others.count))
+        for (far, how) in others {
+            w.u64(far)
+            w.u8(how.hops)
+        }
         transmit(w, key)
     }
 
@@ -460,6 +501,14 @@ final class JamLinkCore {
             guard let source = r.u64(), let have = r.u32() else { return }
             theirs[source] = have
         }
+        var reaches: [JamPeerID: UInt8] = [:]
+        for _ in 0..<(r.u8() ?? 0) {
+            guard let far = r.u64(), let hops = r.u8() else { return }
+            reaches[far] = hops
+        }
+        let changed = peers[sender]!.reaches != reaches
+        peers[sender]!.reaches = reaches
+        defer { if changed { onPeersChanged() } }
 
         peers[sender]!.paths[key]!.echo = (stamp, now)
         peers[sender]!.hostClock = hops < 8 ? (hops, hostOffset) : nil

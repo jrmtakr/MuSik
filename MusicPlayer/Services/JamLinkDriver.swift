@@ -54,6 +54,8 @@ final class JamLinkDriver: @unchecked Sendable {
     var onMessage: (Data) -> Void = { _ in }
     var onLive: (Data) -> Void = { _ in }
     var onPeersChanged: ([JamLinkedPeer]) -> Void = { _ in }
+    /// Invites made before this no longer lead here.
+    var onAddressesChanged: () -> Void = {}
 
     private static let wifiPort = 0
     private static let mobilePort = 1
@@ -99,6 +101,7 @@ final class JamLinkDriver: @unchecked Sendable {
     func publish(_ body: Data) { queue.async { self.core.publish(body, now: JamClock.now) } }
     func publishLive(_ body: Data) { queue.async { self.core.publishLive(body, now: JamClock.now) } }
     func rename(_ name: String) { queue.async { self.core.rename(name, now: JamClock.now) } }
+    func nudge() { queue.async { self.core.nudge(now: JamClock.now) } }
     func remove(_ id: JamPeerID) { queue.async { self.core.remove(id, now: JamClock.now) } }
 
     /// How far the host's clock is ahead of this phone's `JamClock`.
@@ -109,8 +112,9 @@ final class JamLinkDriver: @unchecked Sendable {
         queue.sync { JamInvite(key: key, peerID: core.selfID, isReply: isReply, endpoints: core.ownEndpoints) }
     }
 
+    /// Says goodbye and closes. The short wait lets the last messages out.
     func stop() {
-        queue.async { [self] in
+        queue.asyncAfter(deadline: .now() + 2.5) { [self] in
             guard !closed else { return }
             closed = true
             core.leave(now: JamClock.now)
@@ -181,6 +185,7 @@ final class JamLinkDriver: @unchecked Sendable {
             if let v4 = mobile.ownAddress(ipv6: false), v4.isPublic { list.append(v4) }
         }
         core.setLocalEndpoints(list, now: JamClock.now)
+        onAddressesChanged()
     }
 
     // MARK: - Asking the home router to let friends in (NAT-PMP, RFC 6886)

@@ -9,7 +9,7 @@ func net(_ r: String, _ m: String) -> JamLinkDriver.Network {
   .init(router: r == "-" ? nil : JamEndpoint(bytes: r.split(separator: ".").map { UInt8($0)! }, port: 1), mobileInterface: m == "-" ? nil : m)
 }
 d.onMessage = { print("MSG", String(decoding: $0, as: UTF8.self)) }
-d.onPeersChanged = { print("PEERS", $0.map { "\($0.name)=\($0.isDirect ? "direct" : "via")" }.sorted().joined(separator: " ")) }
+d.onPeersChanged = { print("PEERS", $0.map { "\($0.name)=\($0.isDirect ? "direct" : $0.reach == .lost ? "lost" : "via")" }.sorted().joined(separator: " ")) }
 d.start(network: net(a[4], a[5]))
 while let line = readLine() {
   let p = line.split(separator: " ", maxSplits: 2).map(String.init)
@@ -19,7 +19,7 @@ while let line = readLine() {
   case "pub": d.publish(Data(p[1].utf8))
   case "net": d.networkChanged(net(p[1], p[2]))
   case "off": print("OFFSET", d.hostClockOffset() ?? .nan)
-  case "quit": d.stop(); usleep(200000); exit(0)
+  case "quit": d.stop(); sleep(1); exit(0)
   default: break
   }
 }
