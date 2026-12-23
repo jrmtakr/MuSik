@@ -148,6 +148,9 @@ struct PlaylistImportTrackJob: Identifiable, Codable, Hashable, Sendable {
     var pendingVideoUpgrade: Bool? = nil
     /// Relative path of the saved offline track (used to locate the `.m4a` during Wi-Fi video upgrade).
     var savedRelativePath: String? = nil
+    /// The song's entry in the target playlist, once this import put it there. Songs that were already in the
+    /// playlist have none, so the import never moves other songs around them.
+    var addedPlaylistPath: String? = nil
 }
 
 struct PlaylistImportJob: Identifiable, Codable, Sendable {
@@ -1057,11 +1060,23 @@ final class PlaylistImportManager {
         }
 
         if !existingCacheItemsToAdd.isEmpty {
+            let targetPlaylistID = jobs[idx].targetPlaylistID
+            func playlistEntries() -> Set<String> {
+                Set(MediaManager.shared.playlists.first(where: { $0.id == targetPlaylistID })?.itemFileNames ?? [])
+            }
+            let before = playlistEntries()
             MediaManager.shared.addExistingItemsToPlaylistFast(
                 existingCacheItemsToAdd,
-                playlistID: jobs[idx].targetPlaylistID,
+                playlistID: targetPlaylistID,
                 flushState: false
             )
+            let added = playlistEntries().subtracting(before)
+            for i in itemsToAppend.indices where itemsToAppend[i].status == .skippedAlreadyCached {
+                if let videoID = itemsToAppend[i].youtubeVideoID,
+                   let path = cachedMediaByVideoID[videoID]?.relativePath, added.contains(path) {
+                    itemsToAppend[i].addedPlaylistPath = path
+                }
+            }
         }
         if !itemsToAppend.isEmpty {
             jobs[idx].tracks.append(contentsOf: itemsToAppend)
@@ -1402,7 +1417,9 @@ final class PlaylistImportManager {
         // Step 2: Re-check offline cache deduplication after finding video ID
         if let cached = cachedMediaByVideoID[resolvedVideoID] ?? MediaManager.shared.existingMediaItem(forVideoID: resolvedVideoID) {
             cachedMediaByVideoID[resolvedVideoID] = cached
-            MediaManager.shared.addExistingItemToPlaylistFast(cached, playlistID: job.targetPlaylistID, flushState: false)
+            if MediaManager.shared.addExistingItemToPlaylistFast(cached, playlistID: job.targetPlaylistID, flushState: false) {
+                keepPlaylistOrder(jobID: jobID, trackID: trackID, path: cached.relativePath)
+            }
             markTrackSkippedAlreadyCached(jobID: jobID, trackID: trackID)
             return
         }
@@ -1984,6 +2001,15 @@ final class PlaylistImportManager {
         }
     }
 
+    /// Songs finish downloading in any order; this puts one that was just added where the source playlist has it.
+    private func keepPlaylistOrder(jobID: UUID, trackID: UUID, path: String) {
+        guard let jIdx = jobs.firstIndex(where: { $0.id == jobID }),
+              let tIdx = jobs[jIdx].tracks.firstIndex(where: { $0.id == trackID }) else { return }
+        jobs[jIdx].tracks[tIdx].addedPlaylistPath = path
+        let later = Set(jobs[jIdx].tracks[(tIdx + 1)...].compactMap(\.addedPlaylistPath))
+        MediaManager.shared.moveImportedSong(path, beforeFirstOf: later, inPlaylist: jobs[jIdx].targetPlaylistID)
+    }
+
     private func recordImportedTrackSuccess(
         imported: MediaItem,
         videoID: String,
@@ -1995,6 +2021,7 @@ final class PlaylistImportManager {
         pendingVideoUpgrade: Bool = false
     ) {
         cachedMediaByVideoID[videoID] = imported
+        keepPlaylistOrder(jobID: jobID, trackID: trackID, path: imported.relativePath)
         markTrackCompleted(jobID: jobID, trackID: trackID, viaBrowser: usedBrowser)
         if let jIdx = jobs.firstIndex(where: { $0.id == jobID }),
            let tIdx = jobs[jIdx].tracks.firstIndex(where: { $0.id == trackID }) {
@@ -2393,6 +2420,9 @@ final class PlaylistImportManager {
         jobs[jIdx].tracks[tIdx].pendingVideoUpgrade = false
         if let newRelativePath {
             jobs[jIdx].tracks[tIdx].savedRelativePath = newRelativePath
+            if jobs[jIdx].tracks[tIdx].addedPlaylistPath != nil {
+                jobs[jIdx].tracks[tIdx].addedPlaylistPath = newRelativePath
+            }
         }
         scheduleDebouncedSave()
     }

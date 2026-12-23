@@ -6278,6 +6278,22 @@ final class MediaManager {
         addExistingItemsToPlaylistFast([item], playlistID: playlistID, flushState: flushState) > 0
     }
 
+    /// Moves a song an import just added to the end of a playlist up to before the first of the `later` songs, so
+    /// the playlist keeps the order of the one it was imported from, whichever download finishes first.
+    func moveImportedSong(_ path: String, beforeFirstOf later: Set<String>, inPlaylist playlistID: UUID) {
+        guard let index = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        let ordered = Self.playlistOrder(playlists[index].itemFileNames, moving: path, beforeFirstOf: later)
+        if ordered != playlists[index].itemFileNames { playlists[index].itemFileNames = ordered }
+    }
+
+    nonisolated static func playlistOrder(_ entries: [String], moving path: String, beforeFirstOf later: Set<String>) -> [String] {
+        guard let from = entries.lastIndex(of: path),
+              let to = entries.firstIndex(where: { later.contains($0) }), to < from else { return entries }
+        var ordered = entries
+        ordered.insert(ordered.remove(at: from), at: to)
+        return ordered
+    }
+
     func flushBatchPlaylistImport(
         playlistID: UUID?,
         summary: String?,

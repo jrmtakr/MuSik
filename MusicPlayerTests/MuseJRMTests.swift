@@ -1833,6 +1833,23 @@ final class MuseJRMTests: XCTestCase {
         ))
     }
 
+    func testImportedPlaylistKeepsTheSourceOrder() {
+        let source = ["one", "two", "three", "four", "five", "six"]
+        for finished in [[3, 1, 0, 2, 5, 4], [5, 4, 3, 2, 1, 0], [0, 1, 2, 3, 4, 5]] {
+            // Two songs were in the playlist before the import, one of them also in the source.
+            var playlist = ["mine", "six"]
+            var added = Set<Int>()
+            for track in finished where source[track] != "six" {
+                playlist.append(source[track])
+                playlist = MediaManager.playlistOrder(
+                    playlist, moving: source[track], beforeFirstOf: Set(added.filter { $0 > track }.map { source[$0] })
+                )
+                added.insert(track)
+            }
+            XCTAssertEqual(playlist, ["mine", "six", "one", "two", "three", "four", "five"])
+        }
+    }
+
     @MainActor
     func testImportTroubleWearsOffAfterAMinute() {
         let manager = PlaylistImportManager.shared
