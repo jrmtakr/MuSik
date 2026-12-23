@@ -423,6 +423,7 @@ final class DiscoverQueueService {
     }
 
     func handleNowPlayingChanged(to item: MediaItem, fromDiscoverQueue: Bool = false) {
+        guard !MediaManager.shared.isPlayingJam else { return }
         let key = trackKey(for: item)
         recordPlayedTrack(item)
         if !fromDiscoverQueue {

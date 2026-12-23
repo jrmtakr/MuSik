@@ -166,6 +166,8 @@ final class JamLinkCore {
     var onMessage: (Data) -> Void = { _ in }
     /// Short-lived state such as the playing position. Only the newest matters.
     var onLive: (Data) -> Void = { _ in }
+    /// Straight from one phone, sent once and never passed on. Pieces of songs go this way.
+    var onDirect: (JamPeerID, Data) -> Void = { _, _ in }
     var onPeersChanged: () -> Void = {}
 
     let selfID: JamPeerID
@@ -325,6 +327,21 @@ final class JamLinkCore {
         let seq = logs[origin]!.have
         for id in linkedIDs() { sendMessage(origin: origin, seq: seq, body: body, to: id) }
     }
+
+    func sendDirect(_ body: Data, to id: JamPeerID, now: TimeInterval) {
+        self.now = now
+        guard body.count <= Self.chunk, !left, let key = bestPath(id)?.key else { return }
+        var w = packet(Kind.direct)
+        w.raw(body)
+        transmit(w, key)
+    }
+
+    /// How long a packet takes to a friend and back, for friends this phone reaches without anyone in between.
+    func directLink(to id: JamPeerID) -> (trip: TimeInterval, isBluetooth: Bool)? {
+        bestPath(id).map { (peers[id]!.paths[$0.key]?.samples.map(\.rtt).min() ?? $0.rtt, $0.key.port == Self.bluetoothPort) }
+    }
+
+    var directFriends: [JamPeerID] { linkedIDs() }
 
     /// Bodies over `chunk` bytes don't fit in one packet and are refused. `wakes` is for what a sleeping phone has to
     /// know right away, such as the music starting. It misses the rest until it's awake.
@@ -489,6 +506,7 @@ final class JamLinkCore {
         case Kind.roster: receiveRoster(&r)
         case Kind.message: receiveMessage(&r, sender)
         case Kind.live: receiveLive(&r, sender)
+        case Kind.direct: onDirect(sender, r.rest())
         default: break
         }
     }
@@ -500,6 +518,7 @@ final class JamLinkCore {
         static let roster: UInt8 = 2
         static let message: UInt8 = 3
         static let live: UInt8 = 4
+        static let direct: UInt8 = 5
     }
 
     private func ping(_ id: JamPeerID, _ key: PathKey, wantReply: Bool) {

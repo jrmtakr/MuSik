@@ -38,6 +38,7 @@ final class JamLinkDriver: @unchecked Sendable {
 
     let key: Data
     let core: JamLinkCore
+    private let songs = JamSongShare()
     private let queue = DispatchQueue(label: "musejrm.jam-link", qos: .userInitiated)
     private var sockets: [Int: Socket] = [:]
     private var network = Network()
@@ -71,6 +72,9 @@ final class JamLinkDriver: @unchecked Sendable {
         }
         core.onMessage = { [unowned self] in onMessage($0) }
         core.onLive = { [unowned self] in onLive($0) }
+        core.onDirect = { [unowned self] friend, body in songs.received(body, from: friend, now: JamClock.now) }
+        songs.send = { [unowned self] friend, body in core.sendDirect(body, to: friend, now: JamClock.now) }
+        songs.link = { [unowned self] in core.directLink(to: $0) }
         core.onPeersChanged = { [unowned self] in onPeersChanged(core.peerList) }
     }
 
@@ -141,6 +145,25 @@ final class JamLinkDriver: @unchecked Sendable {
     func nudge() { queue.async { self.core.nudge(now: JamClock.now) } }
     func remove(_ id: JamPeerID) { queue.async { self.core.remove(id, now: JamClock.now) } }
 
+    /// Which songs of the Jam this phone can pass on. Asked on the engine's own queue.
+    func shareSongs(_ saved: @escaping (UUID) -> JamSongShare.Saved?) { queue.async { self.songs.saved = saved } }
+
+    /// A friend's saved copy of a song, playable while it's still arriving. Nil when no friend has it.
+    /// `onlyIfQuick` asks only friends on the same Wi-Fi, where it's faster than loading the song from the internet.
+    func song(_ id: UUID, onlyIfQuick: Bool) async -> JamIncomingSong? {
+        await withCheckedContinuation { done in
+            queue.async { [self] in
+                let friends = core.directFriends.filter { friend in
+                    guard onlyIfQuick else { return true }
+                    return core.directLink(to: friend).map { !$0.isBluetooth && $0.trip < 0.025 } ?? false
+                }
+                songs.ask(for: id, friends: closed ? [] : friends, now: JamClock.now) { done.resume(returning: $0) }
+            }
+        }
+    }
+
+    func stopSong(_ id: UUID) { queue.async { self.songs.stop(id) } }
+
     /// How far the host's clock is ahead of this phone's `JamClock`.
     func hostClockOffset() -> TimeInterval? { queue.sync { core.hostClockOffset } }
 
@@ -154,6 +177,7 @@ final class JamLinkDriver: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + 2.5) { [self] in
             guard !closed else { return }
             closed = true
+            songs.stopAll()
             core.leave(now: JamClock.now)
             askRouter(seconds: 0)
             timer?.cancel()
@@ -177,6 +201,7 @@ final class JamLinkDriver: @unchecked Sendable {
             updateAddresses()
         }
         core.tick(now: now)
+        songs.tick(now: now)
     }
 
     private func openSockets(fresh: Bool = false) {

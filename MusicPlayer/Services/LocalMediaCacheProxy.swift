@@ -10,6 +10,28 @@ private final class ProxyRuntimeState: @unchecked Sendable {
     var storedHeadersByKey: [String: [String: String]] = [:]
     var upstreamFailuresByKey: [String: (statusCode: Int, at: Date)] = [:]
     var prefetchInFlightKeys: Set<String> = []
+    /// The first seconds of songs that are likely to play next, in memory only. Oldest first.
+    private var openings: [(key: String, opening: LocalMediaCacheProxy.Opening)] = []
+
+    func opening(forKey key: String) -> LocalMediaCacheProxy.Opening? {
+        lock.lock()
+        defer { lock.unlock() }
+        return openings.first { $0.key == key }?.opening
+    }
+
+    func storeOpening(_ opening: LocalMediaCacheProxy.Opening, forKey key: String, limit: Int) {
+        lock.lock()
+        openings.removeAll { $0.key == key }
+        openings.append((key, opening))
+        if openings.count > limit { openings.removeFirst(openings.count - limit) }
+        lock.unlock()
+    }
+
+    func dropOpenings() {
+        lock.lock()
+        openings.removeAll()
+        lock.unlock()
+    }
 
     func setPort(_ port: UInt16?) {
         lock.lock()
@@ -286,6 +308,67 @@ final class LocalMediaCacheProxy {
         } catch {
             return false
         }
+    }
+
+    // MARK: - Openings
+
+    /// The start of a song, so it can play before anything more has arrived.
+    struct Opening: Sendable {
+        let data: Data
+        let totalLength: Int64
+        let mime: String
+    }
+
+    /// Fetches the start of a stream and keeps it in memory. The rest is fetched only once the song really plays.
+    nonisolated static func prepareOpening(of remoteURL: URL, headers: [String: String]?, bytes: Int) async {
+        let key = cacheKey(for: remoteURL.absoluteString)
+        guard runtimeState.opening(forKey: key) == nil, cachedDataURL(for: remoteURL) == nil else { return }
+        var request = URLRequest(url: remoteURL)
+        let extra = sanitizedRequestHeaders(headers)
+        if !extra.isEmpty { runtimeState.setHeaders(extra, forKey: key) }
+        extra.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
+        request.setValue("bytes=0-\(bytes - 1)", forHTTPHeaderField: "Range")
+        guard let (data, response) = try? await prefetchSession.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 206,
+              let total = totalLength(inContentRange: http.value(forHTTPHeaderField: "Content-Range")),
+              data.count == Int(min(Int64(bytes), total)),
+              !WebMediaDownloader.isInvalidMediaPayloadHeader(data.prefix(512)) else { return }
+        let opening = Opening(data: data, totalLength: total, mime: http.mimeType ?? inferredMIME(for: remoteURL))
+        runtimeState.storeOpening(opening, forKey: key, limit: 24)
+    }
+
+    nonisolated static func dropOpenings() { runtimeState.dropOpenings() }
+
+    nonisolated static func totalLength(inContentRange value: String?) -> Int64? {
+        guard let last = value?.split(separator: "/").last, let total = Int64(last), total > 0 else { return nil }
+        return total
+    }
+
+    /// Splits what the player asked for into the part that's in memory and where the network has to take over.
+    nonisolated static func split(start: Int64, end: Int64, opening: Int64) -> (ready: Range<Int64>, restFrom: Int64?)? {
+        guard start < opening, start <= end else { return nil }
+        return (start..<min(opening, end + 1), end >= opening ? opening : nil)
+    }
+
+    /// Answers from the opening in memory. Returns the request for the rest, or nil when there's nothing more to fetch.
+    nonisolated private static func answer(
+        from opening: Opening, range: (start: Int64, end: Int64), isWholeFile: Bool, on connection: NWConnection
+    ) -> (handled: Bool, rest: String?) {
+        guard let parts = split(start: range.start, end: range.end, opening: Int64(opening.data.count)) else {
+            return (false, nil)
+        }
+        var header = "HTTP/1.1 \(isWholeFile ? "200 OK" : "206 Partial Content")\r\nContent-Type: \(opening.mime)\r\n"
+        header += "Content-Length: \(range.end - range.start + 1)\r\nAccept-Ranges: bytes\r\n"
+        if !isWholeFile { header += "Content-Range: bytes \(range.start)-\(range.end)/\(opening.totalLength)\r\n" }
+        header += "Connection: close\r\n\r\n"
+        var payload = Data(header.utf8)
+        payload.append(opening.data[Int(parts.ready.lowerBound)..<Int(parts.ready.upperBound)])
+        guard let restFrom = parts.restFrom else {
+            connection.send(content: payload, completion: .contentProcessed { _ in connection.cancel() })
+            return (true, nil)
+        }
+        connection.send(content: payload, completion: .idempotent)
+        return (true, "bytes=\(restFrom)-\(range.end)")
     }
 
     nonisolated static var proxyCacheDirectory: URL {
@@ -607,6 +690,11 @@ final class LocalMediaCacheProxy {
                 .dropFirst(6)
                 .trimmingCharacters(in: .whitespaces)
 
+            if targetURL.scheme == JamSongServer.scheme {
+                JamSongServer.answer(targetURL, range: rangeHeader, isHead: method == "HEAD", on: connection)
+                return
+            }
+
             // Serve from complete disk cache (supports both full and byte-range requests offline!)
             if FileManager.default.fileExists(atPath: cacheBin.path),
                let attrs = try? FileManager.default.attributesOfItem(atPath: cacheBin.path),
@@ -704,14 +792,29 @@ final class LocalMediaCacheProxy {
                 try? FileManager.default.removeItem(at: cacheMeta)
             }
 
+            var upstreamRange = rangeHeader
+            var startedFromOpening = false
+            if method != "HEAD", let opening = runtimeState.opening(forKey: key) {
+                let range = rangeHeader.map { parseByteRange($0, totalLength: opening.totalLength) }
+                    ?? (start: 0, end: opening.totalLength - 1)
+                if let range {
+                    let served = answer(from: opening, range: range, isWholeFile: rangeHeader == nil, on: connection)
+                    if served.handled {
+                        guard let rest = served.rest else { return }
+                        upstreamRange = rest
+                        startedFromOpening = true
+                    }
+                }
+            }
+
             var request = URLRequest(url: targetURL)
             request.httpMethod = method == "HEAD" ? "HEAD" : "GET"
             let extra = sanitizedRequestHeaders(storedHeaders(for: key))
             for (hKey, hVal) in extra {
                 request.setValue(hVal, forHTTPHeaderField: hKey)
             }
-            if let rangeHeader {
-                request.setValue(rangeHeader, forHTTPHeaderField: "Range")
+            if let upstreamRange {
+                request.setValue(upstreamRange, forHTTPHeaderField: "Range")
             }
 
             if method == "HEAD" {
@@ -746,6 +849,7 @@ final class LocalMediaCacheProxy {
                 cacheMeta: cacheMeta,
                 dataTask: task
             )
+            context.didSendHeader = startedFromOpening
             upstreamRelay.register(task: task, context: context)
             connection.stateUpdateHandler = { [weak task] state in
                 switch state {
@@ -985,7 +1089,15 @@ private final class ProxyStreamContext: @unchecked Sendable {
 
     func handleResponse(_ httpResp: HTTPURLResponse) {
         queue.async {
-            guard !self.didSendHeader else { return }
+            if self.didSendHeader {
+                // The opening is already playing. Anything but the rest of the song would end up inside the audio.
+                if httpResp.statusCode != 206 {
+                    LocalMediaCacheProxy.recordUpstreamFailure(statusCode: httpResp.statusCode, forKey: self.cacheKey)
+                    self.dataTask?.cancel()
+                    self.connection.cancel()
+                }
+                return
+            }
             self.didSendHeader = true
             let resolvedMime = httpResp.mimeType ?? LocalMediaCacheProxy.inferredMIME(for: self.targetURL)
             self.mime = resolvedMime
