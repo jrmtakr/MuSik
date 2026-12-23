@@ -170,6 +170,51 @@ final class QueueRepeatTests: XCTestCase {
         XCTAssertEqual(result.map(\.id), ["e"])
     }
 
+    // MARK: - Guessed video IDs
+
+    @MainActor
+    func testAutoCleanupNeverDeletesAFileWhoseVideoIDIsOnlyAGuess() throws {
+        let manager = MediaManager.shared
+        let restore = Self.saveState(of: manager)
+        // Cleanup looks at the whole library, so songs from other tests are protected while it runs.
+        let savedLikes = manager.likedPaths
+        manager.likedPaths = Set(manager.items.map(\.relativePath))
+        var imported: [MediaItem] = []
+        defer {
+            for item in imported where manager.items.contains(where: { $0.relativePath == item.relativePath }) {
+                manager.delete(item)
+            }
+            manager.likedPaths = savedLikes
+            restore()
+        }
+        manager.upNextPaths = []
+        manager.manualQueuePaths = []
+        manager.currentItem = nil
+        let guessedID = UUID().uuidString, downloadedID = UUID().uuidString
+        let own = try Self.importSong("Own File", artist: "Queue Artist", into: manager)
+        let download = try Self.importSong("Download", artist: "Queue Artist", videoID: downloadedID, into: manager)
+        imported = [own, download]
+        manager.setSourceVideoID(guessedID, for: own)
+        XCTAssertNil(manager.confirmedVideoID(forPath: own.relativePath))
+        XCTAssertEqual(manager.confirmedVideoID(forPath: download.relativePath), downloadedID)
+
+        _ = manager.cleanUnlikedStorage(olderThanDays: 0, maxBytes: 1, automaticOnly: true)
+        XCTAssertTrue(manager.items.contains { $0.relativePath == own.relativePath })
+        XCTAssertFalse(manager.items.contains { $0.relativePath == download.relativePath })
+    }
+
+    func testAnUnconfirmedIDDoesNotCountOnFormatsYouTubeNeverServes() {
+        var entry = MediaManager.CustomTrackMetadata()
+        entry.title = "Circles"
+        entry.sourceVideoID = "guess"
+        XCTAssertFalse(MediaManager.canStandIn(path: "Circles.mp3", entry: entry))
+        XCTAssertTrue(MediaManager.canStandIn(path: "Circles.m4a", entry: entry))
+        entry.downloadedVideoID = "guess"
+        XCTAssertTrue(MediaManager.canStandIn(path: "Circles.mp3", entry: entry))
+        entry.sourceVideoID = "another"
+        XCTAssertNil(MediaManager.confirmedVideoID(in: entry))
+    }
+
     // MARK: - Helpers
 
     private static func song(_ title: String, artist: String?, seconds: Double?) -> MediaItem {

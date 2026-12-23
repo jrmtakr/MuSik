@@ -505,9 +505,6 @@ final class DiscoverQueueService {
                 self.videoIDCacheByNormKey[normKey] = resolvedSeed
                 self.usedSeedVideoIDs.insert(resolvedSeed)
                 self.appendHistoryID(resolvedSeed)
-                if !capturedItem.relativePath.hasPrefix("__remote__/") {
-                    MediaManager.shared.setSourceVideoID(resolvedSeed, for: capturedItem)
-                }
             }
 
             let merged = self.mergeOnline(fetched.items, withOffline: offlineMatches, seedItem: capturedItem)

@@ -125,7 +125,7 @@ enum LookupSavedSongs {
         guard !Task.isCancelled else { return .unsure }
 
         var verdict = quickVerdict(
-            savedVideoID: MediaManager.shared.sourceVideoID(for: saved),
+            savedVideoID: MediaManager.shared.confirmedVideoID(forPath: saved.relativePath),
             onlineVideoID: onlineVideoID,
             savedDuration: saved.durationSeconds,
             onlineDuration: song.durationSeconds

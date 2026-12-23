@@ -53,6 +53,9 @@ final class MediaManager {
         var artist: String?
         var coverFileName: String?
         var sourceVideoID: String?
+        /// The upload this file was downloaded from, set when the app saves the download. `sourceVideoID` alone doesn't
+        /// prove that: older versions also filled it in on imported files, from a search by title and artist.
+        var downloadedVideoID: String?
         var isArtistVerified: Bool?
         var verifiedArtist: String?
         var genre: String?
@@ -1718,6 +1721,7 @@ final class MediaManager {
                 let relFolder = folderPath.isEmpty ? destURL.lastPathComponent : "\(folderPath)/\(destURL.lastPathComponent)"
                 if conflictAction == .overwrite, FileManager.default.fileExists(atPath: destURL.path) {
                     clearCachedMetadata(underRelativePrefix: relFolder)
+                    forgetDownloadSource { $0.hasPrefix(relFolder + "/") }
                     try FileManager.default.removeItem(at: destURL)
                 }
 
@@ -1755,6 +1759,7 @@ final class MediaManager {
             Self.ensureLockScreenReadableProtection(at: destURL)
             let rel = folderPath.isEmpty ? destURL.lastPathComponent : "\(folderPath)/\(destURL.lastPathComponent)"
             lastPlayedAtByPath[rel] = Date()
+            forgetDownloadSource { $0 == rel }
             if conflictAction == .overwrite {
                 durationsByPath.removeValue(forKey: rel)
                 metadataLoadedPaths.remove(rel)
@@ -1891,6 +1896,7 @@ final class MediaManager {
             try FileManager.default.moveItem(at: tempURL, to: destURL)
             Self.ensureLockScreenReadableProtection(at: destURL)
             let rel = folderPath.isEmpty ? destURL.lastPathComponent : "\(folderPath)/\(destURL.lastPathComponent)"
+            forgetDownloadSource { $0 == rel }
             if conflictAction == .overwrite {
                 durationsByPath.removeValue(forKey: rel)
                 metadataLoadedPaths.remove(rel)
@@ -5075,6 +5081,8 @@ final class MediaManager {
         customMetadataByPath[path]
     }
 
+    /// For a file the app just downloaded. Never pass an ID found by searching: a shared title and artist can belong
+    /// to another recording.
     func setSourceVideoID(_ videoID: String?, for item: MediaItem) {
         guard let raw = videoID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return }
         var entry = customMetadataByPath[item.relativePath] ?? CustomTrackMetadata()
@@ -5094,6 +5102,37 @@ final class MediaManager {
 
     func sourceVideoID(for item: MediaItem) -> String? {
         customMetadataByPath[item.relativePath]?.sourceVideoID
+    }
+
+    /// The upload this file is known to come from. Nil for imported files, and for downloads saved before the app
+    /// kept track of it.
+    func confirmedVideoID(forPath path: String) -> String? {
+        guard let entry = customMetadataByPath[path] else { return nil }
+        return Self.confirmedVideoID(in: entry)
+    }
+
+    static func confirmedVideoID(in entry: CustomTrackMetadata) -> String? {
+        guard let id = entry.downloadedVideoID, !id.isEmpty, id == entry.sourceVideoID else { return nil }
+        return id
+    }
+
+    /// Whether a file may stand in for the upload its saved ID names. An unconfirmed ID can be an old guess, so it
+    /// doesn't count on files that can't have come from YouTube: it never serves MP3, WAV or FLAC.
+    static func canStandIn(path: String, entry: CustomTrackMetadata) -> Bool {
+        if confirmedVideoID(in: entry) != nil { return true }
+        let youTubeFormats: Set<String> = ["m4a", "m4b", "mp4", "webm", "ogg", "opus", "movpkg"]
+        return entry.title?.isEmpty == false
+            && youTubeFormats.contains((path as NSString).pathExtension.lowercased())
+    }
+
+    /// A file the person just put here replaces whatever was downloaded under that name.
+    private func forgetDownloadSource(where isReplaced: (String) -> Bool) {
+        for (path, entry) in customMetadataByPath
+        where isReplaced(path) && (entry.sourceVideoID != nil || entry.downloadedVideoID != nil) {
+            customMetadataByPath[path]?.sourceVideoID = nil
+            customMetadataByPath[path]?.downloadedVideoID = nil
+            videoIDIndexValid = false
+        }
     }
 
     @discardableResult
@@ -5623,10 +5662,11 @@ final class MediaManager {
         for (relPath, meta) in customMetadataByPath {
             guard let vid = meta.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !vid.isEmpty,
-                  let item = byPath[relPath] else {
+                  let item = byPath[relPath],
+                  Self.canStandIn(path: relPath, entry: meta) else {
                 continue
             }
-            if map[vid] == nil {
+            if map[vid] == nil || Self.confirmedVideoID(in: meta) != nil {
                 map[vid] = item
             }
         }
@@ -5642,7 +5682,8 @@ final class MediaManager {
             if let cleanVID = meta.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines),
                !cleanVID.isEmpty,
                itemsByPath[relPath] != nil,
-               vidIndex[cleanVID] == nil {
+               Self.canStandIn(path: relPath, entry: meta),
+               vidIndex[cleanVID] == nil || Self.confirmedVideoID(in: meta) != nil {
                 vidIndex[cleanVID] = relPath
             }
         }
@@ -5687,7 +5728,8 @@ final class MediaManager {
         in candidates: [MediaItem]? = nil
     ) -> MediaItem? {
         if let vid = videoID?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty,
-           let byVID = existingMediaItem(forVideoID: vid) {
+           let byVID = existingMediaItem(forVideoID: vid),
+           !excludedPaths.contains(byVID.relativePath) {
             return byVID
         }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5885,7 +5927,10 @@ final class MediaManager {
         if let cleanArtist, !cleanArtist.isEmpty { entry.artist = cleanArtist }
         if let resolvedUploader { entry.uploaderName = resolvedUploader }
         if let resolvedTags { entry.releaseTags = resolvedTags }
-        if let cleanVID, !cleanVID.isEmpty { entry.sourceVideoID = cleanVID }
+        if let cleanVID, !cleanVID.isEmpty {
+            entry.sourceVideoID = cleanVID
+            entry.downloadedVideoID = cleanVID
+        }
         if isVerifiedCatalogMetadata {
             entry.metadataVerifiedByCatalog = true
             if let cleanArtist, !cleanArtist.isEmpty {
@@ -5924,7 +5969,8 @@ final class MediaManager {
         items.insert(newItem, at: 0)
         itemsByPath[relPath] = newItem
         fileNameIndexValid = false
-        if videoIDIndexValid, let cleanVID, !cleanVID.isEmpty, videoIDToRelativePath[cleanVID] == nil {
+        if videoIDIndexValid, let cleanVID, !cleanVID.isEmpty,
+           videoIDToRelativePath[cleanVID].map({ confirmedVideoID(forPath: $0) == nil }) ?? true {
             videoIDToRelativePath[cleanVID] = relPath
         }
 
@@ -6782,12 +6828,9 @@ final class MediaManager {
         let protectedSet = activeProtectedStoragePaths
         let activePath = currentItem?.relativePath
         let candidates: [StorageCandidateInfo] = items.compactMap { item in
-            // During automatic background launch cleanup, never silently delete user-imported local files
-            // (files with no remote sourceVideoID); only auto-evict cached online downloads.
-            if automaticOnly {
-                let vid = customMetadataByPath[item.relativePath]?.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if vid.isEmpty { return nil }
-            }
+            // Automatic cleanup only removes files the app is sure it downloaded. A saved video ID isn't enough:
+            // older versions also put one on imported files, which can't be downloaded again.
+            if automaticOnly, confirmedVideoID(forPath: item.relativePath) == nil { return nil }
             let vals = try? item.fileURL.resourceValues(forKeys: [.creationDateKey])
             let activityDate = max(
                 lastPlayedAtByPath[item.relativePath] ?? .distantPast,
