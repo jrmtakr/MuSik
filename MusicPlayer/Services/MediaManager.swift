@@ -267,7 +267,6 @@ final class MediaManager {
     }
     var statusMessageNonce: Int = 0
     var errorMessage: String?
-    var newPlaylistTargetItem: MediaItem?
     var thumbnails: [String: UIImage] = [:]
     var playlistCovers: [UUID: UIImage] = [:]
 
@@ -318,7 +317,7 @@ final class MediaManager {
     @ObservationIgnored private var interruptionResumeTask: Task<Void, Never>?
     @ObservationIgnored private var userDidPause = false
     @ObservationIgnored private var hasObservedPlaybackAdvance = false
-    @ObservationIgnored private var lastPlaybackStartAt = Date.distantPast
+    @ObservationIgnored private(set) var lastPlaybackStartAt = Date.distantPast
     private(set) var playbackIntentGeneration: UInt64 = 0
     @ObservationIgnored private var startupAutoPlayTask: Task<Void, Never>?
     @ObservationIgnored private var lockScreenGuardTask: Task<Void, Never>?

@@ -24,7 +24,6 @@ struct ContentView: View {
     @State private var selectedTab: AppTab = .discovery
     @State private var lastNonBrowserTab: AppTab = .discovery
     @State private var showBrowserSheet = false
-    @State private var quickPlaylistName = ""
     @State private var shortcutImportURLItem: ShortcutImportItem?
 
     var body: some View {
@@ -55,8 +54,7 @@ struct ContentView: View {
                 ContentSheetsAndAlertsModifier(
                     showPlayerSheet: $showPlayerSheet,
                     quickLookTarget: $quickLookTarget,
-                    shortcutImportURLItem: $shortcutImportURLItem,
-                    quickPlaylistName: $quickPlaylistName
+                    shortcutImportURLItem: $shortcutImportURLItem
                 )
             )
             .modifier(WrappedPresentationModifier())
@@ -210,7 +208,6 @@ private struct ContentSheetsAndAlertsModifier: ViewModifier {
     @Binding var showPlayerSheet: Bool
     @Binding var quickLookTarget: QuickLookTarget?
     @Binding var shortcutImportURLItem: ShortcutImportItem?
-    @Binding var quickPlaylistName: String
 
     func body(content: Content) -> some View {
         content
@@ -247,33 +244,6 @@ private struct ContentSheetsAndAlertsModifier: ViewModifier {
                 }
             } message: {
                 Text(mediaManager.errorMessage ?? "")
-            }
-            .alert(
-                "New Playlist",
-                isPresented: Binding(
-                    get: { mediaManager.newPlaylistTargetItem != nil },
-                    set: {
-                        if !$0 {
-                            mediaManager.newPlaylistTargetItem = nil
-                            quickPlaylistName = ""
-                        }
-                    }
-                )
-            ) {
-                TextField("Playlist name", text: $quickPlaylistName)
-                Button("Cancel", role: .cancel) {
-                    mediaManager.newPlaylistTargetItem = nil
-                    quickPlaylistName = ""
-                }
-                Button("Create & Add") {
-                    if let target = mediaManager.newPlaylistTargetItem {
-                        mediaManager.createPlaylist(name: quickPlaylistName, initialPaths: [target.relativePath])
-                    }
-                    mediaManager.newPlaylistTargetItem = nil
-                    quickPlaylistName = ""
-                }
-            } message: {
-                Text("Enter a name for your new offline playlist.")
             }
             .task(id: mediaManager.statusMessageNonce) {
                 guard mediaManager.statusMessage != nil else { return }

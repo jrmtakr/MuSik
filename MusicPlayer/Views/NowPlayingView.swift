@@ -1046,6 +1046,7 @@ struct NowPlayingView: View {
                         onAddSongs: { showAddToQueuePicker = true }
                     )
                     .environment(\.editMode, .constant(isEditingQueueOrder ? .active : .inactive))
+                    .songMenuHost(openArtistPage: { selectedArtistProfileName = $0 })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 case .player, .driving:
                     EmptyView()

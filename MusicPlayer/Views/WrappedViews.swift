@@ -96,6 +96,7 @@ struct WrappedDashboardSheet: View {
             .sheet(item: $verifySongItem) { target in
                 VerifyTrackArtistSheet(item: target)
             }
+            .songMenuHost()
         }
     }
 
@@ -265,26 +266,28 @@ struct WrappedDashboardSheet: View {
     private var topSongsSection: some View {
         Section("Top Songs") {
             ForEach(Array(report.topSongs.prefix(15).enumerated()), id: \.element.id) { idx, song in
+                let localItem = song.relativePath.flatMap { rel in
+                    mediaManager.items.first(where: { $0.relativePath == rel })
+                }
                 HStack(spacing: 12) {
-                    Text("#\(idx + 1)")
-                        .font(.subheadline.weight(.bold).monospacedDigit())
-                        .foregroundStyle(idx < 3 ? Color.orange : Color.secondary)
-                        .frame(width: 28, alignment: .leading)
+                    WrappedSongTapArea(item: localItem) {
+                        Text("#\(idx + 1)")
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(idx < 3 ? Color.orange : Color.secondary)
+                            .frame(width: 28, alignment: .leading)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(song.title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                        Text("\(song.primaryArtist) • \(song.playCount) streams • \(ListeningWrappedService.formatHoursMinutes(song.totalSeconds))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(song.title)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            Text("\(song.primaryArtist) • \(song.playCount) streams • \(ListeningWrappedService.formatHoursMinutes(song.totalSeconds))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
 
-                    Spacer()
-
-                    if let rel = song.relativePath,
-                       let localItem = mediaManager.items.first(where: { $0.relativePath == rel }) {
+                    if let localItem {
                         let verified = mediaManager.isArtistVerified(for: localItem)
                         Button {
                             verifySongItem = localItem
@@ -296,14 +299,9 @@ struct WrappedDashboardSheet: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel(verified ? "Confirmed Artist" : "Confirm Artist")
 
-                        Button {
-                            mediaManager.play(localItem)
-                        } label: {
-                            Image(systemName: "play.circle.fill")
-                                .font(.title3)
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .buttonStyle(.plain)
+                        LocalSongMenuButton(item: localItem, onPlay: {
+                            mediaManager.playFromRow(localItem) { mediaManager.play(localItem) }
+                        })
                     }
                 }
                 .padding(.vertical, 2)
@@ -696,6 +694,31 @@ private struct WrappedMonthlyBarChart: View {
 
 // MARK: - Artist Detail & Merge
 
+/// The part of a Wrapped song row that plays the song. Songs no longer saved on the phone just show their text.
+private struct WrappedSongTapArea<Content: View>: View {
+    @Environment(MediaManager.self) private var mediaManager
+
+    let item: MediaItem?
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        let label = HStack(spacing: 12) {
+            content
+            Spacer(minLength: 4)
+        }
+        if let item {
+            Button {
+                mediaManager.playFromRow(item) { mediaManager.play(item) }
+            } label: {
+                label.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        } else {
+            label
+        }
+    }
+}
+
 private struct WrappedArtistDetailView: View {
     @Environment(MediaManager.self) private var mediaManager
     @Environment(ListeningWrappedService.self) private var wrapped
@@ -773,22 +796,25 @@ private struct WrappedArtistDetailView: View {
 
             Section("Songs Listened By \(artist.canonicalName)") {
                 ForEach(Array(artist.trackEntries.enumerated()), id: \.offset) { idx, entry in
+                    let localItem = entry.relativePath.flatMap { rel in
+                        mediaManager.items.first(where: { $0.relativePath == rel })
+                    }
                     HStack(spacing: 12) {
-                        Text("#\(idx + 1)")
-                            .font(.caption.weight(.bold).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(entry.title)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            Text("\(ListeningWrappedService.formatHoursMinutes(entry.seconds)) • \(entry.plays) streams")
-                                .font(.caption)
+                        WrappedSongTapArea(item: localItem) {
+                            Text("#\(idx + 1)")
+                                .font(.caption.weight(.bold).monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Text("\(ListeningWrappedService.formatHoursMinutes(entry.seconds)) • \(entry.plays) streams")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        Spacer()
-                        if let rel = entry.relativePath,
-                           let localItem = mediaManager.items.first(where: { $0.relativePath == rel }) {
+                        if let localItem {
                             Button {
                                 verifyTargetItem = localItem
                             } label: {
@@ -798,14 +824,9 @@ private struct WrappedArtistDetailView: View {
                             }
                             .buttonStyle(.plain)
 
-                            Button {
-                                mediaManager.play(localItem)
-                            } label: {
-                                Image(systemName: "play.circle.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            .buttonStyle(.plain)
+                            LocalSongMenuButton(item: localItem, onPlay: {
+                                mediaManager.playFromRow(localItem) { mediaManager.play(localItem) }
+                            })
                         }
                     }
                 }
@@ -818,6 +839,7 @@ private struct WrappedArtistDetailView: View {
         .sheet(item: $verifyTargetItem) { target in
             VerifyTrackArtistSheet(item: target)
         }
+        .songMenuHost()
         .alert("Assign or Merge Artist", isPresented: $showMergeAlert) {
             TextField("Artist name (e.g. Drake)", text: $mergedName)
             Button("Cancel", role: .cancel) {}

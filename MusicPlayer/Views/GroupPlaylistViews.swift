@@ -408,6 +408,7 @@ struct GroupPlaylistDetailView: View {
             }
         }
         .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+        .songMenuHost(showPlayerSheet: $showPlayerSheet)
         .sheet(isPresented: $showAddSongsSheet) {
             GroupAddSongsSheet(groupID: groupID)
         }
@@ -459,6 +460,24 @@ struct GroupPlaylistDetailView: View {
                 copiedFeedback = nil
             }
         }
+    }
+
+    private func queueTrack(_ track: GroupPlaylistTrack, localMatch: MediaItem?, playNext: Bool) {
+        if let localMatch {
+            if playNext {
+                mediaManager.addToNextPlay(localMatch)
+            } else {
+                mediaManager.addToQueue(localMatch)
+            }
+            return
+        }
+        TrendingArtistsService.shared.queueCatalogTrack(
+            title: track.title,
+            artist: track.artist,
+            playNext: playNext,
+            downloader: downloader,
+            expectedDurationSeconds: track.durationSeconds
+        )
     }
 
     private func groupTrackRow(_ track: GroupPlaylistTrack, in group: GroupPlaylist) -> some View {
@@ -608,6 +627,30 @@ struct GroupPlaylistDetailView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            SongEntryMenuButton(
+                title: track.title,
+                artist: track.artist,
+                durationSeconds: track.durationSeconds,
+                localMatch: localMatch,
+                onPlay: {
+                    Task {
+                        let ok = await groupService.playTrack(track, in: group.id, downloader: downloader, saveOfflineOnly: false)
+                        if ok && mediaManager.currentItem?.isVideo == true {
+                            showPlayerSheet = true
+                        }
+                    }
+                },
+                onPlayNext: { queueTrack(track, localMatch: localMatch, playNext: true) },
+                onAddToQueue: { queueTrack(track, localMatch: localMatch, playNext: false) },
+                onSaveOffline: {
+                    Task {
+                        _ = await groupService.playTrack(track, in: group.id, downloader: downloader, saveOfflineOnly: true)
+                    }
+                },
+                removeLabel: "Remove from Group Playlist",
+                onRemove: { groupService.removeTrack(track.id, from: group.id) }
+            )
         }
         .contextMenu {
             Button {

@@ -430,6 +430,7 @@ struct PartyQueueDetailView: View {
             }
         }
         .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+        .songMenuHost(showPlayerSheet: $showPlayerSheet)
         .sheet(isPresented: $showQueueSongsSheet) {
             CollaborativeAddSongsSheet(
                 navigationTitle: "Add to Jam Queue",
@@ -943,6 +944,19 @@ struct PartyQueueDetailView: View {
         .presentationDetents([.medium])
     }
 
+    private func playEntry(_ entry: PartyQueueEntry, in party: PartyQueueSession) {
+        Task {
+            let ok = await partyService.startOrAdvanceFIFOPlayback(
+                in: party.id,
+                downloader: downloader,
+                specificEntry: entry
+            )
+            if ok && mediaManager.currentItem?.isVideo == true {
+                showPlayerSheet = true
+            }
+        }
+    }
+
     private func partyEntryRow(
         _ entry: PartyQueueEntry,
         position: Int,
@@ -952,84 +966,77 @@ struct PartyQueueDetailView: View {
         let isResolving = partyService.resolvingEntryID == entry.id
 
         return HStack(spacing: 12) {
-            ZStack {
-                if let artStr = entry.artworkURLString, let artURL = URL(string: artStr) {
-                    AsyncImage(url: artURL) { phase in
-                        if let image = phase.image {
-                            image
-                                .resizable()
-                                .scaledToFill()
+            Button {
+                guard canControl else { return }
+                playEntry(entry, in: party)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        if let artStr = entry.artworkURLString, let artURL = URL(string: artStr) {
+                            AsyncImage(url: artURL) { phase in
+                                if let image = phase.image {
+                                    image
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(position == 1 ? Color.green.opacity(0.22) : Color.secondary.opacity(0.14))
+                                        .overlay {
+                                            Text("#\(position)")
+                                                .font(.caption.monospacedDigit().weight(.bold))
+                                                .foregroundStyle(position == 1 ? .green : .primary)
+                                        }
+                                }
+                            }
+                            .frame(width: 44, height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay {
+                                if isResolving {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.black.opacity(0.45))
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(.white)
+                                }
+                            }
                         } else {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(position == 1 ? Color.green.opacity(0.22) : Color.secondary.opacity(0.14))
-                                .overlay {
-                                    Text("#\(position)")
-                                        .font(.caption.monospacedDigit().weight(.bold))
-                                        .foregroundStyle(position == 1 ? .green : .primary)
-                                }
+                                .frame(width: 44, height: 44)
+                            if isResolving {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Text("#\(position)")
+                                    .font(.caption.monospacedDigit().weight(.bold))
+                                    .foregroundStyle(position == 1 ? .green : .primary)
+                            }
                         }
                     }
-                    .frame(width: 44, height: 44)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay {
-                        if isResolving {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.black.opacity(0.45))
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(.white)
-                        }
-                    }
-                } else {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(position == 1 ? Color.green.opacity(0.22) : Color.secondary.opacity(0.14))
-                        .frame(width: 44, height: 44)
-                    if isResolving {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text("#\(position)")
-                            .font(.caption.monospacedDigit().weight(.bold))
-                            .foregroundStyle(position == 1 ? .green : .primary)
-                    }
-                }
-            }
 
-            Button {
-                guard canControl else { return }
-                Task {
-                    let ok = await partyService.startOrAdvanceFIFOPlayback(
-                        in: party.id,
-                        downloader: downloader,
-                        specificEntry: entry
-                    )
-                    if ok && mediaManager.currentItem?.isVideo == true {
-                        showPlayerSheet = true
-                    }
-                }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(entry.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-
-                    HStack(spacing: 5) {
-                        if !entry.artist.isEmpty {
-                            Text(entry.artist)
-                                .lineLimit(1)
-                            Text("•")
-                        }
-                        Text("Added by \(entry.queuedBy)")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
                             .lineLimit(1)
-                        if let dur = entry.formattedDuration {
-                            Text("• \(dur)")
+
+                        HStack(spacing: 5) {
+                            if !entry.artist.isEmpty {
+                                Text(entry.artist)
+                                    .lineLimit(1)
+                                Text("•")
+                            }
+                            Text("Added by \(entry.queuedBy)")
+                                .lineLimit(1)
+                            if let dur = entry.formattedDuration {
+                                Text("• \(dur)")
+                            }
                         }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1039,20 +1046,23 @@ struct PartyQueueDetailView: View {
                     .font(.subheadline)
                     .foregroundStyle(.green)
             }
+
+            SongEntryMenuButton(
+                title: entry.title,
+                artist: entry.artist,
+                durationSeconds: entry.durationSeconds,
+                localMatch: localMatch,
+                onPlay: canControl ? { playEntry(entry, in: party) } : nil,
+                removeLabel: "Remove from Queue",
+                onRemove: canControl || entry.queuedBySenderID == partyService.localSenderID
+                    ? { partyService.removeEntry(entry.id, from: party.id) }
+                    : nil
+            )
         }
         .contextMenu {
             if canControl {
                 Button {
-                    Task {
-                        let ok = await partyService.startOrAdvanceFIFOPlayback(
-                            in: party.id,
-                            downloader: downloader,
-                            specificEntry: entry
-                        )
-                        if ok && mediaManager.currentItem?.isVideo == true {
-                            showPlayerSheet = true
-                        }
-                    }
+                    playEntry(entry, in: party)
                 } label: {
                     Label("Play Now", systemImage: "play.fill")
                 }

@@ -156,6 +156,7 @@ struct DiscoveryView: View {
                 }
             }
             .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+            .songMenuHost(showPlayerSheet: $showPlayerSheet)
             .sheet(isPresented: $showMangaReaderHub) {
                 MangaLibrarySheetView()
             }
@@ -757,67 +758,71 @@ struct DiscoveryView: View {
 
     private func trendingSongRow(_ song: TrendingSongItem) -> some View {
         let isResolving = trendingService.resolvingSongID == song.id
-        return Button {
-            dismissKeyboard()
-            Task {
-                let played = await trendingService.playTrendingSong(song, isVideo: song.videoID != nil)
-                if played && song.videoID != nil {
-                    dismissKeyboard()
-                    showPlayerSheet = true
+        return HStack(spacing: 8) {
+            Button {
+                dismissKeyboard()
+                Task {
+                    let played = await trendingService.playTrendingSong(song, isVideo: song.videoID != nil)
+                    if played && song.videoID != nil {
+                        dismissKeyboard()
+                        showPlayerSheet = true
+                    }
                 }
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        AsyncImage(url: song.artworkURL) { img in
+                            img.resizable().scaledToFill()
+                        } placeholder: {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(song.platform.badgeColor.opacity(0.16))
+                                .overlay {
+                                    Image(systemName: song.videoID != nil ? "play.rectangle.fill" : "music.note")
+                                        .foregroundStyle(song.platform.badgeColor)
+                                }
+                        }
+                        .frame(width: 124, height: 70)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        if isResolving {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(.black.opacity(0.5))
+                                .frame(width: 124, height: 70)
+                            ProgressView()
+                                .tint(.white)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(song.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        HStack(spacing: 6) {
+                            Text(song.artist)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+
+                            Text(song.platform.rawValue)
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(song.platform.badgeColor.opacity(0.15), in: Capsule())
+                                .foregroundStyle(song.platform.badgeColor)
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
             }
-        } label: {
-            HStack(spacing: 12) {
-                ZStack {
-                    AsyncImage(url: song.artworkURL) { img in
-                        img.resizable().scaledToFill()
-                    } placeholder: {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(song.platform.badgeColor.opacity(0.16))
-                            .overlay {
-                                Image(systemName: song.videoID != nil ? "play.rectangle.fill" : "music.note")
-                                    .foregroundStyle(song.platform.badgeColor)
-                            }
-                    }
-                    .frame(width: 124, height: 70)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .buttonStyle(.plain)
 
-                    if isResolving {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(.black.opacity(0.5))
-                            .frame(width: 124, height: 70)
-                        ProgressView()
-                            .tint(.white)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(song.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-
-                    HStack(spacing: 6) {
-                        Text(song.artist)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-
-                        Text(song.platform.rawValue)
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(song.platform.badgeColor.opacity(0.15), in: Capsule())
-                            .foregroundStyle(song.platform.badgeColor)
-                    }
-                }
-
-                Spacer(minLength: 0)
-            }
-            .contentShape(Rectangle())
+            TrendingSongMenuButton(song: song, showPlayerSheet: $showPlayerSheet)
         }
-        .buttonStyle(.plain)
         .contextMenu {
             Button {
                 Task {
@@ -961,43 +966,62 @@ struct DiscoveryView: View {
 
             VStack(spacing: 8) {
                 ForEach(items) { item in
-                    Button {
-                        dismissKeyboard()
-                        mediaManager.play(item, offlineScope: offlineScope)
-                        if item.isVideo {
-                            showPlayerSheet = true
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            MediaArtworkView(
-                                item: item,
-                                image: mediaManager.thumbnails[item.relativePath],
-                                cornerRadius: 8,
-                                iconSize: 16
-                            )
-                            .frame(width: 46, height: 46)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.displayTitle)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(mediaManager.currentItem?.relativePath == item.relativePath ? Color.accentColor : .primary)
-                                    .lineLimit(1)
-                                Text(shelfSubtitle(for: item))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Image(systemName: mediaManager.currentItem?.relativePath == item.relativePath && mediaManager.isPlaying ? "waveform" : "play.circle")
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        .padding(8)
-                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
+                    shelfRow(item, offlineScope: offlineScope)
                 }
             }
         }
+    }
+
+    private func shelfRow(_ item: MediaItem, offlineScope: MediaManager.OfflinePlaybackScope?) -> some View {
+        let isCurrent = mediaManager.currentItem?.relativePath == item.relativePath
+        let play: () -> Void = {
+            dismissKeyboard()
+            mediaManager.playFromRow(item, showPlayerSheet: $showPlayerSheet) {
+                mediaManager.play(item, offlineScope: offlineScope)
+            }
+        }
+        return HStack(spacing: 4) {
+            Button(action: play) {
+                HStack(spacing: 12) {
+                    MediaArtworkView(
+                        item: item,
+                        image: mediaManager.thumbnails[item.relativePath],
+                        cornerRadius: 8,
+                        iconSize: 16
+                    )
+                    .frame(width: 46, height: 46)
+                    .overlay {
+                        if isCurrent {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(.black.opacity(0.42))
+                            Image(systemName: mediaManager.isPlaying ? "waveform" : "pause.fill")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isCurrent ? Color.accentColor : .primary)
+                            .lineLimit(1)
+                        Text(shelfSubtitle(for: item))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 8)
+                .padding(.leading, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            LocalSongMenuButton(item: item, onPlay: play)
+                .padding(.trailing, 8)
+        }
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var bookmarksSection: some View {
