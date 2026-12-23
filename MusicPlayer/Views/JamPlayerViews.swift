@@ -216,11 +216,15 @@ struct JamBigButton: View {
     let systemImage: String
 
     var body: some View {
-        Label(title, systemImage: systemImage)
-            .font(.headline)
-            .foregroundStyle(JamStyle.onGreen)
-            .frame(maxWidth: .infinity, minHeight: 52)
-            .background(Color.green, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        // Not a Label: inside a List those spread the icon away from the text and tint it.
+        HStack(spacing: 8) {
+            Image(systemName: systemImage)
+            Text(title)
+        }
+        .font(.headline)
+        .foregroundStyle(JamStyle.onGreen)
+        .frame(maxWidth: .infinity, minHeight: 52)
+        .background(Color.green, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
     }
 }
 
@@ -229,11 +233,14 @@ struct JamSmallButton: View {
     let systemImage: String
 
     var body: some View {
-        Label(title, systemImage: systemImage)
-            .font(.subheadline.weight(.semibold))
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .frame(maxWidth: .infinity, minHeight: 46)
-            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        HStack(spacing: 7) {
+            Image(systemName: systemImage)
+            Text(title)
+        }
+        .font(.subheadline.weight(.semibold))
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .frame(maxWidth: .infinity, minHeight: 46)
+        .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
     }
 }

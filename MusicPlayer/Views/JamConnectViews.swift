@@ -168,7 +168,7 @@ struct JamInviteSheet: View {
                             .frame(width: 210, height: 210)
                             .padding(12)
                             .background(.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            Text("In the same room? They scan this with their camera. On the same Wi-Fi, the code \(party.formattedCode) works too.")
+                            Text("In the same room? They scan this with their camera. On the same Wi-Fi, the code \(party.formattedCode.replacingOccurrences(of: "-", with: "\u{2011}")) works too.")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -226,6 +226,7 @@ struct JamInviteSheet: View {
                 }
             }
         }
+        .tint(.green)
         .task(id: party.id) {
             // The link says where this phone is, so it changes with the network.
             while !Task.isCancelled {

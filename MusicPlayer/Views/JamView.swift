@@ -51,6 +51,7 @@ struct PartyQueueDetailView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .applyAppTheme()
+        .tint(.green)
         .songMenuHost(showPlayerSheet: $showPlayerSheet)
         .sheet(isPresented: $showAddMusic) { addMusicSheet }
         .sheet(isPresented: $showInvite) {
@@ -394,8 +395,11 @@ struct PartyQueueDetailView: View {
 
     private var inviteButton: some View {
         Button { showInvite = true } label: {
-            Label("Invite", systemImage: "person.badge.plus")
-                .font(.subheadline.weight(.semibold))
+            HStack(spacing: 6) {
+                Image(systemName: "person.badge.plus")
+                Text("Invite")
+            }
+            .font(.subheadline.weight(.semibold))
         }
         .buttonStyle(.plain)
         .foregroundStyle(.green)
@@ -638,6 +642,7 @@ struct PartyQueueDetailView: View {
             },
             jamStyle: true
         )
+        .tint(.green)
     }
 
     private func blend(_ party: PartyQueueSession) {
