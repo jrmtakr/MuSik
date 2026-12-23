@@ -86,4 +86,33 @@ final class LibraryRecordsTests: XCTestCase {
             XCTAssertFalse(service.isWorking)
         }
     }
+
+    func testDamagedPlaylistFileDoesNotWipePlaylists() throws {
+        let mine = playlist("Survives", ["a.m4a"])
+        let liked = "liked \(UUID().uuidString).m4a"
+        manager.playlists.append(mine)
+        manager.likedPaths.insert(liked)
+        defer {
+            manager.playlists.removeAll { $0.id == mine.id }
+            manager.likedPaths.remove(liked)
+            manager.flushStateBeforeTermination()
+        }
+        manager.flushStateBeforeTermination()
+        manager.reloadAllFromDisk() // A normal launch, which also refreshes the spare copies.
+
+        let folder = LibraryRestore.appLibrary.appSupport
+        for name in ["playlists.json", "library_state.json"] {
+            try Data("{ damaged".utf8).write(to: folder.appendingPathComponent(name))
+        }
+        manager.playlists = []
+        manager.likedPaths = []
+        manager.reloadAllFromDisk()
+
+        XCTAssertTrue(manager.hasLoadedLibraryRecords)
+        XCTAssertEqual(manager.playlists.first { $0.id == mine.id }?.itemFileNames, ["a.m4a"])
+        XCTAssertTrue(manager.likedPaths.contains(liked))
+        for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) where name.contains(".damaged-") {
+            try FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
+    }
 }

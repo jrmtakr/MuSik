@@ -389,6 +389,12 @@ final class MediaManager {
     @ObservationIgnored private var spotlightIndexTask: Task<Void, Never>?
     @ObservationIgnored private var pendingAutoDiscoverTask: Task<Void, Never>?
     @ObservationIgnored private var pendingLibraryStateSaveTask: Task<Void, Never>?
+    @ObservationIgnored private let playlistsFile = RecordFile<[Playlist]>(
+        url: LibraryRestore.appLibrary.appSupport.appendingPathComponent("playlists.json")
+    )
+    @ObservationIgnored private let libraryStateFile = RecordFile<LibraryPersistedState>(
+        url: LibraryRestore.appLibrary.appSupport.appendingPathComponent("library_state.json")
+    )
     @ObservationIgnored private let libraryStateSaveQueue = DispatchQueue(label: "com.personal.musicplayer.libraryStateSave", qos: .utility)
     @ObservationIgnored private var lockScreenTransitionTaskID: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private var lockScreenTransitionGeneration: UInt64 = 0
@@ -625,6 +631,7 @@ final class MediaManager {
             self.lockScreenGuardTask?.cancel()
             self.lockScreenGuardTask = nil
             SongIdentificationService.shared.notifyImportStateChanged()
+            self.retryUnreadableRecords()
             if self.needsProtectionRepairRetry {
                 self.repairLibraryFileProtectionIfNeeded(urls: self.items.filter { !$0.relativePath.hasPrefix("__remote__/") }.map(\.fileURL))
             }
@@ -647,7 +654,9 @@ final class MediaManager {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self, self.needsProtectionRepairRetry else { return }
+            guard let self else { return }
+            self.retryUnreadableRecords()
+            guard self.needsProtectionRepairRetry else { return }
             self.repairLibraryFileProtectionIfNeeded(urls: self.items.filter { !$0.relativePath.hasPrefix("__remote__/") }.map(\.fileURL))
         }
     }
@@ -6820,6 +6829,7 @@ final class MediaManager {
     /// Songs the app has no record of downloading might be the person's own files, which can't be downloaded
     /// again, so they're left out unless asked for.
     func clearableUnlikedItems(includingPossibleImports: Bool) -> [MediaItem] {
+        guard hasLoadedLibraryRecords else { return [] }
         let playlistSet = allPlaylistMemberPaths
         let protectedSet = activeProtectedStoragePaths
         return items.filter { item in
@@ -6852,6 +6862,7 @@ final class MediaManager {
         maxBytes: Int64? = nil,
         automaticOnly: Bool = false
     ) -> (removedCount: Int, freedBytes: Int64) {
+        guard hasLoadedLibraryRecords else { return (0, 0) }
         let playlistSet = allPlaylistMemberPaths
         let protectedSet = activeProtectedStoragePaths
         let activePath = currentItem?.relativePath
@@ -6895,7 +6906,7 @@ final class MediaManager {
     }
 
     func runAutoStorageCleanupIfNeeded() {
-        guard AppSettings.isAutoCleanUnlikedEnabled else { return }
+        guard AppSettings.isAutoCleanUnlikedEnabled, hasLoadedLibraryRecords else { return }
         let lastKey = "musicplayer.storage.lastAutoCleanAt"
         let lastRun = UserDefaults.standard.double(forKey: lastKey)
         if lastRun > 0 && Date().timeIntervalSince1970 - lastRun < 12 * 3600 {
@@ -7361,43 +7372,65 @@ final class MediaManager {
         appSupportDirectory.appendingPathComponent("Covers", isDirectory: true)
     }
 
-    private var playlistsFileURL: URL {
-        appSupportDirectory.appendingPathComponent("playlists.json")
-    }
-
-    private var libraryStateFileURL: URL {
-        appSupportDirectory.appendingPathComponent("library_state.json")
-    }
+    /// Playlists and likes were both read. Until then, songs that belong to them can't be told apart from clutter,
+    /// so nothing may be cleaned up.
+    var hasLoadedLibraryRecords: Bool { playlistsFile.isLoaded && libraryStateFile.isLoaded }
 
     private func loadPlaylists() {
-        guard let data = try? Data(contentsOf: playlistsFileURL),
-              let decoded = try? JSONDecoder().decode([Playlist].self, from: data) else {
+        let wasLoaded = playlistsFile.isLoaded
+        let loaded: [Playlist]
+        switch playlistsFile.load() {
+        case .none:
+            return
+        case .value(let value):
+            loaded = value
+        case .spareCopy(let value):
+            loaded = value
+            DebugLogBuffer.shared.append("MJRM playlists.json was damaged, loaded the spare copy")
+        case .lost:
+            reportLostRecords("playlists")
+            return
+        case .unavailable:
+            DebugLogBuffer.shared.append("MJRM playlists.json can't be opened yet, saving is off")
             return
         }
-        playlists = decoded
+        // Playlists made while the file couldn't be opened are added to the ones in it.
+        playlists = wasLoaded ? loaded : Self.merging(playlists, into: loaded)
+    }
+
+    private func reportLostRecords(_ what: String) {
+        DebugLogBuffer.shared.append("MJRM \(what) couldn't be read and there was no spare copy")
+        UserDefaults.standard.set(false, forKey: AppSettings.autoCleanUnlikedEnabledKey)
+        errorMessage = "Your \(what) couldn't be read. The damaged file was kept, and Auto-Clean was turned off so none of your songs are deleted. If you have a backup, restore it with Merge."
+    }
+
+    /// Tries again when playlists or likes couldn't be opened at launch, as happens before the phone's first unlock.
+    func retryUnreadableRecords() {
+        guard !hasLoadedLibraryRecords else { return }
+        if !playlistsFile.isLoaded {
+            loadPlaylists()
+            loadPlaylistCovers()
+        }
+        if !libraryStateFile.isLoaded { loadLibraryState() }
+        guard hasLoadedLibraryRecords else { return }
+        loadLocalFiles()
+        savePlaylists()
+        saveLibraryState()
     }
 
     private func savePlaylists(updateSiriShortcuts: Bool = true, synchronous: Bool = false) {
         let snapshot = playlists
-        let url = playlistsFileURL
+        let file = playlistsFile
         let queue = libraryStateSaveQueue
         pendingPlaylistsSaveTask?.cancel()
         if synchronous {
             pendingPlaylistsSaveTask = nil
-            queue.sync {
-                if let data = try? JSONEncoder().encode(snapshot) {
-                    try? data.write(to: url, options: [.atomic])
-                }
-            }
+            queue.sync { _ = file.save(snapshot) }
         } else {
             pendingPlaylistsSaveTask = Task(priority: .utility) {
                 try? await Task.sleep(nanoseconds: 200_000_000)
                 guard !Task.isCancelled else { return }
-                queue.async {
-                    if let data = try? JSONEncoder().encode(snapshot) {
-                        try? data.write(to: url, options: [.atomic])
-                    }
-                }
+                queue.async { file.save(snapshot) }
             }
         }
         if updateSiriShortcuts {
@@ -7432,10 +7465,25 @@ final class MediaManager {
     }
 
     private func loadLibraryState() {
-        guard let data = try? Data(contentsOf: libraryStateFileURL),
-              let state = try? JSONDecoder().decode(LibraryPersistedState.self, from: data) else {
+        let wasLoaded = libraryStateFile.isLoaded
+        var state: LibraryPersistedState
+        switch libraryStateFile.load() {
+        case .none:
+            return
+        case .value(let value):
+            state = value
+        case .spareCopy(let value):
+            state = value
+            DebugLogBuffer.shared.append("MJRM library_state.json was damaged, loaded the spare copy")
+        case .lost:
+            reportLostRecords("likes and history")
+            return
+        case .unavailable:
+            DebugLogBuffer.shared.append("MJRM library_state.json can't be opened yet, saving is off")
             return
         }
+        // Likes given while the file couldn't be opened are added to the ones in it.
+        if !wasLoaded { state = Self.merging(snapshotLibraryState(), into: state) }
         likedPaths = Set(state.likedPaths)
         var seenUpNext = Set<String>()
         upNextPaths = state.upNextPaths.filter { seenUpNext.insert($0).inserted }
@@ -7550,10 +7598,10 @@ final class MediaManager {
         pendingLibraryStateSaveTask?.cancel()
         pendingLibraryStateSaveTask = nil
         let state = snapshotLibraryState()
-        let url = libraryStateFileURL
+        let stateFile = libraryStateFile
         let queue = libraryStateSaveQueue
         let playlistsSnapshot = playlists
-        let playlistsURL = playlistsFileURL
+        let playlistsFile = self.playlistsFile
         var taskID: UIBackgroundTaskIdentifier = .invalid
         taskID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.FlushStateBackground") {
             if taskID != .invalid {
@@ -7562,10 +7610,8 @@ final class MediaManager {
             }
         }
         queue.async {
-            Self.writeLibraryState(state, to: url)
-            if let data = try? JSONEncoder().encode(playlistsSnapshot) {
-                try? data.write(to: playlistsURL, options: [.atomic])
-            }
+            stateFile.save(state)
+            playlistsFile.save(playlistsSnapshot)
             DispatchQueue.main.async {
                 if taskID != .invalid {
                     UIApplication.shared.endBackgroundTask(taskID)
@@ -7579,9 +7625,7 @@ final class MediaManager {
         pendingLibraryStateSaveTask?.cancel()
         pendingLibraryStateSaveTask = nil
         let state = snapshotLibraryState()
-        libraryStateSaveQueue.sync {
-            Self.writeLibraryState(state, to: libraryStateFileURL)
-        }
+        libraryStateSaveQueue.sync { _ = libraryStateFile.save(state) }
         savePlaylists(updateSiriShortcuts: false, synchronous: true)
     }
 
@@ -7606,22 +7650,15 @@ final class MediaManager {
         )
     }
 
-    private nonisolated static func writeLibraryState(_ state: LibraryPersistedState, to url: URL) {
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        try? data.write(to: url, options: [.atomic])
-    }
-
     private func saveLibraryState() {
         let state = snapshotLibraryState()
-        let url = libraryStateFileURL
+        let file = libraryStateFile
         let queue = libraryStateSaveQueue
         pendingLibraryStateSaveTask?.cancel()
         pendingLibraryStateSaveTask = Task {
             try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled else { return }
-            queue.async {
-                Self.writeLibraryState(state, to: url)
-            }
+            queue.async { file.save(state) }
         }
     }
 

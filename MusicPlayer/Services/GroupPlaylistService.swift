@@ -1210,24 +1210,25 @@ final class GroupPlaylistService {
             .replacingOccurrences(of: "[^a-z0-9]", with: "", options: .regularExpression)
     }
 
-    private var persistenceFileURL: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        return base.appendingPathComponent("group_playlists.json")
-    }
+    @ObservationIgnored private let groupsFile = RecordFile<[GroupPlaylist]>(
+        url: LibraryRestore.appLibrary.appSupport.appendingPathComponent("group_playlists.json")
+    )
 
     private func saveGroups() {
-        guard let data = try? JSONEncoder().encode(groups) else { return }
-        try? data.write(to: persistenceFileURL, options: [.atomic])
+        // If the file couldn't be opened at launch, what's in it is added first instead of being replaced.
+        if !groupsFile.isLoaded { loadGroups() }
+        groupsFile.save(groups)
     }
 
     private func loadGroups() {
-        guard let data = try? Data(contentsOf: persistenceFileURL),
-              let decoded = try? JSONDecoder().decode([GroupPlaylist].self, from: data) else {
-            return
+        let wasLoaded = groupsFile.isLoaded
+        switch groupsFile.load() {
+        case .value(let saved), .spareCopy(let saved):
+            let added = wasLoaded ? [] : groups.filter { group in !saved.contains { $0.id == group.id } }
+            groups = saved + added
+        case .none, .lost, .unavailable:
+            break
         }
-        groups = decoded
     }
 
     // MARK: - Restoring a backup
