@@ -290,7 +290,8 @@ final class WholeSongAIService {
             to: sourceFileURL,
             titleHint: item.displayTitle,
             artistHint: item.artist,
-            maxSeconds: 1800.0
+            maxSeconds: 1800.0,
+            skipBackupWhenModelCanListenLater: true
         ) { [weak self] chunkIdx, totalChunks, _ in
             Task { @MainActor [weak self] in
                 guard let self, self.activeTrackPath == targetPath else { return }
@@ -300,6 +301,12 @@ final class WholeSongAIService {
             }
         }
         if Task.isCancelled { return }
+        if summary.listenedBy == .waitingForModel {
+            // Not counted as listened to: it starts again when the app is open or the song is played next.
+            statusMessage = nil
+            progressFraction = 0
+            return
+        }
 
         if totalSec <= 1.0, let lastHeardEnd = summary.words.map(\.endTime).max(), lastHeardEnd > 1.0 {
             totalSec = lastHeardEnd + 1.0
@@ -479,7 +486,8 @@ final class WholeSongAIService {
             )
         }
 
-        if let finalResolvedLyrics {
+        if var finalResolvedLyrics {
+            finalResolvedLyrics.heardByModel = summary.listenedBy == .model
             SyncedLyricsService.shared.installLyrics(finalResolvedLyrics, for: refreshedItem)
         } else if MediaManager.shared.currentItem?.relativePath == refreshedItem.relativePath {
             SyncedLyricsService.shared.lastError = "Analyzing Lyrics"

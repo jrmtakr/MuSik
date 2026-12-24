@@ -72,6 +72,27 @@ enum SongAudioListener {
         let words: [HeardWord]
         let detectedLanguage: String?
         let isMostlyInstrumental: Bool
+        var listenedBy: Listener = .backup
+    }
+
+    /// Who did the listening. Only what the lyrics model heard may become a song's lyrics for good.
+    enum Listener: Sendable, Equatable {
+        /// The lyrics model listened to the song.
+        case model
+        /// Apple's dictation on the full mix, or nothing at all, because the model isn't available on this phone.
+        case backup
+        /// The model is on the phone but can't run right now (the app is in the background). Any words are the
+        /// backup's: good enough to help name a song, never to write or judge its lyrics.
+        case waitingForModel
+    }
+
+    nonisolated static func listener(modelListened: Bool, modelOnPhone: Bool, inBackground: Bool) -> Listener {
+        if modelListened { return .model }
+        return modelOnPhone && inBackground ? .waitingForModel : .backup
+    }
+
+    private static func isAppInBackground() async -> Bool {
+        await MainActor.run { UIApplication.shared.applicationState == .background }
     }
 
     /// Detects obvious non-English script or catalog metadata hints so we don't run English-only Speech on foreign tracks.
@@ -190,6 +211,7 @@ enum SongAudioListener {
         allowModelDownload: Bool = true,
         languageHint: String? = nil,
         lyricHintLines: [LyricHint.Line]? = nil,
+        skipBackupWhenModelCanListenLater: Bool = false,
         onProgress: (@Sendable (Int, Int, Double) -> Void)? = nil
     ) async -> ListenSummary {
         let langCtx = detectLanguageContext(title: titleHint ?? fileURL.deletingPathExtension().lastPathComponent, artist: artistHint)
@@ -201,6 +223,7 @@ enum SongAudioListener {
             return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental)
         }
         let effectiveHint = languageHint ?? whisperLanguageHint(title: titleHint, artist: artistHint)
+        let startedInBackground = await isAppInBackground()
         if let summary = await WhisperTranscriptionEngine.shared.transcribeWholeFileSummary(
             fileURL: fileURL,
             maxSeconds: maxSeconds,
@@ -232,14 +255,29 @@ enum SongAudioListener {
             return ListenSummary(
                 words: heardWords,
                 detectedLanguage: summary.detectedLanguage ?? (langCtx.isNonEnglish ? langCtx.speechLocaleID : nil),
-                isMostlyInstrumental: isInst
+                isMostlyInstrumental: isInst,
+                listenedBy: .model
             )
+        }
+
+        let nowInBackground = await isAppInBackground()
+        let listenedBy = listener(
+            modelListened: false,
+            modelOnPhone: WhisperTranscriptionEngine.primaryModelOnPhone,
+            inBackground: startedInBackground || nowInBackground
+        )
+        if listenedBy == .waitingForModel {
+            DebugLogBuffer.shared.append("MJRM listen waits for the model (app in background) file=\(fileURL.lastPathComponent)")
+            if skipBackupWhenModelCanListenLater {
+                return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental,
+                                     listenedBy: listenedBy)
+            }
         }
 
         // If the track title/artist clearly points to a non-English language and Apple Speech doesn't support that locale
         // on-device, never run English Speech to invent phonetic English gibberish!
         guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
-            return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental)
+            return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental, listenedBy: listenedBy)
         }
 
         let recognizer: SFSpeechRecognizer? = {
@@ -252,11 +290,11 @@ enum SongAudioListener {
                 ?? SFSpeechRecognizer()
         }()
         guard let recognizer, recognizer.isAvailable else {
-            return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental)
+            return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental, listenedBy: listenedBy)
         }
 
         guard let prepared = prepareReadableAudioFile(for: fileURL) else {
-            return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental)
+            return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental, listenedBy: listenedBy)
         }
         defer {
             if let cleanupURL = prepared.cleanupURL {
@@ -266,7 +304,7 @@ enum SongAudioListener {
 
         let asset = AVURLAsset(url: prepared.url)
         guard let duration = try? await asset.load(.duration).seconds, duration.isFinite, duration > 3 else {
-            return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental)
+            return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental, listenedBy: listenedBy)
         }
 
         let total = min(duration, maxSeconds)
@@ -351,7 +389,8 @@ enum SongAudioListener {
         return ListenSummary(
             words: heard,
             detectedLanguage: langCtx.speechLocaleID,
-            isMostlyInstrumental: isInst
+            isMostlyInstrumental: isInst,
+            listenedBy: listenedBy
         )
     }
 

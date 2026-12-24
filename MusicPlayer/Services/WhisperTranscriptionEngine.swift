@@ -587,11 +587,16 @@ actor WhisperTranscriptionEngine {
                     var windowOptions = sliceOptions
                     windowOptions.promptTokens = hintTokens(previous: previous)
                     previous = []
-                    if let results = try? await kit.transcribe(
-                        audioArray: Array(pcm.samples[slice.start..<slice.end]),
-                        decodeOptions: windowOptions,
-                        callback: { _ in !Task.isCancelled }
-                    ) {
+                    // A part that fails is tried once more, or that half minute would have no words.
+                    var heardResults: [TranscriptionResult]?
+                    for _ in 0..<2 where heardResults == nil {
+                        heardResults = try? await kit.transcribe(
+                            audioArray: Array(pcm.samples[slice.start..<slice.end]),
+                            decodeOptions: windowOptions,
+                            callback: { _ in !Task.isCancelled }
+                        )
+                    }
+                    if let results = heardResults {
                         store(results, slice: slice, hint: windowOptions.promptTokens)
                         previous = Self.hintableLines(from: results)
                     }
@@ -617,10 +622,24 @@ actor WhisperTranscriptionEngine {
                 )
                 arrays.removeAll(keepingCapacity: false)
                 for (index, outcome) in outcomes.enumerated() where index < slices.count {
-                    if case .success(let results) = outcome { store(results, slice: slices[index], hint: windowOptions[index]?.promptTokens) }
+                    var heardResults: [TranscriptionResult]?
+                    if case .success(let results) = outcome {
+                        heardResults = results
+                    } else {
+                        // A part that fails is tried once more, or that half minute would have no words.
+                        heardResults = try? await kit.transcribe(
+                            audioArray: Array(pcm.samples[slices[index].start..<slices[index].end]),
+                            decodeOptions: windowOptions[index] ?? sliceOptions,
+                            callback: { _ in !Task.isCancelled }
+                        )
+                    }
+                    if let heardResults { store(heardResults, slice: slices[index], hint: windowOptions[index]?.promptTokens) }
                 }
             }
             guard !sliceResultSets.isEmpty else { return nil }
+            if sliceResultSets.count < slices.count {
+                DebugLogBuffer.shared.append("MJRM transcribe missed \(slices.count - sliceResultSets.count) of \(slices.count) parts")
+            }
         }
         let elapsed = Date().timeIntervalSince(transcribeStarted)
         if ModelCheck.isRecording(fileURL) {
@@ -763,7 +782,8 @@ actor WhisperTranscriptionEngine {
         }
 
         let avgNoSpeech = noSpeechWeight > 0 ? (noSpeechSum / noSpeechWeight) : 0.0
-        guard !words.isEmpty || avgNoSpeech >= 0.90 else { return nil }
+        // No words is an answer too. Nil only means the model didn't listen; it used to be returned here as well, and
+        // the backup then made up words for songs the model had found nothing in.
         return TranscriptionSummary(
             words: words,
             detectedLanguage: dominantLang,

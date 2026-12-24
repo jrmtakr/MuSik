@@ -1369,7 +1369,8 @@ final class SongIdentificationService {
                     title: fallbackTitle,
                     artist: ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist) ? "" : fallbackArtist,
                     duration: effectiveDuration,
-                    heard: heard
+                    heard: heard,
+                    listenedBy: listenSummary.listenedBy
                 )
             }
             WholeSongAIService.shared.markCompletedFromImport(
@@ -1478,8 +1479,10 @@ final class SongIdentificationService {
         if !titleHasInstrumentalHint,
            let item = MediaManager.shared.items.first(where: { $0.relativePath == request.relativePath }) {
             if let lyrics = lyricsToAlign {
-                let aligned = await SongAudioListener.autoAlign(lyrics: lyrics, heard: heard, fileURL: item.fileURL, precomputedCurve: vocalCurve)
-                SyncedLyricsService.shared.storeAlignedLyrics(aligned, for: item)
+                // Lyrics timed without the model are timed again once it can listen.
+                let waiting = listenSummary.listenedBy == .waitingForModel
+                let aligned = await SongAudioListener.autoAlign(lyrics: lyrics, heard: waiting ? nil : heard, fileURL: item.fileURL, precomputedCurve: vocalCurve)
+                SyncedLyricsService.shared.storeAlignedLyrics(aligned, for: item, isFinal: !waiting)
                 hasFinalLyrics = true
             } else {
                 let reusablePrefetch: [ResolvedTrackLyrics]? = {
@@ -1499,7 +1502,8 @@ final class SongIdentificationService {
                     heard: heard,
                     prefetchedCandidates: reusablePrefetch,
                     isNonEnglish: isNonEnglishTrack,
-                    englishASROnForeignTrack: englishASROnForeignTrack
+                    englishASROnForeignTrack: englishASROnForeignTrack,
+                    listenedBy: listenSummary.listenedBy
                 )
             }
         } else if titleHasInstrumentalHint,

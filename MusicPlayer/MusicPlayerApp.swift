@@ -184,6 +184,11 @@ struct MusicPlayerApp: App {
                     if phase == .active {
                         BackgroundWorkCoordinator.shared.noteScenePhase(isBackground: false)
                         partyService.appBecameActive()
+                        // Songs the lyrics model couldn't listen to in the background are listened to now.
+                        SyncedLyricsService.shared.resumeModelListenIfWaiting()
+                        if let current = mediaManager.currentItem {
+                            WholeSongAIService.shared.resumeDeferredIfPlaying(current)
+                        }
                         Task {
                             await trendingService.refreshIfDue()
                             trendingService.scheduleDailyMidnightRefresh()

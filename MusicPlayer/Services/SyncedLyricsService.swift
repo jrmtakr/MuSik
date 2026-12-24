@@ -105,12 +105,15 @@ struct ResolvedTrackLyrics: Codable, Sendable {
     var alignerVersion: String? = nil
     var matchScore: Double? = nil
     var usedWhisperText: Bool = false
+    /// For lyrics the app wrote itself: true when the lyrics model did the listening. Missing on ones saved before this
+    /// was tracked, which may be the backup's few wrong words.
+    var heardByModel: Bool? = nil
     let lines: [SyncedLyricLine]
 
     enum CodingKeys: String, CodingKey {
         case cacheKey, trackTitle, artistName, isTimeSynced, sourceLabel, attributionText
         case syncedOffsetSeconds, tempoScale, expectedDurationSeconds, alignmentVersion
-        case lyricsModelVersion, alignerVersion, matchScore, usedWhisperText, lines
+        case lyricsModelVersion, alignerVersion, matchScore, usedWhisperText, heardByModel, lines
     }
 
     init(
@@ -128,6 +131,7 @@ struct ResolvedTrackLyrics: Codable, Sendable {
         alignerVersion: String? = nil,
         matchScore: Double? = nil,
         usedWhisperText: Bool = false,
+        heardByModel: Bool? = nil,
         lines: [SyncedLyricLine]
     ) {
         self.cacheKey = cacheKey
@@ -144,6 +148,7 @@ struct ResolvedTrackLyrics: Codable, Sendable {
         self.alignerVersion = alignerVersion
         self.matchScore = matchScore
         self.usedWhisperText = usedWhisperText
+        self.heardByModel = heardByModel
         self.lines = lines
     }
 
@@ -163,6 +168,7 @@ struct ResolvedTrackLyrics: Codable, Sendable {
         alignerVersion = try c.decodeIfPresent(String.self, forKey: .alignerVersion)
         matchScore = try c.decodeIfPresent(Double.self, forKey: .matchScore)
         usedWhisperText = try c.decodeIfPresent(Bool.self, forKey: .usedWhisperText) ?? false
+        heardByModel = try c.decodeIfPresent(Bool.self, forKey: .heardByModel)
         lines = try c.decode([SyncedLyricLine].self, forKey: .lines)
     }
 }
@@ -435,12 +441,19 @@ final class SyncedLyricsService {
     nonisolated static func needsModelUpgradeRecheck(
         _ lyrics: ResolvedTrackLyrics,
         currentLyricsModelVersion: String = WhisperTranscriptionEngine.currentModelVersion,
-        currentAlignerVersion: String = ForcedAligner.currentAlignerVersion
+        currentAlignerVersion: String = ForcedAligner.currentAlignerVersion,
+        modelCanListen: Bool = WhisperTranscriptionEngine.primaryModelOnPhone && AppSettings.isLyricAnalysisEnabled
     ) -> Bool {
         if lyrics.sourceLabel.localizedCaseInsensitiveContains("Custom") {
             return false
         }
         if lyrics.alignmentVersion < Self.currentAlignmentVersion {
+            return true
+        }
+        // Written by the app without the lyrics model having listened: listened to once more, properly.
+        if modelCanListen, lyrics.heardByModel != true,
+           isTranscriptBuilt(lyrics)
+            || (isDotsOnlyLyrics(lyrics) && !SongAudioListener.hasInstrumentalFilenameHint(lyrics.trackTitle)) {
             return true
         }
         let modelChanged = (lyrics.lyricsModelVersion != nil && lyrics.lyricsModelVersion != currentLyricsModelVersion)
@@ -449,6 +462,11 @@ final class SyncedLyricsService {
         let usedWhisper = lyrics.usedWhisperText || lyrics.sourceLabel.localizedCaseInsensitiveContains("Transcribed")
         let lowConfidence = (lyrics.matchScore ?? 1.0) < Self.lowMatchScoreThreshold
         return usedWhisper || lowConfidence
+    }
+
+    /// Lyrics the app wrote from its own listening, not ones found online.
+    nonisolated static func isTranscriptBuilt(_ lyrics: ResolvedTrackLyrics) -> Bool {
+        lyrics.sourceLabel.hasPrefix("Vocal Adlibs") || lyrics.sourceLabel.hasPrefix("Full-Song Lyrics")
     }
 
     /// Clears the finalized cache for `item` and re-runs the lyrics + timing check fresh.
@@ -475,8 +493,13 @@ final class SyncedLyricsService {
 
     /// The models are done with `key` (or were stopped for another song). When they finished, the lyrics are final:
     /// kept as they are if nothing better was found, and not timed again on the next play.
-    private func finishRefinement(_ key: String, completed: Bool) {
+    /// `keepPending`: the model couldn't listen, so what's saved is shown as it is and listened to another time.
+    private func finishRefinement(_ key: String, completed: Bool, keepPending: Bool = false) {
         if refiningKey == key { refiningKey = nil }
+        if keepPending {
+            if finalizingKey == key { finalizingKey = nil }
+            return
+        }
         if completed, var lyrics = memoryCache[key], lyrics.alignmentVersion < Self.currentAlignmentVersion {
             lyrics.alignmentVersion = Self.currentAlignmentVersion
             memoryCache[key] = lyrics
@@ -491,6 +514,8 @@ final class SyncedLyricsService {
     /// Lyrics for this key are still being timed by the models; they're shown only once that's done.
     var finalizingKey: String?
     @ObservationIgnored private var refiningKey: String?
+    /// Songs the lyrics model couldn't listen to because the app was in the background.
+    @ObservationIgnored private(set) var waitingForModelKeys: Set<String> = []
     var lastError: String?
     var isAIRecognizing: Bool = false
     var aiStatusMessage: String?
@@ -546,7 +571,26 @@ final class SyncedLyricsService {
         return String(hash, radix: 16, uppercase: false)
     }
 
+    /// The app is open again: the playing song is listened to now if the model couldn't while in the background.
+    func resumeModelListenIfWaiting() {
+        guard !SongIdentificationService.isImportInProgress(),
+              let current = MediaManager.shared.currentItem,
+              !current.relativePath.hasPrefix("__remote__/"),
+              !current.isHLS else { return }
+        let key = cacheKey(for: current)
+        guard waitingForModelKeys.contains(key), activeFetchTask == nil, refiningKey != key else { return }
+        waitingForModelKeys.remove(key)
+        let hasLyrics = currentLyrics?.cacheKey == key
+        // Saved lyrics are loaded again from the phone, which starts the listen; the rest are looked up again.
+        if hasLyrics { currentLyrics = nil }
+        loadLyricsIfNeeded(for: current, forceReload: !hasLyrics)
+    }
+
     func resumeDeferredAnalysisIfNeeded() {
+        if let current = MediaManager.shared.currentItem, waitingForModelKeys.contains(cacheKey(for: current)) {
+            resumeModelListenIfWaiting()
+            return
+        }
         guard !SongIdentificationService.isImportInProgress(),
               let current = MediaManager.shared.currentItem,
               !current.relativePath.hasPrefix("__remote__/"),
@@ -610,7 +654,8 @@ final class SyncedLyricsService {
                     beginRefinement(key)
                     activeRefinementTask = Task(priority: .utility) { [weak self] in
                         guard let self else { return }
-                        defer { self.finishRefinement(key, completed: !Task.isCancelled) }
+                        var keepPending = false
+                        defer { self.finishRefinement(key, completed: !Task.isCancelled, keepPending: keepPending) }
                         await PlaybackStartGate.waitForPlaybackToStart()
                         await SongIdentificationService.waitUntilImportsFinish()
                         guard !Task.isCancelled else { return }
@@ -618,9 +663,22 @@ final class SyncedLyricsService {
                             to: item.fileURL,
                             titleHint: item.displayTitle,
                             artistHint: item.artist,
-                            allowModelDownload: false
+                            allowModelDownload: false,
+                            skipBackupWhenModelCanListenLater: true
                         )
                         guard !Task.isCancelled else { return }
+                        // Lyrics the app wrote itself are written again from what the model hears now. Without the
+                        // model, what's saved stays.
+                        let rebuild = Self.isTranscriptBuilt(disk)
+                        if summary.listenedBy == .waitingForModel {
+                            waitingForModelKeys.insert(key)
+                            keepPending = true
+                            return
+                        }
+                        if rebuild, summary.listenedBy != .model {
+                            keepPending = true
+                            return
+                        }
                         let heard: [HeardWord]? = summary.words.isEmpty ? nil : summary.words
                         let langCtx = SongAudioListener.detectLanguageContext(title: item.displayTitle, artist: item.artist)
                         let isNonEnglish = langCtx.isNonEnglish || {
@@ -629,7 +687,7 @@ final class SyncedLyricsService {
                         }()
                         var workingDisk = disk
                         var isContradicted = false
-                        if let heard, !disk.sourceLabel.contains("Transcribed"),
+                        if let heard, !rebuild, !disk.sourceLabel.contains("Transcribed"),
                            !disk.sourceLabel.contains("Full-Song"),
                            !disk.sourceLabel.contains("Custom") {
                             let eval = Self.evaluateLineByLine(
@@ -658,7 +716,7 @@ final class SyncedLyricsService {
                         let isLegacyStudioCache = disk.sourceLabel.contains("Studio")
                             || disk.attributionText?.contains("Kugou") == true
                             || disk.attributionText?.contains("NetEase") == true
-                        let needsFreshCandidates = Self.cachedLyricsNeedFreshCandidates(disk, title: item.displayTitle)
+                        let needsFreshCandidates = rebuild || Self.cachedLyricsNeedFreshCandidates(disk, title: item.displayTitle)
                         let isDotsOnly = Self.isDotsOnlyLyrics(disk)
                         if !isContradicted && !isLegacyStudioCache && !needsFreshCandidates && (workingDisk.isTimeSynced || workingDisk.lines.count >= 4) {
                             let reAligned = await SongAudioListener.autoAlign(lyrics: workingDisk, heard: heard, fileURL: item.fileURL)
@@ -670,9 +728,17 @@ final class SyncedLyricsService {
                                 title: item.displayTitle,
                                 artist: item.artist ?? "",
                                 duration: item.durationSeconds,
-                                heard: heard
+                                heard: heard,
+                                listenedBy: summary.listenedBy
                             )
-                            if !updatedOk && !isContradicted && !isDotsOnly && (workingDisk.isTimeSynced || workingDisk.lines.count >= 4) && !Task.isCancelled {
+                            if !updatedOk && (rebuild || (isDotsOnly && summary.listenedBy == .model)) && !Task.isCancelled {
+                                // Nothing better came out of it: keep what's saved and don't listen on every play.
+                                var kept = disk
+                                kept.heardByModel = true
+                                kept.lyricsModelVersion = WhisperTranscriptionEngine.currentModelVersion
+                                kept.alignerVersion = ForcedAligner.currentAlignerVersion
+                                storeAlignedLyrics(kept, for: item)
+                            } else if !updatedOk && !isContradicted && !isDotsOnly && (workingDisk.isTimeSynced || workingDisk.lines.count >= 4) && !Task.isCancelled {
                                 let reAligned = await SongAudioListener.autoAlign(lyrics: workingDisk, heard: heard, fileURL: item.fileURL)
                                 guard !Task.isCancelled else { return }
                                 storeAlignedLyrics(reAligned, for: item, heard: heard)
@@ -801,6 +867,7 @@ final class SyncedLyricsService {
             var persistResolved = true
             var vocalRescueCandidates: [ResolvedTrackLyrics]?
             var scheduleRescue = false
+            var listenedByModel = false
             if !item.relativePath.hasPrefix("__remote__/") && !item.isHLS {
                 // Phase 1: Fetch lyric candidates + on-device vocal curve concurrently without blocking on ASR downloads.
                 async let candidatesTask = collectAllCandidateLyrics(
@@ -867,14 +934,21 @@ final class SyncedLyricsService {
                     to: item.fileURL,
                     titleHint: rawTitle,
                     artistHint: rawArtist.isEmpty ? nil : rawArtist,
-                    maxSeconds: 180,
+                    maxSeconds: 15 * 60,
                     timeoutSeconds: modelLoaded ? 60.0 : 20.0
                 )
                 guard !Task.isCancelled, self.activeFetchToken == fetchToken else { return }
+                if summary.listenedBy == .waitingForModel {
+                    // Nothing is made up or saved: the song is listened to when the app is open.
+                    waitingForModelKeys.insert(key)
+                    lastError = "Analyzing Lyrics"
+                    return
+                }
+                listenedByModel = summary.listenedBy == .model
 
                 let heard: [HeardWord]? = summary.words.isEmpty ? nil : summary.words
                 // When the full speech model was not used, an empty result says nothing about whether the track has vocals.
-                let fullModelListened = await WhisperTranscriptionEngine.shared.isModelReadyInMemory
+                let fullModelListened = listenedByModel
                 let mayHaveUnheardVocals = !SongAudioListener.hasInstrumentalFilenameHint(rawTitle)
                     && (SongAudioListener.curveIndicatesVocals(vocalCurve) || !fullModelListened)
                 let isNonEnglish = langCtx.isNonEnglish || {
@@ -967,6 +1041,7 @@ final class SyncedLyricsService {
             guard !Task.isCancelled, self.activeFetchToken == fetchToken else { return }
             if var resolved {
                 resolved.alignmentVersion = Self.currentAlignmentVersion
+                resolved.heardByModel = listenedByModel
                 if persistResolved {
                     storeAlignedLyrics(resolved, for: item, heard: resolvedHeard)
                 } else {
@@ -1005,16 +1080,23 @@ final class SyncedLyricsService {
         beginRefinement(refineKey)
         activeRefinementTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
-            defer { self.finishRefinement(refineKey, completed: !Task.isCancelled) }
+            var keepPending = false
+            defer { self.finishRefinement(refineKey, completed: !Task.isCancelled, keepPending: keepPending) }
             await PlaybackStartGate.waitForPlaybackToStart()
             guard !Task.isCancelled else { return }
             let summary = await SongAudioListener.listenWithSummary(
                 to: item.fileURL,
                 titleHint: rawTitle,
                 artistHint: rawArtist.isEmpty ? nil : rawArtist,
-                allowModelDownload: true
+                allowModelDownload: true,
+                skipBackupWhenModelCanListenLater: true
             )
             guard !Task.isCancelled else { return }
+            if summary.listenedBy == .waitingForModel {
+                waitingForModelKeys.insert(refineKey)
+                keepPending = true
+                return
+            }
             let langCtx = SongAudioListener.detectLanguageContext(
                 title: rawTitle,
                 artist: rawArtist.isEmpty ? nil : rawArtist
@@ -1033,7 +1115,8 @@ final class SyncedLyricsService {
                 prefetchedCandidates: candidates.isEmpty ? nil : candidates,
                 isNonEnglish: isNonEnglish,
                 englishASROnForeignTrack: englishASROnForeignTrack,
-                allowTranscriptionRescue: false
+                allowTranscriptionRescue: false,
+                listenedBy: summary.listenedBy
             )
         }
     }
@@ -1163,7 +1246,8 @@ final class SyncedLyricsService {
         beginRefinement(key)
         activeRefinementTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
-            defer { self.finishRefinement(key, completed: !Task.isCancelled) }
+            var keepPending = false
+            defer { self.finishRefinement(key, completed: !Task.isCancelled, keepPending: keepPending) }
             await PlaybackStartGate.waitForPlaybackToStart()
             await SongIdentificationService.waitUntilImportsFinish()
             guard !Task.isCancelled else { return }
@@ -1176,6 +1260,12 @@ final class SyncedLyricsService {
                 timeoutSeconds: 40.0
             )
             guard !Task.isCancelled else { return }
+            if summary.listenedBy == .waitingForModel {
+                // The published lyrics show as they are; the models check and time them when the app is open.
+                waitingForModelKeys.insert(key)
+                keepPending = true
+                return
+            }
 
             if summary.words.isEmpty {
                 let lockedCandidates = candidates.filter {
@@ -1322,6 +1412,7 @@ final class SyncedLyricsService {
                 ) {
                     var transcribed = await SongAudioListener.recheckedWithWordTiming(heardLines, fileURL: item.fileURL)
                     transcribed.usedWhisperText = true
+                    transcribed.heardByModel = summary.listenedBy == .model
                     transcribed.matchScore = fallbackMatchScore ?? 0.25
                     transcribed.lyricsModelVersion = WhisperTranscriptionEngine.currentModelVersion
                     guard !Task.isCancelled else { return }
@@ -1402,7 +1493,8 @@ final class SyncedLyricsService {
                 artistHint: artistHint,
                 maxSeconds: maxSeconds,
                 allowModelDownload: false,
-                lyricHintLines: lyricHintLines
+                lyricHintLines: lyricHintLines,
+                skipBackupWhenModelCanListenLater: true
             )
             gate.resolve(summary)
         }
@@ -1438,6 +1530,7 @@ final class SyncedLyricsService {
             tempoScale: lyrics.tempoScale,
             expectedDurationSeconds: lyrics.expectedDurationSeconds,
             alignmentVersion: Self.currentAlignmentVersion,
+            heardByModel: lyrics.heardByModel,
             lines: lyrics.lines
         )
         memoryCache[key] = normalized
@@ -1704,7 +1797,7 @@ final class SyncedLyricsService {
             return
         }
         let key = cacheKey(for: item)
-        guard !autoAttemptedKeys.contains(key) else { return }
+        guard !autoAttemptedKeys.contains(key), !waitingForModelKeys.contains(key) else { return }
 
         let shouldAutoRun: Bool = {
             guard let cur = currentLyrics, cur.cacheKey == key else {
@@ -2288,8 +2381,13 @@ final class SyncedLyricsService {
         prefetchedCandidates: [ResolvedTrackLyrics]? = nil,
         isNonEnglish: Bool = false,
         englishASROnForeignTrack: Bool = false,
-        allowTranscriptionRescue: Bool = true
+        allowTranscriptionRescue: Bool = true,
+        listenedBy: SongAudioListener.Listener = .backup
     ) async -> Bool {
+        var listenedBy = listenedBy
+        // The backup's words never judge or replace lyrics when the model can listen later.
+        let waitingForModel = listenedBy == .waitingForModel
+        let heard = waitingForModel ? nil : heard
         let key = cacheKey(for: item, artistOverride: artist, titleOverride: title)
         let split = splitArtistAndSong(rawTitle: title, rawArtist: artist)
 
@@ -2360,7 +2458,8 @@ final class SyncedLyricsService {
                     precomputedCurve: vocalCurve
                 )
             }
-            storeAlignedLyrics(selected, for: item, heard: heard)
+            storeAlignedLyrics(selected, for: item, heard: heard, isFinal: !waitingForModel)
+            if waitingForModel { waitingForModelKeys.insert(cacheKey(for: item)) }
             return true
         }
 
@@ -2369,13 +2468,24 @@ final class SyncedLyricsService {
         let trackFinalTitle = splitFinal.song.isEmpty ? item.displayTitle : splitFinal.song
         let trackFinalArtist = splitFinal.artist.isEmpty ? item.displayArtist : splitFinal.artist
         let titleIsInstrumental = SongAudioListener.hasInstrumentalFilenameHint(title)
+        if waitingForModel, !titleIsInstrumental {
+            waitingForModelKeys.insert(cacheKey(for: item))
+            Self.recordLyricsSelection(
+                item: item,
+                candidates: candidates,
+                targetArtist: artist,
+                heardWordCount: 0,
+                fallback: "none",
+                rescueNote: "waiting for the app to be open so the lyrics model can listen"
+            )
+            return false
+        }
 
         // Rescue: no lyrics matched and nothing was heard, yet the vocal curve shows singing (adlibs/hooks).
         // Earlier listens ran without the full speech model (allowModelDownload: false when metadata was already
         // known), so give it one full-model pass before giving up on words.
         var heardForFallback = heard
         var rescueNote: String?
-        let modelWasLoaded = await WhisperTranscriptionEngine.shared.isModelReadyInMemory
         let importingNow = SongIdentificationService.isImportInProgress()
         if allowTranscriptionRescue,
            !importingNow,
@@ -2383,14 +2493,20 @@ final class SyncedLyricsService {
            !englishASROnForeignTrack,
            extractCurve,
            !titleIsInstrumental,
-           !modelWasLoaded,
+           listenedBy != .model,
            SongAudioListener.curveIndicatesVocals(vocalCurve) || vocalCurve == nil {
             let rescue = await SongAudioListener.listenWithSummary(
                 to: item.fileURL,
                 titleHint: title,
                 artistHint: artist.isEmpty ? nil : artist,
-                allowModelDownload: true
+                allowModelDownload: true,
+                skipBackupWhenModelCanListenLater: true
             )
+            if rescue.listenedBy == .waitingForModel {
+                waitingForModelKeys.insert(cacheKey(for: item))
+                return false
+            }
+            listenedBy = rescue.listenedBy
             if !rescue.words.isEmpty {
                 heardForFallback = rescue.words
             }
@@ -2406,7 +2522,8 @@ final class SyncedLyricsService {
                 cacheKey: cacheKey(for: item),
                 duration: duration ?? item.durationSeconds
             ) {
-                let transcribed = await SongAudioListener.recheckedWithWordTiming(heardLines, fileURL: item.fileURL)
+                var transcribed = await SongAudioListener.recheckedWithWordTiming(heardLines, fileURL: item.fileURL)
+                transcribed.heardByModel = listenedBy == .model
                 Self.recordLyricsSelection(
                     item: item,
                     candidates: candidates,
@@ -2421,12 +2538,9 @@ final class SyncedLyricsService {
         }
 
         // Once the full speech model has actually listened and still found no usable words, the dots timeline is final.
-        var transcriptionExhausted = false
-        if !englishASROnForeignTrack {
-            transcriptionExhausted = await WhisperTranscriptionEngine.shared.isModelReadyInMemory
-        }
+        let transcriptionExhausted = !englishASROnForeignTrack && listenedBy == .model
         if titleIsInstrumental || (heardForFallback?.isEmpty ?? true) || transcriptionExhausted {
-            if let inst = SongAudioListener.buildInstrumentalLyricsIfNeeded(
+            if var inst = SongAudioListener.buildInstrumentalLyricsIfNeeded(
                 trackTitle: trackFinalTitle,
                 artistName: trackFinalArtist,
                 cacheKey: cacheKey(for: item),
@@ -2442,6 +2556,7 @@ final class SyncedLyricsService {
                     fallback: inst.sourceLabel,
                     rescueNote: rescueNote
                 )
+                inst.heardByModel = listenedBy == .model
                 storeAlignedLyrics(inst, for: item)
                 return true
             }
@@ -2480,7 +2595,7 @@ final class SyncedLyricsService {
 
     /// Saves lyrics that were already re-timed against this exact file, so playback uses them as-is
     /// (and the play-time auto-sync doesn't shift them a second time).
-    func storeAlignedLyrics(_ lyrics: ResolvedTrackLyrics, for item: MediaItem, heard: [HeardWord]? = nil) {
+    func storeAlignedLyrics(_ lyrics: ResolvedTrackLyrics, for item: MediaItem, heard: [HeardWord]? = nil, isFinal: Bool = true) {
         let oldKey = cacheKey(for: item)
         var effectiveItem = item
         if let heard, heard.count >= Self.minimumHeardWordsForCoverageCheck {
@@ -2532,11 +2647,12 @@ final class SyncedLyricsService {
             syncedOffsetSeconds: lyrics.syncedOffsetSeconds,
             tempoScale: lyrics.tempoScale,
             expectedDurationSeconds: effectiveItem.durationSeconds,
-            alignmentVersion: Self.currentAlignmentVersion,
+            alignmentVersion: isFinal ? Self.currentAlignmentVersion : Self.pendingAlignmentVersion,
             lyricsModelVersion: lyrics.lyricsModelVersion ?? WhisperTranscriptionEngine.currentModelVersion,
             alignerVersion: lyrics.alignerVersion ?? ForcedAligner.currentAlignerVersion,
             matchScore: computedMatchScore,
             usedWhisperText: usedWhisper,
+            heardByModel: lyrics.heardByModel,
             lines: lyrics.lines
         )
         memoryCache[key] = stored

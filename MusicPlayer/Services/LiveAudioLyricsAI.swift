@@ -124,6 +124,9 @@ enum LiveAudioLyricsAI {
         var fullHeard: [HeardWord] = []
         var heardWords: [SpokenLyricWord] = []
         var detectedListenLang: String?
+        // Lyrics are only written from the whole song, never from a short clip of what's playing.
+        var heardWholeSong = false
+        var heardByModel = false
 
         if isLocalPlayableFile {
             await onProgress("Listening to full track...")
@@ -132,7 +135,8 @@ enum LiveAudioLyricsAI {
                 titleHint: item.displayTitle,
                 artistHint: item.artist,
                 maxSeconds: 15 * 60,
-                allowModelDownload: false
+                allowModelDownload: false,
+                skipBackupWhenModelCanListenLater: true
             ) { chunkIdx, totalChunks, totalSeconds in
                 Task { @MainActor in
                     let mins = Int(totalSeconds) / 60
@@ -141,6 +145,8 @@ enum LiveAudioLyricsAI {
                 }
             }
             detectedListenLang = summary.detectedLanguage
+            heardWholeSong = !summary.words.isEmpty
+            heardByModel = summary.listenedBy == .model
             if !summary.words.isEmpty {
                 fullHeard = summary.words
                 heardWords = summary.words.map {
@@ -154,7 +160,7 @@ enum LiveAudioLyricsAI {
             }
 
             // Fallback live tap if file Speech failed while EQ audio happens to be playing
-            if heardWords.count < 3, isEQPlaying, let recognizer, recognizer.isAvailable {
+            if heardWords.count < 3, summary.listenedBy == .backup, isEQPlaying, let recognizer, recognizer.isAvailable {
                 await onProgress("Sampling playing audio tap...")
                 let tapCapture = await captureLiveAudioTapWords(
                     startPlaybackTime: playbackTime,
@@ -164,6 +170,7 @@ enum LiveAudioLyricsAI {
                 )
                 if tapCapture.words.count > heardWords.count {
                     heardWords = tapCapture.words
+                    heardWholeSong = false
                     fullHeard = tapCapture.words.map { HeardWord(token: $0.normalized, time: $0.songTime) }
                 }
             }
@@ -471,14 +478,15 @@ enum LiveAudioLyricsAI {
             )
         }
 
-        if !fullHeard.isEmpty,
-           let synthesized = SongAudioListener.buildSyncedLyricsFromHeard(
+        if heardWholeSong,
+           var synthesized = SongAudioListener.buildSyncedLyricsFromHeard(
                fullHeard,
                trackTitle: shazamMatch?.title ?? item.displayTitle,
                artistName: shazamMatch?.artist ?? (item.artist ?? "Unknown Artist"),
                cacheKey: cacheKey,
                duration: item.durationSeconds
            ) {
+            synthesized.heardByModel = heardByModel
             return LiveLyricsSyncOutcome(
                 identifiedTitle: shazamMatch?.title,
                 identifiedArtist: shazamMatch?.artist,
