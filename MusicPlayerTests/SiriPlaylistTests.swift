@@ -155,7 +155,7 @@ final class SiriStartTests: XCTestCase {
             }
         )
         XCTAssertLessThan(Date().timeIntervalSince(before), 1.4, "Siri must get its answer on time")
-        XCTAssertTrue(answer.hasPrefix("Still finding"), answer)
+        XCTAssertTrue(answer.hasPrefix("Finding"), answer)
         await fulfillment(of: [started], timeout: 5)
     }
 
