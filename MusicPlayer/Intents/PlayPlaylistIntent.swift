@@ -1,13 +1,6 @@
 import AppIntents
-import AVFoundation
 import Foundation
 import UIKit
-
-private func activateSiriAudioSession() {
-    // Configure .playback without eagerly calling setActive(true) while Siri / Apple Maps navigation
-    // are still speaking; MediaManager activates the session cleanly the moment playback starts.
-    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-}
 
 struct PlaylistNameOptionsProvider: DynamicOptionsProvider {
     func results() async throws -> [String] {
@@ -144,8 +137,9 @@ struct PlayPlaylistIntent: AudioPlaybackIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        activateSiriAudioSession()
-        let outcome = await MediaManager.shared.playPlaylistFromSiri(id: playlist.id, shuffle: nil)
+        let outcome = await SiriPlaybackStarter.shared.run {
+            MediaManager.shared.playPlaylistFromSiri(id: playlist.id, shuffle: nil)
+        }
         return .result(dialog: Self.dialog(for: outcome, spokenName: playlist.name, shuffled: false))
     }
 
@@ -176,8 +170,9 @@ struct ShufflePlaylistIntent: AudioPlaybackIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        activateSiriAudioSession()
-        let outcome = await MediaManager.shared.playPlaylistFromSiri(id: playlist.id, shuffle: true)
+        let outcome = await SiriPlaybackStarter.shared.run {
+            MediaManager.shared.playPlaylistFromSiri(id: playlist.id, shuffle: true)
+        }
         return .result(dialog: PlayPlaylistIntent.dialog(for: outcome, spokenName: playlist.name, shuffled: true))
     }
 }
@@ -367,11 +362,14 @@ struct StartCachedSongIntent: AudioPlaybackIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        activateSiriAudioSession()
+        let dialog = await SiriPlaybackStarter.shared.run { await Self.start(song) }
+        return .result(dialog: IntentDialog(stringLiteral: dialog))
+    }
+
+    private static func start(_ song: SongEntity) async -> String {
         if song.id.hasPrefix(SongEntityQuery.onlineSearchPrefix) {
             let rawQuery = String(song.id.dropFirst(SongEntityQuery.onlineSearchPrefix.count))
-            let dialog = await PlaySongIntent.execute(query: rawQuery)
-            return .result(dialog: IntentDialog(stringLiteral: dialog))
+            return await PlaySongIntent.execute(query: rawQuery, siriTimeBudgetSeconds: PlaySongIntent.siriAnswerSeconds)
         }
         let playedTitle: String? = await MainActor.run {
             MediaManager.shared.loadLocalFiles()
@@ -384,12 +382,9 @@ struct StartCachedSongIntent: AudioPlaybackIntent {
             }
             return nil
         }
-        if let playedTitle {
-            return .result(dialog: "Playing \(playedTitle).")
-        }
+        if let playedTitle { return "Playing \(playedTitle)." }
         let fallbackQuery = song.artist.isEmpty ? song.title : "\(song.title) by \(song.artist)"
-        let dialog = await PlaySongIntent.execute(query: fallbackQuery)
-        return .result(dialog: IntentDialog(stringLiteral: dialog))
+        return await PlaySongIntent.execute(query: fallbackQuery, siriTimeBudgetSeconds: PlaySongIntent.siriAnswerSeconds)
     }
 }
 
@@ -408,6 +403,9 @@ struct PlaySongIntent: AudioPlaybackIntent {
         Summary("Start \(\.$query)")
     }
 
+    /// Siri gives up on an app that takes much longer than this to answer.
+    static let siriAnswerSeconds = 8.0
+
     init() {}
 
     init(query: String) {
@@ -415,7 +413,9 @@ struct PlaySongIntent: AudioPlaybackIntent {
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let dialog = await Self.execute(query: query, siriTimeBudgetSeconds: 5.5)
+        let dialog = await SiriPlaybackStarter.shared.run {
+            await Self.execute(query: query, siriTimeBudgetSeconds: Self.siriAnswerSeconds)
+        }
         return .result(dialog: IntentDialog(stringLiteral: dialog))
     }
 
@@ -447,10 +447,10 @@ struct PlaySongIntent: AudioPlaybackIntent {
     static func execute(
         query: String,
         siriTimeBudgetSeconds: Double? = nil,
-        searchTracks: (String, Int) async -> [YouTubeSearchHit] = { q, limit in
+        searchTracks: @escaping (String, Int) async -> [YouTubeSearchHit] = { q, limit in
             await PlaylistURLImporter.searchYouTubeTracks(query: q, limit: limit)
         },
-        playDiscoverItem: (DiscoverQueueItem) async -> Bool = { item in
+        playDiscoverItem: @escaping (DiscoverQueueItem) async -> Bool = { item in
             await DiscoverQueueService.shared.playItem(
                 item,
                 userTapped: true,
@@ -488,7 +488,71 @@ struct PlaySongIntent: AudioPlaybackIntent {
             return "Playing \(playedOffline)."
         }
 
-        // 2. Fast online fallback: smart query selection (lyric/OST queries skip "official audio" so YouTube finds them #1).
+        // 2. Not saved: find it online and stream it.
+        let label = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) by \(parsed.artist)"
+        guard let siriTimeBudgetSeconds else {
+            return await playOnline(trimmed, parsed: parsed, searchTracks: searchTracks, playDiscoverItem: playDiscoverItem)
+                .dialog(label: label)
+        }
+
+        // Siri waits only so long for an answer, so finding the song goes on after it if it has to.
+        // "Playing" is said only once the song is heard.
+        let deadline = startedAt.addingTimeInterval(siriTimeBudgetSeconds)
+        let answer = OnlineAnswer()
+        await SiriPlaybackStarter.shared.search {
+            var result = await playOnline(trimmed, parsed: parsed, searchTracks: searchTracks, playDiscoverItem: playDiscoverItem)
+            // A dropped signal on the road often comes back within seconds.
+            if case .playing = result {} else if !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if !Task.isCancelled {
+                    result = await playOnline(trimmed, parsed: parsed, searchTracks: searchTracks, playDiscoverItem: playDiscoverItem)
+                }
+            }
+            guard !Task.isCancelled else { return }
+            answer.result = result
+            DebugLogBuffer.shared.append("MJRM Siri song \(result) after \(String(format: "%.1f", Date().timeIntervalSince(startedAt)))s")
+            if case .playing = result { return }
+            MediaManager.shared.statusMessage = result.dialog(label: label)
+            // Siri has already answered, so the app has to say it: the listener may be driving.
+            if Date() >= deadline { SiriPlaybackStarter.shared.say(result.dialog(label: label)) }
+        }
+        while Date() < deadline {
+            if let result = await answer.result {
+                guard case .playing(let found) = result else { return result.dialog(label: label) }
+                return await SiriPlaybackStarter.waitUntilHeard(until: deadline)
+                    ? result.dialog(label: label)
+                    : "\(found) is loading. It'll start in a moment."
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return "Still finding \(label). It'll start in a moment."
+    }
+
+    @MainActor
+    private final class OnlineAnswer {
+        var result: OnlineResult?
+        nonisolated init() {}
+    }
+
+    private enum OnlineResult {
+        case playing(String), notFound, failed
+
+        func dialog(label: String) -> String {
+            switch self {
+            case .playing(let found): return "Playing \(found)."
+            case .notFound: return "Couldn't find \"\(label)\" right now."
+            case .failed: return "Couldn't play \"\(label)\" right now. Check your connection and try again."
+            }
+        }
+    }
+
+    private static func playOnline(
+        _ trimmed: String,
+        parsed: (title: String, artist: String),
+        searchTracks: (String, Int) async -> [YouTubeSearchHit],
+        playDiscoverItem: (DiscoverQueueItem) async -> Bool
+    ) async -> OnlineResult {
+        // Smart query selection (lyric/OST queries skip "official audio" so YouTube finds them #1).
         let isLyricOST = Self.isLyricOrSoundtrackQuery(trimmed, parsedArtist: parsed.artist)
         let searchQueries = Self.buildSearchQueries(rawQuery: trimmed, parsedTitle: parsed.title, parsedArtist: parsed.artist)
         var hits: [YouTubeSearchHit] = []
@@ -528,101 +592,22 @@ struct PlaySongIntent: AudioPlaybackIntent {
             return (item, spokenLabel)
         }
 
-        guard !candidateItems.isEmpty else {
-            let label = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) by \(parsed.artist)"
-            return "Couldn't find \"\(label)\" right now."
-        }
-
-        // When invoked live from Siri (especially over Apple Maps navigation), keep a strict time budget so
-        // Siri never hangs on the rainbow glow or gets killed by iOS while stream resolution finishes in background.
-        if let budget = siriTimeBudgetSeconds {
-            final class BgTaskHolder: @unchecked Sendable {
-                var id: UIBackgroundTaskIdentifier = .invalid
-                @MainActor
-                func end() {
-                    guard id != .invalid else { return }
-                    let taskID = id
-                    id = .invalid
-                    UIApplication.shared.endBackgroundTask(taskID)
-                }
-            }
-            let bgHolder = BgTaskHolder()
-            let previousItemID: UUID? = await MainActor.run {
-                bgHolder.id = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.SiriStreamStart") {
-                    Task { @MainActor in bgHolder.end() }
-                }
-                return MediaManager.shared.currentItem?.id
-            }
-            final class PlayOutcomeBox: @unchecked Sendable {
-                private let lock = NSLock()
-                private var _finished = false
-                private var _spokenLabel: String?
-                func complete(label: String?) {
-                    lock.lock()
-                    _spokenLabel = label
-                    _finished = true
-                    lock.unlock()
-                }
-                func snapshot() -> (finished: Bool, label: String?) {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    return (_finished, _spokenLabel)
-                }
-            }
-            let outcome = PlayOutcomeBox()
-            let playTask = Task {
-                defer {
-                    Task { @MainActor in bgHolder.end() }
-                }
-                for candidate in candidateItems {
-                    if await DiscoverQueueService.shared.playItem(
-                        candidate.item,
-                        userTapped: true,
-                        autoAdvanceOnFailure: false,
-                        reseedDiscoverQueue: true
-                    ) {
-                        outcome.complete(label: candidate.spokenLabel)
-                        return
-                    }
-                }
-                outcome.complete(label: nil)
-            }
-            let remaining = max(1.5, budget - Date().timeIntervalSince(startedAt))
-            let deadline = Date().addingTimeInterval(remaining)
-            while Date() < deadline {
-                let snap = outcome.snapshot()
-                if snap.finished {
-                    if let label = snap.label {
-                        return "Playing \(label)."
-                    }
-                    let fallbackLabel = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) by \(parsed.artist)"
-                    return "Couldn't play \"\(fallbackLabel)\" right now. Check your connection and try again."
-                }
-                let playingLabel: String? = await MainActor.run {
-                    let mm = MediaManager.shared
-                    guard let cur = mm.currentItem, cur.id != previousItemID, mm.currentTime > 0.1 else { return nil }
-                    let art = cur.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    return art.isEmpty ? cur.displayTitle : "\(cur.displayTitle) by \(art)"
-                }
-                if let playingLabel {
-                    return "Playing \(playingLabel)."
-                }
-                try? await Task.sleep(nanoseconds: 150_000_000)
-            }
-            // Still resolving/buffering over cellular: let playTask finish in the background with bgHolder
-            // and return immediately so Siri dismisses cleanly without freezing over Maps.
-            _ = playTask
-            return "Playing \(candidateItems[0].spokenLabel)."
-        }
+        guard !candidateItems.isEmpty else { return .notFound }
 
         for candidate in candidateItems {
+            guard !Task.isCancelled else { return .failed }
+            let songsStarted = MediaManager.shared.playbackIntentGeneration
             if await playDiscoverItem(candidate.item) {
-                return "Playing \(candidate.spokenLabel)."
+                return .playing(candidate.spokenLabel)
             }
+            // They opened the app and picked something else while this was loading.
+            let isTakenOver = await MainActor.run {
+                UIApplication.shared.applicationState == .active
+                    && MediaManager.shared.playbackIntentGeneration != songsStarted
+            }
+            if isTakenOver { return .failed }
         }
-
-        let label = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) by \(parsed.artist)"
-        return "Couldn't play \"\(label)\" right now. Check your connection and try again."
+        return .failed
     }
 
     private static let unwantedSearchTags = [
@@ -777,9 +762,9 @@ struct PlayDiscoverQueueIntent: AudioPlaybackIntent {
     static var openAppWhenRun: Bool = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        activateSiriAudioSession()
-        let seed = await MainActor.run { MediaManager.shared.currentItem }
-        let started = await DiscoverQueueService.shared.playNextAutoDiscover(after: seed, forceAdvance: true)
+        let started = await SiriPlaybackStarter.shared.run {
+            await DiscoverQueueService.shared.playNextAutoDiscover(after: MediaManager.shared.currentItem, forceAdvance: true)
+        }
         if started {
             let title = await MainActor.run { MediaManager.shared.currentItem?.displayTitle }
             if let title {
@@ -797,8 +782,7 @@ struct ShuffleOfflineMusicIntent: AudioPlaybackIntent {
     static var openAppWhenRun: Bool = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        activateSiriAudioSession()
-        let startedTitle: String? = await MainActor.run {
+        let startedTitle: String? = await SiriPlaybackStarter.shared.run {
             MediaManager.shared.shuffleAllOfflineMusic()
             return MediaManager.shared.currentItem?.displayTitle
         }
@@ -815,8 +799,7 @@ struct ResumeLastPlayedIntent: AudioPlaybackIntent {
     static var openAppWhenRun: Bool = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        activateSiriAudioSession()
-        let playingTitle: String? = await MainActor.run {
+        let playingTitle: String? = await SiriPlaybackStarter.shared.run {
             MediaManager.shared.resumeOrPlayMostRecent()
             return MediaManager.shared.currentItem?.displayTitle
         }
@@ -854,8 +837,7 @@ struct SkipTrackIntent: AudioPlaybackIntent {
     var direction: SkipTrackDirection
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let title: String? = await MainActor.run {
-            activateSiriAudioSession()
+        let title: String? = await SiriPlaybackStarter.shared.run {
             switch direction {
             case .next:
                 MediaManager.shared.playNext()
@@ -919,8 +901,7 @@ struct AutoPlayRandomPlaylistIntent: AudioPlaybackIntent {
     static var openAppWhenRun: Bool = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let dialog: String = await MainActor.run {
-            activateSiriAudioSession()
+        let dialog: String = await SiriPlaybackStarter.shared.run {
             let manager = MediaManager.shared
             if manager.startBluetoothAutoPlay(forceTakeover: true),
                let playing = manager.currentItem {
