@@ -140,16 +140,33 @@ final class JamPlaybackTests: XCTestCase {
             let songs = (0..<10).map { server.url("\(minutes)-\($0)", size: size) }
             let cold = try await start(server.url("\(minutes)-cold", size: size))
             for song in songs { await LocalMediaCacheProxy.prepareOpening(of: song, headers: nil, bytes: JamSongs.openingBytes) }
-            // From here on the internet takes 2 s to answer, so a start under 1 s can only come from memory. That holds on a
-            // slow Mac too.
-            server.answers(after: 2)
+            // From here on the internet doesn't answer in time, so a start under 1 s can only come from memory. That holds
+            // on a slow Mac too.
+            server.answers(after: 60)
             var waits: [TimeInterval] = []
             for song in songs { waits.append(try await start(song)) }
             print(String(format: "JAM SKIPS: %d min songs, not prepared %.0f ms, prepared: slowest of 10 skips %.0f ms", minutes, cold * 1000, waits.max()! * 1000))
             XCTAssertLessThan(waits.max()!, 1)
-            XCTAssertLessThan(cold, 3)
+            // The songs skipped in the round before were never answered. If they kept their download slots, this start
+            // would wait about 12 s, until they time out.
+            XCTAssertLessThan(cold, 8)
             server.answers(after: 0.2)
         }
+
+        // A song skipped before anything arrived isn't marked as broken.
+        server.answers(after: 60)
+        let skipped = server.url("skipped", size: 300_000)
+        let before = try XCTUnwrap(URLComponents(url: LocalMediaCacheProxy.proxiedURL(for: skipped), resolvingAgainstBaseURL: false))
+        let leaving = NWConnection(host: "127.0.0.1", port: try XCTUnwrap(before.port.flatMap { NWEndpoint.Port(rawValue: UInt16($0)) }), using: .tcp)
+        leaving.start(queue: .global())
+        leaving.send(content: Data("GET /proxy?\(before.percentEncodedQuery ?? "") HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-\r\n\r\n".utf8),
+                     completion: .idempotent)
+        try await Task.sleep(for: .seconds(1))
+        leaving.cancel()
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertNil(LocalMediaCacheProxy.upstreamFailureStatus(for: skipped))
+        server.answers(after: 0.2)
+
         // The rest of the song follows on without a missing or doubled byte.
         let song = server.url("whole", size: 300_000)
         await LocalMediaCacheProxy.prepareOpening(of: song, headers: nil, bytes: JamSongs.openingBytes)

@@ -878,7 +878,21 @@ final class LocalMediaCacheProxy {
                     break
                 }
             }
+            noticeWhenPlayerLeaves(connection, context: context)
             task.resume()
+        }
+    }
+
+    /// A closed connection is only reported to someone who is reading from it. Without this, a skipped song keeps its
+    /// download slot until the internet answers, and a few quick skips leave the next song waiting for a free one.
+    nonisolated private static func noticeWhenPlayerLeaves(_ connection: NWConnection, context: ProxyStreamContext) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4_096) { [weak context] _, _, isComplete, error in
+            guard let context else { return }
+            if isComplete || error != nil {
+                context.playerDidLeave()
+            } else {
+                noticeWhenPlayerLeaves(connection, context: context)
+            }
         }
     }
 
@@ -1119,7 +1133,11 @@ private final class ProxyStreamContext: @unchecked Sendable {
     }
 
     private func stopUnlessSaving() {
-        if !canCache || !StreamedCopyTracker.shared.isSaveWaiting(key: cacheKey) {
+        // Everything has arrived: let it finish, so the copy is kept.
+        if canCache, expectedLength > 0, writtenBytes >= expectedLength { return }
+        // Before the answer arrives it isn't known yet whether this download can be saved.
+        let canStillBeSaved = canCache || !didSendHeader
+        if !canStillBeSaved || !StreamedCopyTracker.shared.isSaveWaiting(key: cacheKey) {
             dataTask?.cancel()
         }
     }
@@ -1285,7 +1303,8 @@ private final class ProxyStreamContext: @unchecked Sendable {
             }
 
             if !self.didSendHeader {
-                if error != nil {
+                // A song that was skipped didn't fail: going back to it has to work.
+                if error != nil, !self.playerLeft {
                     LocalMediaCacheProxy.recordUpstreamFailure(statusCode: 502, forKey: self.cacheKey)
                 }
                 LocalMediaCacheProxy.sendSimpleResponse(connection: self.connection, status: "502 Bad Gateway", body: Data())
