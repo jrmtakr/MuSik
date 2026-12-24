@@ -1,0 +1,210 @@
+import AVFoundation
+import Foundation
+import UIKit
+
+/// Gets a song asked for through Siri all the way to sound.
+///
+/// iOS wakes the app in the background for a Siri request, and lets it start sound only for a short while. Finding a
+/// song that isn't saved can outlast that, and Siri itself can hold the speaker until its card is gone. So this keeps
+/// the app awake while the song is found, and keeps trying for a while after Siri has answered until the song is heard.
+@MainActor
+final class SiriPlaybackStarter {
+    static let shared = SiriPlaybackStarter()
+
+    /// How long to keep trying once the song is ready.
+    nonisolated static let retrySeconds: TimeInterval = 30
+    /// Tries without mixing first: sound that mixes has no lock screen controls.
+    nonisolated static let triesBeforeMixing = 3
+
+    private let voice = AVSpeechSynthesizer()
+    private var silence: AVAudioPlayer?
+    private var watchTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var request = 0
+
+    private init() {}
+
+    /// Runs a Siri command that plays something. Returns once the sound is heard, or shortly after the command ends;
+    /// if it isn't heard by then, trying goes on in the background.
+    func run<T>(_ command: @MainActor () async -> T) async -> T {
+        request += 1
+        let current = request
+        watchTask?.cancel()
+        searchTask?.cancel()
+        searchTask = nil
+        let songsStartedBefore = MediaManager.shared.playbackIntentGeneration
+        beginBackgroundTask()
+        stayAwake()
+
+        let result = await command()
+        guard current == request else { return result }
+        if searchTask == nil, MediaManager.shared.playbackIntentGeneration != songsStartedBefore {
+            _ = await Self.waitUntilHeard(until: Date().addingTimeInterval(1.5))
+        }
+        guard current == request else { return result }
+        watchTask = Task { [weak self] in
+            await self?.keepTrying(songsStartedBefore: songsStartedBefore)
+            guard let self, self.request == current, !Task.isCancelled else { return }
+            self.finish()
+        }
+        return result
+    }
+
+    /// Finding a song that outlives Siri's answer. A newer Siri request cancels it.
+    func search(_ work: @escaping @MainActor () async -> Void) {
+        searchTask?.cancel()
+        searchTask = Task {
+            await work()
+            if !Task.isCancelled { self.searchTask = nil }
+        }
+    }
+
+    /// Plays a saved song when the one asked for can't be reached, one by the same artist if there is one.
+    func playSavedInstead(of label: String, artist: String) async {
+        let manager = MediaManager.shared
+        let byArtist = artist.isEmpty ? nil : manager.items.filter {
+            !$0.isVideo && ArtistDatabase.areArtistsCompatible($0.artist ?? "", artist)
+        }.randomElement()
+        guard !manager.items.isEmpty else {
+            await say("No signal for \(label) yet. Ask me again in a minute.")
+            return
+        }
+        await say("\(label) is still out of reach, so here's something you've saved.")
+        guard !Task.isCancelled else { return }
+        if let byArtist, manager.play(byArtist) { return }
+        manager.shuffleAllOfflineMusic()
+    }
+
+    /// Siri has already gone, so the app speaks for itself.
+    private func say(_ text: String) async {
+        DebugLogBuffer.shared.append("MJRM Siri start says: \(text)")
+        voice.speak(AVSpeechUtterance(string: text))
+        let limit = Date().addingTimeInterval(8)
+        repeat {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        } while voice.isSpeaking && Date() < limit && !Task.isCancelled
+    }
+
+    /// True once the player's clock is moving.
+    static func waitUntilHeard(until deadline: Date) async -> Bool {
+        var last = MediaManager.shared.soundPosition
+        while Date() < deadline, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            let now = MediaManager.shared.soundPosition
+            if isMoving(from: last, to: now) { return true }
+            last = now
+        }
+        return false
+    }
+
+    nonisolated static func isMoving(from old: Double?, to new: Double?) -> Bool {
+        guard let old, let new else { return false }
+        return new > old + 0.02
+    }
+
+    /// Whether the app should be making sound because of this request, rather than because of a song left from before.
+    nonisolated static func shouldBePlaying(
+        startedASong: Bool,
+        wasPlayingAlready: Bool,
+        userDidPause: Bool,
+        isStillSearching: Bool
+    ) -> Bool {
+        (startedASong || wasPlayingAlready) && !userDidPause && !isStillSearching
+    }
+
+    private func keepTrying(songsStartedBefore: UInt64) async {
+        let manager = MediaManager.shared
+        let giveUp = Date().addingTimeInterval(120)
+        var deadline = Date().addingTimeInterval(Self.retrySeconds)
+        var secondsHeard = 0
+        var tries = 0
+        var last = manager.soundPosition
+        while Date() < min(deadline, giveUp) {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            if searchTask != nil {
+                deadline = Date().addingTimeInterval(Self.retrySeconds)
+                last = manager.soundPosition
+                if silence?.isPlaying != true { stayAwake() }
+                continue
+            }
+            guard Self.shouldBePlaying(
+                startedASong: manager.playbackIntentGeneration != songsStartedBefore,
+                wasPlayingAlready: manager.hasActiveOrInterruptedPlayback,
+                userDidPause: manager.isUserPaused,
+                isStillSearching: false
+            ) else { return }
+
+            let now = manager.soundPosition
+            defer { last = now }
+            if Self.isMoving(from: last, to: now) {
+                secondsHeard += 1
+                stopSilence()
+                // Siri can still cut in when it speaks its answer, so make sure the song lasts.
+                if secondsHeard >= 3 { return }
+                continue
+            }
+            secondsHeard = 0
+            // A song in another app, or Siri still talking.
+            guard manager.needsPlaybackRetry, !AVAudioSession.sharedInstance().isOtherAudioPlaying else { continue }
+            tries += 1
+            let started = manager.retrySiriStart(mayMix: tries > Self.triesBeforeMixing)
+            DebugLogBuffer.shared.append("MJRM Siri start, try \(tries): \(started ? "started" : "not yet")")
+        }
+        DebugLogBuffer.shared.append("MJRM Siri start gave up")
+        // The speaker is free but the stream never came through.
+        guard secondsHeard == 0, !manager.needsPlaybackRetry, let song = manager.currentItem else { return }
+        await playSavedInstead(of: song.displayTitle, artist: song.artist ?? "")
+    }
+
+    private func finish() {
+        watchTask = nil
+        let wasSilent = silence != nil
+        stopSilence()
+        if wasSilent, !MediaManager.shared.isPlaybackTransitioningOrInterrupted, !ImportKeepAlive.shared.isRunning {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try? session.setCategory(.playback, mode: .default)
+        }
+        endBackgroundTask()
+        BackgroundWorkCoordinator.shared.refreshBackgroundState()
+    }
+
+    /// Plays silence that mixes with everything, so iOS doesn't put the app to sleep before the song is found.
+    private func stayAwake() {
+        let manager = MediaManager.shared
+        guard UIApplication.shared.applicationState == .background,
+              !manager.isPlaybackTransitioningOrInterrupted,
+              !ImportKeepAlive.shared.isRunning else { return }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            let player = try silence ?? AVAudioPlayer(data: ImportKeepAlive.silentWAV(seconds: 2))
+            player.numberOfLoops = -1
+            silence = player.play() ? player : nil
+        } catch {
+            silence = nil
+            DebugLogBuffer.shared.append("MJRM Siri start couldn't stay awake: \(error.localizedDescription)")
+        }
+    }
+
+    private func stopSilence() {
+        silence?.stop()
+        silence = nil
+    }
+
+    private func beginBackgroundTask() {
+        endBackgroundTask()
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.SiriStart") {
+            MainActor.assumeIsolated { SiriPlaybackStarter.shared.endBackgroundTask() }
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTaskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTaskID)
+        backgroundTaskID = .invalid
+    }
+}

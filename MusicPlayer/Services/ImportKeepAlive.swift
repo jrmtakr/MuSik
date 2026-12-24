@@ -127,7 +127,7 @@ final class ImportKeepAlive {
     }
 
     /// A tiny in-memory 16-bit mono PCM WAV file full of zeros.
-    private static func silentWAV(seconds: Double) -> Data {
+    static func silentWAV(seconds: Double) -> Data {
         let sampleRate: UInt32 = 8000
         let sampleCount = UInt32(Double(sampleRate) * seconds)
         let dataSize = sampleCount * 2

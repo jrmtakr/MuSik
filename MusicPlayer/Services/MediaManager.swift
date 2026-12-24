@@ -297,6 +297,27 @@ final class MediaManager {
     }
     private(set) var ffmpegPlayer: KSMEPlayer?
     private(set) var isUsingFFmpegBackend = false
+    /// Where the song is, or nil when no sound is coming out.
+    var soundPosition: Double? {
+        isPlayerConfirmedPlaying ? livePlaybackTimeNow() : nil
+    }
+
+    /// The song was started but iOS kept the speaker from it. False while a stream is only loading.
+    var needsPlaybackRetry: Bool {
+        isAudioInterrupted || lastSessionActivationFailed || playerIsRunning != true
+    }
+
+    /// Tries once more to start the song Siri was asked for.
+    func retrySiriStart(mayMix: Bool) -> Bool {
+        guard !userDidPause, currentItem != nil else { return false }
+        mayMixForSiri = mayMix
+        defer { mayMixForSiri = false }
+        guard tryActivatePlaybackAudioSession() else { return false }
+        isAudioInterrupted = false
+        shouldResumeAfterInterruption = false
+        return performSingleResumeAttempt(triggerRecoveryIfInactive: false, fromInterruption: true)
+    }
+
     private(set) var isUsingEqualizerBackend = false
     @ObservationIgnored private var crossfadeTriggeredForCurrentTrack = false
 
@@ -309,6 +330,9 @@ final class MediaManager {
     @ObservationIgnored var songEndedHandler: (() -> Bool)?
     /// A Jam may have to start the music while the phone is locked. iOS allows that only for sound that can mix.
     @ObservationIgnored var mayStartFromBackground = false
+    /// Set only during `retrySiriStart`. Siri's card can leave the app marked as interrupted after Siri is done.
+    @ObservationIgnored private var mayMixForSiri = false
+    @ObservationIgnored private var lastSessionActivationFailed = false
     @ObservationIgnored private var lastEndedItemID: UUID?
     @ObservationIgnored private var lastEndedAt = Date.distantPast
     @ObservationIgnored var externalQueuePreviousHandler: (() -> Bool)?
@@ -2023,14 +2047,17 @@ final class MediaManager {
                 try session.setCategory(.playback, mode: .default, options: [])
             }
             try session.setActive(true)
+            lastSessionActivationFailed = false
             return true
         } catch {
+            lastSessionActivationFailed = true
             DebugLogBuffer.shared.append("MJRM audio session activate failed: \(error.localizedDescription)")
             // Another app that's playing right now keeps the speaker.
-            if mayStartFromBackground, isInBackground, !isAudioInterrupted, !session.isOtherAudioPlaying {
+            if (mayStartFromBackground && !isAudioInterrupted) || mayMixForSiri, isInBackground, !session.isOtherAudioPlaying {
                 do {
                     try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
                     try session.setActive(true)
+                    lastSessionActivationFailed = false
                     DebugLogBuffer.shared.append("MJRM audio session started from the background, mixing")
                     return true
                 } catch {

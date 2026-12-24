@@ -113,3 +113,152 @@ final class SiriPlaylistTests: XCTestCase {
         XCTAssertEqual(ranked.first?.videoID, "exact")
     }
 }
+
+// MARK: - A song asked for through Siri that isn't saved yet
+
+@MainActor
+final class SiriStartTests: XCTestCase {
+    private let hit: PlaySongIntent.YouTubeSearchHit = (
+        videoID: "saintpablo1", title: "Saint Pablo", artist: "Kanye West", durationSeconds: 373
+    )
+
+    override func tearDown() async throws {
+        MediaManager.shared.stop()
+    }
+
+    func testSiriDoesNotSayPlayingBeforeTheSongIsHeard() async {
+        let hit = hit
+        let answer = await PlaySongIntent.execute(
+            query: "Saint Pablo by Kanye West Siri Test",
+            siriTimeBudgetSeconds: 1.0,
+            searchTracks: { _, _ in [hit] },
+            playDiscoverItem: { _ in true } // The stream was handed over, but no sound came.
+        )
+        XCTAssertFalse(answer.hasPrefix("Playing"), answer)
+        XCTAssertTrue(answer.contains("loading"), answer)
+    }
+
+    func testASongFoundAfterSirisAnswerStillStarts() async {
+        let hit = hit
+        let started = expectation(description: "The song starts after Siri answered")
+        let before = Date()
+        let answer = await PlaySongIntent.execute(
+            query: "Saint Pablo by Kanye West Siri Test",
+            siriTimeBudgetSeconds: 0.5,
+            searchTracks: { _, _ in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                return [hit]
+            },
+            playDiscoverItem: { _ in
+                started.fulfill()
+                return true
+            }
+        )
+        XCTAssertLessThan(Date().timeIntervalSince(before), 1.4, "Siri must get its answer on time")
+        XCTAssertTrue(answer.hasPrefix("Finding"), answer)
+        await fulfillment(of: [started], timeout: 5)
+    }
+
+    func testANewSiriRequestReplacesTheOneStillSearching() async {
+        let hit = hit
+        let stale = expectation(description: "The first song never starts")
+        stale.isInverted = true
+        _ = await SiriPlaybackStarter.shared.run {
+            await PlaySongIntent.execute(
+                query: "First Song Siri Test",
+                siriTimeBudgetSeconds: 0.3,
+                searchTracks: { _, _ in
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    return [hit]
+                },
+                playDiscoverItem: { _ in
+                    stale.fulfill()
+                    return true
+                }
+            )
+        }
+        await SiriPlaybackStarter.shared.run {}
+        await fulfillment(of: [stale], timeout: 1.5)
+    }
+
+    func testSiriLooksEverywhereWhenYouTubeHasNoPlayableUpload() async {
+        let hit = hit
+        var askedFor: [String] = []
+        let answer = await PlaySongIntent.execute(
+            query: "Saint Pablo Siri Test by Kanye West",
+            searchTracks: { _, _ in [hit] },
+            playDiscoverItem: { _ in false },
+            playFromAnywhere: { title, artist in
+                askedFor = [title, artist]
+                return "\(title) by \(artist)"
+            }
+        )
+        XCTAssertEqual(askedFor, ["Saint Pablo Siri Test", "Kanye West"])
+        XCTAssertEqual(answer, "Playing Saint Pablo Siri Test by Kanye West.")
+    }
+
+    func testSiriTriesAgainWhenTheSignalDrops() async {
+        let hit = hit
+        let started = expectation(description: "The second search finds it")
+        var searches = 0
+        let answer = await PlaySongIntent.execute(
+            query: "Saint Pablo by Kanye West Siri Test",
+            siriTimeBudgetSeconds: 0.5,
+            retryPauses: [1],
+            searchTracks: { _, _ in
+                searches += 1
+                return searches <= 2 ? [] : [hit] // Both wordings of the first search come back empty.
+            },
+            playDiscoverItem: { _ in
+                started.fulfill()
+                return true
+            },
+            playFromAnywhere: { _, _ in nil }
+        )
+        XCTAssertFalse(answer.contains("Couldn't"), answer)
+        await fulfillment(of: [started], timeout: 5)
+    }
+
+    func testASavedSongPlaysWhenTheRequestedOneCannotBeReached() async throws {
+        let manager = MediaManager.shared
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("siri_backup.wav")
+        try ImportKeepAlive.silentWAV(seconds: 20).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let saved = try XCTUnwrap(manager.importTemporaryFile(from: file, preferredFileName: "Siri Backup.wav"))
+        defer { manager.stop(); manager.delete(saved) }
+
+        let answer = await PlaySongIntent.execute(
+            query: "Zzyzx Unreachable Siri Test",
+            siriTimeBudgetSeconds: 0.5,
+            retryPauses: [],
+            searchTracks: { _, _ in [] },
+            playDiscoverItem: { _ in false },
+            playFromAnywhere: { _, _ in nil }
+        )
+        XCTAssertFalse(answer.contains("Couldn't"), answer)
+        let deadline = Date().addingTimeInterval(12)
+        while !manager.isPlaying, Date() < deadline {
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        XCTAssertTrue(manager.isPlaying, "There must be music, even without the song asked for")
+    }
+
+    func testSiriNeverStartsAnOldSongOrOneTheUserPaused() {
+        func should(started: Bool, playing: Bool, paused: Bool, searching: Bool = false) -> Bool {
+            SiriPlaybackStarter.shouldBePlaying(
+                startedASong: started, wasPlayingAlready: playing, userDidPause: paused, isStillSearching: searching
+            )
+        }
+        XCTAssertTrue(should(started: true, playing: false, paused: false))
+        XCTAssertFalse(should(started: false, playing: false, paused: false), "Nothing found: a song left from before stays quiet")
+        XCTAssertFalse(should(started: true, playing: true, paused: true), "A pause always wins")
+        XCTAssertFalse(should(started: false, playing: true, paused: false, searching: true))
+    }
+
+    func testMovingMeansTheClockAdvances() {
+        XCTAssertTrue(SiriPlaybackStarter.isMoving(from: 1.0, to: 1.15))
+        XCTAssertFalse(SiriPlaybackStarter.isMoving(from: 1.0, to: 1.0))
+        XCTAssertFalse(SiriPlaybackStarter.isMoving(from: nil, to: 1.0))
+        XCTAssertFalse(SiriPlaybackStarter.isMoving(from: 1.0, to: nil))
+    }
+}
