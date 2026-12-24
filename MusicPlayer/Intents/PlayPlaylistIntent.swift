@@ -458,6 +458,9 @@ struct PlaySongIntent: AudioPlaybackIntent {
                 autoAdvanceOnFailure: false,
                 reseedDiscoverQueue: true
             )
+        },
+        playFromAnywhere: @escaping (String, String) async -> String? = { title, artist in
+            await PlaySongIntent.playFromAnywhere(title: title, artist: artist)
         }
     ) async -> String {
         // NOTE: Do NOT eagerly call AVAudioSession.setActive(true) before search/playback starts.
@@ -492,7 +495,10 @@ struct PlaySongIntent: AudioPlaybackIntent {
         // 2. Not saved: find it online and stream it.
         let label = parsed.artist.isEmpty ? parsed.title : "\(parsed.title) by \(parsed.artist)"
         guard let siriTimeBudgetSeconds else {
-            return await playOnline(trimmed, parsed: parsed, searchTracks: searchTracks, playDiscoverItem: playDiscoverItem)
+            return await playOnline(
+                trimmed, parsed: parsed, searchTracks: searchTracks,
+                playDiscoverItem: playDiscoverItem, playFromAnywhere: playFromAnywhere
+            )
                 .dialog(label: label)
         }
 
@@ -507,7 +513,10 @@ struct PlaySongIntent: AudioPlaybackIntent {
                 guard Date().timeIntervalSince(startedAt) < 30 else { break }
                 if pause > 0 { try? await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000)) }
                 guard !Task.isCancelled else { return }
-                result = await playOnline(trimmed, parsed: parsed, searchTracks: searchTracks, playDiscoverItem: playDiscoverItem)
+                result = await playOnline(
+                trimmed, parsed: parsed, searchTracks: searchTracks,
+                playDiscoverItem: playDiscoverItem, playFromAnywhere: playFromAnywhere
+            )
                 if !result.isWorthRetrying { break }
             }
             guard !Task.isCancelled else { return }
@@ -560,7 +569,8 @@ struct PlaySongIntent: AudioPlaybackIntent {
         _ trimmed: String,
         parsed: (title: String, artist: String),
         searchTracks: (String, Int) async -> [YouTubeSearchHit],
-        playDiscoverItem: (DiscoverQueueItem) async -> Bool
+        playDiscoverItem: (DiscoverQueueItem) async -> Bool,
+        playFromAnywhere: (String, String) async -> String?
     ) async -> OnlineResult {
         // Smart query selection (lyric/OST queries skip "official audio" so YouTube finds them #1).
         let isLyricOST = Self.isLyricOrSoundtrackQuery(trimmed, parsedArtist: parsed.artist)
@@ -602,8 +612,6 @@ struct PlaySongIntent: AudioPlaybackIntent {
             return (item, spokenLabel)
         }
 
-        guard !candidateItems.isEmpty else { return .notFound }
-
         for candidate in candidateItems {
             guard !Task.isCancelled else { return .failed }
             let songsStarted = MediaManager.shared.playbackIntentGeneration
@@ -617,7 +625,39 @@ struct PlaySongIntent: AudioPlaybackIntent {
             }
             if isTakenOver { return .pickedSomethingElse }
         }
-        return .failed
+        guard !Task.isCancelled else { return .failed }
+        if let found = await playFromAnywhere(parsed.title, parsed.artist) { return .playing(found) }
+        return candidateItems.isEmpty ? .notFound : .failed
+    }
+
+    /// Looks everywhere Lookup does: the official song first, then uploads on YouTube, SoundCloud and Internet Archive.
+    @MainActor
+    private static func playFromAnywhere(title: String, artist: String) async -> String? {
+        let player = TrendingArtistsService.shared
+        let label = artist.isEmpty ? title : "\(title) by \(artist)"
+        if !artist.isEmpty, await player.playArtistTrackAdFree(title: title, artist: artist) { return label }
+        guard !Task.isCancelled else { return nil }
+        let query = artist.isEmpty ? title : "\(title) \(artist)"
+        var official: [LookupSongMatch] = []
+        var sections: [LookupOtherSection] = []
+        await LookupOtherResultsService.search(
+            query: query,
+            officialSongs: [],
+            onOfficialSongs: { official += $0 },
+            onUpdate: { sections = $0 }
+        )
+        if let song = official.first, !Task.isCancelled,
+           await player.playArtistTrackAdFree(title: song.title, artist: song.artistName) {
+            return "\(song.title) by \(song.artistName)"
+        }
+        for upload in sections.flatMap(\.uploads).prefix(4) {
+            guard !Task.isCancelled else { return nil }
+            let (title, artist) = upload.trackLabels
+            if await player.playArtistTrackAdFree(title: title, artist: artist, exactUpload: upload) {
+                return artist.isEmpty ? title : "\(title) by \(artist)"
+            }
+        }
+        return nil
     }
 
     private static let unwantedSearchTags = [

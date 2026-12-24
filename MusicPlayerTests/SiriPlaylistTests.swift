@@ -181,6 +181,22 @@ final class SiriStartTests: XCTestCase {
         await fulfillment(of: [stale], timeout: 1.5)
     }
 
+    func testSiriLooksEverywhereWhenYouTubeHasNoPlayableUpload() async {
+        let hit = hit
+        var askedFor: [String] = []
+        let answer = await PlaySongIntent.execute(
+            query: "Saint Pablo Siri Test by Kanye West",
+            searchTracks: { _, _ in [hit] },
+            playDiscoverItem: { _ in false },
+            playFromAnywhere: { title, artist in
+                askedFor = [title, artist]
+                return "\(title) by \(artist)"
+            }
+        )
+        XCTAssertEqual(askedFor, ["Saint Pablo Siri Test", "Kanye West"])
+        XCTAssertEqual(answer, "Playing Saint Pablo Siri Test by Kanye West.")
+    }
+
     func testSiriTriesAgainWhenTheSignalDrops() async {
         let hit = hit
         let started = expectation(description: "The second search finds it")
@@ -196,7 +212,8 @@ final class SiriStartTests: XCTestCase {
             playDiscoverItem: { _ in
                 started.fulfill()
                 return true
-            }
+            },
+            playFromAnywhere: { _, _ in nil }
         )
         XCTAssertFalse(answer.contains("Couldn't"), answer)
         await fulfillment(of: [started], timeout: 5)
@@ -215,7 +232,8 @@ final class SiriStartTests: XCTestCase {
             siriTimeBudgetSeconds: 0.5,
             retryPauses: [],
             searchTracks: { _, _ in [] },
-            playDiscoverItem: { _ in false }
+            playDiscoverItem: { _ in false },
+            playFromAnywhere: { _, _ in nil }
         )
         XCTAssertFalse(answer.contains("Couldn't"), answer)
         let deadline = Date().addingTimeInterval(12)
