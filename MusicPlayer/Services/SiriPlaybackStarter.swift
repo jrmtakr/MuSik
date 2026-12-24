@@ -60,9 +60,30 @@ final class SiriPlaybackStarter {
         }
     }
 
-    /// Says something out loud after Siri has gone, for someone who isn't looking at the phone.
-    func say(_ text: String) {
+    /// Plays a saved song when the one asked for can't be reached, one by the same artist if there is one.
+    func playSavedInstead(of label: String, artist: String) async {
+        let manager = MediaManager.shared
+        let byArtist = artist.isEmpty ? nil : manager.items.filter {
+            !$0.isVideo && ArtistDatabase.areArtistsCompatible($0.artist ?? "", artist)
+        }.randomElement()
+        guard !manager.items.isEmpty else {
+            await say("No signal for \(label) yet. Ask me again in a minute.")
+            return
+        }
+        await say("\(label) is still out of reach, so here's something you've saved.")
+        guard !Task.isCancelled else { return }
+        if let byArtist, manager.play(byArtist) { return }
+        manager.shuffleAllOfflineMusic()
+    }
+
+    /// Siri has already gone, so the app speaks for itself.
+    private func say(_ text: String) async {
+        DebugLogBuffer.shared.append("MJRM Siri start says: \(text)")
         voice.speak(AVSpeechUtterance(string: text))
+        let limit = Date().addingTimeInterval(8)
+        repeat {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        } while voice.isSpeaking && Date() < limit && !Task.isCancelled
     }
 
     /// True once the player's clock is moving.
@@ -94,7 +115,7 @@ final class SiriPlaybackStarter {
 
     private func keepTrying(songsStartedBefore: UInt64) async {
         let manager = MediaManager.shared
-        let giveUp = Date().addingTimeInterval(60)
+        let giveUp = Date().addingTimeInterval(120)
         var deadline = Date().addingTimeInterval(Self.retrySeconds)
         var secondsHeard = 0
         var tries = 0
@@ -113,10 +134,7 @@ final class SiriPlaybackStarter {
                 wasPlayingAlready: manager.hasActiveOrInterruptedPlayback,
                 userDidPause: manager.isUserPaused,
                 isStillSearching: false
-            ) else {
-                while voice.isSpeaking, !Task.isCancelled { try? await Task.sleep(nanoseconds: 200_000_000) }
-                return
-            }
+            ) else { return }
 
             let now = manager.soundPosition
             defer { last = now }
@@ -135,10 +153,9 @@ final class SiriPlaybackStarter {
             DebugLogBuffer.shared.append("MJRM Siri start, try \(tries): \(started ? "started" : "not yet")")
         }
         DebugLogBuffer.shared.append("MJRM Siri start gave up")
-        guard secondsHeard == 0, let title = manager.currentItem?.displayTitle else { return }
-        say("\(title) wouldn't start. Ask me again.")
-        try? await Task.sleep(nanoseconds: 300_000_000)
-        while voice.isSpeaking, !Task.isCancelled { try? await Task.sleep(nanoseconds: 200_000_000) }
+        // The speaker is free but the stream never came through.
+        guard secondsHeard == 0, !manager.needsPlaybackRetry, let song = manager.currentItem else { return }
+        await playSavedInstead(of: song.displayTitle, artist: song.artist ?? "")
     }
 
     private func finish() {

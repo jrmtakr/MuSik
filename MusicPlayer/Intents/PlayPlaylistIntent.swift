@@ -447,6 +447,7 @@ struct PlaySongIntent: AudioPlaybackIntent {
     static func execute(
         query: String,
         siriTimeBudgetSeconds: Double? = nil,
+        retryPauses: [Double] = [2, 4, 6],
         searchTracks: @escaping (String, Int) async -> [YouTubeSearchHit] = { q, limit in
             await PlaylistURLImporter.searchYouTubeTracks(query: q, limit: limit)
         },
@@ -500,32 +501,34 @@ struct PlaySongIntent: AudioPlaybackIntent {
         let deadline = startedAt.addingTimeInterval(siriTimeBudgetSeconds)
         let answer = OnlineAnswer()
         await SiriPlaybackStarter.shared.search {
-            var result = await playOnline(trimmed, parsed: parsed, searchTracks: searchTracks, playDiscoverItem: playDiscoverItem)
+            var result = OnlineResult.failed
             // A dropped signal on the road often comes back within seconds.
-            if case .playing = result {} else if !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                if !Task.isCancelled {
-                    result = await playOnline(trimmed, parsed: parsed, searchTracks: searchTracks, playDiscoverItem: playDiscoverItem)
-                }
+            for pause in [0.0] + retryPauses {
+                guard Date().timeIntervalSince(startedAt) < 30 else { break }
+                if pause > 0 { try? await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000)) }
+                guard !Task.isCancelled else { return }
+                result = await playOnline(trimmed, parsed: parsed, searchTracks: searchTracks, playDiscoverItem: playDiscoverItem)
+                if !result.isWorthRetrying { break }
             }
             guard !Task.isCancelled else { return }
-            answer.result = result
             DebugLogBuffer.shared.append("MJRM Siri song \(result) after \(String(format: "%.1f", Date().timeIntervalSince(startedAt)))s")
-            if case .playing = result { return }
-            MediaManager.shared.statusMessage = result.dialog(label: label)
-            // Siri has already answered, so the app has to say it: the listener may be driving.
-            if Date() >= deadline { SiriPlaybackStarter.shared.say(result.dialog(label: label)) }
+            if result.isWorthRetrying {
+                // The listener may be driving, so there is always music, and the app says what it is.
+                await SiriPlaybackStarter.shared.playSavedInstead(of: label, artist: parsed.artist)
+            } else {
+                answer.result = result
+            }
         }
         while Date() < deadline {
             if let result = await answer.result {
-                guard case .playing(let found) = result else { return result.dialog(label: label) }
+                guard case .playing(let found) = result else { return "OK." }
                 return await SiriPlaybackStarter.waitUntilHeard(until: deadline)
                     ? result.dialog(label: label)
                     : "\(found) is loading. It'll start in a moment."
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        return "Still finding \(label). It'll start in a moment."
+        return "Finding \(label). Music will start in a moment."
     }
 
     @MainActor
@@ -535,13 +538,20 @@ struct PlaySongIntent: AudioPlaybackIntent {
     }
 
     private enum OnlineResult {
-        case playing(String), notFound, failed
+        case playing(String), notFound, failed, pickedSomethingElse
+
+        var isWorthRetrying: Bool {
+            switch self {
+            case .playing, .pickedSomethingElse: return false
+            case .notFound, .failed: return true
+            }
+        }
 
         func dialog(label: String) -> String {
             switch self {
             case .playing(let found): return "Playing \(found)."
             case .notFound: return "Couldn't find \"\(label)\" right now."
-            case .failed: return "Couldn't play \"\(label)\" right now. Check your connection and try again."
+            case .failed, .pickedSomethingElse: return "Couldn't play \"\(label)\" right now. Check your connection and try again."
             }
         }
     }
@@ -605,7 +615,7 @@ struct PlaySongIntent: AudioPlaybackIntent {
                 UIApplication.shared.applicationState == .active
                     && MediaManager.shared.playbackIntentGeneration != songsStarted
             }
-            if isTakenOver { return .failed }
+            if isTakenOver { return .pickedSomethingElse }
         }
         return .failed
     }

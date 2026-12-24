@@ -181,14 +181,48 @@ final class SiriStartTests: XCTestCase {
         await fulfillment(of: [stale], timeout: 1.5)
     }
 
-    func testSiriSaysWhenASongIsNotFound() async {
+    func testSiriTriesAgainWhenTheSignalDrops() async {
+        let hit = hit
+        let started = expectation(description: "The second search finds it")
+        var searches = 0
         let answer = await PlaySongIntent.execute(
             query: "Saint Pablo by Kanye West Siri Test",
-            siriTimeBudgetSeconds: 2,
-            searchTracks: { _, _ in [] },
-            playDiscoverItem: { _ in true }
+            siriTimeBudgetSeconds: 0.5,
+            retryPauses: [1],
+            searchTracks: { _, _ in
+                searches += 1
+                return searches <= 2 ? [] : [hit] // Both wordings of the first search come back empty.
+            },
+            playDiscoverItem: { _ in
+                started.fulfill()
+                return true
+            }
         )
-        XCTAssertTrue(answer.hasPrefix("Couldn't find"), answer)
+        XCTAssertFalse(answer.contains("Couldn't"), answer)
+        await fulfillment(of: [started], timeout: 5)
+    }
+
+    func testASavedSongPlaysWhenTheRequestedOneCannotBeReached() async throws {
+        let manager = MediaManager.shared
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("siri_backup.wav")
+        try ImportKeepAlive.silentWAV(seconds: 20).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let saved = try XCTUnwrap(manager.importTemporaryFile(from: file, preferredFileName: "Siri Backup.wav"))
+        defer { manager.stop(); manager.delete(saved) }
+
+        let answer = await PlaySongIntent.execute(
+            query: "Zzyzx Unreachable Siri Test",
+            siriTimeBudgetSeconds: 0.5,
+            retryPauses: [],
+            searchTracks: { _, _ in [] },
+            playDiscoverItem: { _ in false }
+        )
+        XCTAssertFalse(answer.contains("Couldn't"), answer)
+        let deadline = Date().addingTimeInterval(12)
+        while !manager.isPlaying, Date() < deadline {
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        XCTAssertTrue(manager.isPlaying, "There must be music, even without the song asked for")
     }
 
     func testSiriNeverStartsAnOldSongOrOneTheUserPaused() {
