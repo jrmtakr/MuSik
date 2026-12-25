@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   app:
-    runs-on: macos-26
+    runs-on: macos-15-intel # the fast Macs are often all taken
     timeout-minutes: 45
     defaults:
       run:
