@@ -35,6 +35,8 @@ jobs:
             xcrun simctl launch --terminate-running-process "$SIM_ID" com.personal.musejrm.jamtest -$screen
             sleep 40
             xcrun simctl io "$SIM_ID" screenshot build/$screen.png
+            sips -Z 1300 -s format jpeg -s formatOptions 50 build/$screen.png --out build/$screen.jpg > /dev/null
+            echo "PICTURE $screen $(base64 -i build/$screen.jpg | tr -d '\n')"
           done
       - name: Build the app file
         run: |
