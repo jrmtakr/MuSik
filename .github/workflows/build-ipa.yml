@@ -9,6 +9,7 @@ on:
         default: 'macos-15'
   push:
     branches: [ main, master, 'claude/**' ]
+    paths-ignore: [ 'JamTest/**', '.github/workflows/**' ]
 
 jobs:
   build-ipa:

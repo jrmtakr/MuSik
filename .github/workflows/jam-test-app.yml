@@ -1,0 +1,54 @@
+name: Jam test app
+
+# Builds the small test app for joining far-away Jams with one link. Must not reach main.
+on:
+  push:
+    branches: [ 'claude/project-thread-69dnty' ]
+    paths: [ 'JamTest/**', '.github/workflows/jam-test-app.yml' ]
+
+concurrency:
+  group: jam-test-app
+  cancel-in-progress: true
+
+jobs:
+  app:
+    runs-on: macos-26
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: JamTest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen generate
+      - name: Test on a simulator
+        run: |
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; devs=[x['udid'] for k,v in sorted(d.items(), reverse=True) for x in v if 'iPhone' in x.get('name','')]; print(devs[0])")
+          echo "SIM_ID=$SIM_ID" >> "$GITHUB_ENV"
+          xcodebuild -project JamTest.xcodeproj -scheme JamTest -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO test
+      - name: Take pictures of the screens
+        run: |
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID"
+          xcrun simctl install "$SIM_ID" build/dd/Build/Products/Debug-iphonesimulator/MuseJamTest.app
+          for screen in home setup; do
+            xcrun simctl launch --terminate-running-process "$SIM_ID" com.personal.musejrm.jamtest -$screen
+            sleep 8
+            xcrun simctl io "$SIM_ID" screenshot build/$screen.png
+          done
+      - name: Build the app file
+        run: |
+          xcodebuild -project JamTest.xcodeproj -scheme JamTest -configuration Release -destination 'generic/platform=iOS' \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} CODE_SIGNING_ALLOWED=NO archive -archivePath build/MuseJamTest.xcarchive
+          mkdir -p build/Payload
+          cp -R build/MuseJamTest.xcarchive/Products/Applications/MuseJamTest.app build/Payload/
+          grep -c AnswerJamText build/Payload/MuseJamTest.app/Metadata.appintents/extract.actionsdata
+          codesign --force --deep --sign - --timestamp=none build/Payload/MuseJamTest.app
+          cd build && zip -qry MuseJamTest.ipa Payload && ls -l MuseJamTest.ipa
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: MuseJamTest
+          path: |
+            JamTest/build/MuseJamTest.ipa
+            JamTest/build/*.png
