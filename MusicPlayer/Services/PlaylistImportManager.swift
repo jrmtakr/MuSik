@@ -255,6 +255,9 @@ final class PlaylistImportManager {
     private func syncImportActivityState() {
         let active = hasActiveBackgroundWork
         SongIdentificationService.setPlaylistImporting(active)
+        // Loading the saved imports isn't a change. The services told about one ask for `shared`, which doesn't exist
+        // until `init` returns, and iOS closes the app for that.
+        guard !isLoadingSavedJobs else { return }
         if !active {
             SongIdentificationService.shared.notifyImportStateChanged()
         }
@@ -274,6 +277,7 @@ final class PlaylistImportManager {
         activeJobs.first(where: { !$0.isPaused }) ?? activeJobs.first
     }
 
+    @ObservationIgnored private var isLoadingSavedJobs = false
     @ObservationIgnored private var backgroundSession: URLSession!
     @ObservationIgnored private var sessionDelegate: BackgroundSessionDelegateProxy!
     @ObservationIgnored private var backgroundEventsCompletionHandler: (() -> Void)?
@@ -2560,6 +2564,8 @@ final class PlaylistImportManager {
               let decoded = try? JSONDecoder().decode([PlaylistImportJob].self, from: data) else {
             return
         }
+        isLoadingSavedJobs = true
+        defer { isLoadingSavedJobs = false }
         self.jobs = decoded
     }
 
