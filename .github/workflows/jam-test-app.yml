@@ -33,7 +33,7 @@ jobs:
           xcrun simctl install "$SIM_ID" build/dd/Build/Products/Debug-iphonesimulator/MuseJamTest.app
           for screen in home setup; do
             xcrun simctl launch --terminate-running-process "$SIM_ID" com.personal.musejrm.jamtest -$screen
-            sleep 8
+            sleep 40
             xcrun simctl io "$SIM_ID" screenshot build/$screen.png
           done
       - name: Build the app file
