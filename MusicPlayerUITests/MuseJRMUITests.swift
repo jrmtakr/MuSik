@@ -55,4 +55,24 @@ final class MuseJRMUITests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(0.5))
         XCTAssertEqual(app.state, .runningForeground)
     }
+
+    /// The app crashed on every open when the last song wasn't identified yet and a playlist had been imported before.
+    @MainActor
+    func testUserReopensAppOnASongItHasNotIdentified() throws {
+        let songName = "qzv take \(Int.random(in: 100_000 ... 999_999))"
+        let app = XCUIApplication()
+        app.launchArguments = ["-UITestUnidentifiedLastSong", songName]
+        app.launch()
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 20), "The app must open")
+        XCTAssertTrue(app.staticTexts[songName].firstMatch.waitForExistence(timeout: 15), "The last song must be back in the player")
+
+        // Opening it again, without preparing anything, has to work too.
+        app.terminate()
+        app.launchArguments = []
+        app.launch()
+        XCTAssertTrue(app.tabBars.firstMatch.waitForExistence(timeout: 20), "The app must open a second time")
+        XCTAssertTrue(app.staticTexts[songName].firstMatch.waitForExistence(timeout: 15), "The song must still be there")
+        RunLoop.current.run(until: Date().addingTimeInterval(3))
+        XCTAssertEqual(app.state, .runningForeground)
+    }
 }

@@ -104,6 +104,10 @@ struct MusicPlayerApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
 
+    #if DEBUG
+    // First, so the test library is there before the services below load it.
+    private let testData: Void = LaunchTestData.applyIfAsked()
+    #endif
     @State private var mediaManager = MediaManager.shared
     @State private var wifiServer = WiFiTransferServer()
     @State private var sleepTimer = SleepTimerManager.shared

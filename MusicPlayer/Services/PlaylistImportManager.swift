@@ -411,7 +411,7 @@ final class PlaylistImportManager {
         return availableStorageBytes > minimumFreeStorageForVideoUpgradeBytes
     }
 
-    private static var jobsFileURL: URL {
+    static var jobsFileURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("playlist_import_jobs.json")
