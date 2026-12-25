@@ -61,12 +61,25 @@ final class JamBeat {
             let t = Double(i) / Double(rate)
             let beat = Int(t * 2)
             let inBeat = t * 2 - Double(beat)
-            let tone = sin(2 * .pi * notes[beat % 8] * t) * exp(-3 * inBeat) * min(1, inBeat * 80)
+            let wave: Double = sin(2 * Double.pi * notes[beat % 8] * t)
+            let loudness: Double = exp(-3 * inBeat) * min(1, inBeat * 80)
+            let tone = wave * loudness
             withUnsafeBytes(of: Int16(tone * 9000).littleEndian) { sound.append(contentsOf: $0) }
         }
         func number<T: FixedWidthInteger>(_ v: T) -> Data { withUnsafeBytes(of: v.littleEndian) { Data($0) } }
-        return Data("RIFF".utf8) + number(UInt32(36 + sound.count)) + Data("WAVEfmt ".utf8) + number(UInt32(16))
-            + number(UInt16(1)) + number(UInt16(1)) + number(UInt32(rate)) + number(UInt32(rate * 2))
-            + number(UInt16(2)) + number(UInt16(16)) + Data("data".utf8) + number(UInt32(sound.count)) + sound
+        var file = Data("RIFF".utf8)
+        file.append(number(UInt32(36 + sound.count)))
+        file.append(Data("WAVEfmt ".utf8))
+        file.append(number(UInt32(16)))
+        file.append(number(UInt16(1))) // plain samples
+        file.append(number(UInt16(1))) // one channel
+        file.append(number(UInt32(rate)))
+        file.append(number(UInt32(rate * 2)))
+        file.append(number(UInt16(2)))
+        file.append(number(UInt16(16)))
+        file.append(Data("data".utf8))
+        file.append(number(UInt32(sound.count)))
+        file.append(sound)
+        return file
     }()
 }
