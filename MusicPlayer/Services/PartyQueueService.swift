@@ -1129,19 +1129,11 @@ final class PartyQueueService {
         guard let primary = candidates.first else { return false }
 
         startsJamSong(targetEntry, in: partyID)
-        MediaManager.shared.playRemoteStream(
-            url: primary.url,
-            title: targetEntry.title,
-            artist: author,
-            headers: primary.headers,
-            isVideo: primary.isVideo,
-            keepExternalQueue: true,
-            sourceVideoID: videoID,
-            artworkURL: targetEntry.artworkURLString.flatMap(URL.init(string:))
-                ?? videoID.flatMap { URL(string: "https://i.ytimg.com/vi/\($0)/hqdefault.jpg") },
-            durationSeconds: length,
-            fallbackCandidates: Array(candidates.dropFirst()),
-            onRetryResolve: isFriendSource ? nil : { [songs] in
+        let retryResolve: (@MainActor () async -> [RemoteStreamCandidate]?)?
+        if isFriendSource {
+            retryResolve = nil
+        } else {
+            retryResolve = { [songs] in
                 guard let song, let page = URL(string: "https://www.youtube.com/watch?v=\(song.videoID)") else { return nil }
                 songs.forget(song.videoID)
                 guard let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
@@ -1156,7 +1148,21 @@ final class PartyQueueService {
                     preferAlternateClients: true
                 ) else { return nil }
                 return Self.candidates(from: JamSongs.playable(fresh))
-            },
+            }
+        }
+        MediaManager.shared.playRemoteStream(
+            url: primary.url,
+            title: targetEntry.title,
+            artist: author,
+            headers: primary.headers,
+            isVideo: primary.isVideo,
+            keepExternalQueue: true,
+            sourceVideoID: videoID,
+            artworkURL: targetEntry.artworkURLString.flatMap(URL.init(string:))
+                ?? videoID.flatMap { URL(string: "https://i.ytimg.com/vi/\($0)/hqdefault.jpg") },
+            durationSeconds: length,
+            fallbackCandidates: Array(candidates.dropFirst()),
+            onRetryResolve: retryResolve,
             onTerminalFailure: { [weak self] in
                 guard let self,
                       !MediaManager.shared.isUserPaused,
