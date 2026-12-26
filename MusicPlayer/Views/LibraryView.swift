@@ -52,7 +52,8 @@ private struct MoveTarget: Identifiable {
     let otherFiles: [LocalFile]
 }
 
-private struct PendingImportItem {
+private struct PendingImportItem: Identifiable, Sendable {
+    let id = UUID()
     let url: URL
     let folderPath: String
     let didAccessSecurityScope: Bool
@@ -88,7 +89,9 @@ struct LibraryView: View {
     @State private var imageReaderTarget: ImageReaderTarget?
     @State private var textReaderFile: LocalFile?
     @State private var showMangaLibrarySheet = false
+    @State private var activeConflict: PendingImportItem?
     @State private var pendingConflicts: [PendingImportItem] = []
+    @State private var handledConflictIDs: Set<UUID> = []
 
     @State private var isSelecting = false
     @State private var selectedMediaPaths: Set<String> = []
@@ -473,43 +476,31 @@ struct LibraryView: View {
                 }
             }
             .confirmationDialog(
-                "\"\(pendingConflicts.first?.url.lastPathComponent ?? "")\" already exists, how to do with it?",
+                "\"\(activeConflict?.url.lastPathComponent ?? "")\" already exists, how to do with it?",
                 isPresented: Binding(
-                    get: { !pendingConflicts.isEmpty },
-                    set: { _ in }
-                ),
-                titleVisibility: .visible
-            ) {
-                Button("Overwrite", role: .destructive) {
-                    if !pendingConflicts.isEmpty {
-                        let first = pendingConflicts.removeFirst()
-                        mediaManager.importAnyFile(from: first.url, inFolder: first.folderPath, conflictAction: .overwrite)
-                        if first.didAccessSecurityScope {
-                            first.url.stopAccessingSecurityScopedResource()
+                    get: { activeConflict != nil },
+                    set: { isPresented in
+                        if !isPresented {
+                            dismissActiveConflictAndAdvance()
                         }
                     }
+                ),
+                titleVisibility: .visible,
+                presenting: activeConflict
+            ) { conflict in
+                Button("Overwrite", role: .destructive) {
+                    resolveConflict(conflict, action: .overwrite)
                 }
                 Button("Keep Both") {
-                    if !pendingConflicts.isEmpty {
-                        let first = pendingConflicts.removeFirst()
-                        mediaManager.importAnyFile(from: first.url, inFolder: first.folderPath, conflictAction: .keepBoth)
-                        if first.didAccessSecurityScope {
-                            first.url.stopAccessingSecurityScopedResource()
-                        }
-                    }
+                    resolveConflict(conflict, action: .keepBoth)
                 }
-                if pendingConflicts.count > 1 {
-                    Button("Cancel All (\(pendingConflicts.count))", role: .destructive) {
-                        clearPendingConflicts()
+                if !pendingConflicts.isEmpty {
+                    Button("Cancel All (\(pendingConflicts.count + 1))", role: .destructive) {
+                        clearPendingConflicts(activeItem: conflict)
                     }
                 }
                 Button("Cancel", role: .cancel) {
-                    if !pendingConflicts.isEmpty {
-                        let first = pendingConflicts.removeFirst()
-                        if first.didAccessSecurityScope {
-                            first.url.stopAccessingSecurityScopedResource()
-                        }
-                    }
+                    resolveConflict(conflict, action: nil)
                 }
             }
             .alert("New Folder", isPresented: $showNewFolderAlert) {
@@ -583,6 +574,9 @@ struct LibraryView: View {
             allowsMultipleSelection: true
         ) { result in
             handleImporterResult(result)
+        }
+        .onDisappear {
+            clearPendingConflicts()
         }
     }
 
@@ -970,6 +964,10 @@ struct LibraryView: View {
     }
 
     private func openOtherFile(_ file: LocalFile) {
+        if file.fileURL.pathExtension.lowercased() == "musegroup" {
+            importGroupSyncFile(at: file.fileURL)
+            return
+        }
         if file.isArchive {
             if let extractedFolder = mediaManager.extractArchive(file) {
                 let imgs = mediaManager.imagesRecursive(inFolder: extractedFolder)
@@ -1116,28 +1114,96 @@ struct LibraryView: View {
         }
     }
 
+    private func importGroupSyncFile(at url: URL) {
+        if let group = GroupPlaylistService.shared.importSyncFile(at: url) {
+            mediaManager.statusMessage = "Updated Group Playlist \"\(group.name)\""
+            SystemActionRouter.shared.requestedTab = .playlists
+        } else {
+            mediaManager.errorMessage = GroupPlaylistService.shared.lastSyncError
+                ?? "That file isn't a valid MuseJRM Group Playlist update."
+        }
+    }
+
     private func handleImporterResult(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
             let folder = showsFolderHierarchy ? currentFolderPath : ""
             for url in urls {
-                if mediaManager.fileExists(named: url.lastPathComponent, inFolder: folder) {
+                if url.pathExtension.lowercased() == "musegroup" {
+                    importGroupSyncFile(at: url)
+                } else if mediaManager.fileExists(named: url.lastPathComponent, inFolder: folder) {
                     let didAccess = url.startAccessingSecurityScopedResource()
                     pendingConflicts.append(PendingImportItem(url: url, folderPath: folder, didAccessSecurityScope: didAccess))
                 } else {
                     mediaManager.importAnyFile(from: url, inFolder: folder)
                 }
             }
+            advanceNextConflict()
         case .failure(let error):
             mediaManager.errorMessage = "File picker failed: \(error.localizedDescription)"
         }
     }
 
-    private func clearPendingConflicts() {
-        for conflict in pendingConflicts where conflict.didAccessSecurityScope {
-            conflict.url.stopAccessingSecurityScopedResource()
+    private func releaseSecurityScope(for item: PendingImportItem) {
+        if item.didAccessSecurityScope {
+            item.url.stopAccessingSecurityScopedResource()
+        }
+    }
+
+    private func advanceNextConflict() {
+        guard activeConflict == nil, !pendingConflicts.isEmpty else { return }
+        activeConflict = pendingConflicts.removeFirst()
+    }
+
+    private func resolveConflict(_ conflict: PendingImportItem, action: DuplicateConflictAction?) {
+        guard handledConflictIDs.insert(conflict.id).inserted else { return }
+        if activeConflict?.id == conflict.id {
+            activeConflict = nil
+        }
+        if let action {
+            mediaManager.importAnyFile(from: conflict.url, inFolder: conflict.folderPath, conflictAction: action)
+        }
+        releaseSecurityScope(for: conflict)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                handledConflictIDs.remove(conflict.id)
+                advanceNextConflict()
+            }
+        }
+    }
+
+    private func dismissActiveConflictAndAdvance() {
+        guard let current = activeConflict else { return }
+        activeConflict = nil
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                if handledConflictIDs.remove(current.id) == nil {
+                    releaseSecurityScope(for: current)
+                    advanceNextConflict()
+                }
+            }
+        }
+    }
+
+    private func clearPendingConflicts(activeItem: PendingImportItem? = nil) {
+        if let activeItem, handledConflictIDs.insert(activeItem.id).inserted {
+            releaseSecurityScope(for: activeItem)
+        }
+        if let current = activeConflict {
+            activeConflict = nil
+            if handledConflictIDs.insert(current.id).inserted {
+                releaseSecurityScope(for: current)
+            }
+        }
+        for conflict in pendingConflicts {
+            releaseSecurityScope(for: conflict)
         }
         pendingConflicts.removeAll()
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                handledConflictIDs.removeAll()
+            }
+        }
     }
 }
 

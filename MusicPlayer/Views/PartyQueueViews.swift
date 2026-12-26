@@ -74,6 +74,7 @@ struct JoinPartyQueueSheet: View {
     @State private var inviteInput = ""
     @State private var isJoining = false
     @State private var showQRScanner = false
+    @State private var pendingScannedQR: String?
 
     private var parsedPreview: (code: String, name: String?)? {
         GroupPlaylistService.parseInviteInput(inviteInput)
@@ -225,18 +226,22 @@ struct JoinPartyQueueSheet: View {
             .onDisappear {
                 partyService.stopBonjourDiscovery()
             }
-            .sheet(isPresented: $showQRScanner) {
-                JamQRScannerSheet { scanned in
-                    inviteInput = scanned
-                    isJoining = true
-                    Task {
-                        let joined = await partyService.joinParty(input: scanned)
-                        isJoining = false
-                        if let joined {
-                            dismiss()
-                            onJoined?(joined.id)
-                        }
+            .sheet(isPresented: $showQRScanner, onDismiss: {
+                guard let scanned = pendingScannedQR else { return }
+                pendingScannedQR = nil
+                inviteInput = scanned
+                isJoining = true
+                Task {
+                    let joined = await partyService.joinParty(input: scanned)
+                    isJoining = false
+                    if let joined {
+                        dismiss()
+                        onJoined?(joined.id)
                     }
+                }
+            }) {
+                JamQRScannerSheet { scanned in
+                    pendingScannedQR = scanned
                 }
             }
         }
@@ -328,13 +333,13 @@ struct JamSessionSheet: View {
                 }
                 .onAppear { partyService.startBonjourDiscovery() }
                 .onDisappear { partyService.stopBonjourDiscovery() }
-                .sheet(isPresented: $showCreateSheet) {
-                    CreatePartyQueueSheet()
-                }
-                .sheet(isPresented: $showJoinSheet) {
-                    JoinPartyQueueSheet()
-                }
             }
+        }
+        .sheet(isPresented: $showCreateSheet) {
+            CreatePartyQueueSheet()
+        }
+        .sheet(isPresented: $showJoinSheet) {
+            JoinPartyQueueSheet()
         }
     }
 }

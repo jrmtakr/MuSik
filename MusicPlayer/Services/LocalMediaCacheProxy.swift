@@ -334,6 +334,9 @@ final class LocalMediaCacheProxy {
 
     /// Fetches the start of a stream and keeps it in memory. The rest is fetched only once the song really plays.
     nonisolated static func prepareOpening(of remoteURL: URL, headers: [String: String]?, bytes: Int) async {
+        guard bytes > 0 else { return }
+        let scheme = remoteURL.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" else { return }
         let key = cacheKey(for: remoteURL.absoluteString)
         guard runtimeState.opening(forKey: key) == nil, cachedDataURL(for: remoteURL) == nil else { return }
         var request = URLRequest(url: remoteURL)
@@ -343,14 +346,46 @@ final class LocalMediaCacheProxy {
         request.setValue("bytes=0-\(bytes - 1)", forHTTPHeaderField: "Range")
         guard let (data, response) = try? await prefetchSession.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 206,
-              let total = totalLength(inContentRange: http.value(forHTTPHeaderField: "Content-Range")),
-              data.count == Int(min(Int64(bytes), total)),
+              let contentRange = parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
+              contentRange.start == 0 else { return }
+        let expectedCount = Int(min(Int64(bytes), contentRange.total))
+        guard data.count == expectedCount,
+              contentRange.end == Int64(expectedCount - 1),
               !WebMediaDownloader.isInvalidMediaPayloadHeader(data.prefix(512)) else { return }
-        let opening = Opening(data: data, totalLength: total, mime: http.mimeType ?? inferredMIME(for: remoteURL))
+        let mime = http.mimeType ?? inferredMIME(for: remoteURL)
+        guard !isBlockedCacheMIME(mime) else { return }
+        let opening = Opening(data: data, totalLength: contentRange.total, mime: mime)
         runtimeState.storeOpening(opening, forKey: key, limit: 24)
     }
 
     nonisolated static func dropOpenings() { runtimeState.dropOpenings() }
+
+    nonisolated static func isBlockedCacheMIME(_ mime: String) -> Bool {
+        let lower = mime.lowercased()
+        return lower.hasPrefix("text/")
+            || lower.contains("html")
+            || lower.contains("json")
+            || lower.contains("xml")
+            || lower.contains("mpegurl")
+            || lower.contains("yt-ump")
+            || lower.contains("sabr")
+    }
+
+    nonisolated static func parseContentRange(_ value: String?) -> (start: Int64, end: Int64, total: Int64)? {
+        guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let lower = raw.lowercased()
+        guard lower.hasPrefix("bytes ") else { return nil }
+        let spec = lower.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        let splitSlash = spec.split(separator: "/")
+        guard splitSlash.count == 2,
+              let total = Int64(splitSlash[1]), total > 0 else { return nil }
+        let rangeParts = splitSlash[0].split(separator: "-")
+        guard rangeParts.count == 2,
+              let start = Int64(rangeParts[0]),
+              let end = Int64(rangeParts[1]),
+              start >= 0, end >= start, end < total else { return nil }
+        return (start, end, total)
+    }
 
     nonisolated static func totalLength(inContentRange value: String?) -> Int64? {
         guard let last = value?.split(separator: "/").last, let total = Int64(last), total > 0 else { return nil }
@@ -363,10 +398,10 @@ final class LocalMediaCacheProxy {
         return (start..<min(opening, end + 1), end >= opening ? opening : nil)
     }
 
-    /// Answers from the opening in memory. Returns the request for the rest, or nil when there's nothing more to fetch.
+    /// Answers from the opening in memory. Returns the byte offset where the network has to take over, or nil when nothing more is needed.
     nonisolated private static func answer(
         from opening: Opening, range: (start: Int64, end: Int64), isWholeFile: Bool, on connection: NWConnection
-    ) -> (handled: Bool, rest: String?) {
+    ) -> (handled: Bool, restFrom: Int64?) {
         guard let parts = split(start: range.start, end: range.end, opening: Int64(opening.data.count)) else {
             return (false, nil)
         }
@@ -381,7 +416,7 @@ final class LocalMediaCacheProxy {
             return (true, nil)
         }
         connection.send(content: payload, completion: .idempotent)
-        return (true, "bytes=\(restFrom)-\(range.end)")
+        return (true, restFrom)
     }
 
     nonisolated static var proxyCacheDirectory: URL {
@@ -640,6 +675,7 @@ final class LocalMediaCacheProxy {
         try? FileManager.default.removeItem(at: Self.proxyCacheDirectory)
         try? FileManager.default.createDirectory(at: Self.proxyCacheDirectory, withIntermediateDirectories: true)
         Self.runtimeState.clearHeaders()
+        Self.runtimeState.dropOpenings()
         cachedBytes = 0
     }
 
@@ -813,15 +849,23 @@ final class LocalMediaCacheProxy {
 
             var upstreamRange = rangeHeader
             var startedFromOpening = false
+            var expectedContinuationStart: Int64?
+            var openingTotalLength: Int64?
+            var openingForCache: Opening?
             if method != "HEAD", let opening = runtimeState.opening(forKey: key) {
                 let range = rangeHeader.map { parseByteRange($0, totalLength: opening.totalLength) }
                     ?? (start: 0, end: opening.totalLength - 1)
                 if let range {
                     let served = answer(from: opening, range: range, isWholeFile: rangeHeader == nil, on: connection)
                     if served.handled {
-                        guard let rest = served.rest else { return }
-                        upstreamRange = rest
+                        guard let restFrom = served.restFrom else { return }
+                        upstreamRange = "bytes=\(restFrom)-\(range.end)"
                         startedFromOpening = true
+                        expectedContinuationStart = restFrom
+                        openingTotalLength = opening.totalLength
+                        if range.start == 0 && range.end == opening.totalLength - 1 {
+                            openingForCache = opening
+                        }
                     }
                 }
             }
@@ -869,6 +913,11 @@ final class LocalMediaCacheProxy {
                 dataTask: task
             )
             context.didSendHeader = startedFromOpening
+            context.expectedContinuationStart = expectedContinuationStart
+            context.openingTotalLength = openingTotalLength
+            if let openingForCache {
+                context.seedOpeningCacheIfEligible(openingForCache)
+            }
             upstreamRelay.register(task: task, context: context)
             connection.stateUpdateHandler = { [weak context] state in
                 switch state {
@@ -1096,6 +1145,8 @@ private final class ProxyStreamContext: @unchecked Sendable {
     weak var dataTask: URLSessionDataTask?
 
     var didSendHeader = false
+    var expectedContinuationStart: Int64?
+    var openingTotalLength: Int64?
     var mime = "video/mp4"
     var canCache = false
     var expectedLength: Int64 = -1
@@ -1104,6 +1155,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
     var writtenBytes: Int64 = 0
     private let transferID = UUID()
     private var playerLeft = false
+    private var aborted = false
     private static let maxCacheBytes: Int64 = 250 * 1024 * 1024
 
     init(
@@ -1120,6 +1172,40 @@ private final class ProxyStreamContext: @unchecked Sendable {
         self.cacheBin = cacheBin
         self.cacheMeta = cacheMeta
         self.dataTask = dataTask
+    }
+
+    /// Seeds the temporary disk cache from the in-RAM opening once playback actually starts for a full-file request,
+    /// so appending the upstream continuation produces a complete `.bin` cache without a second full download.
+    func seedOpeningCacheIfEligible(_ opening: LocalMediaCacheProxy.Opening) {
+        let lowerURL = targetURL.absoluteString.lowercased()
+        let isRangeFragmentURL = lowerURL.contains("range=") || lowerURL.contains("bytestart=") || lowerURL.contains("byteend=")
+        guard !isRangeFragmentURL,
+              !LocalMediaCacheProxy.isBlockedCacheMIME(opening.mime),
+              opening.totalLength > 0,
+              opening.totalLength <= Self.maxCacheBytes,
+              !FileManager.default.fileExists(atPath: cacheBin.path) else {
+            return
+        }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("proxy_\(UUID().uuidString).tmp")
+        FileManager.default.createFile(atPath: tmp.path, contents: nil)
+        guard let handle = try? FileHandle(forWritingTo: tmp) else {
+            try? FileManager.default.removeItem(at: tmp)
+            return
+        }
+        do {
+            try handle.write(contentsOf: opening.data)
+            self.mime = opening.mime
+            self.expectedLength = opening.totalLength
+            self.tempCacheURL = tmp
+            self.tempHandle = handle
+            self.writtenBytes = Int64(opening.data.count)
+            self.canCache = true
+            StreamedCopyTracker.shared.began(self.transferID, key: self.cacheKey, expected: opening.totalLength)
+            StreamedCopyTracker.shared.progressed(self.transferID, key: self.cacheKey, written: self.writtenBytes)
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: tmp)
+        }
     }
 
     /// The player closed its connection (it has enough for now, or another song started). The download stops too,
@@ -1142,21 +1228,34 @@ private final class ProxyStreamContext: @unchecked Sendable {
         }
     }
 
-    func handleResponse(_ httpResp: HTTPURLResponse) {
-        queue.async {
+    func handleResponse(_ httpResp: HTTPURLResponse) -> URLSession.ResponseDisposition {
+        queue.sync {
             if self.didSendHeader {
-                // The opening is already playing. Anything but the rest of the song would end up inside the audio.
-                if httpResp.statusCode != 206 {
-                    LocalMediaCacheProxy.recordUpstreamFailure(statusCode: httpResp.statusCode, forKey: self.cacheKey)
-                    self.dataTask?.cancel()
+                // The opening is already playing. Verify the upstream 206 continues at the exact expected byte offset
+                // so misaligned bytes are never spliced into the active audio or disk cache.
+                let cr = LocalMediaCacheProxy.parseContentRange(httpResp.value(forHTTPHeaderField: "Content-Range"))
+                let expectedStart = self.expectedContinuationStart
+                let expectedTotal = self.openingTotalLength
+                let validContinuation = httpResp.statusCode == 206
+                    && expectedStart != nil
+                    && cr?.start == expectedStart
+                    && (expectedTotal == nil || cr?.total == expectedTotal)
+                let respMime = httpResp.mimeType ?? self.mime
+                if !validContinuation || LocalMediaCacheProxy.isBlockedCacheMIME(respMime) {
+                    self.aborted = true
+                    self.discardTempCache()
+                    if httpResp.statusCode != 206 || httpResp.statusCode >= 400 {
+                        LocalMediaCacheProxy.recordUpstreamFailure(statusCode: httpResp.statusCode, forKey: self.cacheKey)
+                    }
                     self.connection.cancel()
+                    return .cancel
                 }
-                return
+                LocalMediaCacheProxy.clearUpstreamFailure(for: self.targetURL)
+                return .allow
             }
             self.didSendHeader = true
             let resolvedMime = httpResp.mimeType ?? LocalMediaCacheProxy.inferredMIME(for: self.targetURL)
             self.mime = resolvedMime
-            let lowerMime = resolvedMime.lowercased()
             let contentRange = httpResp.value(forHTTPHeaderField: "Content-Range")
             let isCompleteZero = LocalMediaCacheProxy.isCompleteRangeFromZero(statusCode: httpResp.statusCode, contentRange: contentRange)
             let expected = httpResp.expectedContentLength
@@ -1168,13 +1267,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
                 LocalMediaCacheProxy.clearUpstreamFailure(for: self.targetURL)
                 let lowerURL = self.targetURL.absoluteString.lowercased()
                 let isRangeFragmentURL = lowerURL.contains("range=") || lowerURL.contains("bytestart=") || lowerURL.contains("byteend=")
-                let isBlockedCacheMIME = lowerMime.hasPrefix("text/")
-                    || lowerMime.contains("html")
-                    || lowerMime.contains("json")
-                    || lowerMime.contains("xml")
-                    || lowerMime.contains("mpegurl")
-                    || lowerMime.contains("yt-ump")
-                    || lowerMime.contains("sabr")
+                let isBlockedCacheMIME = LocalMediaCacheProxy.isBlockedCacheMIME(resolvedMime)
                 if (httpResp.statusCode == 200 || isCompleteZero),
                    !isRangeFragmentURL,
                    !isBlockedCacheMIME,
@@ -1204,11 +1297,13 @@ private final class ProxyStreamContext: @unchecked Sendable {
             }
             header += "Connection: close\r\n\r\n"
             self.connection.send(content: Data(header.utf8), completion: .idempotent)
+            return .allow
         }
     }
 
     func handleData(_ data: Data) {
         queue.async {
+            guard !self.aborted else { return }
             if self.canCache, let handle = self.tempHandle {
                 if self.writtenBytes + Int64(data.count) <= Self.maxCacheBytes {
                     do {
@@ -1249,7 +1344,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
                 // Unknown/chunked upstream Content-Length: only allow commit if container validates cleanly below.
                 return self.writtenBytes >= 2048
             }()
-            var canCommit = self.canCache && error == nil && self.writtenBytes >= 2048 && lengthMatches
+            var canCommit = self.canCache && !self.aborted && error == nil && self.writtenBytes >= 2048 && lengthMatches
             try? self.tempHandle?.close()
             self.tempHandle = nil
             self.tempCacheURL = nil
@@ -1308,6 +1403,8 @@ private final class ProxyStreamContext: @unchecked Sendable {
                     LocalMediaCacheProxy.recordUpstreamFailure(statusCode: 502, forKey: self.cacheKey)
                 }
                 LocalMediaCacheProxy.sendSimpleResponse(connection: self.connection, status: "502 Bad Gateway", body: Data())
+            } else if self.aborted {
+                self.connection.cancel()
             } else {
                 self.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                     self.connection.cancel()
@@ -1355,8 +1452,7 @@ private final class ProxyUpstreamRelay: NSObject, URLSessionDataDelegate, @unche
             completionHandler(.cancel)
             return
         }
-        ctx.handleResponse(httpResp)
-        completionHandler(.allow)
+        completionHandler(ctx.handleResponse(httpResp))
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {

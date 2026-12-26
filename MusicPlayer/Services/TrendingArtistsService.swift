@@ -3,7 +3,7 @@ import Foundation
 import Observation
 import SwiftUI
 
-enum TrendSourceTag: String, Codable, CaseIterable, Hashable {
+enum TrendSourceTag: String, Codable, CaseIterable, Hashable, Sendable {
     case tiktok = "TikTok Viral"
     case instagram = "Instagram Reels"
     case appleCharts = "Apple Charts"
@@ -31,7 +31,7 @@ enum TrendSourceTag: String, Codable, CaseIterable, Hashable {
     }
 }
 
-struct DiscoveredArtistRecord: Identifiable, Hashable, Codable {
+struct DiscoveredArtistRecord: Identifiable, Hashable, Codable, Sendable {
     var id: String { normalizedKey }
     let normalizedKey: String
     var canonicalName: String
@@ -516,6 +516,34 @@ final class TrendingArtistsService {
         }
     }
 
+    private final class BGTaskCompletionGuard: @unchecked Sendable {
+        private let lock = NSLock()
+        private var didComplete = false
+
+        func tryClaim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !didComplete else { return false }
+            didComplete = true
+            return true
+        }
+    }
+
+    nonisolated static func shouldPrunePersistedArtist(_ rec: DiscoveredArtistRecord) -> Bool {
+        if ArtistDatabase.isUnknownArtistPlaceholder(rec.canonicalName)
+            || ArtistDatabase.isJunkArtistString(rec.canonicalName)
+            || ArtistDatabase.looksLikeUploaderChannel(rec.canonicalName) {
+            return true
+        }
+        if rec.trendSources == [.indieUnderground],
+           rec.iTunesArtistID == nil,
+           rec.deezerArtistID == nil,
+           (rec.imageURLString?.isEmpty ?? true) {
+            return true
+        }
+        return false
+    }
+
     func registerBackgroundRefresh() {
         guard !didRegisterBGTask else { return }
         didRegisterBGTask = true
@@ -524,16 +552,22 @@ final class TrendingArtistsService {
                 task.setTaskCompleted(success: false)
                 return
             }
+            let completionGuard = BGTaskCompletionGuard()
             let bgWorker = Task {
                 await TrendingArtistsService.shared.refreshIfDue()
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
                     TrendingArtistsService.shared.scheduleDailyMidnightRefresh()
-                    refreshTask.setTaskCompleted(success: true)
+                    if completionGuard.tryClaim() {
+                        refreshTask.setTaskCompleted(success: true)
+                    }
                 }
             }
             refreshTask.expirationHandler = {
                 bgWorker.cancel()
-                refreshTask.setTaskCompleted(success: false)
+                if completionGuard.tryClaim() {
+                    refreshTask.setTaskCompleted(success: false)
+                }
             }
         }
         Task { @MainActor [weak self] in
@@ -648,15 +682,16 @@ final class TrendingArtistsService {
 
     @discardableResult
     func refreshTrendingArtists(force: Bool = false) async -> Int {
-        guard !isRefreshing else { return 0 }
-        if !force && !needsDailyRefresh {
-            return 0
-        }
-
-        await MainActor.run {
+        let existingSnapshot: [DiscoveredArtistRecord]? = await MainActor.run {
+            guard !self.isRefreshing else { return nil }
+            if !force && !self.needsDailyRefresh {
+                return nil
+            }
             self.isRefreshing = true
             self.lastStatusMessage = "Scanning viral hits, charts & emerging indie artists..."
+            return self.state.artists
         }
+        guard let existingSnapshot else { return 0 }
 
         let cal = Calendar.current
         let year = cal.component(.year, from: .now)
@@ -697,32 +732,14 @@ final class TrendingArtistsService {
         rawDiscoveries.append(contentsOf: await appleAltTask)
         rawDiscoveries.append(contentsOf: await deezerChartTask)
 
-        // Also include verified & library artists (especially niche/small artists imported by the user).
-        let libraryItems = await MainActor.run { MediaManager.shared.items }
-        let ignoredChannels = await MainActor.run { ListeningWrappedService.shared.ignoredChannels }
-        for item in libraryItems {
-            let extracted = ArtistDatabase.extractArtists(
-                rawArtistTag: item.artist,
-                rawTitle: item.displayTitle,
-                fileName: item.fileName,
-                ignoredChannels: ignoredChannels
-            )
-            for name in extracted.allArtists where !ArtistDatabase.looksLikeUploaderChannel(name, customIgnoredChannels: ignoredChannels) {
-                rawDiscoveries.append(
-                    RawDiscoveredCandidate(
-                        artistName: name,
-                        trackTitle: item.displayTitle,
-                        source: .indieUnderground,
-                        imageURLString: nil,
-                        iTunesArtistID: nil,
-                        deezerArtistID: nil
-                    )
-                )
-            }
+        if Task.isCancelled {
+            await MainActor.run { self.isRefreshing = false }
+            return 0
         }
 
-        var existingByKey: [String: DiscoveredArtistRecord] = Dictionary(
-            state.artists.map { ($0.normalizedKey, $0) },
+        let cleanedExisting = existingSnapshot.filter { !Self.shouldPrunePersistedArtist($0) }
+        let existingByKey: [String: DiscoveredArtistRecord] = Dictionary(
+            cleanedExisting.map { ($0.normalizedKey, $0) },
             uniquingKeysWith: { first, _ in first }
         )
         let previouslyKnownKeys = Set(existingByKey.keys)
@@ -738,6 +755,8 @@ final class TrendingArtistsService {
                 let key = ArtistDatabase.normalizeLookupKey(canonical)
                 guard !key.isEmpty,
                       key.count >= 2,
+                      !ArtistDatabase.isUnknownArtistPlaceholder(canonical),
+                      !ArtistDatabase.isJunkArtistString(canonical),
                       !ArtistDatabase.looksLikeUploaderChannel(canonical) else {
                     continue
                 }
@@ -4034,8 +4053,13 @@ final class TrendingArtistsService {
         guard let data = try? Data(contentsOf: storageFileURL) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode(TrendingArtistsPersistedState.self, from: data) {
+        if var decoded = try? decoder.decode(TrendingArtistsPersistedState.self, from: data) {
+            let originalCount = decoded.artists.count
+            decoded.artists.removeAll { Self.shouldPrunePersistedArtist($0) }
             state = decoded
+            if decoded.artists.count != originalCount {
+                saveToDisk()
+            }
         }
     }
 }

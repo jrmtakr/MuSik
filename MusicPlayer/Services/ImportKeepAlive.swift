@@ -339,11 +339,14 @@ final class BackgroundWorkCoordinator {
         try? BGTaskScheduler.shared.submit(request)
     }
 
+    private var isWarmingSpeechModelInBG = false
+
     private func handleBGProcessingTask(_ task: BGProcessingTask) {
         activeBGProcessingTask = task
         task.expirationHandler = { [weak self] in
             Task { @MainActor in
                 MediaManager.shared.flushStateBeforeTermination()
+                self?.isWarmingSpeechModelInBG = false
                 self?.activeBGProcessingTask?.setTaskCompleted(success: false)
                 self?.activeBGProcessingTask = nil
             }
@@ -351,14 +354,19 @@ final class BackgroundWorkCoordinator {
         SongIdentificationService.shared.resumePendingIfNeeded()
         // Use background time iOS grants (often while charging) to finish setting up the speech model.
         // Also moves the model onto the Neural Engine if it's still on a slower chip.
-        Task { await WhisperTranscriptionEngine.shared.warmUpInBackground() }
-        if !hasActiveCacheOrAnalysis {
-            completeBGProcessingTaskIfIdle()
+        isWarmingSpeechModelInBG = true
+        Task { @MainActor [weak self] in
+            await WhisperTranscriptionEngine.shared.warmUpInBackground()
+            guard let self else { return }
+            self.isWarmingSpeechModelInBG = false
+            if !self.hasActiveCacheOrAnalysis {
+                self.completeBGProcessingTaskIfIdle()
+            }
         }
     }
 
     private func completeBGProcessingTaskIfIdle() {
-        guard let task = activeBGProcessingTask else { return }
+        guard !isWarmingSpeechModelInBG, let task = activeBGProcessingTask else { return }
         task.setTaskCompleted(success: true)
         activeBGProcessingTask = nil
     }

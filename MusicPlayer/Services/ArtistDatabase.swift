@@ -184,6 +184,12 @@ enum ArtistDatabase {
         return false
     }
 
+    static func isExactKnownChannel(_ raw: String, customIgnoredChannels: Set<String> = []) -> Bool {
+        let norm = normalizeLookupKey(raw)
+        if norm.isEmpty { return false }
+        return builtInKnownChannels.contains(norm) || customIgnoredChannels.contains(norm)
+    }
+
     static func looksLikeUploaderChannel(_ raw: String, customIgnoredChannels: Set<String> = []) -> Bool {
         let norm = normalizeLookupKey(raw)
         if norm.isEmpty { return false }
@@ -1408,7 +1414,7 @@ enum ArtistDatabase {
                   !rawA.isEmpty,
                   !isUnknownArtistPlaceholder(rawA),
                   !isJunkArtistString(rawA),
-                  !looksLikeUploaderChannel(rawA, customIgnoredChannels: ignoredChannels) else {
+                  !isExactKnownChannel(rawA, customIgnoredChannels: ignoredChannels) else {
                 return nil
             }
             let stripped = rawA
@@ -1898,11 +1904,12 @@ enum ArtistDatabase {
         let rWords = rTrim.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard !lWords.isEmpty, !rWords.isEmpty else { return false }
 
+        // Strict lyric/sentence clause starters (excluding common band-name starters like "All", "We", "You", "They").
         let clauseStarters: Set<String> = [
-            "if", "when", "where", "why", "how", "what", "who",
-            "i", "i'm", "im", "i'll", "i've", "you", "you're", "youre", "we", "they",
-            "don't", "dont", "can't", "cant", "won't", "wont", "never", "always",
-            "all", "wish", "let", "take", "give", "make", "tell", "feel", "keep", "hold", "stay", "come", "go"
+            "if", "when", "where", "why", "how",
+            "i", "i'm", "im", "i'll", "i've", "you're", "youre",
+            "don't", "dont", "can't", "cant", "won't", "wont", "didn't", "didnt",
+            "wish", "tell", "feel", "hold"
         ]
         let lFirst = lWords[0].lowercased().trimmingCharacters(in: .punctuationCharacters)
         let rFirst = rWords[0].lowercased().trimmingCharacters(in: .punctuationCharacters)
@@ -1912,23 +1919,30 @@ enum ArtistDatabase {
 
         let lIsAllLower = lTrim == lTrim.lowercased() && lTrim.contains(where: \.isLetter)
         let rStartsUpper = rTrim.first?.isUppercase == true
+        let minorTitleWords: Set<String> = ["a", "an", "the", "and", "of", "in", "on", "at", "to", "for", "by", "with", "from"]
+        let lIsTitleCased = lWords.allSatisfy { word in
+            guard let firstLetter = word.first(where: \.isLetter) else { return true }
+            return firstLetter.isUppercase || minorTitleWords.contains(word.lowercased())
+        }
+        let lIsSentenceCased = !lIsTitleCased && lWords.dropFirst().contains { $0.first?.isLowercase == true }
 
-        // Pattern 1: Left is a 3+ word phrase and Right is a single artist word/handle (e.g. "if only you knew - Datfootdive").
-        if lWords.count >= 3 && rWords.count == 1 {
-            // Protect band names starting with "The ..." (e.g. "The Smashing Pumpkins - 1979").
+        // Pattern 1: Left is an all-lowercase multi-word phrase while Right is a capitalized single-word artist handle
+        // (e.g. "if only you knew - Datfootdive").
+        if lIsAllLower && lWords.count >= 2 && rWords.count == 1 && rStartsUpper {
+            return true
+        }
+
+        // Pattern 2: Left is a non-Title-Case 3+ word sentence phrase (e.g. "If only you knew - Datfootdive")
+        // while Right is a capitalized single-word artist handle. Protects 3+ word Title-Cased band names.
+        if lIsSentenceCased && lWords.count >= 3 && rWords.count == 1 && rStartsUpper {
             if lFirst != "the" && !lTrim.lowercased().hasPrefix("the ") {
                 return true
             }
         }
 
-        // Pattern 2: Left begins with a lyric/sentence clause starter (e.g. "if only you knew", "don't let me go")
-        // and is longer than a compact 1-2 word Right artist name.
-        if clauseStarters.contains(lFirst) && lWords.count >= 2 && rWords.count <= 2 && lWords.count > rWords.count {
-            return true
-        }
-
-        // Pattern 3: Left is an all-lowercase multi-word phrase while Right is a capitalized single-word artist handle.
-        if lIsAllLower && lWords.count >= 2 && rWords.count == 1 && rStartsUpper {
+        // Pattern 3: Left begins with a strong verbal/contraction clause starter (e.g. "if only you knew", "don't let me go")
+        // and is longer than a compact 1-2 word capitalized Right artist name.
+        if clauseStarters.contains(lFirst) && lWords.count >= 3 && rWords.count <= 2 && lWords.count > rWords.count && rStartsUpper {
             return true
         }
 

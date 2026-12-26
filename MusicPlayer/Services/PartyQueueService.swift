@@ -2566,16 +2566,16 @@ final class PartyQueueService {
                 switch action {
                 case .play:
                     MediaManager.shared.resume()
-                    await self.broadcastHostPlaybackState(for: partyID)
+                    await self.broadcastHostPlaybackState(for: partyID, force: true)
                 case .pause:
                     MediaManager.shared.pause()
-                    await self.broadcastHostPlaybackState(for: partyID)
+                    await self.broadcastHostPlaybackState(for: partyID, force: true)
                 case .next:
                     _ = await self.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
                 case .seek:
                     if let pos = event.seekPosition {
                         MediaManager.shared.seek(to: pos)
-                        await self.broadcastHostPlaybackState(for: partyID)
+                        await self.broadcastHostPlaybackState(for: partyID, force: true)
                     }
                 }
             }

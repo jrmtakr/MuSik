@@ -50,7 +50,7 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
         var postings: [String: [Posting]] = [:]
     }
 
-    private struct Landmark {
+    private struct Landmark: Sendable {
         let hash: UInt32
         let anchorFrame: UInt16
     }
@@ -112,7 +112,8 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
         seedHintTitle: String?,
         seedHintArtist: String?,
         heardWords: [HeardWord]?,
-        allowLyricSearch: Bool = true
+        allowLyricSearch: Bool = true,
+        skipLRCLIB: Bool = false
     ) async -> SongRecognitionOutcome {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             return .noMatch
@@ -138,7 +139,8 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
             seedTitle: seedHintTitle,
             seedArtist: seedHintArtist,
             heardWords: heardWords,
-            allowLyricSearch: allowLyricSearch
+            allowLyricSearch: allowLyricSearch,
+            skipLRCLIB: skipLRCLIB
         )
 
         guard !candidates.isEmpty else {
@@ -147,30 +149,67 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
 
         // 3. Build fast lookup map of the full song's landmarks for preview cross-correlation.
         let songMap = buildLookupMap(landmarks: songLandmarks)
+        let eligibleCandidates = Array(candidates.prefix(10)).filter { candidate in
+            if let durationHint, let candDur = candidate.durationSeconds,
+               durationHint > 10, abs(durationHint - candDur) > 8 {
+                return false
+            }
+            return true
+        }
+        guard !eligibleCandidates.isEmpty else {
+            return .noMatch
+        }
+
         var bestCandidate: ITunesPreviewCandidate?
         var bestAlignedCount = 0
         var bestSecondPeak = 0
 
-        for candidate in candidates.prefix(10) {
-            if let durationHint, let candDur = candidate.durationSeconds,
-               durationHint > 10, abs(durationHint - candDur) > 8 {
-                continue
+        let maxConcurrentPreviews = 3
+        await withTaskGroup(of: (candidate: ITunesPreviewCandidate, peakVotes: Int, secondVotes: Int)?.self) { group in
+            var nextIdx = 0
+            var lockedEarly = false
+
+            func enqueueNext() {
+                guard !lockedEarly, nextIdx < eligibleCandidates.count else { return }
+                let candidate = eligibleCandidates[nextIdx]
+                nextIdx += 1
+                group.addTask {
+                    guard !Task.isCancelled,
+                          let previewLandmarks = await self.extractPreviewLandmarks(from: candidate.previewURL),
+                          !previewLandmarks.isEmpty else {
+                        return nil
+                    }
+                    let (peakVotes, secondVotes) = self.bestTimeOffsetMatchPeaks(
+                        songMap: songMap,
+                        previewLandmarks: previewLandmarks
+                    )
+                    return (candidate, peakVotes, secondVotes)
+                }
             }
-            guard let previewLandmarks = await extractPreviewLandmarks(from: candidate.previewURL),
-                  !previewLandmarks.isEmpty else {
-                continue
+
+            for _ in 0..<min(maxConcurrentPreviews, eligibleCandidates.count) {
+                enqueueNext()
             }
-            let (peakVotes, secondVotes) = bestTimeOffsetMatchPeaks(songMap: songMap, previewLandmarks: previewLandmarks)
-            // Guard against repetitive 4-bar chord/drum loops causing false hash collisions.
-            let prominent = (peakVotes >= 45 && (secondVotes == 0 || Double(peakVotes) >= Double(secondVotes) * 2.0))
-                || (peakVotes >= 58 && (secondVotes == 0 || Double(peakVotes) >= Double(secondVotes) * 1.75))
-            if prominent && peakVotes > bestAlignedCount {
-                bestAlignedCount = peakVotes
-                bestSecondPeak = secondVotes
-                bestCandidate = candidate
+
+            for await result in group {
+                if let res = result {
+                    // Guard against repetitive 4-bar chord/drum loops causing false hash collisions.
+                    let prominent = (res.peakVotes >= 45 && (res.secondVotes == 0 || Double(res.peakVotes) >= Double(res.secondVotes) * 2.0))
+                        || (res.peakVotes >= 58 && (res.secondVotes == 0 || Double(res.peakVotes) >= Double(res.secondVotes) * 1.75))
+                    if prominent && res.peakVotes > bestAlignedCount {
+                        bestAlignedCount = res.peakVotes
+                        bestSecondPeak = res.secondVotes
+                        bestCandidate = res.candidate
+                    }
+                    // Early exit on an unmistakable acoustic lock.
+                    if prominent && res.peakVotes >= 64 {
+                        lockedEarly = true
+                        group.cancelAll()
+                        break
+                    }
+                }
+                enqueueNext()
             }
-            // Early exit on an unmistakable acoustic lock.
-            if prominent && peakVotes >= 64 { break }
         }
 
         guard let matched = bestCandidate, bestAlignedCount >= 45 else {
@@ -189,11 +228,6 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
             source: "Shazam (acoustic match)"
         )
 
-        storeRecord(
-            trackKey: fileURL.lastPathComponent,
-            song: identified,
-            landmarks: songLandmarks
-        )
         return .match(identified)
     }
 
@@ -298,6 +332,20 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
         if let existingIdx = snapshot.tracks.firstIndex(where: { $0.trackKey == trackKey }) {
             snapshot.tracks[existingIdx] = record
             trackIdx = UInt32(existingIdx)
+            // Purge stale postings for the replaced track so old hashes never pollute future matches.
+            var emptyKeys: [String] = []
+            for (key, var list) in snapshot.postings {
+                let beforeCount = list.count
+                list.removeAll { $0.trackIndex == trackIdx }
+                if list.isEmpty {
+                    emptyKeys.append(key)
+                } else if list.count != beforeCount {
+                    snapshot.postings[key] = list
+                }
+            }
+            for key in emptyKeys {
+                snapshot.postings.removeValue(forKey: key)
+            }
         } else {
             trackIdx = UInt32(snapshot.tracks.count)
             snapshot.tracks.append(record)
@@ -332,7 +380,8 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
         seedTitle: String?,
         seedArtist: String?,
         heardWords: [HeardWord]?,
-        allowLyricSearch: Bool
+        allowLyricSearch: Bool,
+        skipLRCLIB: Bool = false
     ) async -> [ITunesPreviewCandidate] {
         var searchQueries: [String] = []
         let langCtx = SongAudioListener.detectLanguageContext(title: seedTitle, artist: seedArtist)
@@ -361,22 +410,37 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
             }
         }
 
-        // Only query LRCLIB by heard words when the track actually has vocal lyrics in a transcribable language.
+        // Only query LRCLIB by heard words when the track actually has vocal lyrics in a transcribable language
+        // and the caller hasn't already searched LRCLIB with the same heard phrases.
         var words = heardWords
-        if words == nil && allowLyricSearch {
+        if words == nil && allowLyricSearch && !skipLRCLIB {
             words = await SongAudioListener.listen(to: fileURL)
         }
         if allowLyricSearch, let words, words.count >= 8 {
-            let phrases = SongAudioListener.searchPhrases(from: words)
-            for phrase in phrases.prefix(3) {
-                if let lrcTitles = await fetchLRCLIBCandidateTerms(phrase: phrase) {
-                    searchQueries.append(contentsOf: lrcTitles)
+            let phrases = Array(SongAudioListener.searchPhrases(from: words).prefix(3))
+            if !skipLRCLIB && !phrases.isEmpty {
+                let lrcBatches: [[String]] = await withTaskGroup(of: (Int, [String]?).self) { group in
+                    for (idx, phrase) in phrases.enumerated() {
+                        group.addTask {
+                            (idx, await self.fetchLRCLIBCandidateTerms(phrase: phrase))
+                        }
+                    }
+                    var ordered = Array(repeating: [String](), count: phrases.count)
+                    for await (idx, terms) in group {
+                        if let terms { ordered[idx] = terms }
+                    }
+                    return ordered
                 }
-                searchQueries.append(phrase)
+                for (idx, phrase) in phrases.enumerated() {
+                    searchQueries.append(contentsOf: lrcBatches[idx])
+                    searchQueries.append(phrase)
+                }
+            } else if searchQueries.isEmpty {
+                searchQueries.append(contentsOf: phrases.prefix(2))
             }
         }
 
-        // Deduplicate queries and fetch iTunes (plus regional storefronts & global Deezer) previewable tracks.
+        // Deduplicate queries and fetch iTunes (plus regional storefronts) & global Deezer concurrently.
         var seenQuery = Set<String>()
         var results: [ITunesPreviewCandidate] = []
         var seenTrackKeys = Set<String>()
@@ -384,16 +448,25 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
         for q in searchQueries {
             let norm = q.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !norm.isEmpty, seenQuery.insert(norm).inserted else { continue }
-            for country in langCtx.preferredITunesCountries {
-                let fetched = await searchITunesWithPreviews(term: q, country: country)
-                for item in fetched {
-                    let tk = "\(item.title.lowercased())|\(item.artist.lowercased())"
-                    if seenTrackKeys.insert(tk).inserted {
-                        results.append(item)
-                    }
+            let countries = langCtx.preferredITunesCountries
+            let isNonEnglish = langCtx.isNonEnglish
+            async let itunesTask: [ITunesPreviewCandidate] = {
+                var out: [ITunesPreviewCandidate] = []
+                for country in countries {
+                    let fetched = await self.searchITunesWithPreviews(term: q, country: country)
+                    out.append(contentsOf: fetched)
+                    if !fetched.isEmpty && !isNonEnglish { break }
+                }
+                return out
+            }()
+            async let deezerTask = self.searchDeezerWithPreviews(term: q)
+            let (itunesFetched, deezerFetched) = await (itunesTask, deezerTask)
+            for item in itunesFetched {
+                let tk = "\(item.title.lowercased())|\(item.artist.lowercased())"
+                if seenTrackKeys.insert(tk).inserted {
+                    results.append(item)
                 }
             }
-            let deezerFetched = await searchDeezerWithPreviews(term: q)
             for item in deezerFetched {
                 let tk = "\(item.title.lowercased())|\(item.artist.lowercased())"
                 if seenTrackKeys.insert(tk).inserted {
@@ -512,25 +585,39 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
     private func extractPreviewLandmarks(from previewURL: URL) async -> [Landmark]? {
         var req = URLRequest(url: previewURL)
         req.timeoutInterval = 12
-        guard let (tmpURL, resp) = try? await URLSession.shared.download(for: req),
-              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        guard let (tmpURL, resp) = try? await URLSession.shared.download(for: req) else {
             return nil
         }
-        let m4aURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("shazam_preview_\(UUID().uuidString).m4a")
-        defer { try? FileManager.default.removeItem(at: m4aURL) }
-        do {
-            if FileManager.default.fileExists(atPath: m4aURL.path) {
-                try FileManager.default.removeItem(at: m4aURL)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            try? FileManager.default.removeItem(at: tmpURL)
+            return nil
+        }
+        let fileExt: String = {
+            let urlExt = previewURL.pathExtension.lowercased()
+            if ["mp3", "m4a", "aac", "mp4", "wav", "flac", "ogg", "opus"].contains(urlExt) {
+                return urlExt
             }
-            try FileManager.default.moveItem(at: tmpURL, to: m4aURL)
+            let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+            if contentType.contains("mpeg") || contentType.contains("mp3") { return "mp3" }
+            if contentType.contains("wav") { return "wav" }
+            if contentType.contains("ogg") { return "ogg" }
+            return "m4a"
+        }()
+        let previewFileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("shazam_preview_\(UUID().uuidString).\(fileExt)")
+        defer { try? FileManager.default.removeItem(at: previewFileURL) }
+        do {
+            if FileManager.default.fileExists(atPath: previewFileURL.path) {
+                try FileManager.default.removeItem(at: previewFileURL)
+            }
+            try FileManager.default.moveItem(at: tmpURL, to: previewFileURL)
         } catch {
             try? FileManager.default.removeItem(at: tmpURL)
             return nil
         }
 
         return await Task.detached(priority: .utility) {
-            Self.extractConstellation(from: m4aURL, maxLandmarks: 2_500)
+            Self.extractConstellation(from: previewFileURL, maxLandmarks: 2_500)
         }.value
     }
 
@@ -590,6 +677,7 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
         struct Peak {
             let frame: Int
             let bin: Int
+            let mag: Float
         }
 
         var peaksByFrame: [[Peak]] = []
@@ -634,7 +722,7 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
                     bestBin = b
                 }
                 if bestMag > minEnergyThreshold {
-                    framePeaks.append(Peak(frame: frameIdx, bin: bestBin))
+                    framePeaks.append(Peak(frame: frameIdx, bin: bestBin, mag: bestMag))
                 }
             }
 
@@ -643,18 +731,56 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
             offset += hopSize * frameHopMultiplier
         }
 
-        // Pair anchor peaks with future target peaks in the constellation window.
+        // Distribute landmarks uniformly across the entire audio duration using ~1s time buckets
+        // ranked by spectral peak magnitude, so full songs span 0:00..end and align cleanly with
+        // 30s catalog previews starting anywhere in the track.
+        let frameCount = peaksByFrame.count
+        guard frameCount > minDeltaFrames else { return [] }
+
+        let bucketFrames = 43 // ~1.0s at 11,025 Hz / 256-sample hop
+        let bucketCount = max(1, (frameCount + bucketFrames - 1) / bucketFrames)
+        var activeBucketIndices: [Int] = []
+        activeBucketIndices.reserveCapacity(bucketCount)
+        for b in 0..<bucketCount {
+            let start = b * bucketFrames
+            let end = min(frameCount, start + bucketFrames)
+            if (start..<end).contains(where: { !peaksByFrame[$0].isEmpty }) {
+                activeBucketIndices.append(b)
+            }
+        }
+        guard !activeBucketIndices.isEmpty else { return [] }
+
+        let perBucketBudget = max(fanOut, (maxLandmarks + activeBucketIndices.count - 1) / activeBucketIndices.count)
         var landmarks: [Landmark] = []
-        landmarks.reserveCapacity(min(maxLandmarks, peaksByFrame.count * 4))
+        landmarks.reserveCapacity(min(maxLandmarks, activeBucketIndices.count * perBucketBudget))
 
-        for t1 in 0..<peaksByFrame.count {
-            let anchors = peaksByFrame[t1]
-            guard !anchors.isEmpty else { continue }
-            let endFrame = min(peaksByFrame.count - 1, t1 + maxDeltaFrames)
-            let startFrame = t1 + minDeltaFrames
-            if startFrame > endFrame { continue }
+        var bucketPeaks: [Peak] = []
+        bucketPeaks.reserveCapacity(bucketFrames * bandRanges.count)
 
-            for anchor in anchors {
+        for b in activeBucketIndices {
+            guard landmarks.count < maxLandmarks else { break }
+            let bucketStart = b * bucketFrames
+            let bucketEnd = min(frameCount, bucketStart + bucketFrames)
+            bucketPeaks.removeAll(keepingCapacity: true)
+            for t in bucketStart..<bucketEnd {
+                if !peaksByFrame[t].isEmpty {
+                    bucketPeaks.append(contentsOf: peaksByFrame[t])
+                }
+            }
+            guard !bucketPeaks.isEmpty else { continue }
+            bucketPeaks.sort { lhs, rhs in
+                if lhs.mag != rhs.mag { return lhs.mag > rhs.mag }
+                return lhs.frame < rhs.frame
+            }
+
+            var emittedInBucket = 0
+            for anchor in bucketPeaks {
+                if emittedInBucket >= perBucketBudget || landmarks.count >= maxLandmarks { break }
+                let t1 = anchor.frame
+                let startFrame = t1 + minDeltaFrames
+                let endFrame = min(frameCount - 1, t1 + maxDeltaFrames)
+                if startFrame > endFrame { continue }
+
                 var paired = 0
                 for t2 in startFrame...endFrame {
                     for target in peaksByFrame[t2] {
@@ -664,13 +790,16 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
                             | UInt32(dt & 0x1FF)
                         landmarks.append(Landmark(hash: hash, anchorFrame: UInt16(min(65_535, t1))))
                         paired += 1
-                        if paired >= fanOut || landmarks.count >= maxLandmarks { break }
+                        emittedInBucket += 1
+                        if paired >= fanOut || emittedInBucket >= perBucketBudget || landmarks.count >= maxLandmarks {
+                            break
+                        }
                     }
-                    if paired >= fanOut || landmarks.count >= maxLandmarks { break }
+                    if paired >= fanOut || emittedInBucket >= perBucketBudget || landmarks.count >= maxLandmarks {
+                        break
+                    }
                 }
-                if landmarks.count >= maxLandmarks { break }
             }
-            if landmarks.count >= maxLandmarks { break }
         }
 
         return landmarks

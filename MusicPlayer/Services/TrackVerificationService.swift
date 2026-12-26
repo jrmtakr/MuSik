@@ -74,16 +74,52 @@ enum TrackVerificationService {
         let genericTitle = isGenericTitleQuery(songQuery)
 
         let effectiveSongQuery = genericTitle ? "" : songQuery
+        let isLocalQuery = (sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let cleanedArtistHint: String? = {
+            for raw in [cleanedQuery.artistHint, rawArtist] {
+                guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !trimmed.isEmpty,
+                      !ArtistDatabase.isUnknownArtistPlaceholder(trimmed),
+                      !ArtistDatabase.isJunkArtistString(trimmed) else {
+                    continue
+                }
+                let blocked = isLocalQuery
+                    ? ArtistDatabase.isExactKnownChannel(trimmed, customIgnoredChannels: ignoredChannels)
+                    : ArtistDatabase.looksLikeUploaderChannel(trimmed, customIgnoredChannels: ignoredChannels)
+                if !blocked {
+                    return ArtistDatabase.canonicalizeSingle(trimmed)
+                }
+            }
+            return nil
+        }()
+        let primaryQuery: String = {
+            guard !effectiveSongQuery.isEmpty else { return "" }
+            if let artist = cleanedArtistHint, !artist.isEmpty {
+                return "\(artist) \(effectiveSongQuery)"
+            }
+            return effectiveSongQuery
+        }()
+
         async let ytTask = fetchYouTubeCaptionsAndCredits(videoID: sourceVideoID)
-        async let itunesTask = fetchITunesCandidates(query: effectiveSongQuery)
-        async let lrclibTask = fetchLRCLIBBySearch(query: effectiveSongQuery)
-        async let geniusTask = fetchGeniusCandidates(query: effectiveSongQuery, isLyricQuery: false)
+        async let itunesTask = fetchITunesCandidates(query: primaryQuery)
+        async let lrclibTask = fetchLRCLIBBySearch(query: primaryQuery)
+        async let geniusTask = fetchGeniusCandidates(query: primaryQuery, isLyricQuery: false)
 
         let ytSignals = await ytTask
         var allHits: [RawHit] = []
         allHits.append(contentsOf: await itunesTask)
         allHits.append(contentsOf: await lrclibTask)
         allHits.append(contentsOf: await geniusTask)
+
+        // Fall back to title-only lookup when artist + title returned no hits across catalogs.
+        if !effectiveSongQuery.isEmpty && primaryQuery != effectiveSongQuery && allHits.isEmpty {
+            async let fbItunes = fetchITunesCandidates(query: effectiveSongQuery)
+            async let fbLrclib = fetchLRCLIBBySearch(query: effectiveSongQuery)
+            async let fbGenius = fetchGeniusCandidates(query: effectiveSongQuery, isLyricQuery: false)
+            allHits.append(contentsOf: await fbItunes)
+            allHits.append(contentsOf: await fbLrclib)
+            allHits.append(contentsOf: await fbGenius)
+        }
 
         if let creditArtist = ytSignals.creditArtist, !creditArtist.isEmpty {
             let cleanTitle = ytSignals.creditTitle?.isEmpty == false ? ytSignals.creditTitle! : songQuery
@@ -130,7 +166,7 @@ enum TrackVerificationService {
         var merged = mergeAndScore(
             hits: allHits,
             songQuery: genericTitle ? "" : songQuery,
-            artistHint: cleanedQuery.artistHint,
+            artistHint: cleanedArtistHint ?? cleanedQuery.artistHint,
             localDuration: localDuration,
             lyricClueText: scoringLyricClue
         )

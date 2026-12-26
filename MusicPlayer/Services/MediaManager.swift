@@ -1439,6 +1439,11 @@ final class MediaManager {
     // MARK: - Scanning & Importing
 
     func loadLocalFiles() {
+        _ = reloadLocalFiles()
+    }
+
+    @discardableResult
+    private func reloadLocalFiles() -> Set<String> {
         WhisperTranscriptionEngine.relocateLegacyDocumentsHuggingFaceFolder()
         let drainedInboxPaths = drainInboxIfNeeded()
 
@@ -1559,6 +1564,7 @@ final class MediaManager {
         if !didRepairProtectionThisLaunch || needsProtectionRepairRetry {
             repairLibraryFileProtectionIfNeeded(urls: loadedItems.map(\.fileURL))
         }
+        return autoIDEnabled ? Set(pendingAIItems.map(\.relativePath)) : []
     }
 
     private func scheduleSpotlightReindex() {
@@ -1746,13 +1752,13 @@ final class MediaManager {
         let isDirectory = (resourceValues?.isDirectory == true) && sourceURL.pathExtension.lowercased() != "movpkg"
 
         if sourceURL.standardizedFileURL.deletingLastPathComponent() == targetDir.standardizedFileURL {
-            loadLocalFiles()
+            let alreadyEnqueued = reloadLocalFiles()
             if isDirectory {
                 return nil
             }
             let rel = folderPath.isEmpty ? sourceURL.lastPathComponent : "\(folderPath)/\(sourceURL.lastPathComponent)"
             let outcome = outcomeForRelativePath(rel)
-            if case .media(let importedMedia) = outcome, !importedMedia.isHLS {
+            if case .media(let importedMedia) = outcome, !importedMedia.isHLS, !alreadyEnqueued.contains(rel) {
                 markAIAnalysisPendingIfNeeded(for: importedMedia, flushState: true)
             }
             return outcome
@@ -1785,12 +1791,16 @@ final class MediaManager {
                 }
 
                 let copiedCount = try copyDirectoryContents(from: sourceURL, to: destURL)
-                loadLocalFiles()
+                let alreadyEnqueued = reloadLocalFiles()
                 let prefix = relFolder + "/"
-                for imported in items where imported.relativePath.hasPrefix(prefix) && !imported.isHLS {
+                var markedAdditionalPending = false
+                for imported in items where imported.relativePath.hasPrefix(prefix) && !imported.isHLS && !alreadyEnqueued.contains(imported.relativePath) {
                     markAIAnalysisPendingIfNeeded(for: imported, flushState: false)
+                    markedAdditionalPending = true
                 }
-                saveLibraryState()
+                if markedAdditionalPending {
+                    saveLibraryState()
+                }
                 statusMessage = "Saved folder \"\(destURL.lastPathComponent)\" (\(copiedCount) \(copiedCount == 1 ? "file" : "files"))"
                 return .folder(name: destURL.lastPathComponent, fileCount: copiedCount)
             }
@@ -1825,10 +1835,10 @@ final class MediaManager {
                 thumbnails.removeValue(forKey: rel)
                 customMetadataByPath[rel]?.aiAnalysisCompleted = nil
             }
-            loadLocalFiles()
+            let alreadyEnqueued = reloadLocalFiles()
             statusMessage = "Saved \(destURL.lastPathComponent)"
             let outcome = outcomeForRelativePath(rel)
-            if case .media(let importedMedia) = outcome, !importedMedia.isHLS {
+            if case .media(let importedMedia) = outcome, !importedMedia.isHLS, !alreadyEnqueued.contains(rel) {
                 markAIAnalysisPendingIfNeeded(for: importedMedia, flushState: true)
             }
             return outcome
@@ -1962,10 +1972,10 @@ final class MediaManager {
                 thumbnails.removeValue(forKey: rel)
                 customMetadataByPath[rel]?.aiAnalysisCompleted = nil
             }
-            loadLocalFiles()
+            let alreadyEnqueued = reloadLocalFiles()
             statusMessage = "Saved \(destURL.lastPathComponent)"
             let saved = items.first(where: { $0.relativePath == rel })
-            if let saved, !saved.isHLS {
+            if let saved, !saved.isHLS, !alreadyEnqueued.contains(rel) {
                 markAIAnalysisPendingIfNeeded(for: saved, flushState: true)
             }
             return saved
@@ -1998,16 +2008,17 @@ final class MediaManager {
 
     func markAIAnalysisPendingIfNeeded(for item: MediaItem, flushState: Bool = true) {
         guard !item.relativePath.hasPrefix("__remote__/"), !item.isHLS else { return }
+        let autoIDEnabled = (UserDefaults.standard.object(forKey: SongIdentificationService.enabledDefaultsKey) as? Bool) ?? true
+        guard autoIDEnabled else { return }
         var entry = customMetadataByPath[item.relativePath] ?? CustomTrackMetadata()
         if entry.isArtistVerified == true && entry.autoIdentifiedSource == nil {
             return
         }
-        if entry.aiAnalysisCompleted != true {
-            entry.aiAnalysisCompleted = false
-            customMetadataByPath[item.relativePath] = entry
-            if flushState {
-                saveLibraryState()
-            }
+        guard entry.aiAnalysisCompleted != true else { return }
+        entry.aiAnalysisCompleted = false
+        customMetadataByPath[item.relativePath] = entry
+        if flushState {
+            saveLibraryState()
         }
         let capturedItem = item
         Task { @MainActor in
@@ -4881,6 +4892,9 @@ final class MediaManager {
     func playNext(fromQueueOnly: Bool = false) {
         holdLockScreenTransitionAssertion()
         AppHaptics.light()
+        if isPlayingJam, let nextHandler = externalQueueNextHandler, nextHandler() {
+            return
+        }
         // Always honor manually queued "Play Next" / "Add to Queue" tracks first, even while Discover Queue or an external queue is active,
         // without tearing down the active Discover Queue or external Jam/Collab queue behind them.
         if !manualQueuePaths.isEmpty, let queued = popNextManualQueuedItem() {
@@ -5024,6 +5038,9 @@ final class MediaManager {
         holdLockScreenTransitionAssertion()
         if currentTime > 3 {
             seek(to: 0)
+            return
+        }
+        if isPlayingJam, let prevHandler = externalQueuePreviousHandler, prevHandler() {
             return
         }
         if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
@@ -5207,7 +5224,8 @@ final class MediaManager {
         isrc: String?,
         coverImage: UIImage?,
         source: String,
-        forceOverwriteVerified: Bool = false
+        forceOverwriteVerified: Bool = false,
+        releaseTags: [String]? = nil
     ) -> Bool {
         var entry = customMetadataByPath[relativePath] ?? CustomTrackMetadata()
         if !forceOverwriteVerified && (entry.isArtistVerified == true || entry.metadataVerifiedByCatalog == true || entry.userEditedAt != nil) {
@@ -5247,6 +5265,7 @@ final class MediaManager {
         if let album, !album.isEmpty { entry.album = album }
         if let genre, !genre.isEmpty { entry.genre = genre }
         if let isrc, !isrc.isEmpty { entry.isrc = isrc }
+        if let releaseTags, !releaseTags.isEmpty { entry.releaseTags = releaseTags }
         entry.autoIdentifiedSource = source
         entry.aiAnalysisCompleted = true
 

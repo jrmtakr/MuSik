@@ -509,4 +509,93 @@ final class CollabQueueTests: XCTestCase {
         XCTAssertEqual(try jam(jamID).upNext.count, screens.count)
         XCTAssertEqual(try group(groupID).tracks.count, screens.count)
     }
+
+    func testTrendingArtistsPrunesLeakedLocalAndUnknownEntries() {
+        let leakedLocal = DiscoveredArtistRecord(
+            normalizedKey: "son in the red hat",
+            canonicalName: "Son in the Red Hat",
+            genre: "Pop & Viral",
+            trendSources: [.indieUnderground],
+            viralTrackTitle: "Son in the Red Hat",
+            imageURLString: nil,
+            iTunesArtistID: nil,
+            deezerArtistID: nil,
+            discoveredAt: .now,
+            lastSeenTrendingAt: .now,
+            isNewSinceStaticCatalog: true
+        )
+        let unknown = DiscoveredArtistRecord(
+            normalizedKey: "unknown artist",
+            canonicalName: "Unknown Artist",
+            genre: "Pop & Viral",
+            trendSources: [.appleCharts],
+            viralTrackTitle: nil,
+            imageURLString: "https://example.com/a.jpg",
+            iTunesArtistID: 123,
+            deezerArtistID: nil,
+            discoveredAt: .now,
+            lastSeenTrendingAt: .now,
+            isNewSinceStaticCatalog: true
+        )
+        let realChartArtist = DiscoveredArtistRecord(
+            normalizedKey: "kendrick lamar",
+            canonicalName: "Kendrick Lamar",
+            genre: "Hip-Hop",
+            trendSources: [.appleCharts],
+            viralTrackTitle: "tv off",
+            imageURLString: "https://example.com/k.jpg",
+            iTunesArtistID: 368183298,
+            deezerArtistID: 525046,
+            discoveredAt: .now,
+            lastSeenTrendingAt: .now,
+            isNewSinceStaticCatalog: false
+        )
+        XCTAssertTrue(TrendingArtistsService.shouldPrunePersistedArtist(leakedLocal))
+        XCTAssertTrue(TrendingArtistsService.shouldPrunePersistedArtist(unknown))
+        XCTAssertFalse(TrendingArtistsService.shouldPrunePersistedArtist(realChartArtist))
+    }
+
+    func testImportIDGuardsUnreleasedTagsTitleOnlyGuessesAndID3Artists() {
+        XCTAssertTrue(SongIdentificationService.isTitleOnlyGuess(seedArtist: "", source: "iTunes + LRCLIB"))
+        XCTAssertTrue(SongIdentificationService.isTitleOnlyGuess(seedArtist: "", source: "Video title + iTunes"))
+        XCTAssertFalse(SongIdentificationService.isTitleOnlyGuess(seedArtist: "", source: "Spotify playlist + iTunes"))
+        XCTAssertFalse(SongIdentificationService.isTitleOnlyGuess(seedArtist: "Kanye West", source: "iTunes + LRCLIB"))
+
+        let tags = SongIdentificationService.versionTags("Life of the Party (OG Unreleased V1)")
+        XCTAssertTrue(tags.contains("og"))
+        XCTAssertTrue(tags.contains("unreleased"))
+        XCTAssertTrue(tags.contains("v1"))
+
+        let preserved = ArtistDatabase.sanitizeLocalFileTrackDetails(
+            rawTitle: "Midnight Echo",
+            rawArtistTag: "Vibes Radio",
+            fileName: "Midnight Echo.m4a"
+        )
+        XCTAssertEqual(preserved.artist, "Vibes Radio")
+        XCTAssertEqual(preserved.title, "Midnight Echo")
+    }
+
+    func testLocalMediaCacheProxyRangeAndMIMEValidation() {
+        XCTAssertTrue(LocalMediaCacheProxy.isBlockedCacheMIME("text/html"))
+        XCTAssertTrue(LocalMediaCacheProxy.isBlockedCacheMIME("application/vnd.yt-ump"))
+        XCTAssertTrue(LocalMediaCacheProxy.isBlockedCacheMIME("application/vnd.apple.mpegurl"))
+        XCTAssertFalse(LocalMediaCacheProxy.isBlockedCacheMIME("audio/mp4"))
+
+        let parsed = LocalMediaCacheProxy.parseContentRange("bytes 0-163839/300000")
+        XCTAssertEqual(parsed?.start, 0)
+        XCTAssertEqual(parsed?.end, 163_839)
+        XCTAssertEqual(parsed?.total, 300_000)
+        XCTAssertNil(LocalMediaCacheProxy.parseContentRange("bytes 500-100/300000"))
+        XCTAssertNil(LocalMediaCacheProxy.parseContentRange("invalid"))
+    }
+
+    func testGroupPlaylistFullSnapshotClearsOutOfSync() throws {
+        let groupID = groups.createGroup(name: "Sync Reset Test", creatorName: "Host")
+        let idx = try XCTUnwrap(groups.groups.firstIndex { $0.id == groupID })
+        groups.groups[idx].isOutOfSync = true
+        let payload = try XCTUnwrap(groups.prepareOutgoingSync(for: groupID, forceFullSnapshot: true))
+        XCTAssertTrue(payload.includesFullSnapshot)
+        groups.markOutgoingEventsSent(payload.eventIDs, for: groupID, clearOutOfSync: payload.includesFullSnapshot)
+        XCTAssertFalse(try group(groupID).isOutOfSync)
+    }
 }

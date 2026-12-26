@@ -174,6 +174,7 @@ struct GroupPlaylistDetailView: View {
 
     @State private var showAddSongsSheet = false
     @State private var showMessagesSheet = false
+    @State private var pendingOpenAddSongs = false
     @State private var showShortcutsSetupSheet = false
     @State private var pendingOutgoingPayload: GroupOutgoingSyncPayload?
     @State private var shareFileItem: GroupOutgoingSyncPayload?
@@ -196,7 +197,11 @@ struct GroupPlaylistDetailView: View {
             pendingOutgoingPayload = payload
         } else {
             UIPasteboard.general.string = payload.text
-            groupService.markOutgoingEventsSent(payload.eventIDs, for: group.id)
+            groupService.markOutgoingEventsSent(
+                payload.eventIDs,
+                for: group.id,
+                clearOutOfSync: payload.includesFullSnapshot
+            )
             copiedFeedback = "Copied sync message — paste it in your group chat"
         }
     }
@@ -492,9 +497,14 @@ struct GroupPlaylistDetailView: View {
         .sheet(isPresented: $showAddSongsSheet) {
             GroupAddSongsSheet(groupID: groupID)
         }
-        .sheet(isPresented: $showMessagesSheet) {
-            CollabMessagesSheet(groupID: groupID) { _ in
+        .sheet(isPresented: $showMessagesSheet, onDismiss: {
+            if pendingOpenAddSongs {
+                pendingOpenAddSongs = false
                 showAddSongsSheet = true
+            }
+        }) {
+            CollabMessagesSheet(groupID: groupID) { _ in
+                pendingOpenAddSongs = true
             }
         }
         .sheet(isPresented: $showShortcutsSetupSheet) {
@@ -504,7 +514,11 @@ struct GroupPlaylistDetailView: View {
             GroupMessageComposer(text: payload.text) { sent in
                 pendingOutgoingPayload = nil
                 if sent {
-                    groupService.markOutgoingEventsSent(payload.eventIDs, for: payload.groupID)
+                    groupService.markOutgoingEventsSent(
+                        payload.eventIDs,
+                        for: payload.groupID,
+                        clearOutOfSync: payload.includesFullSnapshot
+                    )
                     copiedFeedback = "Sent update to group!"
                 }
             }
@@ -514,7 +528,11 @@ struct GroupPlaylistDetailView: View {
             GroupShareActivitySheet(items: payload.fileURL.map { [$0 as Any] } ?? [payload.text as Any]) { completed in
                 shareFileItem = nil
                 if completed {
-                    groupService.markOutgoingEventsSent(payload.eventIDs, for: payload.groupID)
+                    groupService.markOutgoingEventsSent(
+                        payload.eventIDs,
+                        for: payload.groupID,
+                        clearOutOfSync: payload.includesFullSnapshot
+                    )
                     copiedFeedback = "Shared full playlist sync!"
                 }
             }
@@ -821,6 +839,7 @@ struct GroupAddSongsSheet: View {
 
 struct CollaborativeAddSongsSheet: View {
     @Environment(MediaManager.self) private var mediaManager
+    @Environment(GroupPlaylistService.self) private var groupService
     @Environment(\.dismiss) private var dismiss
 
     let navigationTitle: String
@@ -843,6 +862,21 @@ struct CollaborativeAddSongsSheet: View {
         let artworkURL: URL?
     }
 
+    private struct ExistingGroupTrackIndex {
+        let videoIDs: Set<String>
+        let signatures: Set<String>
+
+        func contains(title: String, artist: String, videoID: String?) -> Bool {
+            if let vid = videoID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !vid.isEmpty,
+               videoIDs.contains(vid) {
+                return true
+            }
+            let sig = CollaborativeAddSongsSheet.normalizedTrackSignature(title: title, artist: artist)
+            return !sig.isEmpty && signatures.contains(sig)
+        }
+    }
+
     @State private var sourceTab: GroupAddSourceTab = .library
     @State private var libraryFilter = ""
     @State private var searchQuery = ""
@@ -853,6 +887,39 @@ struct CollaborativeAddSongsSheet: View {
     @State private var pendingComposerSentKey: String?
     @State private var searchHistory = SongSearchHistoryStore.shared
     @FocusState private var isSearchFieldFocused: Bool
+
+    private var existingGroupTrackIndex: ExistingGroupTrackIndex? {
+        guard let targetGroupID,
+              let group = groupService.groups.first(where: { $0.id == targetGroupID }) else {
+            return nil
+        }
+        var vids: Set<String> = []
+        var sigs: Set<String> = []
+        for track in group.tracks {
+            if let vid = track.youtubeVideoID?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+                vids.insert(vid)
+            }
+            let sig = Self.normalizedTrackSignature(title: track.title, artist: track.artist)
+            if !sig.isEmpty {
+                sigs.insert(sig)
+            }
+        }
+        return ExistingGroupTrackIndex(videoIDs: vids, signatures: sigs)
+    }
+
+    private static func normalizedTrackComponent(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    private static func normalizedTrackSignature(title: String, artist: String) -> String {
+        let cleanTitle = normalizedTrackComponent(title)
+        guard !cleanTitle.isEmpty else { return "" }
+        let cleanArtist = normalizedTrackComponent(artist)
+        return "\(cleanTitle)|\(cleanArtist)"
+    }
 
     private var filteredLibraryItems: [MediaItem] {
         let trimmed = libraryFilter.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -868,6 +935,8 @@ struct CollaborativeAddSongsSheet: View {
     }
 
     var body: some View {
+        let existingIndex = existingGroupTrackIndex
+
         NavigationStack {
             VStack(spacing: 0) {
                 Picker("Source", selection: $sourceTab) {
@@ -889,7 +958,13 @@ struct CollaborativeAddSongsSheet: View {
                             )
                         } else {
                             ForEach(filteredLibraryItems) { item in
-                                let alreadySent = sentKeys.contains(item.relativePath)
+                                let itemVideoID = mediaManager.sourceVideoID(for: item)
+                                let alreadySent = sentKeys.contains(item.relativePath) ||
+                                    (existingIndex?.contains(
+                                        title: item.displayTitle,
+                                        artist: item.artist ?? "",
+                                        videoID: itemVideoID
+                                    ) ?? false)
                                 HStack(spacing: 12) {
                                     MediaArtworkView(
                                         item: item,
@@ -919,7 +994,7 @@ struct CollaborativeAddSongsSheet: View {
                                                 songTitle: item.displayTitle,
                                                 songArtist: item.artist ?? "",
                                                 localItem: item,
-                                                youtubeVideoID: mediaManager.sourceVideoID(for: item),
+                                                youtubeVideoID: itemVideoID,
                                                 durationSeconds: item.durationSeconds
                                             )
                                         } label: {
@@ -931,6 +1006,8 @@ struct CollaborativeAddSongsSheet: View {
                                                 .foregroundStyle(.primary)
                                         }
                                         .buttonStyle(.plain)
+                                        .disabled(alreadySent)
+                                        .opacity(alreadySent ? 0.35 : 1)
                                         .accessibilityLabel("Add with Note or GIF")
                                     }
 
@@ -1012,7 +1089,12 @@ struct CollaborativeAddSongsSheet: View {
                             )
                         } else {
                             List(searchResults) { hit in
-                                let alreadySent = sentKeys.contains(hit.key)
+                                let alreadySent = sentKeys.contains(hit.key) ||
+                                    (existingIndex?.contains(
+                                        title: hit.title,
+                                        artist: hit.artist,
+                                        videoID: hit.videoID
+                                    ) ?? false)
                                 HStack(spacing: 12) {
                                     ZStack {
                                         RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1079,6 +1161,8 @@ struct CollaborativeAddSongsSheet: View {
                                                 .foregroundStyle(.primary)
                                         }
                                         .buttonStyle(.plain)
+                                        .disabled(alreadySent)
+                                        .opacity(alreadySent ? 0.35 : 1)
                                         .accessibilityLabel("Add with Note or GIF")
                                     }
 

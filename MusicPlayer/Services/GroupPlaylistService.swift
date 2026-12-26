@@ -274,6 +274,7 @@ struct GroupOutgoingSyncPayload: Identifiable {
     let fileURL: URL?
     let eventIDs: [UUID]
     let isLarge: Bool
+    let includesFullSnapshot: Bool
 }
 
 struct GroupSyncIngestResult: Equatable {
@@ -735,6 +736,10 @@ final class GroupPlaylistService {
                     artist: track.artist,
                     expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(track.durationSeconds)
                 ) {
+                    let shouldQueueInOutbox = groups
+                        .first(where: { $0.id == groupID })?
+                        .pendingOutbox
+                        .contains(where: { $0.kind == .addTrack && $0.track?.id == track.id }) ?? false
                     let updateEvt = GroupPlaylistEventPayload(
                         id: UUID(),
                         senderID: deviceSenderID,
@@ -744,7 +749,7 @@ final class GroupPlaylistService {
                         trackID: track.id,
                         youtubeVideoID: resolvedVID
                     )
-                    applyEvent(updateEvt, toGroupID: groupID, queueInOutbox: true)
+                    applyEvent(updateEvt, toGroupID: groupID, queueInOutbox: shouldQueueInOutbox)
                 }
             }
         }
@@ -821,6 +826,10 @@ final class GroupPlaylistService {
                     artist: cleanArtist,
                     expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(durationSeconds)
                 ) {
+                    let shouldQueueInOutbox = groups
+                        .first(where: { $0.id == groupID })?
+                        .pendingOutbox
+                        .contains(where: { $0.kind == .addTrack && $0.track?.id == track.id }) ?? false
                     let updateEvt = GroupPlaylistEventPayload(
                         id: UUID(),
                         senderID: deviceSenderID,
@@ -830,7 +839,7 @@ final class GroupPlaylistService {
                         trackID: track.id,
                         youtubeVideoID: resolvedVID
                     )
-                    applyEvent(updateEvt, toGroupID: groupID, queueInOutbox: true)
+                    applyEvent(updateEvt, toGroupID: groupID, queueInOutbox: shouldQueueInOutbox)
                 }
             }
         }
@@ -925,8 +934,9 @@ final class GroupPlaylistService {
         let sender = normalizedSenderName
         let nextSeq = group.outgoingSequence + 1
 
+        let generatesSnapshot = includeFullSnapshot || group.pendingOutbox.isEmpty
         let events: [GroupPlaylistEventPayload]
-        if includeFullSnapshot || group.pendingOutbox.isEmpty {
+        if generatesSnapshot {
             let snapshot = GroupPlaylistEventPayload(
                 id: UUID(),
                 senderID: deviceSenderID,
@@ -966,15 +976,19 @@ final class GroupPlaylistService {
             text: messageText,
             fileURL: fileURL,
             eventIDs: group.pendingOutbox.map(\.id),
-            isLarge: isLarge
+            isLarge: isLarge,
+            includesFullSnapshot: generatesSnapshot
         )
     }
 
     /// Call ONLY after Messages/Share confirms the update actually went out.
-    func markOutgoingEventsSent(_ eventIDs: [UUID], for groupID: UUID) {
+    func markOutgoingEventsSent(_ eventIDs: [UUID], for groupID: UUID, clearOutOfSync: Bool = false) {
         guard let idx = groups.firstIndex(where: { $0.id == groupID }) else { return }
         let sentSet = Set(eventIDs)
         groups[idx].pendingOutbox.removeAll { sentSet.contains($0.id) }
+        if clearOutOfSync {
+            groups[idx].isOutOfSync = false
+        }
         groups[idx].outgoingSequence += 1
         groups[idx].lastSyncedAt = .now
         saveGroups()

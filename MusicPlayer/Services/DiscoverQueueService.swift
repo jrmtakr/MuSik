@@ -348,7 +348,11 @@ final class DiscoverQueueService {
             artist: first.artistName,
             expectedDuration: firstSafeDur
         ) {
-            return mm.play(local, inPlaylist: nil, fromDiscoverQueue: true)
+            let startedLocal = mm.play(local, inPlaylist: nil, fromDiscoverQueue: true)
+            if startedLocal {
+                scheduleDeferredPrefetch()
+            }
+            return startedLocal
         }
 
         mm.preparePendingRemoteTrack(
@@ -375,9 +379,9 @@ final class DiscoverQueueService {
         if !started && !Task.isCancelled && !mm.isUserPaused && !items.isEmpty {
             return await playNextAutoDiscover(after: nil, forceAdvance: true)
         }
-        // Speculatively pre-warm the next 2 Genre Radio tracks so skipping/advancing is instant on 5G.
-        let upcomingForWarm = remaining.prefix(2).map { ($0.title, $0.artistName, $0.durationSeconds) }
-        TrendingArtistsService.shared.prewarmTopTracks(upcomingForWarm)
+        if started {
+            scheduleDeferredPrefetch()
+        }
         return started
     }
 
@@ -390,8 +394,12 @@ final class DiscoverQueueService {
     var visibleItems: [DiscoverQueueItem] {
         var hasher = Hasher()
         hasher.combine(items.count)
-        for item in items { hasher.combine(item.id) }
+        for item in items {
+            hasher.combine(item.id)
+            hasher.combine(item.videoID)
+        }
         hasher.combine(playedHistoryIDs.count)
+        hasher.combine(playedHistoryIDs.first)
         hasher.combine(playedHistoryIDs.last)
         hasher.combine(playedNormKeys.count)
         hasher.combine(MediaManager.shared.currentItem?.relativePath)
@@ -721,8 +729,6 @@ final class DiscoverQueueService {
             guard generation == playRequestGeneration, !Task.isCancelled else { return false }
             lastPlayAttemptStartedPlayback = started
             if started {
-                let nextToWarm = visibleItems.prefix(4).map { ($0.title, $0.artist, $0.durationSeconds) }
-                TrendingArtistsService.shared.prewarmTopTracks(nextToWarm)
                 scheduleDeferredPrefetch(afterSeconds: 0.4)
             }
             if !started && autoAdvanceOnFailure && !items.isEmpty && !Task.isCancelled && (userTapped || !mm.isUserPaused) {
@@ -1217,6 +1223,7 @@ final class DiscoverQueueService {
                     guard !Task.isCancelled, let self, let foundVID = resolvedVID, !foundVID.isEmpty else { continue }
                     if let idx = self.items.firstIndex(where: { $0.id == item.id }) {
                         self.items[idx].videoID = foundVID
+                        self.visibleCache = nil
                     }
                 }
                 guard let vid = resolvedVID, !vid.isEmpty,

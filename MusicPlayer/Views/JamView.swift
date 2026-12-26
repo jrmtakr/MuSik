@@ -14,6 +14,9 @@ struct PartyQueueDetailView: View {
     @State private var showAddMusic = false
     @State private var showInvite = false
     @State private var showReconnect = false
+    @State private var isInlineComposerPresented = false
+    @State private var isReconnectComposerPresented = false
+    @State private var pendingDismissReconnect = false
     @State private var showRenameAlert = false
     @State private var renameText = ""
     @State private var showEditNicknameAlert = false
@@ -34,8 +37,8 @@ struct PartyQueueDetailView: View {
     var body: some View {
         Group {
             if let party, party.isEnded != true {
-                if partyService.isStillJoining(party) {
-                    JamConnectView(party: party)
+                if partyService.isStillJoining(party) || isInlineComposerPresented {
+                    JamConnectView(party: party, isComposerPresented: $isInlineComposerPresented)
                         .navigationTitle("Join \(party.name)")
                         .toolbar { ToolbarItem(placement: .topBarTrailing) { menu(party) } }
                 } else {
@@ -57,10 +60,13 @@ struct PartyQueueDetailView: View {
         .sheet(isPresented: $showInvite) {
             if let party { JamInviteSheet(party: party) }
         }
-        .sheet(isPresented: $showReconnect) {
+        .sheet(isPresented: $showReconnect, onDismiss: {
+            isReconnectComposerPresented = false
+            pendingDismissReconnect = false
+        }) {
             if let party {
                 NavigationStack {
-                    JamConnectView(party: party)
+                    JamConnectView(party: party, isComposerPresented: $isReconnectComposerPresented)
                         .navigationTitle("Reconnect")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
@@ -72,7 +78,19 @@ struct PartyQueueDetailView: View {
             }
         }
         .onChange(of: friends) { _, now in
-            if now > 0 { showReconnect = false }
+            if now > 0 && showReconnect {
+                if isReconnectComposerPresented {
+                    pendingDismissReconnect = true
+                } else {
+                    showReconnect = false
+                }
+            }
+        }
+        .onChange(of: isReconnectComposerPresented) { _, presented in
+            if !presented && (pendingDismissReconnect || friends > 0) && showReconnect {
+                pendingDismissReconnect = false
+                showReconnect = false
+            }
         }
         .alert("Rename Jam", isPresented: $showRenameAlert) {
             TextField("Jam name", text: $renameText)

@@ -55,24 +55,33 @@ private struct JamMessageComposer: UIViewControllerRepresentable {
     }
 }
 
+private struct JamMessageDraft: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
 /// A green button that sends a Jam link in Messages, with the share sheet for every other app.
 struct JamSendLinkButton: View {
     let title: String
     let text: String?
+    var onCompose: ((String) -> Void)? = nil
     var onSent: () -> Void = {}
 
-    private struct Draft: Identifiable {
-        let id = UUID()
-        let text: String
-    }
-
-    @State private var draft: Draft?
+    @State private var draft: JamMessageDraft?
+    @State private var didSendDraft = false
 
     var body: some View {
         VStack(spacing: 12) {
             if MFMessageComposeViewController.canSendText() {
                 Button {
-                    if let text { draft = Draft(text: text) }
+                    if let text {
+                        if let onCompose {
+                            onCompose(text)
+                        } else {
+                            didSendDraft = false
+                            draft = JamMessageDraft(text: text)
+                        }
+                    }
                 } label: {
                     JamBigButton(title: title, systemImage: "message.fill")
                 }
@@ -86,10 +95,15 @@ struct JamSendLinkButton: View {
         }
         .disabled(text == nil)
         .opacity(text == nil ? 0.5 : 1)
-        .sheet(item: $draft) { draft in
+        .sheet(item: $draft, onDismiss: {
+            if didSendDraft {
+                didSendDraft = false
+                onSent()
+            }
+        }) { draft in
             JamMessageComposer(text: draft.text) { sent in
+                didSendDraft = sent
                 self.draft = nil
-                if sent { onSent() }
             }
             .ignoresSafeArea()
         }
@@ -246,13 +260,21 @@ struct JamConnectView: View {
 
     enum Step { case trying, reply, waiting, stuck }
 
+    @Binding private var isComposerPresented: Bool
     @State private var step: Step
     @State private var sentAt: Date?
     @State private var replyLink: String?
+    @State private var activeDraft: JamMessageDraft?
+    @State private var didSendDraft = false
 
-    init(party: PartyQueueSession, step: Step = .trying) {
+    init(
+        party: PartyQueueSession,
+        step: Step = .trying,
+        isComposerPresented: Binding<Bool> = .constant(false)
+    ) {
         self.party = party
         _step = State(initialValue: step)
+        _isComposerPresented = isComposerPresented
     }
 
     private var host: String { party.hostName ?? "your friend" }
@@ -262,6 +284,17 @@ struct JamConnectView: View {
         replyLink.map {
             "Tap this to let me into \"\(party.name)\":\n\($0)\n\nIf it doesn't open, copy this message, then in your Jam tap Invite and paste it."
         }
+    }
+
+    private func presentMessageComposer(with text: String) {
+        didSendDraft = false
+        isComposerPresented = true
+        activeDraft = JamMessageDraft(text: text)
+    }
+
+    private func markReplySent() {
+        sentAt = .now
+        step = .waiting
     }
 
     var body: some View {
@@ -278,7 +311,12 @@ struct JamConnectView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                         if step == .reply {
-                            JamSendLinkButton(title: "Send reply to \(host)", text: reply) { sentAt = .now; step = .waiting }
+                            JamSendLinkButton(
+                                title: "Send reply to \(host)",
+                                text: reply,
+                                onCompose: presentMessageComposer,
+                                onSent: markReplySent
+                            )
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -292,8 +330,13 @@ struct JamConnectView: View {
                             "Turn off any VPN",
                             "Swap links with someone else already in the Jam"
                         ])
-                        JamSendLinkButton(title: "Send a new link", text: reply) { sentAt = .now; step = .waiting }
-                            .padding(.top, 6)
+                        JamSendLinkButton(
+                            title: "Send a new link",
+                            text: reply,
+                            onCompose: presentMessageComposer,
+                            onSent: markReplySent
+                        )
+                        .padding(.top, 6)
                     }
                 } else {
                     JamCard {
@@ -317,6 +360,20 @@ struct JamConnectView: View {
             .padding(16)
         }
         .background(Color(.systemGroupedBackground))
+        .sheet(item: $activeDraft, onDismiss: {
+            let sent = didSendDraft
+            didSendDraft = false
+            if sent {
+                markReplySent()
+            }
+            isComposerPresented = false
+        }) { draft in
+            JamMessageComposer(text: draft.text) { sent in
+                didSendDraft = sent
+                activeDraft = nil
+            }
+            .ignoresSafeArea()
+        }
         .task(id: party.id) {
             let started = Date()
             while !Task.isCancelled {
@@ -368,20 +425,37 @@ struct JamQRScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     let onScanned: (String) -> Void
 
-    @State private var permissionDenied = false
+    @State private var authStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var unavailable = false
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Color.black.ignoresSafeArea()
-                if permissionDenied {
-                    ContentUnavailableView(
-                        "Camera Access Needed",
-                        systemImage: "camera.fill",
-                        description: Text("Allow camera access in Settings to scan a friend's Jam QR code.")
-                    )
+                if authStatus == .denied || authStatus == .restricted {
+                    ContentUnavailableView {
+                        Label("Camera Access Needed", systemImage: "camera.fill")
+                    } description: {
+                        Text("Allow camera access in Settings to scan a friend's Jam QR code.")
+                    } actions: {
+                        Button("Open Settings") {
+                            if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(settingsURL)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                    }
                     .foregroundStyle(.white)
+                } else if authStatus == .notDetermined {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .controlSize(.large)
+                            .tint(.white)
+                        Text("Requesting camera access...")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
                 } else if unavailable {
                     ContentUnavailableView(
                         "Camera Unavailable",
@@ -389,7 +463,7 @@ struct JamQRScannerSheet: View {
                         description: Text("Paste your friend's Jam link or enter their code instead.")
                     )
                     .foregroundStyle(.white)
-                } else {
+                } else if authStatus == .authorized {
                     JamQRCameraPreview(
                         onScanned: { code in
                             AppHaptics.success()
@@ -426,12 +500,16 @@ struct JamQRScannerSheet: View {
         }
         .task {
             let status = AVCaptureDevice.authorizationStatus(for: .video)
-            if status == .denied || status == .restricted {
-                permissionDenied = true
-            } else if status == .notDetermined {
+            authStatus = status
+            if status == .notDetermined {
                 let granted = await AVCaptureDevice.requestAccess(for: .video)
-                if !granted { permissionDenied = true }
+                await MainActor.run {
+                    authStatus = granted ? .authorized : .denied
+                }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            authStatus = AVCaptureDevice.authorizationStatus(for: .video)
         }
     }
 }

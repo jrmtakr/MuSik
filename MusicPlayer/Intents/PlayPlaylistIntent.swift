@@ -1007,6 +1007,10 @@ struct QueueNextSongIntent: AudioPlaybackIntent {
             }
             if let best = SongEntityQuery.bestMatches(for: trimmed, in: allEntities).first,
                let item = MediaManager.shared.items.first(where: { $0.relativePath == best.id }) {
+                if !switchDiscoverVibe {
+                    MediaManager.shared.addToNextPlay(item)
+                    return item.displayTitle
+                }
                 let dItem = DiscoverQueueItem(
                     id: "siri_queue_\(item.relativePath)",
                     videoID: MediaManager.shared.sourceVideoID(for: item),
@@ -1018,10 +1022,13 @@ struct QueueNextSongIntent: AudioPlaybackIntent {
                     durationText: nil,
                     kind: item.isVideo ? .video : .song,
                     localRelativePath: item.relativePath,
-                    relationReason: switchDiscoverVibe ? "Up Next + New Radio" : "Queued Up Next",
-                    reseedDiscoverQueueOnPlay: switchDiscoverVibe
+                    relationReason: "Up Next + New Radio",
+                    reseedDiscoverQueueOnPlay: true
                 )
-                DiscoverQueueService.shared.queueUpNext(dItem, switchDiscoverVibe: switchDiscoverVibe)
+                DiscoverQueueService.shared.queueUpNext(dItem, switchDiscoverVibe: true)
+                DiscoverQueueService.shared.enterDiscoverPlaybackMode(
+                    preservingPlaylistID: MediaManager.shared.activePlaylistID
+                )
                 return item.displayTitle
             }
             return nil
@@ -1069,6 +1076,11 @@ struct QueueNextSongIntent: AudioPlaybackIntent {
         )
         await MainActor.run {
             DiscoverQueueService.shared.queueUpNext(discoverItem, switchDiscoverVibe: switchDiscoverVibe)
+            if switchDiscoverVibe || !DiscoverQueueService.shared.isPlayingFromDiscoverQueue {
+                DiscoverQueueService.shared.enterDiscoverPlaybackMode(
+                    preservingPlaylistID: MediaManager.shared.activePlaylistID
+                )
+            }
         }
         let spoken = displayArtist.isEmpty ? displayTitle : "\(displayTitle) by \(displayArtist)"
         return switchDiscoverVibe
