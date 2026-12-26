@@ -214,76 +214,7 @@ struct LibraryView: View {
                     breadcrumbBar
                 }
 
-                Group {
-                    if !hasAnyStoredItems {
-                        emptyLibraryView
-                    } else if visibleFolders.isEmpty && filteredMediaItems.isEmpty && filteredOtherFiles.isEmpty {
-                        if !trimmedSearch.isEmpty {
-                            ContentUnavailableView.search(text: searchText)
-                        } else {
-                            ContentUnavailableView(
-                                currentFolderPath.isEmpty ? "Nothing in \(filter.rawValue)" : "Folder is Empty",
-                                systemImage: filter == .documents ? "doc" : (currentFolderPath.isEmpty ? "music.note" : "folder"),
-                                description: Text("Import files, create a subfolder, or transfer over Wi-Fi.")
-                            )
-                        }
-                    } else {
-                        List {
-                            if showsFolderHierarchy && currentFolderImages.count > 1 {
-                                Section {
-                                    Button {
-                                        let title = currentFolderPath.isEmpty ? "Pictures" : (currentFolderPath as NSString).lastPathComponent
-                                        imageReaderTarget = ImageReaderTarget(
-                                            title: title,
-                                            files: currentFolderImages,
-                                            initialIndex: 0
-                                        )
-                                    } label: {
-                                        Label("Read Gallery / Comic (\(currentFolderImages.count) images)", systemImage: "book.pages")
-                                            .font(.subheadline.weight(.semibold))
-                                    }
-                                }
-                            }
-
-                            if !visibleFolders.isEmpty {
-                                Section("Folders") {
-                                    ForEach(visibleFolders) { folder in
-                                        folderRow(folder)
-                                    }
-                                }
-                            }
-
-                            if !filteredMediaItems.isEmpty {
-                                Section {
-                                    ForEach(filteredMediaItems) { item in
-                                        mediaRowItem(item)
-                                    }
-                                } header: {
-                                    if !visibleFolders.isEmpty || !filteredOtherFiles.isEmpty {
-                                        Text("Media")
-                                    }
-                                }
-                            }
-
-                            if !filteredOtherFiles.isEmpty {
-                                Section {
-                                    ForEach(filteredOtherFiles) { file in
-                                        otherFileRowItem(file)
-                                    }
-                                } header: {
-                                    if !visibleFolders.isEmpty || !filteredMediaItems.isEmpty {
-                                        Text("Documents & Files")
-                                    }
-                                }
-                            }
-                        }
-                        .listStyle(.plain)
-                        .scrollDismissesKeyboard(.interactively)
-                        .refreshable {
-                            mediaManager.loadLocalFiles()
-                        }
-                    }
-                }
+                libraryListContent
 
                 if isSelecting {
                     batchSelectionBar
@@ -488,20 +419,7 @@ struct LibraryView: View {
                 titleVisibility: .visible,
                 presenting: activeConflict
             ) { conflict in
-                Button("Overwrite", role: .destructive) {
-                    resolveConflict(conflict, action: .overwrite)
-                }
-                Button("Keep Both") {
-                    resolveConflict(conflict, action: .keepBoth)
-                }
-                if !pendingConflicts.isEmpty {
-                    Button("Cancel All (\(pendingConflicts.count + 1))", role: .destructive) {
-                        clearPendingConflicts(activeItem: conflict)
-                    }
-                }
-                Button("Cancel", role: .cancel) {
-                    resolveConflict(conflict, action: nil)
-                }
+                conflictDialogActions(conflict)
             }
             .alert("New Folder", isPresented: $showNewFolderAlert) {
                 TextField("Folder name", text: $newFolderName)
@@ -577,6 +495,98 @@ struct LibraryView: View {
         }
         .onDisappear {
             clearPendingConflicts()
+        }
+    }
+
+    @ViewBuilder
+    private var libraryListContent: some View {
+        Group {
+            if !hasAnyStoredItems {
+                emptyLibraryView
+            } else if visibleFolders.isEmpty && filteredMediaItems.isEmpty && filteredOtherFiles.isEmpty {
+                if !trimmedSearch.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                } else {
+                    ContentUnavailableView(
+                        currentFolderPath.isEmpty ? "Nothing in \(filter.rawValue)" : "Folder is Empty",
+                        systemImage: filter == .documents ? "doc" : (currentFolderPath.isEmpty ? "music.note" : "folder"),
+                        description: Text("Import files, create a subfolder, or transfer over Wi-Fi.")
+                    )
+                }
+            } else {
+                List {
+                    if showsFolderHierarchy && currentFolderImages.count > 1 {
+                        Section {
+                            Button {
+                                let title = currentFolderPath.isEmpty ? "Pictures" : (currentFolderPath as NSString).lastPathComponent
+                                imageReaderTarget = ImageReaderTarget(
+                                    title: title,
+                                    files: currentFolderImages,
+                                    initialIndex: 0
+                                )
+                            } label: {
+                                Label("Read Gallery / Comic (\(currentFolderImages.count) images)", systemImage: "book.pages")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                        }
+                    }
+
+                    if !visibleFolders.isEmpty {
+                        Section("Folders") {
+                            ForEach(visibleFolders) { folder in
+                                folderRow(folder)
+                            }
+                        }
+                    }
+
+                    if !filteredMediaItems.isEmpty {
+                        Section {
+                            ForEach(filteredMediaItems) { item in
+                                mediaRowItem(item)
+                            }
+                        } header: {
+                            if !visibleFolders.isEmpty || !filteredOtherFiles.isEmpty {
+                                Text("Media")
+                            }
+                        }
+                    }
+
+                    if !filteredOtherFiles.isEmpty {
+                        Section {
+                            ForEach(filteredOtherFiles) { file in
+                                otherFileRowItem(file)
+                            }
+                        } header: {
+                            if !visibleFolders.isEmpty || !filteredMediaItems.isEmpty {
+                                Text("Documents & Files")
+                            }
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable {
+                    mediaManager.loadLocalFiles()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func conflictDialogActions(_ conflict: PendingImportItem) -> some View {
+        Button("Overwrite", role: .destructive) {
+            resolveConflict(conflict, action: .overwrite)
+        }
+        Button("Keep Both") {
+            resolveConflict(conflict, action: .keepBoth)
+        }
+        if !pendingConflicts.isEmpty {
+            Button("Cancel All (\(pendingConflicts.count + 1))", role: .destructive) {
+                clearPendingConflicts(activeItem: conflict)
+            }
+        }
+        Button("Cancel", role: .cancel) {
+            resolveConflict(conflict, action: nil)
         }
     }
 
