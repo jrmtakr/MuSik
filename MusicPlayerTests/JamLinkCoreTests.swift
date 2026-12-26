@@ -347,7 +347,8 @@ final class JamLinkCoreTests: XCTestCase {
         for _ in 0..<500 { out.add(long) }
         var bytes = 0
         while let piece = out.next(size: 500) { out.sent(piece); bytes += piece.count }
-        XCTAssertLessThan(bytes, 20_000, "a slow link never builds up a long line")
+        // Bounded well below the 550 KB pushed while still large enough for a ~96 KB Jam snapshot over Bluetooth.
+        XCTAssertLessThan(bytes, 120_000, "a slow link never builds up an unbounded line")
     }
 
     // MARK: - Links and addresses
