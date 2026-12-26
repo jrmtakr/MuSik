@@ -590,10 +590,10 @@ final class CollabQueueTests: XCTestCase {
     }
 
     func testGroupPlaylistFullSnapshotClearsOutOfSync() throws {
-        let groupID = groups.createGroup(name: "Sync Reset Test", creatorName: "Host")
+        let groupID = makeGroup()
         let idx = try XCTUnwrap(groups.groups.firstIndex { $0.id == groupID })
         groups.groups[idx].isOutOfSync = true
-        let payload = try XCTUnwrap(groups.prepareOutgoingSync(for: groupID, forceFullSnapshot: true))
+        let payload = try XCTUnwrap(groups.prepareOutgoingSync(for: groupID, includeFullSnapshot: true))
         XCTAssertTrue(payload.includesFullSnapshot)
         groups.markOutgoingEventsSent(payload.eventIDs, for: groupID, clearOutOfSync: payload.includesFullSnapshot)
         XCTAssertFalse(try group(groupID).isOutOfSync)
