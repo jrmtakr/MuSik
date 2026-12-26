@@ -2169,7 +2169,11 @@ final class MediaManager {
         if !keepExternalQueue {
             externalQueueNextHandler = nil
             externalQueuePreviousHandler = nil
-            GroupPlaylistService.shared.clearActiveGroupPlaybackState()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { GroupPlaylistService.shared.clearActiveGroupPlaybackState() }
+            } else {
+                Task { @MainActor in GroupPlaylistService.shared.clearActiveGroupPlaybackState() }
+            }
         }
 
         let wasInterruptedBeforeStart = isAudioInterrupted
@@ -2537,7 +2541,11 @@ final class MediaManager {
         if !keepExternalQueue {
             externalQueueNextHandler = nil
             externalQueuePreviousHandler = nil
-            GroupPlaylistService.shared.clearActiveGroupPlaybackState()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { GroupPlaylistService.shared.clearActiveGroupPlaybackState() }
+            } else {
+                Task { @MainActor in GroupPlaylistService.shared.clearActiveGroupPlaybackState() }
+            }
         }
 
         let wasInterruptedBeforeStart = isAudioInterrupted
