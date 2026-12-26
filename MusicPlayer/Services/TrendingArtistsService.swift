@@ -580,6 +580,7 @@ final class TrendingArtistsService {
         return record(forArtistName: artistName)?.imageURL
     }
 
+    @MainActor
     func ensureArtistPhotos(for artistNames: [String]) async {
         var pending: [(key: String, name: String)] = []
         var seenKeys = Set<String>()
@@ -1081,13 +1082,13 @@ final class TrendingArtistsService {
             return
         }
         prewarmTask?.cancel()
-        let candidates = Array(tracks.prefix(2))
+        let candidates = Array(tracks.prefix(4))
         let currentGen = NetworkStatus.shared.pathGeneration
         prewarmTask = Task(priority: .utility) { [weak self] in
             // Tiny debounce so rapid typing doesn't launch wasted lookups.
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled, let self else { return }
-            for track in candidates {
+            for (index, track) in candidates.enumerated() {
                 guard !Task.isCancelled else { return }
                 let key = Self.prewarmKey(title: track.title, artist: track.artist)
                 if let existing = self.prewarmedStreamsByTrackKey[key],
@@ -1110,6 +1111,15 @@ final class TrendingArtistsService {
                     expectedDurationSeconds: track.durationSeconds
                 ), !Task.isCancelled {
                     self.prewarmedStreamsByTrackKey[key] = (resolved, Date(), NetworkStatus.shared.pathGeneration)
+                    if index == 0,
+                       let first = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: false).first,
+                       !first.isHLS {
+                        await LocalMediaCacheProxy.prepareOpening(
+                            of: first.url,
+                            headers: first.customHeaders,
+                            bytes: JamSongs.openingBytes
+                        )
+                    }
                     if self.prewarmedStreamsByTrackKey.count > 24 {
                         let oldest = self.prewarmedStreamsByTrackKey.min(by: { $0.value.at < $1.value.at })?.key
                         if let oldest { self.prewarmedStreamsByTrackKey.removeValue(forKey: oldest) }
@@ -2830,6 +2840,7 @@ final class TrendingArtistsService {
         UserDefaults.standard.removeObject(forKey: "musicplayer.lookup.recentArtists")
     }
 
+    @MainActor
     func refreshBuzzingAlbumsIfNeeded(force: Bool = false) async {
         if !force, !buzzingAlbums.isEmpty,
            let last = lastBuzzingAlbumsRefreshedAt,
@@ -2847,7 +2858,7 @@ final class TrendingArtistsService {
         }
     }
 
-    private static func fetchBuzzingAlbumsFeed() async -> [ArtistReleaseItem] {
+    nonisolated private static func fetchBuzzingAlbumsFeed() async -> [ArtistReleaseItem] {
         guard let url = URL(string: "https://rss.applemarketingtools.com/api/v2/us/music/most-played/20/albums.json") else {
             return []
         }

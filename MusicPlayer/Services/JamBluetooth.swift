@@ -21,6 +21,17 @@ struct JamBeacon: Codable, Equatable, Sendable {
             card.host = String(host.prefix(length))
             if let data = try? JSONEncoder().encode(card), data.count <= 512 { return data }
         }
+        // If many endpoints or others inflated the invite link, compact to the top 3 endpoints so GATT never returns empty.
+        if var compact = JamInvite(encoded: link) {
+            compact.others = []
+            compact.endpoints = Array(compact.endpoints.prefix(3))
+            card.link = compact.encoded
+            for length in [32, 16, 8] {
+                card.name = String(name.prefix(length))
+                card.host = String(host.prefix(length))
+                if let data = try? JSONEncoder().encode(card), data.count <= 512 { return data }
+            }
+        }
         return Data()
     }
 
@@ -160,6 +171,7 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
     private struct Phone {
         let peripheral: CBPeripheral
         var card: JamBeacon?
+        var cardReadAt: Date = .distantPast
         var lastSeen: Date
         var toHost: CBCharacteristic?
         var side: JamEndpoint?
@@ -209,6 +221,10 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
         for (id, phone) in phones {
             close(id)
             manager?.cancelPeripheralConnection(phone.peripheral)
+        }
+        if !isBrowsing {
+            phones.removeAll()
+            report()
         }
         scan()
     }
@@ -291,7 +307,8 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
         if phones[id] != nil {
             phones[id]!.lastSeen = .now
             let isMine = joined != nil && phones[id]!.card?.code == joined?.code
-            if phones[id]!.card != nil, !isMine || isLinked { return }
+            let staleWhileBrowsing = isBrowsing && Date().timeIntervalSince(phones[id]!.cardReadAt) > 15
+            if phones[id]!.card != nil, !staleWhileBrowsing, !isMine || isLinked { return }
         } else {
             phones[id] = Phone(peripheral: peripheral, lastSeen: .now)
         }
@@ -350,6 +367,7 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
         }
         guard characteristic.uuid == JamGATT.card, let card = JamBeacon(encoded: value) else { return }
         phones[id]?.card = card
+        phones[id]?.cardReadAt = .now
         report()
         guard let joined, joined.code == card.code, phones[id]?.side == nil,
               JamInvite(encoded: card.link)?.key == joined.driver.key,

@@ -18,7 +18,7 @@ struct DiscoverQueueItem: Identifiable, Hashable, Sendable {
     }
 
     let id: String
-    let videoID: String?
+    var videoID: String?
     let title: String
     let artist: String
     let album: String?
@@ -689,7 +689,8 @@ final class DiscoverQueueService {
             return startedLocal
         }
 
-        guard let videoID = discoverItem.videoID,
+        let resolvedVideoID = items.first(where: { $0.id == discoverItem.id })?.videoID ?? discoverItem.videoID
+        guard let videoID = resolvedVideoID,
               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(videoID)") else {
             // Genre Radio / catalog-seeded Discover tracks have no pre-resolved YouTube videoID yet:
             // resolve and stream them directly via TrendingArtistsService (with auto-cache & artwork).
@@ -720,8 +721,9 @@ final class DiscoverQueueService {
             guard generation == playRequestGeneration, !Task.isCancelled else { return false }
             lastPlayAttemptStartedPlayback = started
             if started {
-                let nextToWarm = visibleItems.prefix(2).map { ($0.title, $0.artist, $0.durationSeconds) }
+                let nextToWarm = visibleItems.prefix(4).map { ($0.title, $0.artist, $0.durationSeconds) }
                 TrendingArtistsService.shared.prewarmTopTracks(nextToWarm)
+                scheduleDeferredPrefetch(afterSeconds: 0.4)
             }
             if !started && autoAdvanceOnFailure && !items.isEmpty && !Task.isCancelled && (userTapped || !mm.isUserPaused) {
                 return await playNextAutoDiscover(after: mm.currentItem, forceAdvance: true)
@@ -1151,9 +1153,9 @@ final class DiscoverQueueService {
         )
     }
 
-    private func scheduleDeferredPrefetch(afterSeconds delay: Double = 1.0) {
+    private func scheduleDeferredPrefetch(afterSeconds delay: Double = 0.5) {
         prefetchTask?.cancel()
-        guard isPlayingFromDiscoverQueue else { return }
+        guard !visibleItems.isEmpty else { return }
         prefetchTask = Task { [weak self] in
             let ns = UInt64(max(0.2, delay) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: ns)
@@ -1162,10 +1164,11 @@ final class DiscoverQueueService {
         }
     }
 
-    /// Looks up the streams of the next two songs and disk-caches the immediate next audio track
-    /// when thermal/power conditions permit, keeping memory usage minimal and the device cool.
+    /// Pre-resolves stream URLs (~2 KB JSON) and warms only the first ~160 KB (~6s) in RAM via
+    /// `LocalMediaCacheProxy.prepareOpening` for the next 4 upcoming queue tracks (including Genre Radio tracks
+    /// whose `videoID` wasn't resolved yet). Never saves songs to disk or library before the user taps them.
     func prefetchUpcoming() {
-        guard isPlayingFromDiscoverQueue else { return }
+        guard !visibleItems.isEmpty else { return }
         let currentGen = NetworkStatus.shared.pathGeneration
         prefetchedStreams = prefetchedStreams.filter {
             Self.prefetchIsUsable(cachedAt: $0.value.at, cachedPathGeneration: $0.value.pathGen, currentPathGeneration: currentGen)
@@ -1181,11 +1184,15 @@ final class DiscoverQueueService {
             return
         }
         let library = MediaManager.shared.items
-        let upcoming = Array(visibleItems.prefix(2)).filter {
-            guard let vid = $0.videoID, !vid.isEmpty else { return false }
-            return prefetchedStreams[vid] == nil && findCachedLocalMatch(for: $0, in: library) == nil
+        let upcoming = Array(visibleItems.prefix(4)).filter { item in
+            if findCachedLocalMatch(for: item, in: library) != nil { return false }
+            if let vid = item.videoID, !vid.isEmpty {
+                return prefetchedStreams[vid] == nil
+            }
+            return true
         }
         guard !upcoming.isEmpty else { return }
+        let allowOpeningBuffer = !NetworkStatus.shared.isConstrained && !info.isLowPowerModeEnabled
         prefetchTask?.cancel()
         prefetchTask = Task { [weak self] in
             for (offset, item) in upcoming.enumerated() {
@@ -1199,9 +1206,21 @@ final class DiscoverQueueService {
                 ) else {
                     break
                 }
-                guard let vid = item.videoID,
-                      let url = URL(string: "https://www.youtube.com/watch?v=\(vid)") else { continue }
                 let pathGenBefore = NetworkStatus.shared.pathGeneration
+                var resolvedVID = item.videoID
+                if (resolvedVID ?? "").isEmpty {
+                    resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                        title: item.title,
+                        artist: item.artist,
+                        expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(item.durationSeconds)
+                    )
+                    guard !Task.isCancelled, let self, let foundVID = resolvedVID, !foundVID.isEmpty else { continue }
+                    if let idx = self.items.firstIndex(where: { $0.id == item.id }) {
+                        self.items[idx].videoID = foundVID
+                    }
+                }
+                guard let vid = resolvedVID, !vid.isEmpty,
+                      let url = URL(string: "https://www.youtube.com/watch?v=\(vid)") else { continue }
                 let result = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
                     for: url,
                     videoID: vid,
@@ -1212,15 +1231,14 @@ final class DiscoverQueueService {
                 )
                 guard !Task.isCancelled,
                       let self,
-                      self.isPlayingFromDiscoverQueue,
                       let result,
                       !result.streams.isEmpty,
                       NetworkStatus.shared.pathGeneration == pathGenBefore else { continue }
                 self.prefetchedStreams[vid] = (result, Date(), pathGenBefore)
                 DebugLogBuffer.shared.append("MJRM discover ready: \(item.title)")
 
-                // Disk pre-cache ONLY the single immediate next track's lightweight audio stream (~0 MB RAM).
-                if offset == 0, item.kind != .video {
+                // Warm only the opening ~160 KB (~6-8s of audio) in RAM — zero disk writes, zero saved songs.
+                if allowOpeningBuffer, offset < 2, item.kind != .video {
                     let audioStreams = Self.prioritizedPlayableStreams(from: result.streams, preferVideo: false)
                     if let nextAudio = audioStreams.first(where: {
                         LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(
@@ -1229,13 +1247,11 @@ final class DiscoverQueueService {
                             isHLS: $0.isHLS
                         )
                     }) {
-                        let cachedOK = await LocalMediaCacheProxy.prefetchStreamToDisk(
-                            for: nextAudio.url,
-                            headers: nextAudio.customHeaders
+                        await LocalMediaCacheProxy.prepareOpening(
+                            of: nextAudio.url,
+                            headers: nextAudio.customHeaders,
+                            bytes: JamSongs.openingBytes
                         )
-                        if cachedOK {
-                            DebugLogBuffer.shared.append("MJRM discover disk pre-cached: \(item.title)")
-                        }
                     }
                 }
             }

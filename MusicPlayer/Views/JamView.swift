@@ -84,7 +84,10 @@ struct PartyQueueDetailView: View {
             Button("Cancel", role: .cancel) {}
             Button("Save") {
                 let cleaned = nicknameInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleaned.isEmpty { groupService.userDisplayName = cleaned }
+                if !cleaned.isEmpty {
+                    groupService.userDisplayName = cleaned
+                    partyService.updateLocalDisplayName(cleaned)
+                }
             }
         }
         .confirmationDialog(
@@ -97,10 +100,11 @@ struct PartyQueueDetailView: View {
                     partyService.endJamForEveryone(id: partyID)
                     dismiss()
                 }
-            }
-            Button("Leave Only My Device", role: .destructive) {
-                partyService.leaveParty(id: partyID)
-                dismiss()
+            } else {
+                Button("Leave Jam", role: .destructive) {
+                    partyService.leaveParty(id: partyID)
+                    dismiss()
+                }
             }
             Button("Cancel", role: .cancel) {}
         }
@@ -260,15 +264,17 @@ struct PartyQueueDetailView: View {
 
                 if canControl {
                     controls(party)
-                } else if let entry = party.nowPlayingEntry {
+                } else if party.nowPlayingEntry != nil || party.livePlayback != nil {
                     HStack {
                         Text("Only the host picks what plays")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Sync") { play(entry, in: party) }
-                            .font(.footnote.weight(.semibold))
-                            .buttonStyle(.bordered)
+                        Button("Sync") {
+                            Task { await partyService.syncGuestToHost(in: party.id) }
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .buttonStyle(.bordered)
                     }
                 }
 

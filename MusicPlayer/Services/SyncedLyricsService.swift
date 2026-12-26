@@ -506,7 +506,8 @@ final class SyncedLyricsService {
             saveToDisk(lyrics)
             if currentLyrics?.cacheKey == key { currentLyrics = lyrics }
         }
-        if completed, finalizingKey == key { finalizingKey = nil }
+        // Always clear finalizingKey when leaving (even on cancel) so the "Syncing Lyrics..." spinner never gets wedged.
+        if finalizingKey == key { finalizingKey = nil }
     }
 
     var currentLyrics: ResolvedTrackLyrics?
@@ -1251,6 +1252,56 @@ final class SyncedLyricsService {
             await PlaybackStartGate.waitForPlaybackToStart()
             await SongIdentificationService.waitUntilImportsFinish()
             guard !Task.isCancelled else { return }
+
+            // Avoid running duplicate Whisper/Aligner jobs while SongIdentificationService is already analyzing this track.
+            if SongIdentificationService.shared.isIdentifying(item) && !SongIdentificationService.shared.isPausedForHeat {
+                for _ in 0..<20 {
+                    guard !Task.isCancelled else { return }
+                    if !SongIdentificationService.shared.isIdentifying(item) { break }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+                guard !Task.isCancelled else { return }
+                if let existing = memoryCache[key],
+                   existing.alignmentVersion >= Self.currentAlignmentVersion,
+                   !Self.needsModelUpgradeRecheck(existing) {
+                    if currentLyrics?.cacheKey == key { currentLyrics = existing }
+                    return
+                }
+            }
+
+            // Fast-path for exact duration-locked published lyrics: verify & word-time directly with ForcedAligner
+            // first (~5-10s) and only run the 632 MB Whisper pass if alignment disagrees or isn't ready.
+            if let locked = Self.lyricsMadeForThisRecording(candidates, duration: item.durationSeconds) {
+                let outcome = await ForcedAligner.shared.alignWithOutcome(locked, fileURL: item.fileURL)
+                guard !Task.isCancelled else { return }
+                if case .aligned(let aligned, let fit) = outcome, fit > -4.5 {
+                    let existing = memoryCache[key]
+                    if existing?.sourceLabel.localizedCaseInsensitiveContains("Custom") == true {
+                        return
+                    }
+                    let finalized = ResolvedTrackLyrics(
+                        cacheKey: aligned.cacheKey,
+                        trackTitle: aligned.trackTitle,
+                        artistName: aligned.artistName,
+                        isTimeSynced: aligned.isTimeSynced,
+                        sourceLabel: aligned.sourceLabel,
+                        attributionText: aligned.attributionText,
+                        syncedOffsetSeconds: aligned.syncedOffsetSeconds,
+                        tempoScale: aligned.tempoScale,
+                        expectedDurationSeconds: aligned.expectedDurationSeconds,
+                        alignmentVersion: Self.currentAlignmentVersion,
+                        lyricsModelVersion: WhisperTranscriptionEngine.currentModelVersion,
+                        alignerVersion: ForcedAligner.currentAlignerVersion,
+                        matchScore: 1.0,
+                        usedWhisperText: false,
+                        heardByModel: true,
+                        lines: aligned.lines
+                    )
+                    DebugLogBuffer.shared.append(String(format: "MJRM fast-path ForcedAligner fit=%.2f (skipped Whisper)", fit))
+                    storeAlignedLyrics(finalized, for: item)
+                    return
+                }
+            }
 
             let summary = await Self.listenSummaryBounded(
                 to: item.fileURL,

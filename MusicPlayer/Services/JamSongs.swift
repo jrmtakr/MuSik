@@ -150,8 +150,12 @@ enum JamSongServer {
     /// One piece after the other, each only once the player took the last one, so nothing piles up.
     private static func pass(_ song: JamIncomingSong, from offset: Int, to end: Int, on connection: NWConnection) {
         guard offset <= end else { return finish(connection, sending: nil) }
+        if case .cancelled = connection.state { return }
+        if case .failed = connection.state { return }
         song.read(at: offset, limit: min(65_536, end - offset + 1)) { data in
             guard let data else { return connection.cancel() }
+            if case .cancelled = connection.state { return }
+            if case .failed = connection.state { return }
             connection.send(content: data, completion: .contentProcessed { error in
                 if error == nil { pass(song, from: offset + data.count, to: end, on: connection) } else { connection.cancel() }
             })

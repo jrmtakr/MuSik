@@ -351,33 +351,52 @@ actor VocalSeparator {
         return real
     }
 
+    /// Returns already-cached 16 kHz mono vocals for `fileURL` without starting a new separation.
+    func cachedVocals16k(for fileURL: URL) -> [Float]? {
+        guard let key = Self.cacheKey(for: fileURL), let cached = recentVocals[key] else { return nil }
+        recentVocals[key]?.usedAt = Date()
+        return cached.vocals
+    }
+
     /// The vocals of `fileURL` (first `maxSeconds`), mono at 16 kHz for the speech model, or nil if separation
-    /// isn't available.
-    func vocals16k(from fileURL: URL, maxSeconds: Double) async -> [Float]? {
+    /// isn't available. Pass `cacheKeyURL` when `fileURL` is a temporary transcoded copy (e.g. `.webm` → `.m4a`)
+    /// so Whisper and ForcedAligner share the same cached separation.
+    func vocals16k(from fileURL: URL, maxSeconds: Double, cacheKeyURL: URL? = nil) async -> [Float]? {
         guard AppSettings.isLyricAnalysisEnabled else { return nil }
+        guard !Task.isCancelled else { return nil }
         guard let model = await loadedModel() else { return nil }
+        guard !Task.isCancelled else { return nil }
         let duration = await Self.songSeconds(of: fileURL)
         guard duration > 0 else { return nil }
         let wanted = max(0, Int(maxSeconds * 16_000))
         // A song is listened to several times (identifying it, checking lyrics, timing words), often at once. Separate
         // the whole song a single time and hand every caller the part it asked for.
-        if duration <= Self.maxSeparatedSeconds, let key = Self.cacheKey(for: fileURL) {
+        if duration <= Self.maxSeparatedSeconds, let key = Self.cacheKey(for: cacheKeyURL ?? fileURL) {
             if let cached = recentVocals[key] {
                 recentVocals[key]?.usedAt = Date()
                 return Array(cached.vocals.prefix(wanted))
             }
-            let task: Task<[Float]?, Never>
-            if let running = inFlight[key] {
-                task = running
+            let entry: (task: Task<[Float]?, Never>, refCount: Int)
+            if var running = inFlight[key] {
+                running.refCount += 1
+                inFlight[key] = running
+                entry = running
             } else {
-                task = Task { await self.separateNow(fileURL: fileURL, maxSeconds: duration + 1, model: model) }
-                inFlight[key] = task
+                let task = Task { await self.separateNow(fileURL: fileURL, maxSeconds: duration + 1, model: model) }
+                entry = (task, 1)
+                inFlight[key] = entry
             }
-            let vocals = await task.value
-            inFlight[key] = nil
-            guard let vocals else { return nil }
+            let vocals = await withTaskCancellationHandler {
+                await entry.task.value
+            } onCancel: {
+                Task { await VocalSeparator.shared.decrementInFlight(key: key) }
+            }
+            if !Task.isCancelled {
+                decrementInFlight(key: key, cancelIfZero: false)
+            }
+            guard !Task.isCancelled, let vocals else { return nil }
             if recentVocals[key] == nil {
-                if recentVocals.count >= 1, let oldest = recentVocals.min(by: { $0.value.usedAt < $1.value.usedAt })?.key {
+                if recentVocals.count >= 2, let oldest = recentVocals.min(by: { $0.value.usedAt < $1.value.usedAt })?.key {
                     recentVocals[oldest] = nil
                 }
                 recentVocals[key] = (vocals, Date())
@@ -388,9 +407,20 @@ actor VocalSeparator {
         return await separateNow(fileURL: fileURL, maxSeconds: maxSeconds, model: model)
     }
 
-    /// Separated vocals of the most recent song (16 kHz mono, about 15 MB for a 4-minute song), kept in memory only.
+    private func decrementInFlight(key: String, cancelIfZero: Bool = true) {
+        guard var running = inFlight[key] else { return }
+        running.refCount -= 1
+        if running.refCount <= 0 {
+            inFlight[key] = nil
+            if cancelIfZero { running.task.cancel() }
+        } else {
+            inFlight[key] = running
+        }
+    }
+
+    /// Separated vocals of the most recent songs (16 kHz mono, ~15 MB each), kept in memory only.
     private var recentVocals: [String: (vocals: [Float], usedAt: Date)] = [:]
-    private var inFlight: [String: Task<[Float]?, Never>] = [:]
+    private var inFlight: [String: (task: Task<[Float]?, Never>, refCount: Int)] = [:]
 
     static func cacheKey(for url: URL) -> String? {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
@@ -461,15 +491,22 @@ actor VocalSeparator {
         let gain: Float = peak > 1e-6 ? 1 / peak : 1
 
         let chunks = chunkCount(forLength: length)
+        var segL = [Float](repeating: 0, count: chunkSize)
+        var segR = [Float](repeating: 0, count: chunkSize)
         // Chunk c covers song samples [c·generated − trim, c·generated − trim + chunkSize); outside the song is silence.
-        func segment(_ source: [Float], start: Int) -> [Float] {
-            var seg = [Float](repeating: 0, count: chunkSize)
+        func fillSegment(_ source: [Float], start: Int, into seg: inout [Float]) {
+            var zero: Float = 0
+            vDSP_vfill(&zero, &seg, 1, vDSP_Length(chunkSize))
             let from = max(0, start)
             let to = min(length, start + chunkSize)
-            if to > from {
-                for i in from..<to { seg[i - start] = source[i] * gain }
+            let count = to - from
+            guard count > 0 else { return }
+            var g = gain
+            source.withUnsafeBufferPointer { src in
+                seg.withUnsafeMutableBufferPointer { dst in
+                    vDSP_vsmul(src.baseAddress! + from, 1, &g, dst.baseAddress! + (from - start), 1, vDSP_Length(count))
+                }
             }
-            return seg
         }
 
         var vocals: [Float] = []
@@ -479,13 +516,19 @@ actor VocalSeparator {
             return nil
         }
         var planes = [Float](repeating: 0, count: 4 * planeCount)
+        let bins = spectrogram.bins
+        var monoRe = [Float](repeating: 0, count: bins * dimT)
+        var monoIm = [Float](repeating: 0, count: bins * dimT)
         var badValues = 0
         var totalValues = 0
+        var invGain = 1 / gain
+        var halfScale: Float = 0.5
         for c in 0..<chunks {
+            if Task.isCancelled { return nil }
             let chunkOK = autoreleasepool { () -> Bool in
                 let start = c * generatedPerChunk - trim
-                let segL = segment(left, start: start)
-                let segR = segment(right, start: start)
+                fillSegment(left, start: start, into: &segL)
+                fillSegment(right, start: start, into: &segR)
                 let specL = spectrogram.stft(segL)
                 let specR = spectrogram.stft(segR)
                 guard specL.frames == dimT, specR.frames == dimT else { return false }
@@ -506,17 +549,29 @@ actor VocalSeparator {
                 // too many are bad the song is listened to unseparated instead of as garbage.
                 badValues += sanitize(&values)
                 totalValues += values.count
-                let bins = spectrogram.bins
-                func stemPlane(_ index: Int) -> [Float] {
-                    var full = [Float](repeating: 0, count: bins * dimT)
-                    for i in 0..<planeCount { full[i] = values[index * planeCount + i] }
-                    return full
+                // iSTFT is linear: averaging L and R spectrograms first halves inverse-FFT work with identical output!
+                var zero: Float = 0
+                vDSP_vfill(&zero, &monoRe, 1, vDSP_Length(bins * dimT))
+                vDSP_vfill(&zero, &monoIm, 1, vDSP_Length(bins * dimT))
+                values.withUnsafeBufferPointer { vp in
+                    let base = vp.baseAddress!
+                    monoRe.withUnsafeMutableBufferPointer { reBuf in
+                        let rp = reBuf.baseAddress!
+                        vDSP_vadd(base, 1, base + 2 * planeCount, 1, rp, 1, vDSP_Length(planeCount))
+                        vDSP_vsmul(rp, 1, &halfScale, rp, 1, vDSP_Length(planeCount))
+                    }
+                    monoIm.withUnsafeMutableBufferPointer { imBuf in
+                        let ip = imBuf.baseAddress!
+                        vDSP_vadd(base + planeCount, 1, base + 3 * planeCount, 1, ip, 1, vDSP_Length(planeCount))
+                        vDSP_vsmul(ip, 1, &halfScale, ip, 1, vDSP_Length(planeCount))
+                    }
                 }
-                let outL = spectrogram.istft(re: stemPlane(0), im: stemPlane(1), frames: dimT, length: chunkSize)
-                let outR = spectrogram.istft(re: stemPlane(2), im: stemPlane(3), frames: dimT, length: chunkSize)
-                for i in trim..<(chunkSize - trim) {
-                    vocals.append(0.5 * (outL[i] + outR[i]) / gain)
+                var outMono = spectrogram.istft(re: monoRe, im: monoIm, frames: dimT, length: chunkSize)
+                let keepCount = chunkSize - 2 * trim
+                outMono.withUnsafeMutableBufferPointer { mp in
+                    vDSP_vsmul(mp.baseAddress! + trim, 1, &invGain, mp.baseAddress! + trim, 1, vDSP_Length(keepCount))
                 }
+                vocals.append(contentsOf: outMono[trim..<(chunkSize - trim)])
                 return true
             }
             if !chunkOK { return nil }
@@ -701,9 +756,16 @@ actor VocalSeparator {
             reader.add(output)
             guard reader.startReading() else { return nil }
             let maxFrames = Int(Self.sampleRate * maxSeconds)
+            let initialCap = min(maxFrames, Int(Self.sampleRate * 300))
             var left: [Float] = []
             var right: [Float] = []
+            left.reserveCapacity(initialCap)
+            right.reserveCapacity(initialCap)
             while reader.status == .reading, left.count < maxFrames {
+                if Task.isCancelled {
+                    reader.cancelReading()
+                    return nil
+                }
                 let gotMore = autoreleasepool { () -> Bool in
                     guard let sb = output.copyNextSampleBuffer(), let bb = CMSampleBufferGetDataBuffer(sb) else { return false }
                     var totalLen = 0

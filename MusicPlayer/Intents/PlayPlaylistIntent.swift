@@ -1261,3 +1261,36 @@ struct MusicPlayerShortcuts: AppShortcutsProvider {
         )
     }
 }
+
+/// Standalone Shortcuts action (deliberately outside `MusicPlayerShortcuts` so it never uses a Siri slot)
+/// used by the one-time Messages Personal Automation (`When I get a message containing "MJRM1."`).
+struct ImportGroupSyncIntent: AppIntent {
+    static var title: LocalizedStringResource = "Import Group Playlist Update"
+    static var description = IntentDescription("Applies a MuseJRM Group Playlist sync message received in Messages without opening the app.")
+    static var openAppWhenRun: Bool = false
+    static var authenticationPolicy: IntentAuthenticationPolicy = .alwaysAllowed
+
+    @Parameter(title: "Message Text")
+    var messageText: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("Import Group Playlist update from \(\.$messageText)")
+    }
+
+    init() {}
+    init(messageText: String) { self.messageText = messageText }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let result = await MainActor.run {
+            GroupPlaylistService.shared.ingestSyncTextFromIntent(messageText)
+        }
+        if result.spooledOffline {
+            return .result(dialog: "Saved Group Playlist update to apply when iPhone unlocks.")
+        }
+        if result.appliedCount > 0 {
+            let names = result.groupNames.joined(separator: ", ")
+            return .result(dialog: "Updated \(names) in MuseJRM.")
+        }
+        return .result(dialog: "No MuseJRM Group Playlist update found in that message.")
+    }
+}

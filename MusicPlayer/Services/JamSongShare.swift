@@ -4,7 +4,8 @@ import Foundation
 // every piece itself, so nothing is sent that nobody wants, a skip stops it at once, and the part the player needs right
 // now always comes first.
 
-/// A song on its way from a friend's phone. It's only ever in memory, and goes when the song does.
+/// A song on its way from a friend's phone. Stored in a temporary file that is removed as soon as the song ends,
+/// so even a large track never spikes app RAM in the background.
 final class JamIncomingSong: @unchecked Sendable {
     static let piece = 1000
 
@@ -12,7 +13,9 @@ final class JamIncomingSong: @unchecked Sendable {
     let size: Int
     let fileExtension: String
     private let lock = NSLock()
-    private var bytes: Data
+    private let tempURL: URL?
+    private var fileHandle: FileHandle?
+    private var fallbackBytes: Data?
     private var has: [Bool]
     private var missing: Int
     private var waiting: [(offset: Int, limit: Int, done: (Data?) -> Void)] = []
@@ -24,9 +27,29 @@ final class JamIncomingSong: @unchecked Sendable {
         self.id = id
         self.size = size
         self.fileExtension = fileExtension
-        bytes = Data(count: size)
+        let safeExt = fileExtension.isEmpty ? "tmp" : fileExtension
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jamsong_\(id.uuidString)_\(UUID().uuidString.prefix(8)).\(safeExt)")
+        if FileManager.default.createFile(atPath: url.path, contents: nil),
+           let handle = try? FileHandle(forUpdating: url) {
+            if size > 0 {
+                try? handle.truncate(atOffset: UInt64(size))
+            }
+            self.tempURL = url
+            self.fileHandle = handle
+            self.fallbackBytes = nil
+        } else {
+            self.tempURL = nil
+            self.fileHandle = nil
+            self.fallbackBytes = Data(count: size)
+        }
         has = Array(repeating: false, count: (size + Self.piece - 1) / Self.piece)
         missing = has.count
+    }
+
+    deinit {
+        try? fileHandle?.close()
+        if let tempURL { try? FileManager.default.removeItem(at: tempURL) }
     }
 
     /// The address the player uses. LocalMediaCacheProxy answers it.
@@ -54,7 +77,12 @@ final class JamIncomingSong: @unchecked Sendable {
         isClosed = true
         let left = waiting
         waiting = []
+        let handle = fileHandle
+        fileHandle = nil
+        fallbackBytes = nil
         lock.unlock()
+        try? handle?.close()
+        if let tempURL { try? FileManager.default.removeItem(at: tempURL) }
         left.forEach { $0.done(nil) }
     }
 
@@ -64,7 +92,20 @@ final class JamIncomingSong: @unchecked Sendable {
         guard !isClosed, has.indices.contains(index), !has[index], data.count == min(Self.piece, size - start) else {
             return lock.unlock()
         }
-        bytes.replaceSubrange(start..<start + data.count, with: data)
+        if let handle = fileHandle {
+            do {
+                try handle.seek(toOffset: UInt64(start))
+                try handle.write(contentsOf: data)
+            } catch {
+                lock.unlock()
+                return
+            }
+        } else if fallbackBytes != nil {
+            fallbackBytes!.replaceSubrange(start..<start + data.count, with: data)
+        } else {
+            lock.unlock()
+            return
+        }
         has[index] = true
         missing -= 1
         var ready: [((Data?) -> Void, Data)] = []
@@ -81,7 +122,9 @@ final class JamIncomingSong: @unchecked Sendable {
     fileprivate func wanted(_ count: Int, except asked: (Int) -> Bool) -> [Int] {
         lock.withLock {
             guard !isClosed, missing > 0 else { return [] }
-            let first = readAt / Self.piece
+            // Prioritize the earliest active waiting reader so concurrent AVPlayer range probes never starve playback.
+            let targetOffset = waiting.map(\.offset).min() ?? readAt
+            let first = max(0, min(has.count - 1, targetOffset / Self.piece))
             var list: [Int] = []
             for index in Array(first..<has.count) + Array(0..<first) where list.count < count {
                 if !has[index], !asked(index) { list.append(index) }
@@ -92,9 +135,17 @@ final class JamIncomingSong: @unchecked Sendable {
 
     private func available(at offset: Int, limit: Int) -> Data? {
         var index = offset / Self.piece
-        guard has[index] else { return nil }
+        guard has.indices.contains(index), has[index] else { return nil }
         while index + 1 < has.count, has[index + 1], (index + 1) * Self.piece < offset + limit { index += 1 }
-        return bytes.subdata(in: offset..<min(size, (index + 1) * Self.piece, offset + limit))
+        let end = min(size, (index + 1) * Self.piece, offset + limit)
+        let length = end - offset
+        guard length > 0 else { return nil }
+        if let handle = fileHandle {
+            guard (try? handle.seek(toOffset: UInt64(offset))) != nil,
+                  let chunk = try? handle.read(upToCount: length) else { return nil }
+            return chunk
+        }
+        return fallbackBytes?.subdata(in: offset..<end)
     }
 }
 
@@ -180,7 +231,7 @@ final class JamSongShare {
             send(friend, w.data)
         case Kind.have:
             guard let size = r.u32(), size > 0, size < 80_000_000, let type = r.text(),
-                  type.allSatisfy({ $0.isLetter || $0.isNumber }), let how = link(friend),
+                  !type.isEmpty, type.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }), let how = link(friend),
                   let ask = asking.removeValue(forKey: id) else { return }
             let song = JamIncomingSong(id: id, size: Int(size), fileExtension: type)
             receiving[id] = Receiving(song: song, from: friend, most: how.isBluetooth ? 10 : 96, window: 8,

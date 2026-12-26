@@ -469,17 +469,10 @@ struct AnimatedTikTokImageView: View {
         animatedImage = nil
         loadFailed = false
 
-        var candidateURLs: [URL] = [url]
-        for fallback in TikTokMediaService.fallbackGifURLs where fallback != url {
-            candidateURLs.append(fallback)
-        }
-
-        for candidate in candidateURLs.prefix(4) {
-            if Task.isCancelled { return }
-            if let img = await fetchOrDecodeGIF(from: candidate) {
-                animatedImage = img
-                return
-            }
+        if Task.isCancelled { return }
+        if let img = await fetchOrDecodeGIF(from: url) {
+            animatedImage = img
+            return
         }
         loadFailed = true
     }
@@ -491,8 +484,10 @@ struct AnimatedTikTokImageView: View {
         }
 
         let diskURL = AnimatedImageCache.shared.diskFileURL(for: targetURL.absoluteString)
-        if let diskData = try? Data(contentsOf: diskURL),
-           let decoded = AnimatedImageCache.shared.decodeAnimatedImage(from: diskData) {
+        if let decoded = await Task.detached(priority: .userInitiated, operation: { () -> UIImage? in
+            guard let diskData = try? Data(contentsOf: diskURL) else { return nil }
+            return AnimatedImageCache.shared.decodeAnimatedImage(from: diskData)
+        }).value {
             AnimatedImageCache.shared.memory.setObject(decoded, forKey: key)
             return decoded
         }

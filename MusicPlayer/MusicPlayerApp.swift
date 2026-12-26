@@ -13,7 +13,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
-        MainThreadHangWatchdog.shared.start()
+        let isBackgroundLaunch = (application.applicationState == .background)
+        if !isBackgroundLaunch {
+            MainThreadHangWatchdog.shared.start()
+        }
         SpeechModelBackgroundDownloader.shared.reconnect()
         SystemActionRouter.registerHomeQuickActions()
         PlaylistImportManager.shared.registerBackgroundTasks()
@@ -22,9 +25,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         BackgroundWorkCoordinator.shared.registerBackgroundTasks()
         BackgroundWorkCoordinator.shared.startObserving()
         TrendingArtistsService.shared.registerBackgroundRefresh()
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 6_000_000_000)
-            MediaManager.shared.runAutoStorageCleanupIfNeeded()
+        if !isBackgroundLaunch {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                MediaManager.shared.runAutoStorageCleanupIfNeeded()
+            }
         }
         return true
     }
@@ -186,7 +191,9 @@ struct MusicPlayerApp: App {
                 }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
+                        MainThreadHangWatchdog.shared.start()
                         BackgroundWorkCoordinator.shared.noteScenePhase(isBackground: false)
+                        _ = groupService.drainPendingSyncTokens()
                         partyService.appBecameActive()
                         // Songs the lyrics model couldn't listen to in the background are listened to now.
                         SyncedLyricsService.shared.resumeModelListenIfWaiting()
@@ -199,6 +206,7 @@ struct MusicPlayerApp: App {
                         }
                     } else if phase == .background {
                         BackgroundWorkCoordinator.shared.noteScenePhase(isBackground: true)
+                        partyService.appDidEnterBackground()
                         wrappedService.flushDiskSave()
                         timeMachine.flushDiskSave()
                         DiscoverQueueService.shared.flushPlayedHistoryToDisk()
@@ -211,6 +219,15 @@ struct MusicPlayerApp: App {
                     }
                 }
                 .onOpenURL { url in
+                    if url.isFileURL, url.pathExtension.lowercased() == "musegroup" {
+                        if let imported = groupService.importSyncFile(at: url) {
+                            mediaManager.statusMessage = "Updated \"\(imported.name)\""
+                            actionRouter.requestedTab = .playlists
+                        } else if let err = groupService.lastSyncError {
+                            mediaManager.errorMessage = err
+                        }
+                        return
+                    }
                     if actionRouter.handleDeepLink(
                         url,
                         downloader: downloader,

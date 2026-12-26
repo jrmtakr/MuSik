@@ -603,6 +603,11 @@ final class MediaManager {
                 await ForcedAligner.shared.releaseModelKeepingReadyStatus()
                 await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
             }
+            if !self.isPlaying, let item = self.currentItem {
+                // Guarantee Lock Screen / Control Center shows the Play triangle (▶), never the two pause lines (||),
+                // when leaving the app while paused.
+                self.updateNowPlayingInfo(for: item)
+            }
             guard self.isPlaying, !self.userDidPause, !self.isAudioInterrupted else { return }
             MainActor.assumeIsolated { self.beginLockScreenTransitionTask() }
             self.lockScreenGuardTask?.cancel()
@@ -644,6 +649,9 @@ final class MediaManager {
             self.externalVideoPauseDebounceTask = nil
             self.ffmpegPlayer?.pipController?.canStartPictureInPictureAutomaticallyFromInline =
                 AppSettings.showsVideoWindowWhenLeavingApp
+            if !self.isPlaying, let item = self.currentItem {
+                self.updateNowPlayingInfo(for: item)
+            }
         }
         didBecomeActiveObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
@@ -2161,6 +2169,7 @@ final class MediaManager {
         if !keepExternalQueue {
             externalQueueNextHandler = nil
             externalQueuePreviousHandler = nil
+            GroupPlaylistService.shared.clearActiveGroupPlaybackState()
         }
 
         let wasInterruptedBeforeStart = isAudioInterrupted
@@ -2528,6 +2537,7 @@ final class MediaManager {
         if !keepExternalQueue {
             externalQueueNextHandler = nil
             externalQueuePreviousHandler = nil
+            GroupPlaylistService.shared.clearActiveGroupPlaybackState()
         }
 
         let wasInterruptedBeforeStart = isAudioInterrupted
@@ -2688,11 +2698,13 @@ final class MediaManager {
 
             holdLockScreenTransitionAssertion()
             let initialSnap = max(0, resumeAt)
+            let isFriendStream = candidate.url.scheme == JamSongServer.scheme
             remoteLoadWatchdogTask?.cancel()
             remoteLoadWatchdogTask = Task { @MainActor [weak self, weak playerItem] in
                 // Fast zero-byte failover: if 0 bytes arrived after 3.2s and we have backup stream candidates,
                 // immediately jump to the next candidate (e.g. VISIONOS HLS) instead of stalling 6.5s on a throttled stream.
-                try? await Task.sleep(nanoseconds: 3_200_000_000)
+                // Friend-to-friend Jam streams over Bluetooth need extra patience before timing out.
+                try? await Task.sleep(nanoseconds: isFriendStream ? 6_000_000_000 : 3_200_000_000)
                 guard !Task.isCancelled,
                       let self,
                       let playerItem,
@@ -2711,7 +2723,7 @@ final class MediaManager {
                     return
                 }
 
-                try? await Task.sleep(nanoseconds: 3_300_000_000)
+                try? await Task.sleep(nanoseconds: isFriendStream ? 6_000_000_000 : 3_300_000_000)
                 guard !Task.isCancelled,
                       self.isPlaying,
                       !self.userDidPause,
@@ -7112,6 +7124,7 @@ final class MediaManager {
 
     /// Converts a cached video track to `.m4a` audio-only in place to free ~85-90% storage
     /// while preserving Likes, Playlists, Artwork, Custom Metadata, and sourceVideoID.
+    @MainActor
     @discardableResult
     func shrinkVideoToAudioOnly(_ item: MediaItem) async -> MediaItem? {
         guard item.isVideo, currentItem?.relativePath != item.relativePath else { return nil }
@@ -8471,6 +8484,10 @@ final class MediaManager {
         if let songEndedHandler, songEndedHandler() {
             isPlaying = false
             if let currentItem { updateNowPlayingInfo(for: currentItem) }
+            return
+        }
+        // In a live Jam, the Jam queue always takes priority over Repeat One, personal manual queue, and Discover Queue.
+        if isPlayingJam, let nextHandler = externalQueueNextHandler, nextHandler() {
             return
         }
         if repeatMode == .one {

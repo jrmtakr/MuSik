@@ -106,6 +106,8 @@ struct PartyQueueSession: Identifiable, Hashable, Codable {
     var isEnded: Bool?
     /// Locks everything the phones in this Jam send each other. Travels only inside invite links.
     var linkKey: Data?
+    /// Last invite/peer endpoints known for this Jam so rejoining after an app restart reconnects automatically.
+    var lastKnownInvite: String? = nil
 
     var allowsGuestControls: Bool {
         guestsCanControlPlayback ?? true
@@ -220,6 +222,8 @@ final class PartyQueueService {
             } else if listenOnThisDevice, let activePartyID,
                       let party = parties.first(where: { $0.id == activePartyID }),
                       let state = party.livePlayback {
+                lastGuestSyncedSignature = nil
+                guestLoadRetryCountByEntry[state.entryID ?? UUID()] = 0
                 Task { await applyRemotePlaybackToGuestDevice(state, in: party) }
             }
         }
@@ -242,6 +246,9 @@ final class PartyQueueService {
     @ObservationIgnored private var lastGuestSyncedSignature: String?
     @ObservationIgnored private var lastGuestSyncedTrackID: UUID?
     @ObservationIgnored private var lastGuestHostWasPlaying: Bool?
+    @ObservationIgnored private var guestLoadRetryCountByEntry: [UUID: Int] = [:]
+    @ObservationIgnored private var offlineFallbackConsumedIDs: Set<UUID> = []
+    @ObservationIgnored private var bonjourDiscoveryRefCount = 0
     @ObservationIgnored private let songs = JamSongs()
     @ObservationIgnored private let shelf = JamShelf()
     @ObservationIgnored private var sync = JamSync()
@@ -430,9 +437,14 @@ final class PartyQueueService {
                     return nil
                 }
                 setLinkKey(invite.key, partyID: existing.id)
+                if !invite.isReply, let idx = parties.firstIndex(where: { $0.id == existing.id }) {
+                    parties[idx].lastKnownInvite = invite.encoded
+                    saveParties()
+                }
             }
             if opensScreen { pendingOpenPartyID = existing.id }
             activePartyID = existing.id
+            if isHost(of: existing.id) { installJamExternalQueueHandlers(for: existing.id) }
             startObservingParty(id: existing.id)
             if let invite, link?.partyID == existing.id { link?.driver.add(invite) }
             return parties.first(where: { $0.id == existing.id }) ?? existing
@@ -460,7 +472,8 @@ final class PartyQueueService {
             participants: [JamParticipant(id: deviceSenderID, name: member, isHost: false, lastSeenAt: now)],
             kickedSenderIDs: [],
             isEnded: false,
-            linkKey: invite.key
+            linkKey: invite.key,
+            lastKnownInvite: invite.encoded
         )
         parties.insert(party, at: 0)
         saveParties()
@@ -606,6 +619,17 @@ final class PartyQueueService {
         publishEvent(evt, in: id)
     }
 
+    func updateLocalDisplayName(_ newName: String) {
+        let cleaned = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        link?.driver.rename(cleaned)
+        if let activePartyID, isHost(of: activePartyID),
+           let party = parties.first(where: { $0.id == activePartyID }) {
+            startBonjourAdvertising(for: party)
+            showToPhonesNearby(party)
+        }
+    }
+
     // MARK: - Queueing, Reordering & Blend Actions
 
     func queueLocalItem(_ item: MediaItem, to partyID: UUID, silent: Bool = false) {
@@ -634,30 +658,31 @@ final class PartyQueueService {
             entry: entry
         )
         applyEvent(evt, serverTime: nil, toPartyID: partyID)
+        publishEvent(evt, in: partyID)
         if !silent {
             AppHaptics.light()
             MediaManager.shared.statusMessage = "Added \"\(entry.title)\" to \(party.name)"
         }
 
-        Task {
-            publishEvent(evt, in: partyID)
-            if existingVID == nil,
-               let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
-                   title: entry.title,
-                   artist: entry.artist,
-                   expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(entry.durationSeconds)
-               ) {
-                let vidEvt = PartyQueueEventPayload(
-                    id: UUID(),
-                    senderID: deviceSenderID,
-                    senderName: currentMemberName,
-                    timestamp: Date().timeIntervalSince1970,
-                    kind: .updateEntryVideoID,
-                    entryID: entry.id,
-                    youtubeVideoID: resolvedVID
-                )
-                applyEvent(vidEvt, serverTime: nil, toPartyID: partyID)
-                publishEvent(vidEvt, in: partyID)
+        if existingVID == nil {
+            Task {
+                if let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                    title: entry.title,
+                    artist: entry.artist,
+                    expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(entry.durationSeconds)
+                ) {
+                    let vidEvt = PartyQueueEventPayload(
+                        id: UUID(),
+                        senderID: deviceSenderID,
+                        senderName: currentMemberName,
+                        timestamp: Date().timeIntervalSince1970,
+                        kind: .updateEntryVideoID,
+                        entryID: entry.id,
+                        youtubeVideoID: resolvedVID
+                    )
+                    applyEvent(vidEvt, serverTime: nil, toPartyID: partyID)
+                    publishEvent(vidEvt, in: partyID)
+                }
             }
         }
     }
@@ -702,28 +727,29 @@ final class PartyQueueService {
             entry: entry
         )
         applyEvent(evt, serverTime: nil, toPartyID: partyID)
+        publishEvent(evt, in: partyID)
         AppHaptics.light()
         MediaManager.shared.statusMessage = "Added \"\(cleanTitle)\" to \(party.name)"
 
-        Task {
-            publishEvent(evt, in: partyID)
-            if effectiveVID == nil,
-               let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
-                   title: cleanTitle,
-                   artist: cleanArtist,
-                   expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(durationSeconds)
-               ) {
-                let vidEvt = PartyQueueEventPayload(
-                    id: UUID(),
-                    senderID: deviceSenderID,
-                    senderName: currentMemberName,
-                    timestamp: Date().timeIntervalSince1970,
-                    kind: .updateEntryVideoID,
-                    entryID: entry.id,
-                    youtubeVideoID: resolvedVID
-                )
-                applyEvent(vidEvt, serverTime: nil, toPartyID: partyID)
-                publishEvent(vidEvt, in: partyID)
+        if effectiveVID == nil {
+            Task {
+                if let resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                    title: cleanTitle,
+                    artist: cleanArtist,
+                    expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(durationSeconds)
+                ) {
+                    let vidEvt = PartyQueueEventPayload(
+                        id: UUID(),
+                        senderID: deviceSenderID,
+                        senderName: currentMemberName,
+                        timestamp: Date().timeIntervalSince1970,
+                        kind: .updateEntryVideoID,
+                        entryID: entry.id,
+                        youtubeVideoID: resolvedVID
+                    )
+                    applyEvent(vidEvt, serverTime: nil, toPartyID: partyID)
+                    publishEvent(vidEvt, in: partyID)
+                }
             }
         }
     }
@@ -838,7 +864,7 @@ final class PartyQueueService {
         if isHost(of: partyID) {
             if MediaManager.shared.currentItem != nil {
                 MediaManager.shared.togglePlayPause()
-                await broadcastHostPlaybackState(for: partyID)
+                await broadcastHostPlaybackState(for: partyID, force: true)
             } else {
                 _ = await startOrAdvanceFIFOPlayback(in: partyID, downloader: downloader)
             }
@@ -864,7 +890,7 @@ final class PartyQueueService {
         let clamped = max(0, position)
         if isHost(of: partyID) {
             MediaManager.shared.seek(to: clamped)
-            await broadcastHostPlaybackState(for: partyID)
+            await broadcastHostPlaybackState(for: partyID, force: true)
             return
         }
         let evt = PartyQueueEventPayload(
@@ -922,6 +948,7 @@ final class PartyQueueService {
                 senderName: currentMemberName,
                 timestamp: now,
                 kind: .startPlaybackEntry,
+                entry: targetEntry,
                 entryID: targetEntry.id,
                 playbackState: newState
             )
@@ -934,6 +961,7 @@ final class PartyQueueService {
                 senderName: currentMemberName,
                 timestamp: now,
                 kind: .startPlaybackEntry,
+                entry: targetEntry,
                 entryID: targetEntry.id,
                 playbackState: newState
             )
@@ -951,7 +979,7 @@ final class PartyQueueService {
         let ok = await loadAndPlayEntryLocally(targetEntry, in: partyID, downloader: downloader,
                                                matching: isHost(of: partyID) ? nil : newState)
         if ok && isHost(of: partyID) {
-            await broadcastHostPlaybackState(for: partyID)
+            await broadcastHostPlaybackState(for: partyID, force: true)
         }
         return ok
     }
@@ -966,7 +994,16 @@ final class PartyQueueService {
             }
             // Next on the lock screen skips for everyone, or does nothing when the host turned that off.
             guard self.canControlPlayback(in: partyID) else { return true }
-            guard !party.upNext.isEmpty else { return !self.isHost(of: partyID) }
+            // Never fall through into the host's personal library or Discover Queue when the Jam queue runs dry.
+            guard !party.upNext.isEmpty else {
+                if self.isHost(of: partyID) {
+                    MediaManager.shared.pause()
+                    Task { @MainActor [weak self] in
+                        await self?.broadcastHostPlaybackState(for: partyID, force: true)
+                    }
+                }
+                return true
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let started = await self.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
@@ -1068,13 +1105,17 @@ final class PartyQueueService {
         var candidates: [RemoteStreamCandidate]
         var author = targetEntry.artist
         var length = safeExpectedDur
+        let isFriendSource: Bool
         switch source {
         case .friend(let incoming):
+            isFriendSource = true
+            LocalMediaCacheProxy.shared.start()
             JamSongServer.add(incoming)
             friendSongID = incoming.id
             candidates = [RemoteStreamCandidate(url: incoming.url, headers: nil, isVideo: false)]
             if let theirs = state?.durationSeconds, theirs > 10 { length = theirs }
         case .internet(let result):
+            isFriendSource = false
             driver?.stopSong(targetEntry.id)
             let streams = JamSongs.playable(result)
             candidates = Self.candidates(from: streams)
@@ -1100,7 +1141,7 @@ final class PartyQueueService {
                 ?? videoID.flatMap { URL(string: "https://i.ytimg.com/vi/\($0)/hqdefault.jpg") },
             durationSeconds: length,
             fallbackCandidates: Array(candidates.dropFirst()),
-            onRetryResolve: { [songs] in
+            onRetryResolve: isFriendSource ? nil : { [songs] in
                 guard let song, let page = URL(string: "https://www.youtube.com/watch?v=\(song.videoID)") else { return nil }
                 songs.forget(song.videoID)
                 guard let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
@@ -1362,7 +1403,7 @@ final class PartyQueueService {
         }
     }
 
-    func broadcastHostPlaybackState(for partyID: UUID) async {
+    func broadcastHostPlaybackState(for partyID: UUID, force: Bool = false) async {
         guard isHost(of: partyID), let idx = parties.firstIndex(where: { $0.id == partyID }) else { return }
         // While the next song is loading, the player still holds the last one.
         guard resolvingEntryID == nil, let item = MediaManager.shared.currentItem else { return }
@@ -1372,8 +1413,9 @@ final class PartyQueueService {
         let entryID: UUID
         // A saved copy may be titled a little differently and still be the Jam's song.
         let isJamSong = item.relativePath == jamCopyPath && existingEntry?.id == lastGuestSyncedTrackID
-        if let existingEntry, isJamSong || normalizedComparable(MediaManager.stripYouTubeTagNoise(from: existingEntry.title))
-            == normalizedComparable(MediaManager.stripYouTubeTagNoise(from: item.displayTitle)) {
+        let existingNorm = existingEntry.map { normalizedComparable(MediaManager.stripYouTubeTagNoise(from: $0.title)) } ?? ""
+        let itemNorm = normalizedComparable(MediaManager.stripYouTubeTagNoise(from: item.displayTitle))
+        if let existingEntry, isJamSong || (!existingNorm.isEmpty && existingNorm == itemNorm) {
             entryID = existingEntry.id
         } else {
             let freshEntry = PartyQueueEntry(
@@ -1410,7 +1452,7 @@ final class PartyQueueService {
         // Only when something changed, or every few seconds for whoever missed the last one.
         let prev = parties[idx].livePlayback
         let changed = prev?.entryID != state.entryID || prev?.isPlaying != state.isPlaying
-        guard Self.isWorthSending(state, after: prev) else { return }
+        guard force || Self.isWorthSending(state, after: prev) else { return }
 
         parties[idx].livePlayback = state
         if changed { saveParties() }
@@ -1476,8 +1518,24 @@ final class PartyQueueService {
         }
     }
 
+    /// Forces a guest phone to re-align with whatever the host is playing right now, even when guest controls are off.
+    func syncGuestToHost(in partyID: UUID) async {
+        guard !isHost(of: partyID), let party = parties.first(where: { $0.id == partyID }), party.isEnded != true else { return }
+        activePartyID = partyID
+        lastGuestSyncedSignature = nil
+        lastGuestSyncedTrackID = nil
+        guestLoadRetryCountByEntry.removeAll()
+        if let state = party.livePlayback {
+            await applyRemotePlaybackToGuestDevice(state, in: party)
+        } else {
+            await refreshParty(id: partyID)
+        }
+    }
+
     private func applyRemotePlaybackToGuestDevice(_ state: JamPlaybackState, in party: PartyQueueSession, serverTime: TimeInterval? = nil) async {
         guard !isHost(of: party.id), listenOnThisDevice, party.isEnded != true else { return }
+        // Never steal audio while the guest is using Siri, on a phone call, or interrupted by another app.
+        guard !MediaManager.shared.isAudioSessionInterrupted else { return }
 
         let sig = "\(state.entryID?.uuidString ?? state.title)|\(state.isPlaying)|\(state.updatedAt)"
         if sig == lastGuestSyncedSignature { return }
@@ -1496,12 +1554,16 @@ final class PartyQueueService {
         let desiredPos = state.durationSeconds.map { min(rawDesired, max(0, $0 - 0.5)) } ?? rawDesired
 
         let isSameTrack: Bool = {
-            if let eid = state.entryID, eid == lastGuestSyncedTrackID, MediaManager.shared.currentItem != nil {
+            guard MediaManager.shared.isPlayingJam, let cur = MediaManager.shared.currentItem else { return false }
+            if let eid = state.entryID, eid == lastGuestSyncedTrackID {
                 return true
             }
-            if state.entryID == nil, let cur = MediaManager.shared.currentItem,
-               normalizedComparable(cur.displayTitle) == normalizedComparable(state.title) {
-                return true
+            if state.entryID == nil {
+                let curNorm = normalizedComparable(cur.displayTitle)
+                let stateNorm = normalizedComparable(state.title)
+                if !curNorm.isEmpty && curNorm == stateNorm {
+                    return true
+                }
             }
             return false
         }()
@@ -1533,12 +1595,20 @@ final class PartyQueueService {
                     serverQueuedAt: nil
                 )
             }()
+            let attempts = guestLoadRetryCountByEntry[entry.id] ?? 0
+            if attempts >= 3 { return }
             let ok = await loadAndPlayEntryLocally(
                 entry,
                 in: party.id,
                 downloader: WebMediaDownloader.shared,
                 matching: state
             )
+            if ok {
+                guestLoadRetryCountByEntry[entry.id] = 0
+                offlineFallbackConsumedIDs.removeAll()
+            } else {
+                guestLoadRetryCountByEntry[entry.id] = attempts + 1
+            }
             // The host may have paused or gone on while this was loading.
             let latest = parties.first(where: { $0.id == party.id })?.livePlayback
             if ok, latest?.entryID == entry.id, latest?.isPlaying == false {
@@ -1570,6 +1640,7 @@ final class PartyQueueService {
     // MARK: - Nearby Wi-Fi Jam Discovery (Bonjour _musejrm-jam._tcp)
 
     func startBonjourDiscovery() {
+        bonjourDiscoveryRefCount += 1
         guard bonjourBrowser == nil else { return }
         let params = NWParameters.tcp
         params.includePeerToPeer = true
@@ -1601,6 +1672,8 @@ final class PartyQueueService {
     }
 
     func stopBonjourDiscovery() {
+        bonjourDiscoveryRefCount = max(0, bonjourDiscoveryRefCount - 1)
+        guard bonjourDiscoveryRefCount == 0 else { return }
         bonjourBrowser?.cancel()
         bonjourBrowser = nil
         wifiJams = []
@@ -1610,13 +1683,21 @@ final class PartyQueueService {
 
     private func startBonjourAdvertising(for party: PartyQueueSession) {
         stopBonjourAdvertising()
-        guard let listener = try? NWListener(using: .tcp) else { return }
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        guard let listener = try? NWListener(using: params) else { return }
         var txt = NWTXTRecord()
         txt["code"] = party.code
-        txt["name"] = party.name
-        txt["host"] = currentMemberName
-        if link?.partyID == party.id, let invite = link?.driver.invite(isReply: false), !invite.endpoints.isEmpty {
-            txt["link"] = invite.encoded
+        txt["name"] = String(party.name.prefix(32))
+        txt["host"] = String(currentMemberName.prefix(24))
+        if link?.partyID == party.id, var invite = link?.driver.invite(isReply: false), !invite.endpoints.isEmpty {
+            // Keep TXT record compact (< 255 bytes per DNS-SD value) so Bonjour never truncates or rejects it.
+            invite.others = []
+            invite.endpoints = Array(invite.endpoints.prefix(3))
+            let encoded = invite.encoded
+            if encoded.utf8.count <= 220 {
+                txt["link"] = encoded
+            }
         }
         listener.service = NWListener.Service(
             name: "MuseJRM-\(String(party.code.prefix(4)))",
@@ -1729,9 +1810,11 @@ final class PartyQueueService {
                       self.resolvingEntryID == nil else { return }
                 if !self.reachesHost(of: partyID) { break }
             }
-            guard let self, !self.reachesHost(of: partyID), !MediaManager.shared.isPlaying,
-                  let next = self.parties.first(where: { $0.id == partyID })?.upNext
-                      .first(where: { $0.id != endedID }) else { return }
+            guard let self, !self.reachesHost(of: partyID), !MediaManager.shared.isPlaying else { return }
+            if let endedID { self.offlineFallbackConsumedIDs.insert(endedID) }
+            guard let next = self.parties.first(where: { $0.id == partyID })?.upNext
+                .first(where: { !self.offlineFallbackConsumedIDs.contains($0.id) }) else { return }
+            self.offlineFallbackConsumedIDs.insert(next.id)
             _ = await self.loadAndPlayEntryLocally(next, in: partyID, downloader: WebMediaDownloader.shared)
         }
         return true
@@ -1799,7 +1882,7 @@ final class PartyQueueService {
         }
     }
 
-    func stopObservingParty() {
+    func stopObservingParty(immediately: Bool = false) {
         participantHeartbeatTask?.cancel()
         participantHeartbeatTask = nil
         guestSyncTask?.cancel()
@@ -1816,12 +1899,17 @@ final class PartyQueueService {
             hostSyncLoopTask = nil
         }
         if let driver = link?.driver {
-            driver.stop()
-            // The goodbye goes out over Bluetooth too.
+            driver.stop(immediately: immediately)
             let host = bluetoothHost, guest = bluetoothGuest
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+            if immediately {
                 host?.stop()
                 guest?.leave(driver)
+            } else {
+                // The goodbye goes out over Bluetooth too.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    host?.stop()
+                    guest?.leave(driver)
+                }
             }
         }
         bluetoothHost = nil
@@ -1856,6 +1944,11 @@ final class PartyQueueService {
         bluetoothGuest?.lookAgain()
     }
 
+    /// Immediately re-evaluates background wakefulness when the app leaves the screen so sockets stay alive cleanly.
+    func appDidEnterBackground() {
+        checkWakefulness()
+    }
+
     /// iOS closed the app in the middle of a Jam: opening it again soon after goes right back in.
     private func rejoinLastJam() {
         guard !hasLookedForLastJam else { return }
@@ -1864,8 +1957,25 @@ final class PartyQueueService {
               let last = UserDefaults.standard.dictionary(forKey: Self.lastJamKey),
               let id = (last["id"] as? String).flatMap(UUID.init(uuidString:)), let at = last["at"] as? TimeInterval,
               Self.shouldRejoin(lastSeen: at, now: Date().timeIntervalSince1970),
-              parties.contains(where: { $0.id == id && $0.isEnded != true }) else { return }
+              let party = parties.first(where: { $0.id == id && $0.isEnded != true }) else { return }
         activePartyID = id
+        if isHost(of: id) {
+            installJamExternalQueueHandlers(for: id)
+        } else {
+            // Brief LAN/Bluetooth scan helps guests rediscover the host's current address after app restart.
+            startBonjourDiscovery()
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(8))
+                guard let self else { return }
+                if let nearby = self.nearbyJams.first(where: { GroupPlaylistService.normalizeCode($0.code) == GroupPlaylistService.normalizeCode(party.code) }),
+                   let linkStr = nearby.link,
+                   let invite = JamInvite(encoded: linkStr),
+                   self.link?.partyID == id {
+                    self.link?.driver.add(invite)
+                }
+                self.stopBonjourDiscovery()
+            }
+        }
         startObservingParty(id: id)
     }
 
@@ -1882,7 +1992,7 @@ final class PartyQueueService {
             setLinkKey(party.linkKey!, partyID: party.id)
         }
         guard let key = party.linkKey, let selfID = JamLinkID.make(from: deviceSenderID) else { return }
-        stopObservingParty()
+        stopObservingParty(immediately: true)
 
         let driver = JamLinkDriver(
             key: key,
@@ -1892,21 +2002,45 @@ final class PartyQueueService {
             sealer: JamSealer(key: key)
         )
         let partyID = party.id
-        // The main queue keeps messages in the order they came.
-        driver.onMessage = { [weak self] body in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.received(body, partyID: partyID) } }
+        // The main queue keeps messages in the order they came; ignore callbacks from any superseded driver.
+        driver.onMessage = { [weak self, weak driver] body in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, let driver, self.link?.driver === driver else { return }
+                    self.received(body, partyID: partyID)
+                }
+            }
         }
         driver.onLive = driver.onMessage
-        driver.onPeersChanged = { [weak self] peers in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.peersChanged(peers, partyID: partyID) } }
+        driver.onPeersChanged = { [weak self, weak driver] peers in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, let driver, self.link?.driver === driver else { return }
+                    self.peersChanged(peers, partyID: partyID)
+                }
+            }
         }
-        driver.onAddressesChanged = { [weak self] in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.addressesChanged(partyID: partyID) } }
+        driver.onAddressesChanged = { [weak self, weak driver] in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, let driver, self.link?.driver === driver else { return }
+                    self.addressesChanged(partyID: partyID)
+                }
+            }
         }
         link = (partyID, driver)
         liveConnectedPartyID = isHost(of: partyID) ? partyID : nil
         driver.shareSongs { [shelf] in shelf.song($0) }
         driver.start(network: linkNetwork, port: Self.jamPort)
+        // Re-seed persisted invite endpoints and ban list so restarts reconnect and kicked peers stay blocked.
+        if let savedInviteStr = party.lastKnownInvite, let savedInvite = JamInvite(encoded: savedInviteStr) {
+            driver.add(savedInvite)
+        }
+        for kicked in party.kickedSenderIDs ?? [] {
+            if let peerID = JamLinkID.make(from: kicked) {
+                driver.remove(peerID)
+            }
+        }
         watchNetwork()
         lastPreparedQueue = nil
         queueChanged(in: partyID)
@@ -1957,6 +2091,7 @@ final class PartyQueueService {
                 guard let self else { return }
                 self.linkNetwork.isOnMobileOnly = !onWiFi
                 self.linkNetwork.router = router
+                self.linkNetwork.pathGeneration &+= 1
                 self.linkNetworkChanged()
             }
         }
@@ -1988,8 +2123,8 @@ final class PartyQueueService {
     }
 
     private func linkNetworkChanged() {
-        // Only needed next to Wi-Fi. Without Wi-Fi the main link already runs over mobile data.
-        linkNetwork.mobileInterface = linkNetwork.isOnMobileOnly ? nil : mobileInterface
+        // Keep the cellular socket open even after Wi-Fi drops so the active cellular NAT mapping is never torn down mid-handoff.
+        linkNetwork.mobileInterface = mobileInterface
         link?.driver.networkChanged(linkNetwork)
     }
 
@@ -2181,7 +2316,7 @@ final class PartyQueueService {
 
     /// Who sent the invite, so the join screen can say their name before the phones are linked.
     nonisolated static func inviteSender(in text: String) -> String? {
-        guard let range = text.range(of: "musicplayer://[^\\s]+", options: .regularExpression),
+        guard let range = text.range(of: "(?:musicplayer|musejrm)://[^\\s]+", options: [.regularExpression, .caseInsensitive]),
               let comps = URLComponents(string: String(text[range])),
               let name = comps.queryItems?.first(where: { $0.name == "from" })?.value, !name.isEmpty else { return nil }
         return name
@@ -2198,6 +2333,16 @@ final class PartyQueueService {
         toPartyID partyID: UUID
     ) {
         guard let idx = parties.firstIndex(where: { $0.id == partyID }) else { return }
+        // Ignore all events from kicked members.
+        if !event.senderID.isEmpty, (parties[idx].kickedSenderIDs ?? []).contains(event.senderID) {
+            return
+        }
+        let knownHostID = parties[idx].hostSenderID
+        let senderIsHost: Bool = {
+            guard let knownHostID, !knownHostID.isEmpty else { return true }
+            return event.senderID == knownHostID
+        }()
+        let senderMayControl = senderIsHost || parties[idx].allowsGuestControls
 
         if event.kind == .enqueueTrack,
            let entry = event.entry,
@@ -2275,11 +2420,13 @@ final class PartyQueueService {
             }
 
         case .setGuestControl:
+            guard senderIsHost else { break }
             if let allow = event.guestsCanControlPlayback {
                 parties[idx].guestsCanControlPlayback = allow
             }
 
         case .kickMember:
+            guard senderIsHost else { break }
             if let victim = event.targetSenderID {
                 var kicked = parties[idx].kickedSenderIDs ?? []
                 if !kicked.contains(victim) { kicked.append(victim) }
@@ -2300,6 +2447,7 @@ final class PartyQueueService {
             }
 
         case .endJam:
+            guard senderIsHost else { break }
             parties[idx].isEnded = true
             if activePartyID == partyID {
                 activePartyID = nil
@@ -2337,6 +2485,8 @@ final class PartyQueueService {
 
         case .removeEntry:
             if let entryID = event.entryID {
+                let isOwnEntry = parties[idx].upNext.first(where: { $0.id == entryID })?.queuedBySenderID == event.senderID
+                guard senderMayControl || isOwnEntry else { break }
                 parties[idx].removedTimestamps[entryID] = max(
                     parties[idx].removedTimestamps[entryID] ?? 0,
                     event.timestamp
@@ -2348,7 +2498,7 @@ final class PartyQueueService {
             }
 
         case .startPlaybackEntry:
-            guard let entryID = event.entryID else { break }
+            guard senderMayControl, let entryID = event.entryID else { break }
             parties[idx].consumedEntryIDs[entryID] = max(parties[idx].consumedEntryIDs[entryID] ?? 0, event.timestamp)
             if let previousPlaying = parties[idx].nowPlayingEntry, previousPlaying.id != entryID {
                 if !parties[idx].playedHistory.contains(where: { $0.id == previousPlaying.id }) {
@@ -2361,6 +2511,8 @@ final class PartyQueueService {
             if let foundIdx = parties[idx].upNext.firstIndex(where: { $0.id == entryID }) {
                 let target = parties[idx].upNext.remove(at: foundIdx)
                 parties[idx].nowPlayingEntry = target
+            } else if let fallbackEntry = event.entry {
+                parties[idx].nowPlayingEntry = fallbackEntry
             }
             if let state = event.playbackState {
                 parties[idx].livePlayback = state
@@ -2371,7 +2523,7 @@ final class PartyQueueService {
                         if let entry = parties[idx].nowPlayingEntry {
                             Task {
                                 _ = await self.loadAndPlayEntryLocally(entry, in: partyID, downloader: WebMediaDownloader.shared)
-                                await self.broadcastHostPlaybackState(for: partyID)
+                                await self.broadcastHostPlaybackState(for: partyID, force: true)
                             }
                         }
                     } else {
@@ -2381,12 +2533,14 @@ final class PartyQueueService {
             }
 
         case .playbackSync:
+            guard senderIsHost else { break }
             if let nowEntry = event.nowPlayingEntry {
                 parties[idx].nowPlayingEntry = nowEntry
             }
             if let state = event.playbackState {
                 let currentUpdated = parties[idx].livePlayback?.updatedAt ?? 0
-                if state.updatedAt >= currentUpdated - 0.5 {
+                let hostChangedTrack = parties[idx].livePlayback?.entryID != state.entryID
+                if hostChangedTrack || state.updatedAt >= currentUpdated - 0.5 {
                     parties[idx].livePlayback = state
                     let updatedParty = parties[idx]
                     if event.senderID != deviceSenderID && activePartyID == partyID && !isHost(of: partyID) {
@@ -2424,6 +2578,7 @@ final class PartyQueueService {
             parties[idx].playedHistory.removeAll()
 
         case .reorderBlendEntries:
+            guard senderMayControl else { break }
             if let orderedIDs = event.orderedEntryIDs, !orderedIDs.isEmpty {
                 let orderMap = Dictionary(
                     orderedIDs.enumerated().map { ($1, $0) },
@@ -2525,10 +2680,14 @@ final class PartyQueueService {
         return trimmed.isEmpty ? UIDevice.current.name : trimmed
     }
 
-    private func normalizedComparable(_ text: String) -> String {
+    nonisolated static func normalizedComparable(_ text: String) -> String {
         text.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
             .lowercased()
-            .replacingOccurrences(of: "[^a-z0-9]", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "[^\\p{L}\\p{N}]", with: "", options: .regularExpression)
+    }
+
+    private func normalizedComparable(_ text: String) -> String {
+        Self.normalizedComparable(text)
     }
 
     private var persistenceFileURL: URL {

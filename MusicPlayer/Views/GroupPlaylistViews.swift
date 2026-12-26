@@ -1,3 +1,4 @@
+import MessageUI
 import SwiftUI
 import UIKit
 
@@ -36,14 +37,14 @@ struct CreateGroupPlaylistSheet: View {
                                 ProgressView()
                                     .padding(.trailing, 6)
                             }
-                            Label("Create Live Group Playlist", systemImage: "person.2.wave.2.fill")
+                            Label("Create Group Playlist", systemImage: "person.2.wave.2.fill")
                                 .fontWeight(.semibold)
                             Spacer()
                         }
                     }
                     .disabled(isCreating)
                 } footer: {
-                    Text("You will receive an easy 8-character Group Code and Invite Link to share with friends. Anyone in the group can add or remove songs live.")
+                    Text("Syncs with friends directly through Messages — zero servers, zero limits. Set up the 1-time Shortcuts rule inside the playlist so incoming updates apply automatically.")
                 }
             }
             .applyAppTheme()
@@ -77,8 +78,8 @@ struct JoinGroupPlaylistSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Paste Code (XXXX-XXXX) or Invite Link", text: $inviteInput)
-                        .textInputAutocapitalization(.characters)
+                    TextField("Paste Code, Invite Link, or Sync Message", text: $inviteInput)
+                        .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
                     HStack {
@@ -109,9 +110,9 @@ struct JoinGroupPlaylistSheet: View {
 
                     TextField("Your name (shown to friends)", text: $groupService.userDisplayName)
                 } header: {
-                    Text("Group Code or Link")
+                    Text("Group Code, Link, or Sync Message")
                 } footer: {
-                    Text("Paste the 8-character code, musicplayer:// invite link, or the full invite text shared by your friend.")
+                    Text("Paste the 8-character code, invite link, or any Messages sync update (MJRM1...) from a friend.")
                 }
 
                 if let err = groupService.lastSyncError {
@@ -173,6 +174,9 @@ struct GroupPlaylistDetailView: View {
 
     @State private var showAddSongsSheet = false
     @State private var showMessagesSheet = false
+    @State private var showShortcutsSetupSheet = false
+    @State private var pendingOutgoingPayload: GroupOutgoingSyncPayload?
+    @State private var shareFileItem: GroupOutgoingSyncPayload?
     @State private var showRenameAlert = false
     @State private var renameText = ""
     @State private var showEditNicknameAlert = false
@@ -184,8 +188,17 @@ struct GroupPlaylistDetailView: View {
         groupService.groups.first(where: { $0.id == groupID })
     }
 
-    private var isLiveConnected: Bool {
-        groupService.liveConnectedGroupID == groupID
+    private func sendUpdate(for group: GroupPlaylist, fullSnapshot: Bool = false) {
+        guard let payload = groupService.prepareOutgoingSync(for: group.id, includeFullSnapshot: fullSnapshot) else { return }
+        if payload.isLarge, payload.fileURL != nil {
+            shareFileItem = payload
+        } else if MFMessageComposeViewController.canSendText() {
+            pendingOutgoingPayload = payload
+        } else {
+            UIPasteboard.general.string = payload.text
+            groupService.markOutgoingEventsSent(payload.eventIDs, for: group.id)
+            copiedFeedback = "Copied sync message — paste it in your group chat"
+        }
     }
 
     var body: some View {
@@ -193,21 +206,27 @@ struct GroupPlaylistDetailView: View {
 
         Group {
             if let group {
+                let unsentCount = group.pendingOutbox.count
+                let badgeColor: Color = group.isOutOfSync ? .orange : (unsentCount > 0 ? .blue : .green)
+                let badgeText: String = group.isOutOfSync
+                    ? "Out of Sync"
+                    : (unsentCount > 0 ? "\(unsentCount) Unsent" : "Messages Sync")
+
                 List {
                     Section {
                         VStack(alignment: .leading, spacing: 14) {
                             HStack(spacing: 8) {
                                 HStack(spacing: 5) {
                                     Circle()
-                                        .fill(isLiveConnected ? Color.green : Color.orange)
+                                        .fill(badgeColor)
                                         .frame(width: 8, height: 8)
-                                    Text(isLiveConnected ? "Live" : "Syncing…")
+                                    Text(badgeText)
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(isLiveConnected ? .green : .orange)
+                                        .foregroundStyle(badgeColor)
                                 }
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
-                                .background((isLiveConnected ? Color.green : Color.orange).opacity(0.14), in: Capsule())
+                                .background(badgeColor.opacity(0.14), in: Capsule())
 
                                 if !group.knownMembers.isEmpty {
                                     Text("\(group.knownMembers.count) \(group.knownMembers.count == 1 ? "member" : "members")")
@@ -230,6 +249,36 @@ struct GroupPlaylistDetailView: View {
                                     .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
+                            }
+
+                            if unsentCount > 0 || group.isOutOfSync {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(
+                                        group.isOutOfSync
+                                            ? "A friend's update arrived out of order. Share a Full Sync so everyone matches."
+                                            : "You have \(unsentCount) unsent \(unsentCount == 1 ? "change" : "changes"). Send one text to update everyone."
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            sendUpdate(for: group, fullSnapshot: group.isOutOfSync)
+                                        } label: {
+                                            Label(
+                                                group.isOutOfSync ? "Send Full Sync" : "Send to Group in Messages",
+                                                systemImage: "message.fill"
+                                            )
+                                            .font(.caption.weight(.bold))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 4)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(group.isOutOfSync ? .orange : .green)
+                                    }
+                                }
+                                .padding(10)
+                                .background(badgeColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
 
                             HStack(spacing: 10) {
@@ -267,9 +316,21 @@ struct GroupPlaylistDetailView: View {
                                 .buttonStyle(.bordered)
                             }
 
-                            HStack(spacing: 10) {
-                                ShareLink(item: group.shareMessage) {
-                                    Label("Invite Friends", systemImage: "square.and.arrow.up")
+                            HStack(spacing: 8) {
+                                Button {
+                                    sendUpdate(for: group, fullSnapshot: true)
+                                } label: {
+                                    Label("Share Sync", systemImage: "message.badge.waveform")
+                                        .font(.caption.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 2)
+                                }
+                                .buttonStyle(.bordered)
+
+                                Button {
+                                    showShortcutsSetupSheet = true
+                                } label: {
+                                    Label("Auto-Sync", systemImage: "bolt.horizontal.circle")
                                         .font(.caption.weight(.semibold))
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 2)
@@ -279,13 +340,13 @@ struct GroupPlaylistDetailView: View {
                                 Button {
                                     showMessagesSheet = true
                                 } label: {
-                                    HStack(spacing: 5) {
-                                        Label("Messages", systemImage: "bubble.left.and.bubble.right")
+                                    HStack(spacing: 4) {
+                                        Label("Notes", systemImage: "bubble.left.and.bubble.right")
                                             .font(.caption.weight(.semibold))
                                         if !group.messages.isEmpty {
                                             Text("\(group.messages.count)")
                                                 .font(.caption2.weight(.bold).monospacedDigit())
-                                                .padding(.horizontal, 6)
+                                                .padding(.horizontal, 5)
                                                 .padding(.vertical, 1)
                                                 .background(Color.accentColor.opacity(0.2), in: Capsule())
                                         }
@@ -356,10 +417,29 @@ struct GroupPlaylistDetailView: View {
 
                         Menu {
                             Button {
-                                Task { await groupService.refreshGroup(id: group.id) }
+                                sendUpdate(for: group, fullSnapshot: true)
                             } label: {
-                                Label("Sync Now", systemImage: "arrow.clockwise")
+                                Label("Send Full Playlist Sync", systemImage: "message.fill")
                             }
+
+                            Button {
+                                if let clip = UIPasteboard.general.string {
+                                    let res = groupService.ingestSyncText(clip)
+                                    copiedFeedback = res.appliedCount > 0
+                                        ? "Applied update from clipboard!"
+                                        : "No MuseJRM sync code found in clipboard."
+                                }
+                            } label: {
+                                Label("Paste Update from Messages", systemImage: "doc.on.clipboard")
+                            }
+
+                            Button {
+                                showShortcutsSetupSheet = true
+                            } label: {
+                                Label("Auto-Sync Shortcuts Setup", systemImage: "bolt.horizontal.circle")
+                            }
+
+                            Divider()
 
                             Button {
                                 renameText = group.name
@@ -415,6 +495,28 @@ struct GroupPlaylistDetailView: View {
         .sheet(isPresented: $showMessagesSheet) {
             CollabMessagesSheet(groupID: groupID) { _ in
                 showAddSongsSheet = true
+            }
+        }
+        .sheet(isPresented: $showShortcutsSetupSheet) {
+            GroupShortcutsSetupSheet()
+        }
+        .sheet(item: $pendingOutgoingPayload) { payload in
+            GroupMessageComposer(text: payload.text) { sent in
+                pendingOutgoingPayload = nil
+                if sent {
+                    groupService.markOutgoingEventsSent(payload.eventIDs, for: payload.groupID)
+                    copiedFeedback = "Sent update to group!"
+                }
+            }
+            .ignoresSafeArea()
+        }
+        .sheet(item: $shareFileItem) { payload in
+            GroupShareActivitySheet(items: payload.fileURL.map { [$0 as Any] } ?? [payload.text as Any]) { completed in
+                shareFileItem = nil
+                if completed {
+                    groupService.markOutgoingEventsSent(payload.eventIDs, for: payload.groupID)
+                    copiedFeedback = "Shared full playlist sync!"
+                }
             }
         }
         .alert("Rename Group Playlist", isPresented: $showRenameAlert) {
@@ -839,7 +941,7 @@ struct CollaborativeAddSongsSheet: View {
                                         sendLabel(alreadySent: alreadySent)
                                     }
                                     .buttonStyle(.plain)
-                                    .disabled(jamStyle && alreadySent)
+                                    .disabled(alreadySent)
                                 }
                             }
                         }
@@ -994,7 +1096,7 @@ struct CollaborativeAddSongsSheet: View {
                                         sendLabel(alreadySent: alreadySent)
                                     }
                                     .buttonStyle(.plain)
-                                    .disabled(jamStyle && alreadySent)
+                                    .disabled(alreadySent)
                                 }
                             }
                             .listStyle(.plain)
@@ -1155,5 +1257,134 @@ struct SearchHistoryDropdownView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 0.8)
         )
+    }
+}
+
+private struct GroupMessageComposer: UIViewControllerRepresentable {
+    let text: String
+    let onDone: (_ sent: Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onDone: onDone) }
+
+    func makeUIViewController(context: Context) -> MFMessageComposeViewController {
+        let controller = MFMessageComposeViewController()
+        controller.body = text
+        controller.messageComposeDelegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: MFMessageComposeViewController, context: Context) {}
+
+    final class Coordinator: NSObject, MFMessageComposeViewControllerDelegate {
+        let onDone: (Bool) -> Void
+        init(onDone: @escaping (Bool) -> Void) { self.onDone = onDone }
+
+        func messageComposeViewController(
+            _ controller: MFMessageComposeViewController,
+            didFinishWith result: MessageComposeResult
+        ) {
+            onDone(result == .sent)
+        }
+    }
+}
+
+private struct GroupShareActivitySheet: UIViewControllerRepresentable {
+    let items: [Any]
+    let onDone: (_ completed: Bool) -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        vc.completionWithItemsHandler = { _, completed, _, _ in
+            onDone(completed)
+        }
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+struct GroupShortcutsSetupSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var copiedTrigger = false
+
+    private let steps: [(number: String, title: String, detail: String)] = [
+        ("1", "Open Apple Shortcuts → Automation", "Tap the + button in the top-right corner and choose Message."),
+        ("2", "Set Message Contains to MJRM1.", "Leave Sender blank (or pick your group chat) and select Run Immediately so it runs silently in the background."),
+        ("3", "Add MuseJRM's Action", "Tap New Blank Automation → Add Action → search MuseJRM → choose \"Import Group Playlist Update\"."),
+        ("4", "Pass Shortcut Input", "Tap Message Text → choose Shortcut Input → tap Done. Every future sync text updates your Group Playlist automatically!")
+    ]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Zero Servers, Zero Limits", systemImage: "bolt.horizontal.circle.fill")
+                            .font(.headline)
+                            .foregroundStyle(.green)
+                        Text("Group Playlists sync directly through Messages. Set up this 30-second rule once and incoming song updates apply silently in the background — even with your phone locked.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("One-Time Setup") {
+                    ForEach(steps, id: \.number) { step in
+                        HStack(alignment: .top, spacing: 12) {
+                            Text(step.number)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 24, height: 24)
+                                .background(Color.green, in: Circle())
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(step.title)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(step.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+
+                Section {
+                    Button {
+                        UIPasteboard.general.string = GroupSyncCodec.prefix
+                        copiedTrigger = true
+                    } label: {
+                        HStack {
+                            Label(copiedTrigger ? "Copied \"MJRM1.\"" : "Copy Trigger Text (MJRM1.)", systemImage: copiedTrigger ? "checkmark.circle.fill" : "doc.on.doc")
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                    }
+                    .tint(copiedTrigger ? .green : .accentColor)
+
+                    Button {
+                        if let url = URL(string: "shortcuts://") {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        HStack {
+                            Label("Open Shortcuts App", systemImage: "arrow.up.forward.app")
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                    }
+                } footer: {
+                    Text("Friends who haven't set up the rule yet can still tap Paste Update inside the Group Playlist anytime.")
+                }
+            }
+            .applyAppTheme()
+            .navigationTitle("Auto-Sync Setup")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
     }
 }

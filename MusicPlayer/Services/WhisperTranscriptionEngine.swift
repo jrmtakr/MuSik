@@ -380,8 +380,19 @@ actor WhisperTranscriptionEngine {
         }
         // Several steps ask for the same song at about the same time (identifying it, choosing lyrics, timing
         // words). One already listening to enough of it is shared instead of starting the speech model again.
-        if let cacheKey, let running = inFlightTranscripts[cacheKey], running.seconds >= maxSeconds - 0.5 {
-            guard let summary = await running.task.value else { return nil }
+        // Ref-counting ensures that if every waiting caller cancels (e.g. user skipped), the underlying job cancels too.
+        if let cacheKey, var running = inFlightTranscripts[cacheKey], running.seconds >= maxSeconds - 0.5 {
+            running.refCount += 1
+            inFlightTranscripts[cacheKey] = running
+            let summary = await withTaskCancellationHandler {
+                await running.task.value
+            } onCancel: {
+                Task { await WhisperTranscriptionEngine.shared.releaseInFlight(cacheKey: cacheKey) }
+            }
+            if !Task.isCancelled {
+                releaseInFlight(cacheKey: cacheKey, cancelIfZero: false)
+            }
+            guard !Task.isCancelled, let summary else { return nil }
             return Self.trimmed(summary, to: maxSeconds)
         }
         // Listen to the whole song once (when it isn't very long), even if only the start was asked for: the rest
@@ -402,10 +413,20 @@ actor WhisperTranscriptionEngine {
                 onProgress: onProgress
             )
         }
-        if let cacheKey { inFlightTranscripts[cacheKey] = (runSeconds, task) }
-        let fresh = await task.value
+        if let cacheKey { inFlightTranscripts[cacheKey] = (runSeconds, task, 1) }
+        let fresh = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            if let cacheKey {
+                Task { await WhisperTranscriptionEngine.shared.releaseInFlight(cacheKey: cacheKey) }
+            } else {
+                task.cancel()
+            }
+        }
         if let cacheKey {
-            inFlightTranscripts[cacheKey] = nil
+            if !Task.isCancelled {
+                releaseInFlight(cacheKey: cacheKey, cancelIfZero: false)
+            }
             if let fresh {
                 if recentTranscripts.count >= 6, let oldest = recentTranscripts.min(by: { $0.value.storedAt < $1.value.storedAt })?.key {
                     recentTranscripts[oldest] = nil
@@ -417,7 +438,18 @@ actor WhisperTranscriptionEngine {
         return fresh.map { Self.trimmed($0, to: maxSeconds) }
     }
 
-    private var inFlightTranscripts: [String: (seconds: Double, task: Task<TranscriptionSummary?, Never>)] = [:]
+    private func releaseInFlight(cacheKey: String, cancelIfZero: Bool = true) {
+        guard var running = inFlightTranscripts[cacheKey] else { return }
+        running.refCount -= 1
+        if running.refCount <= 0 {
+            inFlightTranscripts[cacheKey] = nil
+            if cancelIfZero { running.task.cancel() }
+        } else {
+            inFlightTranscripts[cacheKey] = running
+        }
+    }
+
+    private var inFlightTranscripts: [String: (seconds: Double, task: Task<TranscriptionSummary?, Never>, refCount: Int)] = [:]
 
     /// Only the words in the first `maxSeconds`.
     static func trimmed(_ summary: TranscriptionSummary, to maxSeconds: Double) -> TranscriptionSummary {
@@ -456,7 +488,15 @@ actor WhisperTranscriptionEngine {
     ) async -> TranscriptionSummary? {
         // One song is listened to at a time, the playing song first: skipping through several songs used to listen
         // to all of them at once, and the song left playing waited minutes behind the skipped ones.
-        await AnalysisGate.shared.acquire(path: fileURL.path)
+        // Ensure model is loaded before grabbing the gate so a long initial download/compile never starves other jobs.
+        guard !Task.isCancelled, let kit = await ensureLoaded(allowDownload: allowDownload) else {
+            return nil
+        }
+        let acquired = await AnalysisGate.shared.acquire(path: fileURL.path)
+        guard acquired, !Task.isCancelled else {
+            if acquired { await AnalysisGate.shared.release() }
+            return nil
+        }
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
         activeTranscriptions += 1
@@ -478,22 +518,24 @@ actor WhisperTranscriptionEngine {
             }
         }
 
-        guard let kit = await ensureLoaded(allowDownload: allowDownload) else {
-            return nil
-        }
         // Listen to the singing alone when the vocal separation model is available; otherwise the full mix with
         // the existing voice-band enhancement, exactly as before.
         let pcm: (samples: [Float], durationSeconds: Double)
-        if let vocals = await VocalSeparator.shared.vocals16k(from: prepared.url, maxSeconds: maxSeconds),
+        let usedSeparatedVocals: Bool
+        if let vocals = await VocalSeparator.shared.vocals16k(from: prepared.url, maxSeconds: maxSeconds, cacheKeyURL: fileURL),
            vocals.count > WhisperKit.sampleRate * 2 {
             pcm = (vocals, Double(vocals.count) / Double(WhisperKit.sampleRate))
+            usedSeparatedVocals = true
         } else {
-            guard let mixed = await Self.extract16kVocalEnhancedPCM(from: prepared.url, maxSeconds: maxSeconds),
+            guard !Task.isCancelled,
+                  let mixed = await Self.extract16kVocalEnhancedPCM(from: prepared.url, maxSeconds: maxSeconds),
                   !mixed.samples.isEmpty else {
                 return nil
             }
             pcm = mixed
+            usedSeparatedVocals = false
         }
+        guard !Task.isCancelled else { return nil }
 
         let totalSec = pcm.durationSeconds
         let totalChunks = max(1, Int(ceil(totalSec / 30.0)))
@@ -584,6 +626,11 @@ actor WhisperTranscriptionEngine {
                 var previous: [String] = []
                 for (index, slice) in slices.enumerated() {
                     guard !Task.isCancelled else { break }
+                    // Skip pure-silence separated vocal slices (instrumental intros/breaks/outros) in 0ms.
+                    if usedSeparatedVocals && Self.rms(pcm.samples, slice.start, slice.end) < 0.004 {
+                        onProgress?(min(totalChunks, index + 1), totalChunks, totalSec)
+                        continue
+                    }
                     var windowOptions = sliceOptions
                     windowOptions.promptTokens = hintTokens(previous: previous)
                     previous = []
@@ -603,8 +650,12 @@ actor WhisperTranscriptionEngine {
                     onProgress?(min(totalChunks, index + 1), totalChunks, totalSec)
                 }
             } else {
-                var arrays = slices.map { Array(pcm.samples[$0.start..<$0.end]) }
-                let windowOptions: [DecodingOptions?] = slices.map { slice in
+                let activeSlices: [TranscriptionSlice] = usedSeparatedVocals
+                    ? slices.filter { Self.rms(pcm.samples, $0.start, $0.end) >= 0.004 }
+                    : slices
+                let effectiveSlices = activeSlices.isEmpty ? slices : activeSlices
+                var arrays = effectiveSlices.map { Array(pcm.samples[$0.start..<$0.end]) }
+                let windowOptions: [DecodingOptions?] = effectiveSlices.map { slice in
                     var own = sliceOptions
                     own.promptTokens = hintTokens(
                         previous: LyricHint.previousLines(hintLines, before: Double(slice.start) / Double(sampleRate))
@@ -621,19 +672,20 @@ actor WhisperTranscriptionEngine {
                     }
                 )
                 arrays.removeAll(keepingCapacity: false)
-                for (index, outcome) in outcomes.enumerated() where index < slices.count {
+                for (index, outcome) in outcomes.enumerated() where index < effectiveSlices.count {
+                    guard !Task.isCancelled else { break }
                     var heardResults: [TranscriptionResult]?
                     if case .success(let results) = outcome {
                         heardResults = results
                     } else {
                         // A part that fails is tried once more, or that half minute would have no words.
                         heardResults = try? await kit.transcribe(
-                            audioArray: Array(pcm.samples[slices[index].start..<slices[index].end]),
+                            audioArray: Array(pcm.samples[effectiveSlices[index].start..<effectiveSlices[index].end]),
                             decodeOptions: windowOptions[index] ?? sliceOptions,
                             callback: { _ in !Task.isCancelled }
                         )
                     }
-                    if let heardResults { store(heardResults, slice: slices[index], hint: windowOptions[index]?.promptTokens) }
+                    if let heardResults { store(heardResults, slice: effectiveSlices[index], hint: windowOptions[index]?.promptTokens) }
                 }
             }
             guard !sliceResultSets.isEmpty else { return nil }
@@ -1491,21 +1543,45 @@ actor WhisperTranscriptionEngine {
 
 
 /// Lets one song be listened to (vocals separated and transcribed) at a time. When several wait, the song that is
-/// playing goes next; the others follow in the order they asked.
+/// playing goes next; cancelled tasks drop out immediately instead of piling up behind skipped songs.
 actor AnalysisGate {
     static let shared = AnalysisGate()
 
-    private var busy = false
-    private var waiters: [(path: String, resume: CheckedContinuation<Void, Never>)] = []
+    private struct Waiter {
+        let id: UUID
+        let path: String
+        let resume: CheckedContinuation<Bool, Never>
+    }
 
-    func acquire(path: String) async {
+    private var busy = false
+    private var waiters: [Waiter] = []
+
+    /// Acquires the analysis slot. Returns `false` if the calling task was cancelled while waiting.
+    @discardableResult
+    func acquire(path: String) async -> Bool {
+        if Task.isCancelled { return false }
         guard busy else {
             busy = true
-            return
+            return true
         }
-        await withCheckedContinuation { continuation in
-            waiters.append((path, continuation))
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                } else {
+                    waiters.append(Waiter(id: id, path: path, resume: continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
         }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let idx = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let removed = waiters.remove(at: idx)
+        removed.resume.resume(returning: false)
     }
 
     func release() async {
@@ -1516,7 +1592,7 @@ actor AnalysisGate {
         let playing = await MainActor.run { MediaManager.shared.currentItem?.fileURL.path }
         let index = Self.nextIndex(waiting: waiters.map(\.path), playing: playing)
         let next = waiters.remove(at: index)
-        next.resume.resume()
+        next.resume.resume(returning: true)
     }
 
     /// The waiting song to run next: the playing one if it is waiting, otherwise the first to ask.

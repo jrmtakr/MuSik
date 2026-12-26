@@ -73,6 +73,7 @@ struct JoinPartyQueueSheet: View {
 
     @State private var inviteInput = ""
     @State private var isJoining = false
+    @State private var showQRScanner = false
 
     private var parsedPreview: (code: String, name: String?)? {
         GroupPlaylistService.parseInviteInput(inviteInput)
@@ -138,10 +139,19 @@ struct JoinPartyQueueSheet: View {
                                 inviteInput = clip.trimmingCharacters(in: .whitespacesAndNewlines)
                             }
                         } label: {
-                            Label("Paste from Clipboard", systemImage: "doc.on.clipboard")
+                            Label("Paste", systemImage: "doc.on.clipboard")
                                 .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
+
+                        Button {
+                            showQRScanner = true
+                        } label: {
+                            Label("Scan QR", systemImage: "qrcode.viewfinder")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.green)
 
                         Spacer()
 
@@ -214,6 +224,20 @@ struct JoinPartyQueueSheet: View {
             }
             .onDisappear {
                 partyService.stopBonjourDiscovery()
+            }
+            .sheet(isPresented: $showQRScanner) {
+                JamQRScannerSheet { scanned in
+                    inviteInput = scanned
+                    isJoining = true
+                    Task {
+                        let joined = await partyService.joinParty(input: scanned)
+                        isJoining = false
+                        if let joined {
+                            dismiss()
+                            onJoined?(joined.id)
+                        }
+                    }
+                }
             }
         }
     }

@@ -40,11 +40,33 @@ final class ImportKeepAlive {
         (hasLoadedTrack && !isOtherAudioPlaying) ? [] : [.mixWithOthers]
     }
 
+    /// Silent keep-alive audio must NEVER run when a track is loaded and paused (unless a Jam is
+    /// actively loading the next synced song), because playing an `AVAudioPlayer` on a non-mixing
+    /// `.playback` session flips iOS Lock Screen / Control Center to the "playing" two-lines (`||`)
+    /// icon while the song is actually paused. When music is already playing, real audio keeps the app awake.
+    nonisolated static func shouldRunSilentKeepAlive(
+        hasLoadedTrack: Bool,
+        isPlaying: Bool,
+        isWaitingForJamSong: Bool
+    ) -> Bool {
+        if isWaitingForJamSong { return true }
+        if isPlaying { return false }
+        if hasLoadedTrack { return false }
+        return true
+    }
+
     func start() {
         guard Self.isEnabled, player == nil else { return }
-        // Never spin up silent audio keep-alive while MuseJRM is playing, interrupted by Siri/calls,
-        // recovering from a route/config change, or transitioning between tracks.
+        // Never spin up silent audio keep-alive while MuseJRM is playing, paused with a loaded track,
+        // interrupted by Siri/calls, recovering from a route/config change, or transitioning between tracks.
         guard !MediaManager.shared.isPlaybackTransitioningOrInterrupted else { return }
+        guard Self.shouldRunSilentKeepAlive(
+            hasLoadedTrack: MediaManager.shared.currentItem != nil,
+            isPlaying: MediaManager.shared.isPlaying,
+            isWaitingForJamSong: PartyQueueService.shared.isWaitingForSong
+        ) else {
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         do {
             let options = Self.audioSessionOptions(
@@ -172,9 +194,11 @@ final class BackgroundWorkCoordinator {
     private init() {}
 
     var hasActiveCacheOrAnalysis: Bool {
-        PlaylistImportManager.shared.hasActiveBackgroundWork
+        let songIDRunnable = SongIdentificationService.shared.hasPendingWork
+            && !SongIdentificationService.shared.isPausedForHeat
+        return PlaylistImportManager.shared.hasActiveBackgroundWork
             || WebMediaDownloader.shared.hasPendingWork
-            || SongIdentificationService.shared.hasPendingWork
+            || songIDRunnable
             || WholeSongAIService.shared.activeTrackPath != nil
             || MediaManager.shared.convertingItemID != nil
             // Downloading or preparing the speech model: keep the app awake so preparing (about 2 minutes) can
@@ -275,10 +299,15 @@ final class BackgroundWorkCoordinator {
         }
 
         beginBackgroundAssertionIfNeeded()
-        if !MediaManager.shared.isPlaybackTransitioningOrInterrupted {
+        let allowSilentKeepAlive = ImportKeepAlive.shouldRunSilentKeepAlive(
+            hasLoadedTrack: MediaManager.shared.currentItem != nil,
+            isPlaying: MediaManager.shared.isPlaying,
+            isWaitingForJamSong: PartyQueueService.shared.isWaitingForSong
+        )
+        if allowSilentKeepAlive && !MediaManager.shared.isPlaybackTransitioningOrInterrupted {
             ImportKeepAlive.shared.start()
         } else {
-            ImportKeepAlive.shared.stop(preservingPlaybackSession: true)
+            ImportKeepAlive.shared.stop(preservingPlaybackSession: MediaManager.shared.currentItem != nil)
         }
         scheduleBGProcessingTaskIfNeeded()
     }

@@ -3,77 +3,8 @@ import UIKit
 import XCTest
 @testable import MusicPlayer
 
-/// Stands in for the ntfy.sh relay so these tests never post to the real one.
-/// Whatever the app publishes is stored and served back on the next poll, like the real relay does.
-private final class FakeRelayProtocol: URLProtocol {
-    private static let lock = NSLock()
-    private static var storage: [String: [String]] = [:]
-
-    static func reset() {
-        lock.lock(); defer { lock.unlock() }
-        storage.removeAll()
-    }
-
-    static func messages(topic: String) -> [String] {
-        lock.lock(); defer { lock.unlock() }
-        return storage[topic] ?? []
-    }
-
-    static func append(_ message: String, topic: String) {
-        lock.lock(); defer { lock.unlock() }
-        storage[topic, default: []].append(message)
-    }
-
-    override class func canInit(with request: URLRequest) -> Bool {
-        request.url?.host == "ntfy.sh" && ["http", "https"].contains(request.url?.scheme ?? "")
-    }
-
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-
-    override func startLoading() {
-        guard let url = request.url else { return }
-        let topic = url.pathComponents.dropFirst().first ?? ""
-        var responseBody = Data()
-        if request.httpMethod == "POST" {
-            Self.append(String(decoding: Self.readBody(of: request), as: UTF8.self), topic: topic)
-        } else {
-            let lines = Self.messages(topic: topic).compactMap { message -> String? in
-                let envelope: [String: Any] = [
-                    "event": "message",
-                    "time": Int(Date().timeIntervalSince1970),
-                    "message": message
-                ]
-                guard let data = try? JSONSerialization.data(withJSONObject: envelope) else { return nil }
-                return String(decoding: data, as: UTF8.self)
-            }
-            responseBody = Data(lines.joined(separator: "\n").utf8)
-        }
-        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: responseBody)
-        client?.urlProtocolDidFinishLoading(self)
-    }
-
-    override func stopLoading() {}
-
-    private static func readBody(of request: URLRequest) -> Data {
-        if let body = request.httpBody { return body }
-        guard let stream = request.httpBodyStream else { return Data() }
-        stream.open()
-        defer { stream.close() }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let count = stream.read(&buffer, maxLength: buffer.count)
-            guard count > 0 else { break }
-            data.append(contentsOf: buffer[0..<count])
-        }
-        return data
-    }
-}
-
-/// Adding a song to a Jam or a Group Playlist used to abort the app: the clean-up step at the end of
-/// `applyEvent` read the observed array from inside a closure that was mutating it.
+/// End-to-end tests for Jams (serverless peer-to-peer), Group Playlists (Messages + Shortcuts sync),
+/// paused Lock Screen keep-alive, and AI analysis gate cancellation.
 @MainActor
 final class CollabQueueTests: XCTestCase {
     private var savedParties: [PartyQueueSession] = []
@@ -84,8 +15,6 @@ final class CollabQueueTests: XCTestCase {
     private var groups: GroupPlaylistService { GroupPlaylistService.shared }
 
     override func setUp() async throws {
-        FakeRelayProtocol.reset()
-        URLProtocol.registerClass(FakeRelayProtocol.self)
         savedParties = jams.parties
         savedGroups = groups.groups
         savedActivePartyID = jams.activePartyID
@@ -93,14 +22,11 @@ final class CollabQueueTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        jams.stopObservingParty()
+        jams.stopObservingParty(immediately: true)
         groups.stopObservingGroup()
-        // Let any publish that is still in flight reach the fake relay, not the real one.
-        try await Task.sleep(for: .milliseconds(300))
         jams.parties = savedParties
         groups.groups = savedGroups
         jams.activePartyID = savedActivePartyID
-        URLProtocol.unregisterClass(FakeRelayProtocol.self)
     }
 
     // MARK: - Helpers
@@ -147,13 +73,6 @@ final class CollabQueueTests: XCTestCase {
         )
     }
 
-    private func waitForMessages(_ count: Int, topic: String) async throws {
-        for _ in 0..<100 where FakeRelayProtocol.messages(topic: topic).count < count {
-            try await Task.sleep(for: .milliseconds(50))
-        }
-        XCTAssertGreaterThanOrEqual(FakeRelayProtocol.messages(topic: topic).count, count)
-    }
-
     private func localItem() -> MediaItem {
         let item = MediaItem(
             id: UUID(),
@@ -163,9 +82,45 @@ final class CollabQueueTests: XCTestCase {
             durationSeconds: 180,
             artist: "Test Artist"
         )
-        // A known video ID keeps the add from starting an online lookup.
         MediaManager.shared.setSourceVideoID("vid-local", for: item)
         return item
+    }
+
+    private func waitUntil(_ done: () -> Bool) async throws {
+        for _ in 0..<100 where !done() { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertTrue(done())
+    }
+
+    private func friendSends(_ event: [String: Any], to id: UUID, senderID: String = "friend") throws {
+        let all: [String: Any] = [
+            "id": UUID().uuidString,
+            "senderID": senderID,
+            "senderName": "Friend",
+            "timestamp": Date().timeIntervalSince1970
+        ]
+        let data = try JSONSerialization.data(withJSONObject: all.merging(event) { $1 })
+        jams.receiveForTesting(data, partyID: id)
+    }
+
+    // MARK: - Paused Lock Screen Keep-Alive Fix
+
+    func testPausedLockScreenNeverRunsSilentKeepAlive() {
+        XCTAssertFalse(
+            ImportKeepAlive.shouldRunSilentKeepAlive(hasLoadedTrack: true, isPlaying: false, isWaitingForJamSong: false),
+            "Silent keep-alive must NEVER run when a song is loaded and paused, or iOS Lock Screen shows ||"
+        )
+        XCTAssertFalse(
+            ImportKeepAlive.shouldRunSilentKeepAlive(hasLoadedTrack: true, isPlaying: true, isWaitingForJamSong: false),
+            "Active music playback already keeps the app alive without silent audio"
+        )
+        XCTAssertTrue(
+            ImportKeepAlive.shouldRunSilentKeepAlive(hasLoadedTrack: true, isPlaying: false, isWaitingForJamSong: true),
+            "Waiting for the next Jam track on a locked phone may run silent keep-alive"
+        )
+        XCTAssertTrue(
+            ImportKeepAlive.shouldRunSilentKeepAlive(hasLoadedTrack: false, isPlaying: false, isWaitingForJamSong: false),
+            "Background imports with no track loaded may run silent keep-alive"
+        )
     }
 
     // MARK: - Jam
@@ -212,30 +167,12 @@ final class CollabQueueTests: XCTestCase {
         jams.removeEntry(dropID, from: hostID)
         XCTAssertEqual(sent.count, 3)
 
-        // Hearing its own messages back must not duplicate or resurrect anything.
         for body in sent + sent { jams.receiveForTesting(body, partyID: hostID, evenOwn: true) }
         XCTAssertEqual(try jam(hostID).upNext.map(\.title), ["Keep"])
 
-        // A friend's phone only knows what came over the link, in whatever order.
         let friendID = makeJam()
         for body in sent.reversed() { jams.receiveForTesting(body, partyID: friendID, evenOwn: true) }
         XCTAssertEqual(try jam(friendID).upNext.map(\.title), ["Keep"])
-    }
-
-    private func waitUntil(_ done: () -> Bool) async throws {
-        for _ in 0..<100 where !done() { try await Task.sleep(for: .milliseconds(50)) }
-        XCTAssertTrue(done())
-    }
-
-    private func friendSends(_ event: [String: Any], to id: UUID) throws {
-        let all: [String: Any] = [
-            "id": UUID().uuidString,
-            "senderID": "friend",
-            "senderName": "Friend",
-            "timestamp": Date().timeIntervalSince1970
-        ]
-        let data = try JSONSerialization.data(withJSONObject: all.merging(event) { $1 })
-        jams.receiveForTesting(data, partyID: id)
     }
 
     func testJamAdvancesToNextSongFromAFriendsMessage() throws {
@@ -261,6 +198,103 @@ final class CollabQueueTests: XCTestCase {
         XCTAssertEqual(Set(try jam(id).upNext.map(\.id.uuidString)), Set(ids))
     }
 
+    func testJamPermissionEnforcementAndKickedSenderRejection() throws {
+        let id = makeJam()
+        addToJam("One", id)
+        addToJam("Two", id)
+
+        // A non-host cannot end the Jam or kick someone.
+        try friendSends(["kind": "endJam"], to: id, senderID: "guest-1")
+        XCTAssertNotEqual(try jam(id).isEnded, true)
+        try friendSends(["kind": "kickMember", "targetSenderID": jams.localSenderID], to: id, senderID: "guest-1")
+        XCTAssertNotEqual(try jam(id).isEnded, true)
+
+        // Once the host kicks guest-1, subsequent events from guest-1 are ignored.
+        jams.kickParticipant("guest-1", from: id)
+        let countBefore = try jam(id).upNext.count
+        let fakeEntry: [String: Any] = [
+            "id": UUID().uuidString,
+            "title": "Blocked Track",
+            "artist": "Bad Actor",
+            "queuedBy": "Friend",
+            "queuedBySenderID": "guest-1",
+            "localQueuedAt": Date().timeIntervalSince1970
+        ]
+        try friendSends(["kind": "enqueueTrack", "entry": fakeEntry], to: id, senderID: "guest-1")
+        XCTAssertEqual(try jam(id).upNext.count, countBefore)
+    }
+
+    func testJamBluetoothOutboxHandlesLargeSnapshotsAndPreservesInProgressShortPackets() {
+        var outbox = JamFraming.Outbox()
+        var inbox = JamFraming.Inbox()
+
+        // Queue 30 long packets (>30 KB snapshot) — old limit of 12 dropped packets 13..30 and deadlocked.
+        let expected: [Data] = (0..<30).map { i in
+            Data(repeating: UInt8(i & 0xff), count: 1050)
+        }
+        expected.forEach { outbox.add($0) }
+
+        var received: [Data] = []
+        while let piece = outbox.next(size: 185) {
+            outbox.sent(piece)
+            if let whole = inbox.add(piece) {
+                received.append(whole)
+            }
+        }
+        XCTAssertEqual(received.count, expected.count)
+        XCTAssertEqual(received, expected)
+
+        // Ensure an in-progress multi-piece short packet is not evicted when 12+ short packets flood in.
+        var shortOut = JamFraming.Outbox()
+        var shortIn = JamFraming.Inbox()
+        let firstShort = Data(repeating: 0xAA, count: 200)
+        shortOut.add(firstShort)
+        let firstPiece = shortOut.next(size: 80)!
+        shortOut.sent(firstPiece)
+        XCTAssertNil(shortIn.add(firstPiece))
+
+        for i in 0..<20 {
+            shortOut.add(Data(repeating: UInt8(i), count: 40))
+        }
+        var firstReassembled: Data?
+        while let piece = shortOut.next(size: 80) {
+            shortOut.sent(piece)
+            if let done = shortIn.add(piece), done == firstShort {
+                firstReassembled = done
+                break
+            }
+        }
+        XCTAssertEqual(firstReassembled, firstShort)
+    }
+
+    func testJamBeaconCompactsLargeInviteUnder512Bytes() throws {
+        let eps = (1...8).compactMap { JamEndpoint(bytes: [192, 0, 2, UInt8($0)], port: UInt16(50000 + $0)) }
+        let others = (1...4).map { idx in
+            JamInvite.Friend(id: UInt64(idx), endpoints: Array(eps.prefix(4)))
+        }
+        let hugeInvite = JamInvite(key: JamSealer.newKey(), peerID: 99, isReply: false, endpoints: eps, others: others)
+        let beacon = JamBeacon(
+            code: "ABCD1234",
+            name: String(repeating: "LongJamName", count: 8),
+            host: String(repeating: "LongHostName", count: 8),
+            link: hugeInvite.encoded
+        )
+        let data = beacon.encoded
+        XCTAssertFalse(data.isEmpty)
+        XCTAssertLessThanOrEqual(data.count, 512)
+        let decoded = try XCTUnwrap(JamBeacon(encoded: data))
+        XCTAssertEqual(decoded.code, "ABCD1234")
+        XCTAssertNotNil(JamInvite(encoded: decoded.link))
+    }
+
+    func testJamUnicodeTitlesNormalizeWithoutColliding() {
+        let jpA = PartyQueueService.normalizedComparable("夜に駆ける")
+        let jpB = PartyQueueService.normalizedComparable("アイドル")
+        XCTAssertFalse(jpA.isEmpty)
+        XCTAssertNotEqual(jpA, jpB)
+        XCTAssertEqual(PartyQueueService.inviteSender(in: "musejrm://jam?code=AABB-CCDD&from=Maya"), "Maya")
+    }
+
     // MARK: - Joining a Jam
 
     func testInviteLinkOpensTheRightJamWithTheRightKey() async throws {
@@ -279,7 +313,6 @@ final class CollabQueueTests: XCTestCase {
         XCTAssertEqual(try jam(id).hostName, "Dana Lee")
         XCTAssertTrue(jams.isStillJoining(try jam(id)))
 
-        // Tapping a newer link for the same Jam doesn't make a second one.
         let again = await jams.joinParty(input: text)
         XCTAssertEqual(again?.id, id)
         XCTAssertEqual(jams.parties.filter { $0.code == "QQWWEERR" }.count, 1)
@@ -306,7 +339,7 @@ final class CollabQueueTests: XCTestCase {
         XCTAssertNil(jams.liveConnectedPartyID)
     }
 
-    // MARK: - Group Playlist
+    // MARK: - Group Playlist (Messages + Shortcuts Sync, Zero ntfy)
 
     func testAddingSongsToGroupPlaylistDoesNotCrash() throws {
         let id = makeGroup()
@@ -316,34 +349,131 @@ final class CollabQueueTests: XCTestCase {
         XCTAssertEqual(Set(try group(id).tracks.map(\.title)), ["One", "Two", "Local Song"])
         XCTAssertEqual(try group(id).messages.map(\.text), ["listen to this"])
 
-        // Messages run through the same clean-up step once the group holds a song.
         groups.sendMessage(text: "hello", sticker: nil, to: id)
         XCTAssertEqual(try group(id).messages.count, 2)
+        XCTAssertEqual(try group(id).pendingOutbox.count, 4)
     }
 
-    func testGroupSongsReachAFriendAndRemovedOnesStayRemoved() async throws {
+    func testGroupSyncCodecRoundTripTapbackExtractionAndCorruptionRejection() throws {
+        let track = GroupPlaylistTrack(
+            id: UUID(),
+            title: "Stronger",
+            artist: "Kanye West",
+            youtubeVideoID: "PsO6ZnUZI0g",
+            durationSeconds: 312,
+            addedBy: "Alex",
+            addedAt: 1_700_000_000
+        )
+        let event = GroupPlaylistEventPayload(
+            id: UUID(),
+            senderID: "sender-a",
+            senderName: "Alex",
+            timestamp: 1_700_000_000,
+            kind: .addTrack,
+            track: track
+        )
+        let envelope = GroupSyncEnvelope(
+            code: "ABCD1234",
+            name: "Road Trip",
+            senderID: "sender-a",
+            senderName: "Alex",
+            seq: 1,
+            digest: "deadbeef",
+            events: [event]
+        )
+        let token = try XCTUnwrap(GroupSyncCodec.encode(envelope))
+        XCTAssertTrue(token.hasPrefix(GroupSyncCodec.prefix))
+        XCTAssertTrue(token.hasSuffix(GroupSyncCodec.suffix))
+
+        // Simulate an iMessage Tapback wrapping the token in smart quotes.
+        let tapback = "Liked “🎵 Road Trip: Added \"Stronger\"\n\(token)”"
+        let extracted = GroupSyncCodec.extractTokens(from: tapback)
+        XCTAssertEqual(extracted, [token])
+        XCTAssertEqual(GroupSyncCodec.decode(token: extracted[0]), envelope)
+
+        // Flip a character inside the token and verify CRC32 rejects corruption.
+        var chars = Array(token)
+        let mid = chars.count / 2
+        chars[mid] = (chars[mid] == "A") ? "B" : "A"
+        XCTAssertNil(GroupSyncCodec.decode(token: String(chars)))
+    }
+
+    func testGroupSongsReachAFriendOverMessagesSyncAndRemovedOnesStayRemoved() throws {
         let ownerID = makeGroup()
         let code = try group(ownerID).code
-        let topic = GroupPlaylistService.topicName(forCode: code)
 
         addToGroup("Keep", ownerID)
         addToGroup("Drop", ownerID)
         let dropID = try XCTUnwrap(try group(ownerID).tracks.first { $0.title == "Drop" }?.id)
-        try await waitForMessages(2, topic: topic)
         groups.removeTrack(dropID, from: ownerID)
-        try await waitForMessages(3, topic: topic)
 
-        await groups.refreshGroup(id: ownerID)
-        XCTAssertEqual(try group(ownerID).tracks.map(\.title), ["Keep"])
+        // Outbox holds all 3 edits until Messages confirms `.sent`.
+        let payload = try XCTUnwrap(groups.prepareOutgoingSync(for: ownerID))
+        XCTAssertEqual(payload.eventIDs.count, 3)
+        XCTAssertEqual(try group(ownerID).pendingOutbox.count, 3, "Outbox must not clear before send confirmation")
 
-        let friendID = makeGroup(code: code)
-        await groups.refreshGroup(id: friendID)
-        XCTAssertEqual(try group(friendID).tracks.map(\.title), ["Keep"])
+        groups.markOutgoingEventsSent(payload.eventIDs, for: ownerID)
+        XCTAssertTrue(try group(ownerID).pendingOutbox.isEmpty)
+
+        // Remove owner's copy to simulate a brand-new friend receiving the Messages text via Shortcuts.
+        groups.groups.removeAll { $0.id == ownerID }
+        let ingest = groups.ingestSyncText("Liked “\(payload.text)”")
+        XCTAssertEqual(ingest.appliedCount, 1)
+        let friendGroup = try XCTUnwrap(groups.groups.first { $0.code == code })
+        XCTAssertEqual(friendGroup.tracks.map(\.title), ["Keep"])
+
+        // Verify parseInviteInput supports musejrm:// and MJRM1 tokens.
+        XCTAssertEqual(GroupPlaylistService.parseInviteInput("musejrm://group?code=ABCD-EFGH&name=Road")?.code, "ABCDEFGH")
+        XCTAssertEqual(GroupPlaylistService.parseInviteInput(payload.text)?.code, code)
+    }
+
+    func testGroupCausalTombstoneBeatsClockSkewedAdd() throws {
+        let id = makeGroup()
+        let futureTrack = GroupPlaylistTrack(
+            id: UUID(),
+            title: "Future Track",
+            artist: "Skewed Clock",
+            addedBy: "Friend",
+            addedAt: Date().timeIntervalSince1970 + 3600 // 1 hour ahead!
+        )
+        if let idx = groups.groups.firstIndex(where: { $0.id == id }) {
+            groups.groups[idx].tracks.append(futureTrack)
+        }
+        groups.removeTrack(futureTrack.id, from: id)
+        XCTAssertTrue(try group(id).tracks.isEmpty)
+        let tombstone = try XCTUnwrap(try group(id).removedTrackTimestamps[futureTrack.id])
+        XCTAssertGreaterThan(tombstone, futureTrack.addedAt)
+    }
+
+    // MARK: - AI Gate Cancellation & Siri Shortcut Limits
+
+    func testAnalysisGateCancellationRemovesWaiterCleanly() async {
+        let gate = AnalysisGate()
+        let first = await gate.acquire(path: "/song1.m4a")
+        XCTAssertTrue(first)
+
+        let cancelledWaiter = Task {
+            await gate.acquire(path: "/song2.m4a")
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        cancelledWaiter.cancel()
+        let second = await cancelledWaiter.value
+        XCTAssertFalse(second, "Cancelled waiter must return false and not block the gate")
+
+        await gate.release()
+        let third = await gate.acquire(path: "/song3.m4a")
+        XCTAssertTrue(third)
+        await gate.release()
+    }
+
+    func testSiriAppShortcutsStayWithinAppleLimitAndIntentsStayBackground() {
+        XCTAssertLessThanOrEqual(MusicPlayerShortcuts.appShortcuts.count, 10)
+        XCTAssertFalse(PlaySongIntent.openAppWhenRun)
+        XCTAssertFalse(ImportGroupSyncIntent.openAppWhenRun)
     }
 
     // MARK: - On screen
 
-    /// Adds songs while the real screens are showing, so the song rows get drawn too.
     func testJamAndGroupScreensDrawSongsAsTheyAreAdded() async throws {
         let jamID = makeJam()
         let groupID = makeGroup()

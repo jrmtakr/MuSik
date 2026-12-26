@@ -62,15 +62,11 @@ struct CollabMessagesView: View {
             if selectedGroupID == nil {
                 selectedGroupID = initialGroupID ?? groupService.defaultMessageGroup?.id
             }
-            if let gid = selectedGroupID {
-                groupService.startObservingGroup(id: gid)
-            }
+            _ = groupService.drainPendingSyncTokens()
             tiktokMedia.refreshIfDue()
         }
-        .onChange(of: selectedGroupID) { _, newID in
-            if let newID {
-                groupService.startObservingGroup(id: newID)
-            }
+        .onChange(of: selectedGroupID) { _, _ in
+            _ = groupService.drainPendingSyncTokens()
         }
         .sheet(isPresented: $showCreateSheet) {
             CreateGroupPlaylistSheet { newID in
@@ -150,7 +146,7 @@ struct CollabMessagesView: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Circle()
-                                    .fill(groupService.liveConnectedGroupID == group.id ? Color.green : Color.orange.opacity(0.8))
+                                    .fill(group.pendingOutbox.isEmpty ? Color.green : Color.orange)
                                     .frame(width: 7, height: 7)
                                 Text(group.name)
                                     .font(.caption.weight(.bold))
@@ -628,15 +624,7 @@ struct CollabMessagesView: View {
         if attachCurrentTrack, let current = mediaManager.currentItem {
             attached = group.tracks.first(where: {
                 $0.title.localizedCaseInsensitiveCompare(current.displayTitle) == .orderedSame
-            }) ?? GroupPlaylistTrack(
-                id: UUID(),
-                title: current.displayTitle,
-                artist: current.artist ?? "",
-                youtubeVideoID: MediaManager.shared.sourceVideoID(for: current),
-                durationSeconds: current.durationSeconds,
-                addedBy: groupService.userDisplayName,
-                addedAt: Date().timeIntervalSince1970
-            )
+            })
         } else {
             attached = nil
         }

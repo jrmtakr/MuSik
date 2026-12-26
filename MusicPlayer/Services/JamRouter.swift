@@ -5,7 +5,7 @@ import FoundationNetworking
 
 /// Asks a home router over UPnP to let friends in. Most routers that don't understand the shorter way (NAT-PMP) speak
 /// this one. Everything stays between the phone and its own router.
-final class JamRouter: @unchecked Sendable {
+actor JamRouter {
     struct Service: Equatable {
         let type: String
         let control: String

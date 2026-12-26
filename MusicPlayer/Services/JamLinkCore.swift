@@ -240,6 +240,7 @@ final class JamLinkCore {
         var messages: [Data] = [] // messages[0] is seq 1
         var early: [UInt32: Data] = [:]
         var parts: [UInt32: [Int: Data]] = [:]
+        var partsAt: [UInt32: TimeInterval] = [:]
         var have: UInt32 { UInt32(messages.count) }
     }
 
@@ -508,6 +509,16 @@ final class JamLinkCore {
             seenAs.removeAll { now - $0.at > 120 }
             refreshOwnEntry()
         }
+        // Expire stale incomplete multi-part message buffers after 30s so flaky links cannot leak memory.
+        for originKey in logs.keys {
+            if logs[originKey]!.partsAt.values.contains(where: { now - $0 > 30 }) {
+                let expired = logs[originKey]!.partsAt.filter { now - $0.value > 30 }.map(\.key)
+                for seq in expired {
+                    logs[originKey]!.parts[seq] = nil
+                    logs[originKey]!.partsAt[seq] = nil
+                }
+            }
+        }
     }
 
     func receive(_ packet: Data, port: PortID, from remote: JamEndpoint, now: TimeInterval) {
@@ -738,13 +749,24 @@ final class JamLinkCore {
         var log = logs[source, default: OriginLog()]
         defer { acknowledge(sender) }
         guard seq > log.have, log.early[seq] == nil, seq - log.have < 5000 else { return }
+        if log.parts[seq] == nil, log.parts.count >= 32 {
+            if let oldest = log.partsAt.min(by: { $0.value < $1.value })?.key {
+                log.parts[oldest] = nil
+                log.partsAt[oldest] = nil
+            }
+        }
         log.parts[seq, default: [:]][Int(part)] = r.rest()
+        log.partsAt[seq] = now
         guard let parts = log.parts[seq], parts.count == Int(total) else {
             logs[source] = log
             return
         }
         log.parts[seq] = nil
+        log.partsAt[seq] = nil
         let body = (0..<Int(total)).reduce(into: Data()) { $0.append(parts[$1] ?? Data()) }
+        if log.early.count >= 256, let farthest = log.early.keys.max(), farthest > seq {
+            log.early[farthest] = nil
+        }
         log.early[seq] = body
         var ready: [Data] = []
         while let next = log.early.removeValue(forKey: log.have + 1) {

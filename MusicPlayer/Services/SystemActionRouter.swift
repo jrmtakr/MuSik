@@ -123,7 +123,10 @@ final class SystemActionRouter {
         switch host {
         case "group":
             Task { @MainActor in
-                await groupService.joinGroupPlaylist(input: url.absoluteString)
+                if await groupService.joinGroupPlaylist(input: url.absoluteString) == nil,
+                   let err = groupService.lastSyncError {
+                    MediaManager.shared.errorMessage = err
+                }
             }
             return true
 

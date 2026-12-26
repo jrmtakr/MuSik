@@ -34,12 +34,18 @@ final class JamLinkDriver: @unchecked Sendable {
         /// when the phone leaves the house.
         var mobileInterface: String?
         var isOnMobileOnly = false
+        /// Incremented whenever the OS reports a network path transition (even between two 192.168.1.1 Wi-Fi networks).
+        var pathGeneration: UInt64 = 0
     }
 
     let key: Data
     let core: JamLinkCore
     private let songs = JamSongShare()
     private let queue = DispatchQueue(label: "musejrm.jam-link", qos: .userInitiated)
+    private let snapshotLock = NSLock()
+    private var cachedHostClockOffset: TimeInterval?
+    private var cachedOwnEndpoints: [JamEndpoint] = []
+    private var cachedOpenFriends: [JamInvite.Friend] = []
     private var sockets: [Int: Socket] = [:]
     private var network = Network()
     private var timer: DispatchSourceTimer?
@@ -47,6 +53,7 @@ final class JamLinkDriver: @unchecked Sendable {
     private var opened: (public: JamEndpoint, until: TimeInterval)?
     private var routerAddress: [UInt8]?
     private var routerPort: UInt16?
+    private var routerLeaseSeconds: TimeInterval = 7200
     private var routerTries = 0
     private var door: JamRouter?
     private var isOpeningDoor = false
@@ -78,7 +85,22 @@ final class JamLinkDriver: @unchecked Sendable {
         core.onDirect = { [unowned self] friend, body in songs.received(body, from: friend, now: JamClock.now) }
         songs.send = { [unowned self] friend, body in core.sendDirect(body, to: friend, now: JamClock.now) }
         songs.link = { [unowned self] in core.directLink(to: $0) }
-        core.onPeersChanged = { [unowned self] in onPeersChanged(core.peerList) }
+        core.onPeersChanged = { [unowned self] in
+            refreshSnapshot()
+            onPeersChanged(core.peerList)
+        }
+        refreshSnapshot()
+    }
+
+    private func refreshSnapshot() {
+        let offset = core.hostClockOffset
+        let own = core.ownEndpoints
+        let friends = core.openFriends
+        snapshotLock.lock()
+        cachedHostClockOffset = offset
+        cachedOwnEndpoints = own
+        cachedOpenFriends = friends
+        snapshotLock.unlock()
     }
 
     /// With the same `port` each time, a link sent earlier still leads here after the app was closed.
@@ -103,9 +125,12 @@ final class JamLinkDriver: @unchecked Sendable {
             if new != network {
                 network = new
                 opened = nil
+                routerAddress = nil
+                routerPort = nil
                 routerTries = 0
                 nextRouterAsk = 0
                 door = nil
+                sockets.values.forEach { $0.clearRewriteCache() }
             }
             openSockets()
         }
@@ -170,29 +195,45 @@ final class JamLinkDriver: @unchecked Sendable {
 
     func stopSong(_ id: UUID) { queue.async { self.songs.stop(id) } }
 
-    /// How far the host's clock is ahead of this phone's `JamClock`.
-    func hostClockOffset() -> TimeInterval? { queue.sync { core.hostClockOffset } }
+    /// How far the host's clock is ahead of this phone's `JamClock`. Never blocks the main thread.
+    func hostClockOffset() -> TimeInterval? {
+        snapshotLock.withLock { cachedHostClockOffset }
+    }
 
     /// The invite for this phone as it is right now. It stops working when the phone changes networks.
     func invite(isReply: Bool) -> JamInvite {
-        queue.sync { JamInvite(key: key, peerID: core.selfID, isReply: isReply, endpoints: core.ownEndpoints,
-                               others: isReply ? [] : core.openFriends) }
+        snapshotLock.withLock {
+            JamInvite(key: key, peerID: core.selfID, isReply: isReply, endpoints: cachedOwnEndpoints,
+                      others: isReply ? [] : cachedOpenFriends)
+        }
     }
 
-    /// Says goodbye and closes. The short wait lets the last messages out.
-    func stop() {
-        queue.asyncAfter(deadline: .now() + 2.5) { [self] in
+    /// Says goodbye and closes. When `immediately` is true (e.g. replacing a driver), tears down sockets right away
+    /// so the replacement driver never contends for the same port or UPnP mapping.
+    func stop(immediately: Bool = false) {
+        queue.async { [self] in
             guard !closed else { return }
-            closed = true
             songs.stopAll()
             core.leave(now: JamClock.now)
             askRouter(seconds: 0)
-            timer?.cancel()
-            timer = nil
-            sockets.values.forEach { $0.close() }
-            sockets.removeAll()
-            sides.removeAll()
+            if immediately {
+                finishClose()
+            } else {
+                queue.asyncAfter(deadline: .now() + 0.25) { [self] in
+                    guard !closed else { return }
+                    finishClose()
+                }
+            }
         }
+    }
+
+    private func finishClose() {
+        closed = true
+        timer?.cancel()
+        timer = nil
+        sockets.values.forEach { $0.close() }
+        sockets.removeAll()
+        sides.removeAll()
     }
 
     // MARK: - Running
@@ -209,6 +250,7 @@ final class JamLinkDriver: @unchecked Sendable {
         }
         core.tick(now: now)
         songs.tick(now: now)
+        refreshSnapshot()
     }
 
     private func openSockets(fresh: Bool = false) {
@@ -216,7 +258,16 @@ final class JamLinkDriver: @unchecked Sendable {
             // The same port numbers, so invites and friends' firewalls still match.
             for (id, old) in sockets {
                 old.close()
-                sockets[id] = makeSocket(id, interface: old.interface, port: old.port)
+                let replacement = makeSocket(id, interface: old.interface, port: old.port)
+                sockets[id] = replacement
+                if id == Self.wifiPort, replacement?.port != old.port {
+                    // Port changed on wake: invalidate stale port-forwarded router state and re-request.
+                    opened = nil
+                    routerPort = nil
+                    door = nil
+                    routerTries = 0
+                    nextRouterAsk = 0
+                }
             }
         }
         if sockets[Self.wifiPort] == nil { sockets[Self.wifiPort] = makeSocket(Self.wifiPort, interface: nil, port: wantedPort) }
@@ -241,6 +292,7 @@ final class JamLinkDriver: @unchecked Sendable {
                 routerDescribed(data)
             } else {
                 core.receive(data, port: id, from: remote, now: JamClock.now)
+                refreshSnapshot()
             }
         }
     }
@@ -258,6 +310,7 @@ final class JamLinkDriver: @unchecked Sendable {
             if let v4 = mobile.ownAddress(ipv6: false), v4.isPublic { list.append(v4) }
         }
         core.setLocalEndpoints(list, now: JamClock.now)
+        refreshSnapshot()
         onAddressesChanged()
     }
 
@@ -325,13 +378,14 @@ final class JamLinkDriver: @unchecked Sendable {
             routerAddress = Array(address)
         } else if op == 129, r.u16() == sockets[Self.wifiPort]?.port, let port = r.u16(), let seconds = r.u32(), seconds > 0 {
             routerPort = port
+            routerLeaseSeconds = TimeInterval(seconds)
             routerTries = 0
             nextRouterAsk = JamClock.now + Double(seconds) / 2
         }
         // Behind a second router, "outside" isn't really outside, and the address is no use to anyone.
         if let routerAddress, let routerPort, let outside = JamEndpoint(bytes: routerAddress, port: routerPort),
            outside.isPublic {
-            opened = (outside, JamClock.now + 7200)
+            opened = (outside, JamClock.now + routerLeaseSeconds)
             updateAddresses()
         }
     }
@@ -343,8 +397,12 @@ final class JamLinkDriver: @unchecked Sendable {
         let port: UInt16
         private(set) var isBroken = false
         private let fd: Int32
+        private let queue: DispatchQueue
         private let source: DispatchSourceRead
         private var rewritten: [JamEndpoint: sockaddr_in6] = [:]
+        private var rewriteFailedAt: [JamEndpoint: TimeInterval] = [:]
+        private var rewriting: Set<JamEndpoint> = []
+        private var isClosed = false
 
         init?(interface: String?, port wanted: UInt16?, queue: DispatchQueue,
               received: @escaping (Data, JamEndpoint) -> Void) {
@@ -367,6 +425,7 @@ final class JamLinkDriver: @unchecked Sendable {
                 return nil
             }
             self.fd = fd
+            self.queue = queue
             self.interface = interface
             port = bound
             source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
@@ -391,18 +450,43 @@ final class JamLinkDriver: @unchecked Sendable {
             source.resume()
         }
 
-        func close() { source.cancel() }
+        func close() {
+            isClosed = true
+            source.cancel()
+        }
+
+        func clearRewriteCache() {
+            rewritten.removeAll()
+            rewriteFailedAt.removeAll()
+        }
 
         func send(_ data: Data, to remote: JamEndpoint) {
+            guard !isClosed else { return }
             if write(data, rewritten[remote] ?? Self.sockaddr(remote)) { return }
             switch errno {
             case EBADF, ENOTCONN, EPIPE:
                 isBroken = true
             case ENETUNREACH, EHOSTUNREACH:
-                // Some mobile networks only speak IPv6. The system knows how to write an IPv4 address for them.
-                guard remote.isIPv4, rewritten[remote] == nil, let address = Self.ipv6Form(of: remote) else { return }
-                rewritten[remote] = address
-                _ = write(data, address)
+                // Some mobile networks only speak IPv6 (NAT64/DNS64). Resolve off-queue so we never stall the engine or UI.
+                guard remote.isIPv4, rewritten[remote] == nil, !rewriting.contains(remote) else { return }
+                let now = JamClock.now
+                if let failedAt = rewriteFailedAt[remote], now - failedAt < 15 { return }
+                rewriting.insert(remote)
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    let address = Self.ipv6Form(of: remote)
+                    guard let self else { return }
+                    self.queue.async { [weak self] in
+                        guard let self else { return }
+                        self.rewriting.remove(remote)
+                        guard !self.isClosed else { return }
+                        if let address {
+                            self.rewritten[remote] = address
+                            _ = self.write(data, address)
+                        } else {
+                            self.rewriteFailedAt[remote] = JamClock.now
+                        }
+                    }
+                }
             default:
                 break
             }
@@ -431,13 +515,48 @@ final class JamLinkDriver: @unchecked Sendable {
             let connected = withUnsafePointer(to: &target) {
                 $0.withMemoryRebound(to: Self.Address.self, capacity: 1) { connect(probe, $0, size) }
             }
-            guard connected == 0 else { return nil }
-            var own = sockaddr_in6()
-            let named = withUnsafeMutablePointer(to: &own) {
-                $0.withMemoryRebound(to: Self.Address.self, capacity: 1) { getsockname(probe, $0, &size) }
+            if connected == 0 {
+                var own = sockaddr_in6()
+                let named = withUnsafeMutablePointer(to: &own) {
+                    $0.withMemoryRebound(to: Self.Address.self, capacity: 1) { getsockname(probe, $0, &size) }
+                }
+                if named == 0, let found = Self.endpoint(own), found.isIPv4 != ipv6 {
+                    return JamEndpoint(bytes: found.bytes, port: port)
+                }
             }
-            guard named == 0, let found = Self.endpoint(own), found.isIPv4 != ipv6 else { return nil }
-            return JamEndpoint(bytes: found.bytes, port: port)
+            // Offline LAN fallback (e.g. car/plane hotspot with no internet route): read local Wi-Fi IPv4 directly.
+            if !ipv6 && interface == nil {
+                return Self.offlineLANIPv4(port: port)
+            }
+            return nil
+        }
+
+        private static func offlineLANIPv4(port: UInt16) -> JamEndpoint? {
+            #if canImport(Darwin)
+            var list: UnsafeMutablePointer<ifaddrs>?
+            guard getifaddrs(&list) == 0, let first = list else { return nil }
+            defer { freeifaddrs(list) }
+            var fallback: JamEndpoint?
+            var cursor: UnsafeMutablePointer<ifaddrs>? = first
+            while let current = cursor {
+                defer { cursor = current.pointee.ifa_next }
+                let flags = Int32(current.pointee.ifa_flags)
+                guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+                      let addr = current.pointee.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+                let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                let bytes = withUnsafeBytes(of: sin.sin_addr) { Array($0) }
+                guard bytes.count == 4, !(bytes[0] == 169 && bytes[1] == 254),
+                      let endpoint = JamEndpoint(bytes: bytes, port: port) else { continue }
+                let ifName = String(cString: current.pointee.ifa_name)
+                if ifName == "en0" { return endpoint }
+                if fallback == nil && (ifName.hasPrefix("en") || ifName.hasPrefix("bridge")) {
+                    fallback = endpoint
+                }
+            }
+            return fallback
+            #else
+            return nil
+            #endif
         }
 
         // MARK: System details
@@ -458,13 +577,17 @@ final class JamLinkDriver: @unchecked Sendable {
             #endif
             guard fd >= 0 else { return nil }
             var off: Int32 = 0
+            var on: Int32 = 1
             let int = socklen_t(MemoryLayout<Int32>.size)
             setsockopt(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, &off, int)
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, int)
+            #if canImport(Darwin)
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &on, int)
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, int)
+            #endif
             _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
             if let interface {
                 #if canImport(Darwin)
-                var on: Int32 = 1
-                setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, int)
                 var index = if_nametoindex(interface)
                 guard index != 0, setsockopt(fd, Int32(IPPROTO_IPV6), IPV6_BOUND_IF, &index, int) == 0 else {
                     closeFD(fd)

@@ -18,6 +18,7 @@ enum JamFraming {
 
         static let shortSize = 420
         static let mostWaiting = 12
+        static let mostLongWaiting = 96
         private var short: [Packet] = []
         private var long: [Packet] = []
         private var nextID: UInt8 = 0
@@ -29,16 +30,20 @@ enum JamFraming {
             let packet = Packet(id: nextID, data: data)
             nextID &+= 1
             if data.count <= Self.shortSize {
-                if short.count >= Self.mostWaiting { short.removeFirst() }
+                if short.count >= Self.mostWaiting {
+                    // Never drop an in-progress multi-piece short packet; evict the next oldest unstarted one.
+                    let evictIndex = (short.count > 1 && short[0].sent > 0) ? 1 : 0
+                    short.remove(at: evictIndex)
+                }
                 short.append(packet)
-            } else if long.count < Self.mostWaiting {
+            } else if long.count < Self.mostLongWaiting {
                 long.append(packet)
             }
         }
 
         /// The next piece. It stays first in line until `sent()` says it went out.
         func next(size: Int) -> Data? {
-            guard let packet = short.first ?? long.first else { return nil }
+            guard size > JamFraming.header, let packet = short.first ?? long.first else { return nil }
             let room = max(1, size - JamFraming.header)
             let start = packet.data.startIndex + packet.sent
             let end = min(start + room, packet.data.endIndex)

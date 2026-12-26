@@ -375,7 +375,7 @@ actor ForcedAligner {
             Self.log(String(format: "MJRM align skipped: length %.0fs file=%@", duration, fileURL.lastPathComponent))
             return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: String(format: "duration %.0fs out of range", duration))
         }
-        guard let vocals = await VocalSeparator.shared.vocals16k(from: readable.url, maxSeconds: duration + 1),
+        guard let vocals = await VocalSeparator.shared.vocals16k(from: readable.url, maxSeconds: duration + 1, cacheKeyURL: fileURL),
               vocals.count > Self.sampleRate * 2 else {
             Self.log("MJRM align skipped: no separated vocals file=\(fileURL.lastPathComponent)")
             return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: "no separated vocals")
@@ -867,6 +867,7 @@ actor ForcedAligner {
         var total = 0
         let starts = windowStarts(sampleCount: sampleCount)
         for (w, start) in starts.enumerated() {
+            if Task.isCancelled { return nil }
             guard var window = run(start), window.count >= framesPerWindow * classes else { return nil }
             bad += VocalSeparator.sanitize(&window)
             total += window.count
@@ -964,44 +965,72 @@ actor ForcedAligner {
         let n = tokens.count
         guard n > 0, frames > 0, emissions.count >= frames * classes else { return nil }
         let ranges = lineRanges.filter { !$0.isEmpty }
+        let rangeCount = ranges.count
+        var rangeByEnd = [Int](repeating: -1, count: n + 1)
+        for (k, range) in ranges.enumerated() where range.upperBound <= n {
+            rangeByEnd[range.upperBound] = k
+        }
         let negInf = -Float.greatestFiniteMagnitude
         var previous = [Float](repeating: negInf, count: n + 1)
         var current = [Float](repeating: negInf, count: n + 1)
         previous[0] = 0
         var moved = [Bool](repeating: false, count: frames * (n + 1))
         // skipped[t * lines + k]: at frame t, reaching the end of line k came from leaving line k out.
-        var skipped = [Bool](repeating: false, count: frames * max(1, ranges.count))
-        for t in 0..<frames {
-            let row = t * classes
-            let blankScore = emissions[row + blank]
-            for j in 0...n { current[j] = negInf }
-            for j in 0...n {
-                var best = negInf
-                var advanced = false
-                if previous[j] > negInf {
-                    let hold = j > 0 ? max(blankScore, emissions[row + tokens[j - 1]]) : blankScore
-                    best = previous[j] + hold
-                }
-                if j > 0, previous[j - 1] > negInf {
-                    let move = previous[j - 1] + emissions[row + tokens[j - 1]]
-                    if move > best {
-                        best = move
-                        advanced = true
+        var skipped = [Bool](repeating: false, count: frames * max(1, rangeCount))
+        var maxReachable = 0
+        let strideN = n + 1
+        tokens.withUnsafeBufferPointer { tokBuf in
+            emissions.withUnsafeBufferPointer { emBuf in
+                let tokPtr = tokBuf.baseAddress!
+                let emPtr = emBuf.baseAddress!
+                for t in 0..<frames {
+                    let row = t * classes
+                    let blankScore = emPtr[row + blank]
+                    let movedRow = t * strideN
+                    let nextUpper = min(n, maxReachable + 1)
+                    var newMax = 0
+                    for j in 0...nextUpper { current[j] = negInf }
+                    for j in 0...nextUpper {
+                        var best = negInf
+                        var advanced = false
+                        let prevJ = previous[j]
+                        if prevJ > negInf {
+                            let hold = j > 0 ? max(blankScore, emPtr[row + tokPtr[j - 1]]) : blankScore
+                            best = prevJ + hold
+                        }
+                        if j > 0 {
+                            let prevPrev = previous[j - 1]
+                            if prevPrev > negInf {
+                                let move = prevPrev + emPtr[row + tokPtr[j - 1]]
+                                if move > best {
+                                    best = move
+                                    advanced = true
+                                }
+                            }
+                        }
+                        current[j] = best
+                        moved[movedRow + j] = advanced
+                        if best > negInf { newMax = j }
                     }
+                    if rangeCount > 0 {
+                        let skipRow = t * rangeCount
+                        for k in 0..<rangeCount {
+                            let range = ranges[k]
+                            if range.lowerBound > newMax { break }
+                            let start = current[range.lowerBound]
+                            guard start > negInf else { continue }
+                            let viaSkip = start - skipCostPerLetter * Float(range.count)
+                            if viaSkip > current[range.upperBound] {
+                                current[range.upperBound] = viaSkip
+                                skipped[skipRow + k] = true
+                                if range.upperBound > newMax { newMax = range.upperBound }
+                            }
+                        }
+                    }
+                    maxReachable = newMax
+                    swap(&previous, &current)
                 }
-                current[j] = best
-                moved[t * (n + 1) + j] = advanced
             }
-            for (k, range) in ranges.enumerated() {
-                let start = current[range.lowerBound]
-                guard start > negInf else { continue }
-                let viaSkip = start - skipCostPerLetter * Float(range.count)
-                if viaSkip > current[range.upperBound] {
-                    current[range.upperBound] = viaSkip
-                    skipped[t * ranges.count + k] = true
-                }
-            }
-            swap(&previous, &current)
         }
         guard previous[n] > negInf else { return nil }
         var tokenFrames = [Int](repeating: -1, count: n)
@@ -1012,12 +1041,13 @@ actor ForcedAligner {
         var placed = 0
         while j > 0 {
             guard t >= 0 else { return nil }
-            if let k = ranges.firstIndex(where: { $0.upperBound == j }), skipped[t * ranges.count + k] {
+            let k = rangeByEnd[j]
+            if k >= 0, skipped[t * rangeCount + k] {
                 skippedLines.append(k)
                 j = ranges[k].lowerBound
                 continue
             }
-            if moved[t * (n + 1) + j] {
+            if moved[t * strideN + j] {
                 tokenFrames[j - 1] = t
                 total += Double(emissions[t * classes + tokens[j - 1]])
                 placed += 1
@@ -1096,7 +1126,12 @@ actor ForcedAligner {
             starts[i] = before
             ends[i] = max(before, after)
         }
+        var wordIndicesByLine = [[Int]](repeating: [], count: songLines.count)
+        for (i, word) in words.enumerated() where word.line >= 0 && word.line < songLines.count {
+            wordIndicesByLine[word.line].append(i)
+        }
         var lines: [SyncedLyricLine] = []
+        lines.reserveCapacity(songLines.count)
         for (lineIndex, line) in songLines.enumerated() {
             let wasSkipped = linesWithLetters.contains(lineIndex) && !placedLines.contains(lineIndex)
             let hasPoorFit = lineScores?[lineIndex].map { $0 < Self.minimumLineAverageLogProb } ?? false
@@ -1117,7 +1152,7 @@ actor ForcedAligner {
                 }
                 continue
             }
-            let wordIdx = words.indices.filter { words[$0].line == lineIndex }
+            let wordIdx = wordIndicesByLine[lineIndex]
             guard let firstIdx = wordIdx.first, let lastIdx = wordIdx.last,
                   let lineStart = starts[firstIdx], let lastEnd = ends[lastIdx] else {
                 continue

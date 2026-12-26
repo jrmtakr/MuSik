@@ -1770,9 +1770,8 @@ enum SongAudioListener {
     static func addingHeldEnding(to lyrics: ResolvedTrackLyrics, fileURL: URL, heard: [HeardWord]?) async -> ResolvedTrackLyrics {
         guard lyrics.isTimeSynced,
               let lastIndex = lyrics.lines.lastIndex(where: { !$0.isInstrumentalBreak && !$0.isSpokenDialogue }),
-              let duration = try? await AVURLAsset(url: fileURL).load(.duration).seconds,
-              duration.isFinite, duration > 10,
-              let vocals = await VocalSeparator.shared.vocals16k(from: fileURL, maxSeconds: duration + 1) else {
+              let vocals = await VocalSeparator.shared.cachedVocals16k(for: fileURL),
+              vocals.count > 16_000 * 10 else {
             return lyrics
         }
         let frameSeconds = 0.05

@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreImage.CIFilterBuiltins
 import MessageUI
 import SwiftUI
@@ -168,7 +169,7 @@ struct JamInviteSheet: View {
                             .frame(width: 210, height: 210)
                             .padding(12)
                             .background(.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            Text("In the same room? They scan this with their camera. On the same Wi-Fi, the code \(party.formattedCode.replacingOccurrences(of: "-", with: "\u{2011}")) works too.")
+                            Text("In the same room? In MuseJRM they tap Join a Jam → Scan QR, or use the code \(party.formattedCode.replacingOccurrences(of: "-", with: "\u{2011}")) on the same Wi-Fi.")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -358,5 +359,171 @@ struct JamConnectView: View {
         }
         .frame(width: 76, height: 76)
         .accessibilityHidden(true)
+    }
+}
+
+/// Offline in-app QR scanner so custom `musicplayer://` Jam invite links scan reliably on every iPhone
+/// without relying on the system Camera app or any web redirector.
+struct JamQRScannerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let onScanned: (String) -> Void
+
+    @State private var permissionDenied = false
+    @State private var unavailable = false
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if permissionDenied {
+                    ContentUnavailableView(
+                        "Camera Access Needed",
+                        systemImage: "camera.fill",
+                        description: Text("Allow camera access in Settings to scan a friend's Jam QR code.")
+                    )
+                    .foregroundStyle(.white)
+                } else if unavailable {
+                    ContentUnavailableView(
+                        "Camera Unavailable",
+                        systemImage: "qrcode.viewfinder",
+                        description: Text("Paste your friend's Jam link or enter their code instead.")
+                    )
+                    .foregroundStyle(.white)
+                } else {
+                    JamQRCameraPreview(
+                        onScanned: { code in
+                            AppHaptics.success()
+                            onScanned(code)
+                            dismiss()
+                        },
+                        onUnavailable: { unavailable = true }
+                    )
+                    .ignoresSafeArea()
+
+                    VStack {
+                        Spacer()
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .stroke(Color.green, lineWidth: 3)
+                            .frame(width: 240, height: 240)
+                        Spacer()
+                        Text("Point at your friend's Jam QR code")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.bottom, 32)
+                    }
+                }
+            }
+            .navigationTitle("Scan Jam QR")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        .task {
+            let status = AVCaptureDevice.authorizationStatus(for: .video)
+            if status == .denied || status == .restricted {
+                permissionDenied = true
+            } else if status == .notDetermined {
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                if !granted { permissionDenied = true }
+            }
+        }
+    }
+}
+
+private struct JamQRCameraPreview: UIViewControllerRepresentable {
+    let onScanned: (String) -> Void
+    let onUnavailable: () -> Void
+
+    func makeUIViewController(context: Context) -> JamQRCameraViewController {
+        JamQRCameraViewController(onScanned: onScanned, onUnavailable: onUnavailable)
+    }
+
+    func updateUIViewController(_ uiViewController: JamQRCameraViewController, context: Context) {}
+}
+
+private final class JamQRCameraViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    private let onScanned: (String) -> Void
+    private let onUnavailable: () -> Void
+    private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "musejrm.jam-qr-camera", qos: .userInitiated)
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var didScan = false
+
+    init(onScanned: @escaping (String) -> Void, onUnavailable: @escaping () -> Void) {
+        self.onScanned = onScanned
+        self.onUnavailable = onUnavailable
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        layer.frame = view.bounds
+        view.layer.addSublayer(layer)
+        previewLayer = layer
+
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            guard let device = AVCaptureDevice.default(for: .video),
+                  let input = try? AVCaptureDeviceInput(device: device),
+                  self.session.canAddInput(input) else {
+                DispatchQueue.main.async { self.onUnavailable() }
+                return
+            }
+            self.session.beginConfiguration()
+            self.session.addInput(input)
+            let output = AVCaptureMetadataOutput()
+            guard self.session.canAddOutput(output) else {
+                self.session.commitConfiguration()
+                DispatchQueue.main.async { self.onUnavailable() }
+                return
+            }
+            self.session.addOutput(output)
+            output.setMetadataObjectsDelegate(self, queue: .main)
+            if output.availableMetadataObjectTypes.contains(.qr) {
+                output.metadataObjectTypes = [.qr]
+            }
+            self.session.commitConfiguration()
+            self.session.startRunning()
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        sessionQueue.async { [weak self] in
+            guard let self, self.session.isRunning else { return }
+            self.session.stopRunning()
+        }
+    }
+
+    func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard !didScan,
+              let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              obj.type == .qr,
+              let value = obj.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else { return }
+        didScan = true
+        sessionQueue.async { [weak self] in self?.session.stopRunning() }
+        onScanned(value)
     }
 }

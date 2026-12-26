@@ -91,6 +91,8 @@ final class SongIdentificationService {
     @ObservationIgnored private var queuedPaths = Set<String>()
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var importWaitSleepTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingFingerprintQueue: [(fileURL: URL, trackKey: String, song: IdentifiedSong)] = []
+    @ObservationIgnored private var fingerprintDrainTask: Task<Void, Never>?
     @ObservationIgnored private var lastMusicBrainzRequestAt = Date.distantPast
 
     private final class ImportActivityBox: @unchecked Sendable {
@@ -388,6 +390,7 @@ final class SongIdentificationService {
                     self.isWaitingForImports = false
                     self.worker = nil
                     self.pendingCount = 0
+                    self.drainPendingFingerprintsIfIdle()
                     return
                 }
                 // While a playlist import is actively downloading, pause ALL non-playing track
@@ -418,7 +421,8 @@ final class SongIdentificationService {
                     }
                 }
                 self.movePlayingSongToFront()
-                if let firstMetaIdx = self.queue.firstIndex(where: { !$0.isVocalDeferredPass }), firstMetaIdx > 0 {
+                if !self.playingSongIsNext,
+                   let firstMetaIdx = self.queue.firstIndex(where: { !$0.isVocalDeferredPass }), firstMetaIdx > 0 {
                     let metaReq = self.queue.remove(at: firstMetaIdx)
                     self.queue.insert(metaReq, at: 0)
                 }
@@ -446,8 +450,9 @@ final class SongIdentificationService {
                 }
                 guard !self.queue.isEmpty else { continue }
                 let request = self.queue.removeFirst()
+                let isPlayingNow = (request.relativePath == MediaManager.shared.currentItem?.relativePath)
                 let hasRemainingMetadataPasses = self.queue.contains { !$0.isVocalDeferredPass }
-                let allowVocal = (request.isVocalDeferredPass || !hasRemainingMetadataPasses)
+                let allowVocal = (isPlayingNow || request.isVocalDeferredPass || !hasRemainingMetadataPasses)
                     && Self.shouldAllowHeavyVocalML(isImporting: Self.isImportInProgress(), isBackgrounded: Self.isAppBackgrounded)
                 self.pendingCount = self.queue.count
                 self.activePath = request.relativePath
@@ -579,6 +584,9 @@ final class SongIdentificationService {
             let target = queue.remove(at: idx)
             queue.insert(target, at: 0)
             updateTrackStep(path: item.relativePath, label: "Prioritized for full-song matching...")
+            // Wake any sleeping wait loop immediately so the playing song starts right away.
+            importWaitSleepTask?.cancel()
+            importWaitSleepTask = nil
         } else if activePath != item.relativePath && !queuedPaths.contains(item.relativePath)
                     && MediaManager.shared.customMetadata(forRelativePath: item.relativePath)?.aiAnalysisCompleted == false {
             enqueue(
@@ -589,6 +597,33 @@ final class SongIdentificationService {
                 sourcePlatform: nil,
                 jobID: nil
             )
+            importWaitSleepTask?.cancel()
+            importWaitSleepTask = nil
+        }
+    }
+
+    private func enqueueDeferredFingerprint(fileURL: URL, trackKey: String, song: IdentifiedSong) {
+        pendingFingerprintQueue.removeAll { $0.trackKey == trackKey }
+        pendingFingerprintQueue.append((fileURL, trackKey, song))
+        if pendingFingerprintQueue.count > 40 {
+            pendingFingerprintQueue.removeFirst(pendingFingerprintQueue.count - 40)
+        }
+        drainPendingFingerprintsIfIdle()
+    }
+
+    private func drainPendingFingerprintsIfIdle() {
+        guard activePath == nil, queue.isEmpty, !pendingFingerprintQueue.isEmpty, fingerprintDrainTask == nil else { return }
+        fingerprintDrainTask = Task(priority: .background) { [weak self] in
+            while let self, !Task.isCancelled, self.activePath == nil, self.queue.isEmpty,
+                  !self.pendingFingerprintQueue.isEmpty {
+                let next = self.pendingFingerprintQueue.removeFirst()
+                await ShazamFingerprintEngine.shared.indexConfirmedTrack(
+                    fileURL: next.fileURL,
+                    trackKey: next.trackKey,
+                    song: next.song
+                )
+            }
+            self?.fingerprintDrainTask = nil
         }
     }
 
@@ -947,16 +982,11 @@ final class SongIdentificationService {
                         }
                     }
                     if Self.normalize(immediateSong.title) != Self.normalize(immediateSong.artist) {
-                        let indexFileURL = request.fileURL
-                        let indexPath = request.relativePath
-                        let confirmedSnapshot = immediateSong
-                        Task.detached(priority: .background) {
-                            await ShazamFingerprintEngine.shared.indexConfirmedTrack(
-                                fileURL: indexFileURL,
-                                trackKey: indexPath,
-                                song: confirmedSnapshot
-                            )
-                        }
+                        enqueueDeferredFingerprint(
+                            fileURL: request.fileURL,
+                            trackKey: request.relativePath,
+                            song: immediateSong
+                        )
                     }
                     WholeSongAIService.shared.markCompletedFromImport(
                         relativePath: request.relativePath,
@@ -1446,18 +1476,13 @@ final class SongIdentificationService {
             lastStatus = "Identified \"\(finalSong.title)\" by \(finalSong.artist) (\(finalSong.album ?? "Single"))"
         }
 
-        // Index this confirmed track into our local Shazam acoustic fingerprint DB.
+        // Defer Shazam acoustic fingerprint indexing until the identification queue is idle.
         if Self.normalize(finalSong.title) != Self.normalize(finalSong.artist) {
-            let indexFileURL = request.fileURL
-            let indexPath = request.relativePath
-            let confirmedSnapshot = finalSong
-            Task.detached(priority: .background) {
-                await ShazamFingerprintEngine.shared.indexConfirmedTrack(
-                    fileURL: indexFileURL,
-                    trackKey: indexPath,
-                    song: confirmedSnapshot
-                )
-            }
+            enqueueDeferredFingerprint(
+                fileURL: request.fileURL,
+                trackKey: request.relativePath,
+                song: finalSong
+            )
         }
 
         // Pre-fetch & auto-align lyrics to this exact file during import (Speech anchors + Acoustic vocal alignment)

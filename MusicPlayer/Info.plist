@@ -71,6 +71,8 @@
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Import videos from your Photos library and choose custom cover images for tracks and playlists.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>MuseJRM uses your camera to scan a friend's Jam QR code directly inside the app.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>MuseJRM uses Bluetooth to connect you to a friend's Jam when your phones are next to each other, even without Wi-Fi.</string>
 	<key>NSLocalNetworkUsageDescription</key>
@@ -136,6 +138,37 @@
 				<string>public.plain-text</string>
 				<string>public.data</string>
 			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>MuseJRM Group Playlist Sync</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.personal.musicplayer.group-sync</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.json</string>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>MuseJRM Group Playlist Sync</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.personal.musicplayer.group-sync</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>musegroup</string>
+				</array>
+			</dict>
 		</dict>
 	</array>
 	<key>INAlternativeAppNames</key>
