@@ -2174,7 +2174,7 @@ final class MediaManager {
         if !isPlayableCachedMediaItem(item) {
             // Never delete user-imported or real media files. Only clean up tiny (<4 KB)
             // corrupt YouTube SABR/HTML download stubs tied to a `sourceVideoID`.
-            if item.sourceVideoID != nil,
+            if customMetadataByPath[item.relativePath]?.sourceVideoID != nil,
                let attrs = try? FileManager.default.attributesOfItem(atPath: item.fileURL.path),
                let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
                fileSize > 0, fileSize < 4096,
