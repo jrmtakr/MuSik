@@ -1282,7 +1282,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         arguments: [String: Any],
         timeoutSeconds: Double = 22.0
     ) async -> [String: Any]? {
-        await withCheckedContinuation { continuation in
+        await withCheckedContinuation { (continuation: CheckedContinuation<[String: Any]?, Never>) in
             let gate = JSContinuationGate(continuation)
             let timeoutTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
