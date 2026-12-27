@@ -2172,6 +2172,19 @@ final class MediaManager {
             return false
         }
         if !isPlayableCachedMediaItem(item) {
+            // Never delete user-imported or real media files. Only clean up tiny (<4 KB)
+            // corrupt YouTube SABR/HTML download stubs tied to a `sourceVideoID`.
+            if item.sourceVideoID != nil,
+               let attrs = try? FileManager.default.attributesOfItem(atPath: item.fileURL.path),
+               let fileSize = (attrs[.size] as? NSNumber)?.int64Value,
+               fileSize > 0, fileSize < 4096,
+               let fh = try? FileHandle(forReadingFrom: item.fileURL),
+               let head = try? fh.read(upToCount: 512),
+               WebMediaDownloader.isInvalidMediaPayloadHeader(head) {
+                try? fh.close()
+                try? FileManager.default.removeItem(at: item.fileURL)
+                loadLocalFiles()
+            }
             errorMessage = "File for \"\(item.displayTitle)\" could not be played."
             return false
         }

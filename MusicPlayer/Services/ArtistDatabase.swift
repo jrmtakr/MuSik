@@ -1448,15 +1448,18 @@ enum ArtistDatabase {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty { return cleaned }
             }
-            if let dashNumRegex = try? NSRegularExpression(pattern: #"^\d{1,2}\s*[-–—]\s+(.+)$"#) {
+            if let dashNumRegex = try? NSRegularExpression(pattern: #"^(\d{1,2})\s*[-–—]\s+(.+)$"#) {
                 let ns = NSRange(trimmed.startIndex..., in: trimmed)
                 if let match = dashNumRegex.firstMatch(in: trimmed, range: ns),
-                   let rightRange = Range(match.range(at: 1), in: trimmed) {
+                   let numRange = Range(match.range(at: 1), in: trimmed),
+                   let rightRange = Range(match.range(at: 2), in: trimmed) {
+                    let numStr = String(trimmed[numRange])
                     let right = String(trimmed[rightRange]).trimmingCharacters(in: .whitespacesAndNewlines)
                     let rightBase = right
                         .replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]\s*$"#, with: "", options: .regularExpression)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !right.isEmpty && lookup(right) == nil && lookup(rightBase) == nil {
+                    let isLeadingZeroTrackNum = numStr.count == 2 && numStr.hasPrefix("0")
+                    if !right.isEmpty && (isLeadingZeroTrackNum || (lookup(right) == nil && lookup(rightBase) == nil)) {
                         return right
                     }
                 }
@@ -1505,7 +1508,9 @@ enum ArtistDatabase {
         }
         if untagged.artist == nil,
            let firstCand = untagged.candidates.first,
-           let candArtist = firstCand.artist, !candArtist.isEmpty {
+           let candArtist = firstCand.artist,
+           !candArtist.isEmpty,
+           !isJunkArtistString(candArtist) {
             return YouTubeTrackMetadata(
                 title: firstCand.title,
                 artist: candArtist,
@@ -2433,15 +2438,6 @@ enum ArtistDatabase {
             let candidate = String(text.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
             if !candidate.isEmpty {
                 text = candidate
-            }
-        }
-
-        if lookup(text) == nil {
-            let withoutLeakSuffix = text
-                .replacingOccurrences(of: #"(?i)\s+(unreleased|leaks?|vault|archive)$"#, with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !withoutLeakSuffix.isEmpty {
-                text = withoutLeakSuffix
             }
         }
 
