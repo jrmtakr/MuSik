@@ -71,6 +71,8 @@
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Import videos from your Photos library and choose custom cover images for tracks and playlists.</string>
+	<key>NSAppleMusicUsageDescription</key>
+	<string>MuseJRM reads your Apple Music playlists so you can import playlists of any size directly from your iPhone.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>MuseJRM uses your camera to scan a friend's Jam QR code directly inside the app.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>

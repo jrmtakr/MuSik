@@ -979,6 +979,7 @@ final class PlaylistImportManager {
             || currentName == "YouTube Music Playlist"
             || currentName == "Spotify Playlist"
             || currentName == "Apple Music Playlist"
+            || currentName == "SoundCloud Playlist"
         if isPlaceholderName,
            !page.playlistTitle.isEmpty,
            page.playlistTitle != "YouTube Playlist" {
@@ -2110,13 +2111,14 @@ final class PlaylistImportManager {
     /// Only catalog playlists without exact source YouTube video IDs (Spotify/Apple Music) may fall back
     /// to an alternate upload; YouTube / YouTube Music imports already carry exact videos and must never change.
     nonisolated static func shouldAllowAlternateUploadFallback(for sourcePlatform: ExternalPlaylistPlatform?) -> Bool {
-        sourcePlatform == .spotify || sourcePlatform == .appleMusic
+        sourcePlatform == .spotify || sourcePlatform == .appleMusic || sourcePlatform == .soundcloud
     }
 
     /// Where the playlist came from. Spotify/Apple Music playlists carry exact song titles & artists,
     /// which the song-ID step trusts more than a YouTube video title.
     private func sourcePlatform(forJobID jobID: UUID) -> ExternalPlaylistPlatform? {
         guard let job = jobs.first(where: { $0.id == jobID }) else { return nil }
+        if job.sourceURLString.hasPrefix("apple-library://") { return .appleMusic }
         return PlaylistURLImporter.parsePlaylistURL(job.sourceURLString)?.platform
     }
 

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct ImportPlaylistSheetView: View {
     @Environment(MediaManager.self) private var mediaManager
@@ -13,6 +14,9 @@ struct ImportPlaylistSheetView: View {
     @State private var preferredFormat: PlaylistImportPreferredFormat = .audioOnly
     @State private var inputError: String?
     @State private var issuesJobID: IdentifiedUUID?
+    @State private var showAppleMusicPicker = false
+    @State private var showFileImporter = false
+    @State private var showPasteTextSheet = false
 
     init(initialURL: String? = nil, onPlaylistImported: ((UUID) -> Void)? = nil) {
         self.initialURL = initialURL
@@ -30,67 +34,8 @@ struct ImportPlaylistSheetView: View {
                     activeBackgroundJobsSection
                 }
 
-                Section {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 8) {
-                            TextField("Paste playlist URL (YouTube, Spotify, Apple)", text: $playlistURL)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.URL)
-                                .onChange(of: playlistURL) { _, _ in
-                                    inputError = nil
-                                }
-
-                            Button {
-                                if let clip = UIPasteboard.general.string {
-                                    playlistURL = clip.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    inputError = nil
-                                }
-                            } label: {
-                                Image(systemName: "doc.on.clipboard")
-                                    .font(.body)
-                            }
-                            .buttonStyle(.bordered)
-                        }
-
-                        if let parsed = parsedInput {
-                            Label(parsed.platform.rawValue, systemImage: parsed.platform.systemImage)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Picker("Download As", selection: $preferredFormat) {
-                            ForEach(PlaylistImportPreferredFormat.allCases) { fmt in
-                                Text(fmt == .audioOnly ? "Audio" : "Video").tag(fmt)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-
-                        if let inputError {
-                            Label(inputError, systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-
-                        Button {
-                            startDownloadAll()
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "arrow.down.circle.fill")
-                                    .font(.title3)
-                                Text(preferredFormat == .audioOnly ? "Download All Songs" : "Download All Videos")
-                                    .font(.headline.weight(.bold))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(playlistURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    .padding(.vertical, 4)
-                } header: {
-                    Text("Import Playlist")
-                }
+                urlImportSection
+                moreWaysSection
             }
             .navigationTitle("Import Playlist")
             .navigationBarTitleDisplayMode(.inline)
@@ -104,11 +49,173 @@ struct ImportPlaylistSheetView: View {
             .sheet(item: $issuesJobID) { wrapped in
                 ImportIssuesView(jobID: wrapped.id)
             }
+            .sheet(isPresented: $showAppleMusicPicker) {
+                AppleMusicLibraryPickerSheet { devicePlaylist in
+                    startPreloadedImport(
+                        name: devicePlaylist.name,
+                        sourceID: "apple-library://playlist/\(devicePlaylist.id)",
+                        tracks: devicePlaylist.tracks
+                    )
+                }
+            }
+            .sheet(isPresented: $showPasteTextSheet) {
+                PastePlaylistTextSheet { name, tracks in
+                    startPreloadedImport(
+                        name: name,
+                        sourceID: "text-import://\(UUID().uuidString)",
+                        tracks: tracks
+                    )
+                }
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: Self.supportedPlaylistFileTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                handlePlaylistFileImport(result)
+            }
             .task {
                 if let initialURL, !initialURL.isEmpty, playlistURL.isEmpty {
                     playlistURL = initialURL
                 }
             }
+        }
+    }
+
+    private static var supportedPlaylistFileTypes: [UTType] {
+        var types: [UTType] = [.commaSeparatedText, .plainText]
+        if let m3u = UTType(filenameExtension: "m3u") { types.append(m3u) }
+        if let m3u8 = UTType(filenameExtension: "m3u8") { types.append(m3u8) }
+        return types
+    }
+
+    // MARK: - URL Section
+
+    private var urlImportSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    TextField("Paste URL (YouTube, Spotify, Apple, SoundCloud)", text: $playlistURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .onChange(of: playlistURL) { _, _ in
+                            inputError = nil
+                        }
+
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            playlistURL = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                            inputError = nil
+                        }
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.body)
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if let parsed = parsedInput {
+                    Label(parsed.platform.rawValue, systemImage: parsed.platform.systemImage)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+
+                Picker("Download As", selection: $preferredFormat) {
+                    ForEach(PlaylistImportPreferredFormat.allCases) { fmt in
+                        Text(fmt == .audioOnly ? "Audio" : "Video").tag(fmt)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if let inputError {
+                    Label(inputError, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                Button {
+                    startDownloadAll()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.title3)
+                        Text(preferredFormat == .audioOnly ? "Download All Songs" : "Download All Videos")
+                            .font(.headline.weight(.bold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(playlistURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Text("Import Playlist Link")
+        } footer: {
+            Text("Supports unlimited playlist sizes. Page 1 starts downloading right away while remaining songs load in the background.")
+        }
+    }
+
+    // MARK: - More Ways Section (Unlimited & Forever-Proof)
+
+    private var moreWaysSection: some View {
+        Section {
+            Button {
+                inputError = nil
+                showAppleMusicPicker = true
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("From Apple Music Library")
+                            .foregroundStyle(.primary)
+                        Text("Reads playlists directly from your iPhone")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "music.note.list")
+                        .foregroundStyle(.pink)
+                }
+            }
+
+            Button {
+                inputError = nil
+                showFileImporter = true
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("From Playlist File (.csv, .m3u, .txt)")
+                            .foregroundStyle(.primary)
+                        Text("Works with Exportify, Soundiiz, TuneMyMusic & text files")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "doc.text.fill")
+                        .foregroundStyle(.blue)
+                }
+            }
+
+            Button {
+                inputError = nil
+                showPasteTextSheet = true
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Paste Song List")
+                            .foregroundStyle(.primary)
+                        Text("One song per line (Artist - Song)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } icon: {
+                    Image(systemName: "text.alignleft")
+                        .foregroundStyle(.green)
+                }
+            }
+        } header: {
+            Text("More Ways to Import (Unlimited)")
         }
     }
 
@@ -233,10 +340,126 @@ struct ImportPlaylistSheetView: View {
         onPlaylistImported?(created.id)
     }
 
+    private func startPreloadedImport(name: String, sourceID: String, tracks: [ExternalPlaylistTrack]) {
+        guard !tracks.isEmpty else {
+            inputError = "No songs were found to import."
+            return
+        }
+        guard let created = mediaManager.createPlaylist(name: name) else {
+            inputError = "Could not create playlist."
+            return
+        }
+        playlistImportManager.enqueueURLImport(
+            sourceURLString: sourceID,
+            playlistName: created.name,
+            targetPlaylistID: created.id,
+            preferredFormat: preferredFormat,
+            alwaysUseBrowserResolver: false,
+            respectMaxDurationLimit: false,
+            alreadyDiscoveredTracks: tracks,
+            skipDiscoveryIfComplete: true,
+            allowsRediscovery: false
+        )
+        onPlaylistImported?(created.id)
+    }
+
+    private func handlePlaylistFileImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            inputError = error.localizedDescription
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            guard let parsed = PlaylistFileParser.parseFile(at: url) else {
+                inputError = "Could not find any songs in that file. Supported formats: .csv, .m3u, .m3u8, and .txt."
+                return
+            }
+            startPreloadedImport(
+                name: parsed.playlistName,
+                sourceID: "file-import://\(url.lastPathComponent)",
+                tracks: parsed.tracks
+            )
+        }
+    }
+
     private func jobStatusSubtitle(_ job: PlaylistImportJob) -> String {
         if job.isCancelled { return "Stopped • \(job.cancelledCount) not downloaded" }
         if job.isFinished { return "Completed • \(job.preferredFormat == .audioOnly ? "Audio" : "Video")" }
         if job.isPaused { return "Paused • \(job.remainingCount) remaining" }
         return "Downloading \(job.preferredFormat == .audioOnly ? "Audio" : "Video")"
+    }
+}
+
+private struct PastePlaylistTextSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let onImport: (_ playlistName: String, _ tracks: [ExternalPlaylistTrack]) -> Void
+
+    @State private var playlistName = ""
+    @State private var rawText = ""
+    @State private var errorMessage: String?
+
+    private var previewCount: Int {
+        PlaylistFileParser.parseText(rawText).count
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Playlist Name") {
+                    TextField("My Imported Playlist", text: $playlistName)
+                }
+
+                Section {
+                    TextEditor(text: $rawText)
+                        .frame(minHeight: 220)
+                        .autocorrectionDisabled()
+                } header: {
+                    HStack {
+                        Text("Songs (one per line)")
+                        Spacer()
+                        Button("Paste") {
+                            if let clip = UIPasteboard.general.string {
+                                rawText = clip
+                                errorMessage = nil
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                } footer: {
+                    Text("Paste lines like \"Artist - Song\", CSV rows, or M3U text. Unlimited songs.")
+                }
+
+                if let errorMessage {
+                    Section {
+                        Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("Paste Song List")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(previewCount > 0 ? "Import (\(previewCount))" : "Import") {
+                        let parsed = PlaylistFileParser.parseText(rawText)
+                        guard !parsed.isEmpty else {
+                            errorMessage = "Paste at least one song line first."
+                            return
+                        }
+                        let cleanName = playlistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        onImport(cleanName.isEmpty ? "Imported Playlist" : cleanName, parsed)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
     }
 }

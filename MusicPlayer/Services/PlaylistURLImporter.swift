@@ -4,6 +4,7 @@ enum ExternalPlaylistPlatform: String, Identifiable, Sendable {
     case spotify = "Spotify"
     case appleMusic = "Apple Music"
     case youtubeMusic = "YouTube Music"
+    case soundcloud = "SoundCloud"
 
     var id: String { rawValue }
 
@@ -12,6 +13,7 @@ enum ExternalPlaylistPlatform: String, Identifiable, Sendable {
         case .spotify: return "dot.radiowaves.left.and.right"
         case .appleMusic: return "music.note.list"
         case .youtubeMusic: return "play.rectangle.fill"
+        case .soundcloud: return "cloud.fill"
         }
     }
 }
@@ -93,7 +95,7 @@ enum PlaylistImportError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "Paste a valid Spotify, Apple Music, YouTube, or YouTube Music playlist URL."
+            return "Paste a valid YouTube, Spotify, Apple Music, or SoundCloud playlist URL."
         case .fetchFailed(let msg):
             return msg
         case .emptyPlaylist:
@@ -160,6 +162,25 @@ enum PlaylistURLImporter {
                 }
                 if let last = parts.last, parts.contains("playlist"), !last.isEmpty {
                     return ParsedExternalPlaylistURL(platform: .appleMusic, playlistID: last, originalURL: url)
+                }
+            }
+        }
+
+        if host == "on.soundcloud.com" {
+            return ParsedExternalPlaylistURL(platform: .soundcloud, playlistID: "__shortlink__", originalURL: url)
+        }
+
+        if host == "soundcloud.com" || host.hasSuffix(".soundcloud.com") {
+            let parts = url.pathComponents.filter { $0 != "/" }
+            if let setsIdx = parts.firstIndex(of: "sets"), setsIdx + 1 < parts.count {
+                let user = setsIdx > 0 ? parts[setsIdx - 1] : "playlist"
+                let slug = parts[setsIdx + 1]
+                if !slug.isEmpty {
+                    return ParsedExternalPlaylistURL(
+                        platform: .soundcloud,
+                        playlistID: "\(user)/sets/\(slug)",
+                        originalURL: url
+                    )
                 }
             }
         }
@@ -241,30 +262,25 @@ enum PlaylistURLImporter {
                 onPage: onPage
             )
         case .spotify:
-            let loaded = try await fetchSpotifyPlaylist(id: parsed.playlistID, originalURL: parsed.originalURL)
-            await onPage(PlaylistStreamPage(
-                playlistTitle: loaded.title,
-                platform: loaded.platform,
-                playlistID: loaded.sourceID,
-                newTracks: loaded.tracks,
-                totalFetchedCount: loaded.tracks.count,
-                pageNumber: 1,
-                isComplete: true
-            ))
-            return loaded
+            return try await streamSpotifyPlaylist(
+                id: parsed.playlistID,
+                originalURL: parsed.originalURL,
+                onPage: onPage
+            )
         case .appleMusic:
             guard let url = parsed.originalURL else { throw PlaylistImportError.invalidURL }
-            let loaded = try await fetchAppleMusicPlaylist(url: url, id: parsed.playlistID)
-            await onPage(PlaylistStreamPage(
-                playlistTitle: loaded.title,
-                platform: loaded.platform,
-                playlistID: loaded.sourceID,
-                newTracks: loaded.tracks,
-                totalFetchedCount: loaded.tracks.count,
-                pageNumber: 1,
-                isComplete: true
-            ))
-            return loaded
+            return try await streamAppleMusicPlaylist(
+                url: url,
+                id: parsed.playlistID,
+                onPage: onPage
+            )
+        case .soundcloud:
+            guard let url = parsed.originalURL else { throw PlaylistImportError.invalidURL }
+            return try await streamSoundCloudPlaylist(
+                id: parsed.playlistID,
+                originalURL: url,
+                onPage: onPage
+            )
         }
     }
 
@@ -1353,9 +1369,53 @@ enum PlaylistURLImporter {
         return (tracks, selectedContinuations)
     }
 
-    // MARK: - Spotify Playlist (Public Embed JSON, no API token needed)
+    // MARK: - Streaming Accumulator (Sendable-safe across async page callbacks)
 
-    private static func fetchSpotifyPlaylist(id: String, originalURL: URL?) async throws -> LoadedExternalPlaylist {
+    private actor StreamAccumulator {
+        var playlistTitle: String
+        var tracks: [ExternalPlaylistTrack] = []
+        var seenKeys = Set<String>()
+        var pageNumber = 0
+
+        init(initialTitle: String) {
+            self.playlistTitle = initialTitle
+        }
+
+        func appendBatch(
+            title: String?,
+            incoming: [ExternalPlaylistTrack],
+            placeholderTitles: Set<String>
+        ) -> (added: [ExternalPlaylistTrack], total: Int, pageNumber: Int, title: String) {
+            if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !title.isEmpty,
+               (placeholderTitles.contains(playlistTitle) || !placeholderTitles.contains(title)) {
+                playlistTitle = title
+            }
+            var added: [ExternalPlaylistTrack] = []
+            for track in incoming {
+                let key = PlaylistWebScraper.dedupKey(title: track.title, artist: track.artist)
+                guard seenKeys.insert(key).inserted else { continue }
+                tracks.append(track)
+                added.append(track)
+            }
+            if !added.isEmpty {
+                pageNumber += 1
+            }
+            return (added, tracks.count, max(1, pageNumber), playlistTitle)
+        }
+
+        func snapshot() -> (title: String, tracks: [ExternalPlaylistTrack], seenKeys: Set<String>, pageNumber: Int) {
+            (playlistTitle, tracks, seenKeys, max(1, pageNumber))
+        }
+    }
+
+    // MARK: - Spotify Playlist (Instant Embed Page 1 + Unlimited Live-Browser Scroll)
+
+    private static func streamSpotifyPlaylist(
+        id: String,
+        originalURL: URL?,
+        onPage: @escaping @Sendable (PlaylistStreamPage) async -> Void
+    ) async throws -> LoadedExternalPlaylist {
         var resolvedID = id
 
         if resolvedID == "__shortlink__", let originalURL {
@@ -1373,28 +1433,132 @@ enum PlaylistURLImporter {
             }
         }
 
+        let acc = StreamAccumulator(initialTitle: "Spotify Playlist")
+        let placeholders: Set<String> = ["Spotify Playlist", "Spotify"]
+        var embedCount = 0
+        var embedIndicatesMore = false
+
+        // Stage 1 (~0.5–1s): Fast public embed JSON so Page 1 starts downloading immediately.
         if let embedURL = URL(string: "https://open.spotify.com/embed/playlist/\(resolvedID)"),
            let html = await fetchHTMLText(from: embedURL),
            let nextJSON = extractScriptJSON(in: html, idAttribute: "__NEXT_DATA__"),
            let parsed = parseSpotifyEmbedJSON(nextJSON, playlistID: resolvedID) {
-            return parsed
+            embedCount = parsed.tracks.count
+            embedIndicatesMore = spotifyEmbedIndicatesMoreTracks(nextJSON, parsedCount: embedCount)
+            let batch = await acc.appendBatch(title: parsed.title, incoming: parsed.tracks, placeholderTitles: placeholders)
+            if !batch.added.isEmpty {
+                let willExpand = embedIndicatesMore || embedCount >= 80
+                await onPage(PlaylistStreamPage(
+                    playlistTitle: batch.title,
+                    platform: .spotify,
+                    playlistID: resolvedID,
+                    newTracks: batch.added,
+                    totalFetchedCount: batch.total,
+                    pageNumber: batch.pageNumber,
+                    isComplete: !willExpand
+                ))
+            }
         }
 
-        if let webURL = URL(string: "https://open.spotify.com/playlist/\(resolvedID)"),
+        // Stage 2 (Background, zero delay to Song #1): Spotify's embed hard-caps at ~100 tracks.
+        // Whenever the playlist may have >80 tracks (or embed failed), load the real public webpage
+        // in our dedicated offscreen WKWebView so Spotify's own JS paginates all remaining songs.
+        let needsUnlimitedExpansion = embedIndicatesMore || embedCount >= 80 || embedCount == 0
+        if needsUnlimitedExpansion,
+           !Task.isCancelled,
+           let webURL = URL(string: "https://open.spotify.com/playlist/\(resolvedID)") {
+            let initialSnap = await acc.snapshot()
+            _ = await PlaylistWebScraper.scrapePlaylist(
+                url: webURL,
+                platform: .spotify,
+                alreadySeenKeys: initialSnap.seenKeys
+            ) { scrapedTitle, scrapedBatch in
+                let converted = scrapedBatch.map { row in
+                    ExternalPlaylistTrack(
+                        title: cleanTitle(row.title),
+                        artist: row.artist,
+                        youtubeVideoID: nil,
+                        durationText: row.durationMs.map { formatMilliseconds($0) }
+                    )
+                }
+                let batch = await acc.appendBatch(
+                    title: scrapedTitle.map(cleanTitle),
+                    incoming: converted,
+                    placeholderTitles: placeholders
+                )
+                if !batch.added.isEmpty {
+                    await onPage(PlaylistStreamPage(
+                        playlistTitle: batch.title,
+                        platform: .spotify,
+                        playlistID: resolvedID,
+                        newTracks: batch.added,
+                        totalFetchedCount: batch.total,
+                        pageNumber: batch.pageNumber,
+                        isComplete: false
+                    ))
+                }
+            }
+        }
+
+        // Stage 3: Lightweight HTML meta fallback if both embed & browser yielded zero tracks.
+        var finalSnap = await acc.snapshot()
+        if finalSnap.tracks.isEmpty,
+           let webURL = URL(string: "https://open.spotify.com/playlist/\(resolvedID)"),
            let html = await fetchHTMLText(from: webURL) {
             let pageTitle = extractMetaContent(in: html, property: "og:title") ?? "Spotify Playlist"
             let metaTracks = extractSpotifyMetaTracks(in: html)
             if !metaTracks.isEmpty {
-                return LoadedExternalPlaylist(
+                let batch = await acc.appendBatch(title: cleanTitle(pageTitle), incoming: metaTracks, placeholderTitles: placeholders)
+                await onPage(PlaylistStreamPage(
+                    playlistTitle: batch.title,
                     platform: .spotify,
-                    sourceID: resolvedID,
-                    title: cleanTitle(pageTitle),
-                    tracks: metaTracks
-                )
+                    playlistID: resolvedID,
+                    newTracks: batch.added,
+                    totalFetchedCount: batch.total,
+                    pageNumber: batch.pageNumber,
+                    isComplete: true
+                ))
+                finalSnap = await acc.snapshot()
             }
         }
 
-        throw PlaylistImportError.fetchFailed("Could not read Spotify playlist. Make sure the playlist is public (not private or empty).")
+        guard !finalSnap.tracks.isEmpty else {
+            throw PlaylistImportError.fetchFailed("Could not read Spotify playlist. Make sure the playlist is public (not private or empty).")
+        }
+
+        await onPage(PlaylistStreamPage(
+            playlistTitle: finalSnap.title,
+            platform: .spotify,
+            playlistID: resolvedID,
+            newTracks: [],
+            totalFetchedCount: finalSnap.tracks.count,
+            pageNumber: finalSnap.pageNumber,
+            isComplete: true
+        ))
+
+        return LoadedExternalPlaylist(
+            platform: .spotify,
+            sourceID: resolvedID,
+            title: finalSnap.title,
+            tracks: finalSnap.tracks
+        )
+    }
+
+    private static func spotifyEmbedIndicatesMoreTracks(_ json: [String: Any], parsedCount: Int) -> Bool {
+        if parsedCount >= 80 { return true }
+        guard let props = json["props"] as? [String: Any],
+              let pageProps = props["pageProps"] as? [String: Any],
+              let state = pageProps["state"] as? [String: Any],
+              let data = state["data"] as? [String: Any],
+              let entity = data["entity"] as? [String: Any] else {
+            return false
+        }
+        for key in ["totalCount", "trackCount", "length"] {
+            if let total = (entity[key] as? NSNumber)?.intValue, total > parsedCount {
+                return true
+            }
+        }
+        return false
     }
 
     private static func parseSpotifyEmbedJSON(_ json: [String: Any], playlistID: String) -> LoadedExternalPlaylist? {
@@ -1456,74 +1620,500 @@ enum PlaylistURLImporter {
         return tracks
     }
 
-    // MARK: - Apple Music Playlist (Public Web Metadata, no MusicKit entitlement needed)
+    // MARK: - SoundCloud Playlist (Unlimited Hydration + Batched api-v2 + Live-Browser Fallback)
 
-    private static func fetchAppleMusicPlaylist(url: URL, id: String) async throws -> LoadedExternalPlaylist {
-        guard let html = await fetchHTMLText(from: url) else {
-            throw PlaylistImportError.fetchFailed("Could not load Apple Music playlist page.")
-        }
+    private static func streamSoundCloudPlaylist(
+        id: String,
+        originalURL: URL,
+        onPage: @escaping @Sendable (PlaylistStreamPage) async -> Void
+    ) async throws -> LoadedExternalPlaylist {
+        var canonicalURL = originalURL
+        var resolvedID = id
 
-        var playlistTitle = extractMetaContent(in: html, property: "og:title")
-            ?? extractMetaContent(in: html, name: "apple:title")
-            ?? "Apple Music Playlist"
-        playlistTitle = cleanAppleMusicPlaylistTitle(playlistTitle)
-
-        var tracks: [ExternalPlaylistTrack] = []
-        var seenKeys = Set<String>()
-
-        if let serializedRoot = extractScriptAnyJSON(in: html, idAttribute: "serialized-server-data") {
-            let found = extractAppleSerializedTracks(from: serializedRoot, seenKeys: &seenKeys)
-            if let foundTitle = found.playlistTitle, !foundTitle.isEmpty {
-                playlistTitle = cleanAppleMusicPlaylistTitle(foundTitle)
-            }
-            tracks.append(contentsOf: found.tracks)
-        }
-
-        if tracks.isEmpty {
-            let ldBlocks = extractJSONLDBlocks(in: html)
-            for block in ldBlocks {
-                if let name = block["name"] as? String, !name.isEmpty {
-                    playlistTitle = cleanAppleMusicPlaylistTitle(name)
+        if resolvedID == "__shortlink__" {
+            var req = URLRequest(url: originalURL)
+            req.timeoutInterval = 15
+            req.setValue(WebMediaDownloader.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            if let (_, resp) = try? await URLSession.shared.data(for: req),
+               let finalURL = resp.url {
+                canonicalURL = finalURL
+                if let reparsed = parsePlaylistURL(finalURL.absoluteString), reparsed.platform == .soundcloud {
+                    resolvedID = reparsed.playlistID
                 }
-                if let rawTracks = block["track"] as? [[String: Any]] {
-                    for entry in rawTracks {
-                        guard let name = entry["name"] as? String, !name.isEmpty else { continue }
-                        let artist = extractLDArtist(entry["byArtist"])
-                        let key = "\(name.lowercased())|\(artist.lowercased())"
-                        let durText = (entry["duration"] as? String).flatMap { parseISO8601Duration($0) }
-                        if seenKeys.insert(key).inserted {
-                            tracks.append(
-                                ExternalPlaylistTrack(
-                                    title: cleanTitle(decodeHTMLEntities(name)),
-                                    artist: decodeHTMLEntities(artist),
-                                    youtubeVideoID: nil,
-                                    durationText: durText
-                                )
-                            )
-                        }
+            }
+        }
+        // Normalize mobile SoundCloud URLs to desktop so hydration JSON is always present.
+        if canonicalURL.host?.lowercased() == "m.soundcloud.com",
+           var comps = URLComponents(url: canonicalURL, resolvingAgainstBaseURL: false) {
+            comps.host = "soundcloud.com"
+            if let desktop = comps.url { canonicalURL = desktop }
+        }
+
+        let acc = StreamAccumulator(initialTitle: "SoundCloud Playlist")
+        let placeholders: Set<String> = ["SoundCloud Playlist", "SoundCloud"]
+        var remainingTrackIDs: [Int] = []
+        var fetchedHTML: String?
+
+        if let html = await fetchHTMLText(from: canonicalURL) {
+            fetchedHTML = html
+            if let hydration = extractSoundCloudHydrationPlaylist(from: html) {
+                let hasMore = !hydration.stubIDs.isEmpty
+                remainingTrackIDs = hydration.stubIDs
+                if !hydration.hydratedTracks.isEmpty {
+                    let batch = await acc.appendBatch(
+                        title: hydration.title,
+                        incoming: hydration.hydratedTracks,
+                        placeholderTitles: placeholders
+                    )
+                    if !batch.added.isEmpty {
+                        await onPage(PlaylistStreamPage(
+                            playlistTitle: batch.title,
+                            platform: .soundcloud,
+                            playlistID: resolvedID,
+                            newTracks: batch.added,
+                            totalFetchedCount: batch.total,
+                            pageNumber: batch.pageNumber,
+                            isComplete: !hasMore
+                        ))
                     }
                 }
             }
         }
 
-        guard !tracks.isEmpty else {
+        // Batch-fetch ALL remaining SoundCloud track IDs (50 at a time, zero cap) using the public web client_id.
+        if !remainingTrackIDs.isEmpty,
+           !Task.isCancelled,
+           let html = fetchedHTML,
+           let clientID = await discoverSoundCloudClientID(in: html) {
+            var idx = 0
+            while idx < remainingTrackIDs.count {
+                try Task.checkCancellation()
+                let end = min(remainingTrackIDs.count, idx + 50)
+                let slice = Array(remainingTrackIDs[idx..<end])
+                idx = end
+                let fetched = await fetchSoundCloudTracksBatch(ids: slice, clientID: clientID)
+                if !fetched.isEmpty {
+                    let batch = await acc.appendBatch(title: nil, incoming: fetched, placeholderTitles: placeholders)
+                    if !batch.added.isEmpty {
+                        await onPage(PlaylistStreamPage(
+                            playlistTitle: batch.title,
+                            platform: .soundcloud,
+                            playlistID: resolvedID,
+                            newTracks: batch.added,
+                            totalFetchedCount: batch.total,
+                            pageNumber: batch.pageNumber,
+                            isComplete: idx >= remainingTrackIDs.count
+                        ))
+                    }
+                }
+            }
+        }
+
+        // Fallback: if hydration missed tracks or client_id rotation blocked batch fetch, scroll real page offscreen.
+        let snapBeforeWeb = await acc.snapshot()
+        let expectedFromHydration = snapBeforeWeb.tracks.count + remainingTrackIDs.count
+        if (snapBeforeWeb.tracks.isEmpty || (!remainingTrackIDs.isEmpty && snapBeforeWeb.tracks.count < expectedFromHydration)),
+           !Task.isCancelled {
+            _ = await PlaylistWebScraper.scrapePlaylist(
+                url: canonicalURL,
+                platform: .soundcloud,
+                alreadySeenKeys: snapBeforeWeb.seenKeys
+            ) { scrapedTitle, scrapedBatch in
+                let converted = scrapedBatch.map { row in
+                    ExternalPlaylistTrack(
+                        title: cleanTitle(row.title),
+                        artist: row.artist,
+                        youtubeVideoID: nil,
+                        durationText: row.durationMs.map { formatMilliseconds($0) }
+                    )
+                }
+                let batch = await acc.appendBatch(
+                    title: scrapedTitle.map(cleanTitle),
+                    incoming: converted,
+                    placeholderTitles: placeholders
+                )
+                if !batch.added.isEmpty {
+                    await onPage(PlaylistStreamPage(
+                        playlistTitle: batch.title,
+                        platform: .soundcloud,
+                        playlistID: resolvedID,
+                        newTracks: batch.added,
+                        totalFetchedCount: batch.total,
+                        pageNumber: batch.pageNumber,
+                        isComplete: false
+                    ))
+                }
+            }
+        }
+
+        let finalSnap = await acc.snapshot()
+        guard !finalSnap.tracks.isEmpty else {
+            throw PlaylistImportError.fetchFailed("Could not read SoundCloud playlist. Make sure the playlist is public and contains tracks.")
+        }
+
+        await onPage(PlaylistStreamPage(
+            playlistTitle: finalSnap.title,
+            platform: .soundcloud,
+            playlistID: resolvedID,
+            newTracks: [],
+            totalFetchedCount: finalSnap.tracks.count,
+            pageNumber: finalSnap.pageNumber,
+            isComplete: true
+        ))
+
+        return LoadedExternalPlaylist(
+            platform: .soundcloud,
+            sourceID: resolvedID,
+            title: finalSnap.title,
+            tracks: finalSnap.tracks
+        )
+    }
+
+    private static func extractSoundCloudHydrationPlaylist(
+        from html: String
+    ) -> (title: String?, hydratedTracks: [ExternalPlaylistTrack], stubIDs: [Int])? {
+        guard let range = html.range(of: "window.__sc_hydration = ") else { return nil }
+        let tail = html[range.upperBound...]
+        guard let endRange = tail.range(of: ";</script>") else { return nil }
+        let jsonText = String(tail[..<endRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = jsonText.data(using: .utf8),
+              let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return nil
+        }
+
+        for entry in entries {
+            guard (entry["hydratable"] as? String) == "playlist",
+                  let pl = entry["data"] as? [String: Any] else { continue }
+            let title = (pl["title"] as? String).map(cleanTitle)
+            let rawTracks = pl["tracks"] as? [[String: Any]] ?? []
+            var hydrated: [ExternalPlaylistTrack] = []
+            var stubIDs: [Int] = []
+            for row in rawTracks {
+                if let track = parseSoundCloudTrackDict(row) {
+                    hydrated.append(track)
+                } else if let tid = (row["id"] as? NSNumber)?.intValue, tid > 0 {
+                    stubIDs.append(tid)
+                }
+            }
+            return (title, hydrated, stubIDs)
+        }
+        return nil
+    }
+
+    private static func parseSoundCloudTrackDict(_ dict: [String: Any]) -> ExternalPlaylistTrack? {
+        guard let rawTitle = dict["title"] as? String else { return nil }
+        let cleanT = cleanTitle(rawTitle)
+        guard !cleanT.isEmpty else { return nil }
+        let pubArtist = ((dict["publisher_metadata"] as? [String: Any])?["artist"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let userArtist = ((dict["user"] as? [String: Any])?["username"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = (pubArtist?.isEmpty == false ? pubArtist! : (userArtist ?? ""))
+        let durMs = (dict["duration"] as? NSNumber)?.intValue ?? (dict["full_duration"] as? NSNumber)?.intValue
+        let durText = (durMs ?? 0) > 0 ? durMs.map { formatMilliseconds($0) } : nil
+        return ExternalPlaylistTrack(
+            title: cleanT,
+            artist: artist,
+            youtubeVideoID: nil,
+            durationText: durText
+        )
+    }
+
+    private static func discoverSoundCloudClientID(in html: String) async -> String? {
+        let pattern = #"<script[^>]+src=["'](https://a-v2\.sndcdn\.com/assets/[^"']+\.js)["']"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let nsHTML = html as NSString
+        let urls = regex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+            .compactMap { m -> URL? in
+                guard m.numberOfRanges >= 2 else { return nil }
+                return URL(string: nsHTML.substring(with: m.range(at: 1)))
+            }
+        // SoundCloud's client_id typically lives in the last few asset bundles; check reversed order in small batches.
+        let candidates = Array(urls.reversed().prefix(12))
+        guard let cidRegex = try? NSRegularExpression(pattern: #"client_id\s*[:=]\s*["']([A-Za-z0-9]{20,40})["']"#) else {
+            return nil
+        }
+        for scriptURL in candidates {
+            if Task.isCancelled { return nil }
+            var req = URLRequest(url: scriptURL)
+            req.timeoutInterval = 10
+            req.setValue(WebMediaDownloader.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let js = String(data: data, encoding: .utf8) else { continue }
+            let nsJS = js as NSString
+            if let match = cidRegex.firstMatch(in: js, range: NSRange(location: 0, length: nsJS.length)),
+               match.numberOfRanges >= 2 {
+                return nsJS.substring(with: match.range(at: 1))
+            }
+        }
+        return nil
+    }
+
+    private static func fetchSoundCloudTracksBatch(ids: [Int], clientID: String) async -> [ExternalPlaylistTrack] {
+        guard !ids.isEmpty else { return [] }
+        let joined = ids.map(String.init).joined(separator: ",")
+        var comps = URLComponents(string: "https://api-v2.soundcloud.com/tracks")
+        comps?.queryItems = [
+            URLQueryItem(name: "ids", value: joined),
+            URLQueryItem(name: "client_id", value: clientID)
+        ]
+        guard let url = comps?.url else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue(WebMediaDownloader.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://soundcloud.com", forHTTPHeaderField: "Origin")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        // Preserve playlist order by matching against the requested ID slice.
+        var byID: [Int: ExternalPlaylistTrack] = [:]
+        for row in rows {
+            if let tid = (row["id"] as? NSNumber)?.intValue,
+               let track = parseSoundCloudTrackDict(row) {
+                byID[tid] = track
+            }
+        }
+        return ids.compactMap { byID[$0] }
+    }
+
+    // MARK: - Apple Music Playlist (Instant Page 1 + Unlimited amp-api Pagination + Live-Browser Fallback)
+
+    private static func streamAppleMusicPlaylist(
+        url: URL,
+        id: String,
+        onPage: @escaping @Sendable (PlaylistStreamPage) async -> Void
+    ) async throws -> LoadedExternalPlaylist {
+        let acc = StreamAccumulator(initialTitle: "Apple Music Playlist")
+        let placeholders: Set<String> = ["Apple Music Playlist", "Apple Music"]
+        var nextAPIPath: String?
+        var fetchedHTML: String?
+        var initialCount = 0
+
+        if let html = await fetchHTMLText(from: url) {
+            fetchedHTML = html
+            var playlistTitle = extractMetaContent(in: html, property: "og:title")
+                ?? extractMetaContent(in: html, name: "apple:title")
+                ?? "Apple Music Playlist"
+            playlistTitle = cleanAppleMusicPlaylistTitle(playlistTitle)
+
+            var initialTracks: [ExternalPlaylistTrack] = []
+            var seenKeys = Set<String>()
+
+            if let serializedRoot = extractScriptAnyJSON(in: html, idAttribute: "serialized-server-data") {
+                let found = extractAppleSerializedTracks(from: serializedRoot, seenKeys: &seenKeys)
+                if let foundTitle = found.playlistTitle, !foundTitle.isEmpty {
+                    playlistTitle = cleanAppleMusicPlaylistTitle(foundTitle)
+                }
+                initialTracks.append(contentsOf: found.tracks)
+                nextAPIPath = found.nextHref
+            }
+
+            if initialTracks.isEmpty {
+                let ldBlocks = extractJSONLDBlocks(in: html)
+                for block in ldBlocks {
+                    if let name = block["name"] as? String, !name.isEmpty {
+                        playlistTitle = cleanAppleMusicPlaylistTitle(name)
+                    }
+                    if let rawTracks = block["track"] as? [[String: Any]] {
+                        for entry in rawTracks {
+                            guard let name = entry["name"] as? String, !name.isEmpty else { continue }
+                            let artist = extractLDArtist(entry["byArtist"])
+                            let key = "\(name.lowercased())|\(artist.lowercased())"
+                            let durText = (entry["duration"] as? String).flatMap { parseISO8601Duration($0) }
+                            if seenKeys.insert(key).inserted {
+                                initialTracks.append(
+                                    ExternalPlaylistTrack(
+                                        title: cleanTitle(decodeHTMLEntities(name)),
+                                        artist: decodeHTMLEntities(artist),
+                                        youtubeVideoID: nil,
+                                        durationText: durText
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            initialCount = initialTracks.count
+            if !initialTracks.isEmpty {
+                let willPaginate = (nextAPIPath != nil) || initialCount >= 95
+                let batch = await acc.appendBatch(title: playlistTitle, incoming: initialTracks, placeholderTitles: placeholders)
+                if !batch.added.isEmpty {
+                    await onPage(PlaylistStreamPage(
+                        playlistTitle: batch.title,
+                        platform: .appleMusic,
+                        playlistID: id,
+                        newTracks: batch.added,
+                        totalFetchedCount: batch.total,
+                        pageNumber: batch.pageNumber,
+                        isComplete: !willPaginate
+                    ))
+                }
+            }
+        }
+
+        // Stage 2: Follow Apple Music amp-api `next` pagination links (unlimited) using public web JWT.
+        var paginatedViaAPI = false
+        if let firstNext = nextAPIPath,
+           !Task.isCancelled,
+           let html = fetchedHTML,
+           let token = await discoverAppleMusicWebToken(in: html) {
+            var cursor: String? = firstNext
+            var visitedCursors = Set<String>()
+            while let currentHref = cursor, !currentHref.isEmpty, visitedCursors.insert(currentHref).inserted {
+                try Task.checkCancellation()
+                guard let pageRes = await fetchAppleMusicNextPage(href: currentHref, bearerToken: token) else { break }
+                paginatedViaAPI = true
+                cursor = pageRes.nextHref
+                if !pageRes.tracks.isEmpty {
+                    let batch = await acc.appendBatch(title: nil, incoming: pageRes.tracks, placeholderTitles: placeholders)
+                    if !batch.added.isEmpty {
+                        await onPage(PlaylistStreamPage(
+                            playlistTitle: batch.title,
+                            platform: .appleMusic,
+                            playlistID: id,
+                            newTracks: batch.added,
+                            totalFetchedCount: batch.total,
+                            pageNumber: batch.pageNumber,
+                            isComplete: cursor == nil
+                        ))
+                    }
+                }
+            }
+        }
+
+        // Stage 3: Offscreen browser scroll fallback if playlist hit page cap and amp-api pagination didn't run.
+        if !paginatedViaAPI && (nextAPIPath != nil || initialCount >= 95 || initialCount == 0), !Task.isCancelled {
+            let snap = await acc.snapshot()
+            _ = await PlaylistWebScraper.scrapePlaylist(
+                url: url,
+                platform: .appleMusic,
+                alreadySeenKeys: snap.seenKeys
+            ) { scrapedTitle, scrapedBatch in
+                let converted = scrapedBatch.map { row in
+                    ExternalPlaylistTrack(
+                        title: cleanTitle(row.title),
+                        artist: row.artist,
+                        youtubeVideoID: nil,
+                        durationText: row.durationMs.map { formatMilliseconds($0) }
+                    )
+                }
+                let batch = await acc.appendBatch(
+                    title: scrapedTitle.map(cleanAppleMusicPlaylistTitle),
+                    incoming: converted,
+                    placeholderTitles: placeholders
+                )
+                if !batch.added.isEmpty {
+                    await onPage(PlaylistStreamPage(
+                        playlistTitle: batch.title,
+                        platform: .appleMusic,
+                        playlistID: id,
+                        newTracks: batch.added,
+                        totalFetchedCount: batch.total,
+                        pageNumber: batch.pageNumber,
+                        isComplete: false
+                    ))
+                }
+            }
+        }
+
+        let finalSnap = await acc.snapshot()
+        guard !finalSnap.tracks.isEmpty else {
             throw PlaylistImportError.emptyPlaylist
         }
+
+        await onPage(PlaylistStreamPage(
+            playlistTitle: finalSnap.title,
+            platform: .appleMusic,
+            playlistID: id,
+            newTracks: [],
+            totalFetchedCount: finalSnap.tracks.count,
+            pageNumber: finalSnap.pageNumber,
+            isComplete: true
+        ))
 
         return LoadedExternalPlaylist(
             platform: .appleMusic,
             sourceID: id,
-            title: playlistTitle,
-            tracks: tracks
+            title: finalSnap.title,
+            tracks: finalSnap.tracks
         )
+    }
+
+    private static func discoverAppleMusicWebToken(in html: String) async -> String? {
+        let pattern = #"<script[^>]+src=["'](/assets/index[^"']+\.js)["']"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              match.numberOfRanges >= 2,
+              let range = Range(match.range(at: 1), in: html),
+              let scriptURL = URL(string: "https://music.apple.com\(html[range])") else {
+            return nil
+        }
+        var req = URLRequest(url: scriptURL)
+        req.timeoutInterval = 12
+        req.setValue(WebMediaDownloader.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let js = String(data: data, encoding: .utf8),
+              let jwtRegex = try? NSRegularExpression(pattern: #"eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6[^"']{40,500}"#),
+              let jwtMatch = jwtRegex.firstMatch(in: js, range: NSRange(js.startIndex..., in: js)),
+              let jwtRange = Range(jwtMatch.range, in: js) else {
+            return nil
+        }
+        return String(js[jwtRange])
+    }
+
+    private static func fetchAppleMusicNextPage(
+        href: String,
+        bearerToken: String
+    ) async -> (tracks: [ExternalPlaylistTrack], nextHref: String?)? {
+        let fullString = href.hasPrefix("http") ? href : "https://amp-api.music.apple.com\(href.hasPrefix("/") ? href : "/\(href)")"
+        guard let url = URL(string: fullString) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("https://music.apple.com", forHTTPHeaderField: "Origin")
+        req.setValue("https://music.apple.com/", forHTTPHeaderField: "Referer")
+        req.setValue(WebMediaDownloader.browserUserAgent, forHTTPHeaderField: "User-Agent")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        var tracks: [ExternalPlaylistTrack] = []
+        if let rows = root["data"] as? [[String: Any]] {
+            for row in rows {
+                guard let attrs = row["attributes"] as? [String: Any],
+                      let name = attrs["name"] as? String, !name.isEmpty else { continue }
+                let artist = (attrs["artistName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let durMs = (attrs["durationInMillis"] as? NSNumber)?.intValue
+                let durText = (durMs ?? 0) > 0 ? durMs.map { formatMilliseconds($0) } : nil
+                tracks.append(ExternalPlaylistTrack(
+                    title: cleanTitle(name),
+                    artist: artist,
+                    youtubeVideoID: nil,
+                    durationText: durText
+                ))
+            }
+        }
+        let nextHref = root["next"] as? String
+        return (tracks, nextHref)
     }
 
     private static func extractAppleSerializedTracks(
         from root: Any,
         seenKeys: inout Set<String>
-    ) -> (playlistTitle: String?, tracks: [ExternalPlaylistTrack]) {
+    ) -> (playlistTitle: String?, tracks: [ExternalPlaylistTrack], nextHref: String?) {
         var playlistTitle: String?
         var tracks: [ExternalPlaylistTrack] = []
+        var nextHref: String?
         let recommendationMarkers = ["more like", "related", "you might also", "similar", "recommended", "also heard", "featured on"]
 
         func walk(_ node: Any, depth: Int) {
@@ -1544,6 +2134,12 @@ enum PlaylistURLImporter {
             if let shelfHeader = shelfHeader?.lowercased(),
                recommendationMarkers.contains(where: { shelfHeader.contains($0) }) {
                 return
+            }
+
+            if nextHref == nil,
+               let nextStr = dict["next"] as? String,
+               nextStr.contains("/playlists/") && nextStr.contains("/tracks") {
+                nextHref = nextStr
             }
 
             if playlistTitle == nil,
@@ -1598,7 +2194,7 @@ enum PlaylistURLImporter {
         }
 
         walk(root, depth: 0)
-        return (playlistTitle, tracks)
+        return (playlistTitle, tracks, nextHref)
     }
 
     // MARK: - YouTube InnerTube Track Search (Zero API Key)
@@ -2432,5 +3028,246 @@ final class OfficialAudioMemo: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         if entries.count > 500 { entries.removeAll() }
         entries[key] = value
+    }
+}
+
+/// Pure-local parser for unlimited playlist exports (.csv from Exportify/Soundiiz/TuneMyMusic,
+/// .m3u/.m3u8 files, and plain-text song lists). Zero API dependency — works forever.
+enum PlaylistFileParser {
+    static func parseFile(at url: URL) -> (playlistName: String, tracks: [ExternalPlaylistTrack])? {
+        let baseName = url.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: "_", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let playlistName = baseName.isEmpty ? "Imported Playlist" : baseName
+
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        let rawText = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .utf16)
+            ?? String(data: data, encoding: .isoLatin1)
+        guard let rawText else { return nil }
+
+        let ext = url.pathExtension.lowercased()
+        let tracks: [ExternalPlaylistTrack]
+        if ext == "csv" {
+            tracks = parseCSV(rawText)
+        } else if ext == "m3u" || ext == "m3u8" {
+            tracks = parseM3U(rawText)
+        } else {
+            tracks = parseTextList(rawText)
+        }
+        guard !tracks.isEmpty else { return nil }
+        return (playlistName, tracks)
+    }
+
+    static func parseText(_ rawText: String) -> [ExternalPlaylistTrack] {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if trimmed.hasPrefix("#EXTM3U") || trimmed.contains("#EXTINF:") {
+            let m3u = parseM3U(trimmed)
+            if !m3u.isEmpty { return m3u }
+        }
+        let firstLine = trimmed.split(whereSeparator: \.isNewline).first.map(String.init)?.lowercased() ?? ""
+        if firstLine.contains(",") && (firstLine.contains("track") || firstLine.contains("title") || firstLine.contains("song")) {
+            let csv = parseCSV(trimmed)
+            if !csv.isEmpty { return csv }
+        }
+        return parseTextList(trimmed)
+    }
+
+    /// Parses RFC-4180 CSV exports (Exportify, Soundiiz, TuneMyMusic, Apple Music CSV, generic Title/Artist CSV).
+    static func parseCSV(_ rawText: String) -> [ExternalPlaylistTrack] {
+        let cleanedText = rawText.hasPrefix("\u{FEFF}") ? String(rawText.dropFirst()) : rawText
+        let rows = parseCSVRows(cleanedText)
+        guard let header = rows.first, !header.isEmpty else { return [] }
+
+        let normHeaders = header.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "_", with: " ")
+        }
+
+        func findColumn(_ candidates: [String]) -> Int? {
+            for cand in candidates {
+                if let exact = normHeaders.firstIndex(of: cand) { return exact }
+            }
+            for cand in candidates {
+                if let partial = normHeaders.firstIndex(where: { $0.contains(cand) }) { return partial }
+            }
+            return nil
+        }
+
+        let titleCol = findColumn(["track name", "song name", "title", "track", "song", "name"])
+        let artistCol = findColumn(["artist name(s)", "artist name", "artists", "artist", "performer"])
+        let durCol = findColumn(["duration (ms)", "duration ms", "track duration (ms)", "duration", "length"])
+
+        let hasHeader = (titleCol != nil)
+        let effectiveTitleCol = titleCol ?? 0
+        let effectiveArtistCol = artistCol ?? (header.count > 1 ? 1 : nil)
+        let startRow = hasHeader ? 1 : 0
+
+        var tracks: [ExternalPlaylistTrack] = []
+        var seen = Set<String>()
+        for rIdx in startRow..<rows.count {
+            let cols = rows[rIdx]
+            guard effectiveTitleCol < cols.count else { continue }
+            let rawTitle = cols[effectiveTitleCol].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawTitle.isEmpty else { continue }
+
+            let rawArtist: String = {
+                guard let aCol = effectiveArtistCol, aCol < cols.count else { return "" }
+                return cols[aCol]
+                    .replacingOccurrences(of: ";", with: ", ")
+                    .replacingOccurrences(of: "  ", with: " ")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }()
+
+            let durText: String? = {
+                guard let dCol = durCol, dCol < cols.count else { return nil }
+                let rawD = cols[dCol].trimmingCharacters(in: .whitespacesAndNewlines)
+                if rawD.isEmpty { return nil }
+                if PlaylistURLImporter.parseDurationSeconds(rawD) != nil { return rawD }
+                if let num = Double(rawD), num > 0 {
+                    let secs = num > 3600 ? Int((num / 1000.0).rounded()) : Int(num.rounded())
+                    return secs > 0 ? String(format: "%d:%02d", secs / 60, secs % 60) : nil
+                }
+                return nil
+            }()
+
+            let key = PlaylistWebScraper.dedupKey(title: rawTitle, artist: rawArtist)
+            guard seen.insert(key).inserted else { continue }
+            tracks.append(ExternalPlaylistTrack(
+                title: rawTitle,
+                artist: rawArtist,
+                youtubeVideoID: nil,
+                durationText: durText
+            ))
+        }
+        return tracks
+    }
+
+    static func parseM3U(_ rawText: String) -> [ExternalPlaylistTrack] {
+        let lines = rawText.components(separatedBy: .newlines)
+        var tracks: [ExternalPlaylistTrack] = []
+        var seen = Set<String>()
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("#EXTINF:") else { continue }
+            let body = String(trimmed.dropFirst("#EXTINF:".count))
+            guard let commaIdx = body.firstIndex(of: ",") else { continue }
+            let secPart = String(body[..<commaIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let secs = Int(secPart.split(separator: " ").first ?? "") ?? -1
+            let durText = secs > 0 ? String(format: "%d:%02d", secs / 60, secs % 60) : nil
+            let label = String(body[body.index(after: commaIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !label.isEmpty else { continue }
+            let parsed = splitTrackLine(label)
+            let key = PlaylistWebScraper.dedupKey(title: parsed.title, artist: parsed.artist)
+            guard seen.insert(key).inserted else { continue }
+            tracks.append(ExternalPlaylistTrack(
+                title: parsed.title,
+                artist: parsed.artist,
+                youtubeVideoID: nil,
+                durationText: durText
+            ))
+        }
+        return tracks
+    }
+
+    static func parseTextList(_ rawText: String) -> [ExternalPlaylistTrack] {
+        let lines = rawText.components(separatedBy: .newlines)
+        var tracks: [ExternalPlaylistTrack] = []
+        var seen = Set<String>()
+        for rawLine in lines {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            // Strip leading numbering like "1. ", "42) ", "- ", "• "
+            line = line.replacingOccurrences(
+                of: #"^(?:\d{1,5}[\.\)\-\:]\s+|[-•*]\s+)"#,
+                with: "",
+                options: .regularExpression
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+
+            let parsed = splitTrackLine(line)
+            guard !parsed.title.isEmpty else { continue }
+            let key = PlaylistWebScraper.dedupKey(title: parsed.title, artist: parsed.artist)
+            guard seen.insert(key).inserted else { continue }
+            tracks.append(ExternalPlaylistTrack(
+                title: parsed.title,
+                artist: parsed.artist,
+                youtubeVideoID: nil,
+                durationText: nil
+            ))
+        }
+        return tracks
+    }
+
+    private static func splitTrackLine(_ line: String) -> (title: String, artist: String) {
+        for sep in [" - ", " — ", " – ", " | "] {
+            if let range = line.range(of: sep) {
+                let left = String(line[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !left.isEmpty, !right.isEmpty {
+                    // Default format for exported text/M3U playlists is "Artist - Title"
+                    return (title: right, artist: left)
+                }
+            }
+        }
+        if let byRange = line.range(of: " by ", options: [.caseInsensitive, .backwards]) {
+            let left = String(line[..<byRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(line[byRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !left.isEmpty, !right.isEmpty {
+                return (title: left, artist: right)
+            }
+        }
+        return (title: line, artist: "")
+    }
+
+    private static func parseCSVRows(_ text: String) -> [[String]] {
+        var rows: [[String]] = []
+        var row: [String] = []
+        var field = ""
+        var inQuotes = false
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if inQuotes {
+                if ch == "\"" {
+                    if i + 1 < chars.count && chars[i + 1] == "\"" {
+                        field.append("\"")
+                        i += 2
+                        continue
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    field.append(ch)
+                }
+            } else {
+                if ch == "\"" {
+                    inQuotes = true
+                } else if ch == "," {
+                    row.append(field)
+                    field = ""
+                } else if ch == "\n" {
+                    row.append(field)
+                    field = ""
+                    if row.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                        rows.append(row)
+                    }
+                    row = []
+                } else if ch != "\r" {
+                    field.append(ch)
+                }
+            }
+            i += 1
+        }
+        if !field.isEmpty || !row.isEmpty {
+            row.append(field)
+            if row.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                rows.append(row)
+            }
+        }
+        return rows
     }
 }

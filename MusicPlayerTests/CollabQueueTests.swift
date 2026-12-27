@@ -598,4 +598,59 @@ final class CollabQueueTests: XCTestCase {
         groups.markOutgoingEventsSent(payload.eventIDs, for: groupID, clearOutOfSync: payload.includesFullSnapshot)
         XCTAssertFalse(try group(groupID).isOutOfSync)
     }
+
+    func testPlaylistURLParsingSupportsSoundCloudAndLocalizedSpotify() {
+        let sc = PlaylistURLImporter.parsePlaylistURL("https://soundcloud.com/kanyewest/sets/donda-favorites")
+        XCTAssertEqual(sc?.platform, .soundcloud)
+        XCTAssertEqual(sc?.playlistID, "kanyewest/sets/donda-favorites")
+
+        let scShort = PlaylistURLImporter.parsePlaylistURL("https://on.soundcloud.com/AbCdEf123")
+        XCTAssertEqual(scShort?.platform, .soundcloud)
+        XCTAssertEqual(scShort?.playlistID, "__shortlink__")
+
+        let intlSpotify = PlaylistURLImporter.parsePlaylistURL("https://open.spotify.com/intl-es/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc")
+        XCTAssertEqual(intlSpotify?.platform, .spotify)
+        XCTAssertEqual(intlSpotify?.playlistID, "37i9dQZF1DXcBWIGoYBM5M")
+
+        XCTAssertTrue(PlaylistImportManager.shouldAllowAlternateUploadFallback(for: .soundcloud))
+    }
+
+    func testPlaylistFileParserHandlesUnlimitedCSV_M3U_AndTextLists() {
+        // Exportify-style CSV with >200 rows, UTF-8 BOM, quoted commas, and semicolon multi-artists
+        var csvLines = ["\u{FEFF}Track Name,Artist Name(s),Duration (ms)"]
+        csvLines.append("\"Hello, World\",Kendrick Lamar;SZA,215000")
+        for i in 1...250 {
+            csvLines.append("Song \(i),Artist \(i),180000")
+        }
+        let csvTracks = PlaylistFileParser.parseCSV(csvLines.joined(separator: "\n"))
+        XCTAssertEqual(csvTracks.count, 251)
+        XCTAssertEqual(csvTracks.first?.title, "Hello, World")
+        XCTAssertEqual(csvTracks.first?.artist, "Kendrick Lamar, SZA")
+        XCTAssertEqual(csvTracks.first?.durationText, "3:35")
+
+        let m3u = """
+        #EXTM3U
+        #EXTINF:245,Frank Ocean - Nights
+        /music/nights.mp3
+        #EXTINF:198,MF DOOM - ALL CAPS
+        /music/allcaps.mp3
+        """
+        let m3uTracks = PlaylistFileParser.parseM3U(m3u)
+        XCTAssertEqual(m3uTracks.count, 2)
+        XCTAssertEqual(m3uTracks[0].title, "Nights")
+        XCTAssertEqual(m3uTracks[0].artist, "Frank Ocean")
+        XCTAssertEqual(m3uTracks[0].durationText, "4:05")
+
+        let pasted = """
+        1. Kanye West - Flashing Lights
+        2) Pyramids by Frank Ocean
+        1. Kanye West - Flashing Lights
+        """
+        let textTracks = PlaylistFileParser.parseText(pasted)
+        XCTAssertEqual(textTracks.count, 2)
+        XCTAssertEqual(textTracks[0].title, "Flashing Lights")
+        XCTAssertEqual(textTracks[0].artist, "Kanye West")
+        XCTAssertEqual(textTracks[1].title, "Pyramids")
+        XCTAssertEqual(textTracks[1].artist, "Frank Ocean")
+    }
 }
