@@ -685,7 +685,7 @@ final class CollabQueueTests: XCTestCase {
         let groupID = makeGroup()
         let first = try XCTUnwrap(groups.prepareOutgoingSync(for: groupID, includeFullSnapshot: true))
         groups.markOutgoingEventsSent(first.eventIDs, for: groupID, clearOutOfSync: true)
-        let _ = groups.importIncomingTokens(first.shareText)
+        let _ = groups.ingestSyncText("Liked “\(first.text)”")
         XCTAssertFalse(try group(groupID).isOutOfSync)
     }
 }
