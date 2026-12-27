@@ -1288,19 +1288,15 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
                 gate.resume(with: nil)
             }
-            webView.callAsyncJavaScript(
-                functionBody,
-                arguments: arguments,
-                in: nil,
-                contentWorld: .page
-            ) { result in
+            Task { @MainActor in
+                let value = try? await webView.callAsyncJavaScript(
+                    functionBody,
+                    arguments: arguments,
+                    in: nil,
+                    contentWorld: .page
+                )
                 timeoutTask.cancel()
-                switch result {
-                case .success(let value):
-                    gate.resume(with: value as? [String: Any])
-                case .failure:
-                    gate.resume(with: nil)
-                }
+                gate.resume(with: value as? [String: Any])
             }
         }
     }
