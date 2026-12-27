@@ -35,6 +35,16 @@ final class WholeSongAIService {
 
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var pendingSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var attemptedPaths: [String: Date] = [:]
+    @ObservationIgnored private let diskQueue = DispatchQueue(label: "com.musicplayer.wholesongai.disk", qos: .utility)
+    @ObservationIgnored private var mayOverwriteDisk = true
+    @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
+
+    private static let retryCooldownSeconds: TimeInterval = 600
+    private static let unreleasedVersionTags: Set<String> = [
+        "unreleased", "leak", "leaked", "og", "demo", "v1", "v2", "v3",
+        "alt", "alternate", "alternate verse", "ref", "reference"
+    ]
 
     private struct TimedHeardWord: Sendable {
         let text: String
@@ -112,6 +122,15 @@ final class WholeSongAIService {
         return isUnknownSongNeedingFirstListen(item) || isListening(to: item)
     }
 
+    private func isOnRetryCooldown(_ relativePath: String) -> Bool {
+        guard let lastAttempt = attemptedPaths[relativePath] else { return false }
+        if Date().timeIntervalSince(lastAttempt) < Self.retryCooldownSeconds {
+            return true
+        }
+        attemptedPaths.removeValue(forKey: relativePath)
+        return false
+    }
+
     func handlePlaybackStarted(for item: MediaItem) {
         guard !item.relativePath.hasPrefix("__remote__/") else {
             if activeTrackPath != nil {
@@ -129,6 +148,7 @@ final class WholeSongAIService {
         }
 
         if isUnknownSongNeedingFirstListen(item),
+           !isOnRetryCooldown(item.relativePath),
            !SongIdentificationService.shared.isIdentifying(item),
            !SongIdentificationService.isImportInProgress() {
             startWholeSongListen(for: item, force: false)
@@ -138,6 +158,7 @@ final class WholeSongAIService {
     func resumeDeferredIfPlaying(_ item: MediaItem) {
         guard MediaManager.shared.currentItem?.relativePath == item.relativePath,
               !SongIdentificationService.isImportInProgress(),
+              !isOnRetryCooldown(item.relativePath),
               isUnknownSongNeedingFirstListen(item),
               !SongIdentificationService.shared.isIdentifying(item) else {
             return
@@ -148,6 +169,7 @@ final class WholeSongAIService {
     func triggerIfFirstTimeUnknown(item: MediaItem) {
         guard !item.relativePath.hasPrefix("__remote__/"),
               !hasCompletedFirstListen(for: item),
+              !isOnRetryCooldown(item.relativePath),
               activeTrackPath != item.relativePath,
               !SongIdentificationService.shared.isIdentifying(item),
               !SongIdentificationService.isImportInProgress() else {
@@ -161,9 +183,12 @@ final class WholeSongAIService {
 
     func startWholeSongListen(for item: MediaItem, force: Bool = true) {
         guard !item.relativePath.hasPrefix("__remote__/") else { return }
-        if !force && (hasCompletedFirstListen(for: item) ||
-                       activeTrackPath == item.relativePath ||
-                       SongIdentificationService.shared.isIdentifying(item)) {
+        if force {
+            attemptedPaths.removeValue(forKey: item.relativePath)
+        } else if hasCompletedFirstListen(for: item) ||
+                    isOnRetryCooldown(item.relativePath) ||
+                    activeTrackPath == item.relativePath ||
+                    SongIdentificationService.shared.isIdentifying(item) {
             return
         }
 
@@ -219,6 +244,9 @@ final class WholeSongAIService {
     func rekeyPath(from oldPath: String, to newPath: String) {
         if activeTrackPath == oldPath {
             activeTrackPath = newPath
+        }
+        if let attemptDate = attemptedPaths.removeValue(forKey: oldPath) {
+            attemptedPaths[newPath] = attemptDate
         }
         if var existing = resultsByPath.removeValue(forKey: oldPath) {
             existing = WholeSongAIResult(
@@ -302,7 +330,8 @@ final class WholeSongAIService {
         }
         if Task.isCancelled { return }
         if summary.listenedBy == .waitingForModel {
-            // Not counted as listened to: it starts again when the app is open or the song is played next.
+            // Not counted as listened to: cooldown prevents tight retry loops while model is unavailable.
+            attemptedPaths[item.relativePath] = .now
             statusMessage = nil
             progressFraction = 0
             return
@@ -312,6 +341,7 @@ final class WholeSongAIService {
             totalSec = lastHeardEnd + 1.0
         }
         guard totalSec > 1.0 else {
+            attemptedPaths[item.relativePath] = .now
             lastError = "Song duration could not be read."
             statusMessage = nil
             progressFraction = 0
@@ -319,6 +349,7 @@ final class WholeSongAIService {
         }
 
         if summary.words.isEmpty && !summary.isMostlyInstrumental && SFSpeechRecognizer.authorizationStatus() != .authorized {
+            attemptedPaths[item.relativePath] = .now
             lastError = "Speech Recognition permission is required for lyric analysis."
             statusMessage = nil
             progressFraction = 0
@@ -365,10 +396,28 @@ final class WholeSongAIService {
         let topTitleMatches = topCandidate.map {
             ArtistDatabase.normalizeLookupKey($0.trackTitle) == ArtistDatabase.normalizeLookupKey(item.displayTitle)
         } ?? false
+        let isLocalFile = MediaManager.shared.sourceVideoID(for: item) == nil
+        let hasUnreleasedMarker = SongIdentificationService.isUnreleasedFolder(relativePath: item.relativePath)
+            || !SongIdentificationService.versionTags(item.displayTitle).isDisjoint(with: Self.unreleasedVersionTags)
+            || !SongIdentificationService.versionTags(item.name).isDisjoint(with: Self.unreleasedVersionTags)
+
         let isConfidentMatch: Bool = {
             guard let top = topCandidate else { return false }
+            // Never hijack unreleased/leak/demo/og tracks onto released catalog songs.
+            guard !hasUnreleasedMarker else { return false }
             let thresholdMet = (top.score >= 76) || (topHasLyricEvidence && (top.score >= 66 || (topTitleMatches && top.score >= 56)))
             guard thresholdMet else { return false }
+            if isLocalFile {
+                if let candDur = top.durationSeconds, candDur > 10, totalSec > 10, abs(totalSec - candDur) > 5.0 {
+                    return false
+                }
+                if let snippet = top.lyricsSnippet, !snippet.isEmpty, !fullTranscript.isEmpty {
+                    let cov = SyncedLyricsService.heardWordsCoverage(lyricsText: snippet, heardText: fullTranscript)
+                    guard cov >= 0.50 else { return false }
+                } else if heardWordsForAlign.count >= SyncedLyricsService.minimumHeardWordsForCoverageCheck {
+                    return false
+                }
+            }
             return SongIdentificationService.isAcceptableMetadataOverwrite(
                 existingTitle: item.displayTitle,
                 existingArtist: item.artist,
@@ -377,7 +426,7 @@ final class WholeSongAIService {
                 bareFileName: item.name,
                 source: top.sources.joined(separator: " + "),
                 ignoredChannels: ListeningWrappedService.shared.ignoredChannels,
-                isLocalFile: MediaManager.shared.sourceVideoID(for: item) == nil
+                isLocalFile: isLocalFile
             )
         }()
 
@@ -689,11 +738,41 @@ final class WholeSongAIService {
     // MARK: - Persistence
 
     private func loadFromDisk() {
-        guard let data = try? Data(contentsOf: Self.stateFileURL),
-              let decoded = try? JSONDecoder().decode([String: WholeSongAIResult].self, from: data) else {
+        let url = Self.stateFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            mayOverwriteDisk = true
             return
         }
-        resultsByPath = decoded
+        do {
+            let data = try Data(contentsOf: url)
+            if let decoded = try? JSONDecoder().decode([String: WholeSongAIResult].self, from: data) {
+                resultsByPath = decoded
+                mayOverwriteDisk = true
+            } else {
+                mayOverwriteDisk = data.isEmpty
+            }
+        } catch {
+            mayOverwriteDisk = false
+            observeProtectedDataAvailabilityIfNeeded()
+        }
+    }
+
+    private func observeProtectedDataAvailabilityIfNeeded() {
+        guard protectedDataObserver == nil else { return }
+        protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            if let obs = self.protectedDataObserver {
+                NotificationCenter.default.removeObserver(obs)
+                self.protectedDataObserver = nil
+            }
+            if !self.mayOverwriteDisk {
+                self.reloadFromDisk()
+            }
+        }
     }
 
     /// Used after a backup was restored.
@@ -704,13 +783,14 @@ final class WholeSongAIService {
     }
 
     private func scheduleSave() {
+        guard mayOverwriteDisk else { return }
         pendingSaveTask?.cancel()
         pendingSaveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.mayOverwriteDisk else { return }
             let snapshot = self.resultsByPath
             let url = Self.stateFileURL
-            Task.detached(priority: .utility) {
+            self.diskQueue.async {
                 if let data = try? JSONEncoder().encode(snapshot) {
                     try? data.write(to: url, options: [.atomic])
                 }

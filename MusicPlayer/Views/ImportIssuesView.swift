@@ -30,6 +30,10 @@ struct ImportIssuesView: View {
         problemTracks.filter { $0.status == .cancelled }
     }
 
+    private var skippedTracks: [PlaylistImportTrackJob] {
+        job?.skippedTracks ?? []
+    }
+
     private struct ReasonCount: Identifiable {
         let reason: PlaylistImportFailureReason
         let count: Int
@@ -86,7 +90,23 @@ struct ImportIssuesView: View {
                                 Text("These weren't broken — the import was stopped before they were downloaded. Retry picks them back up.")
                             }
                         }
-                        if problemTracks.isEmpty {
+                        if !skippedTracks.isEmpty {
+                            Section {
+                                ForEach(skippedTracks.prefix(300)) { track in
+                                    skippedTrackRow(track, job: job)
+                                }
+                                if skippedTracks.count > 300 {
+                                    Text("+\(skippedTracks.count - 300) more songs already in library")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } header: {
+                                Text("Skipped — already in library (\(skippedTracks.count))")
+                            } footer: {
+                                Text("These songs were already downloaded in your library, so they were added to the playlist without re-downloading.")
+                            }
+                        }
+                        if problemTracks.isEmpty && skippedTracks.isEmpty {
                             Section {
                                 Label("No failed or stopped items in this import.", systemImage: "checkmark.circle.fill")
                                     .foregroundStyle(.green)
@@ -97,7 +117,7 @@ struct ImportIssuesView: View {
                     ContentUnavailableView("Import not found", systemImage: "questionmark.folder")
                 }
             }
-            .navigationTitle("Import Issues")
+            .navigationTitle(problemTracks.isEmpty && !skippedTracks.isEmpty ? "Import Details" : "Import Issues")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -137,7 +157,7 @@ struct ImportIssuesView: View {
                     .lineLimit(2)
                 HStack(spacing: 14) {
                     stat("\(job.completedCount)", "saved", .green)
-                    stat("\(job.skippedCount)", "already had", .blue)
+                    stat("\(job.skippedCount)", "in library", .blue)
                     stat("\(job.failedCount)", "failed", .red)
                     if job.cancelledCount > 0 {
                         stat("\(job.cancelledCount)", "stopped", .orange)
@@ -294,6 +314,33 @@ struct ImportIssuesView: View {
         .padding(.vertical, 2)
     }
 
+    private func skippedTrackRow(_ track: PlaylistImportTrackJob, job: PlaylistImportJob) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: job.preferredFormat == .audioOnly ? "music.note" : "film")
+                .foregroundStyle(Color.blue)
+                .frame(width: 20)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title.isEmpty ? "Untitled" : track.title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(2)
+                Text([track.artist.isEmpty ? "Unknown Artist" : track.artist, track.durationText]
+                    .compactMap { $0 }
+                    .joined(separator: " • "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text("Already in library — added to playlist")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.blue)
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.blue)
+                .font(.subheadline)
+        }
+        .padding(.vertical, 2)
+    }
+
     // MARK: - Helpers
 
     private func stat(_ value: String, _ label: String, _ color: Color) -> some View {
@@ -310,7 +357,7 @@ struct ImportIssuesView: View {
     private func retryAllTitle(_ job: PlaylistImportJob) -> String {
         var parts: [String] = []
         if job.failedCount > 0 { parts.append("\(job.failedCount) failed") }
-        if job.isCancelled && job.cancelledCount > 0 { parts.append("\(job.cancelledCount) stopped") }
+        if job.cancelledCount > 0 { parts.append("\(job.cancelledCount) stopped") }
         return parts.isEmpty ? "Restart Import" : "Retry \(parts.joined(separator: " + "))"
     }
 
@@ -332,6 +379,14 @@ struct ImportIssuesView: View {
             lines.append("")
             lines.append("Stopped before download: \(stoppedTracks.count)")
         }
+        if !skippedTracks.isEmpty {
+            lines.append("")
+            lines.append("Skipped — already in library (\(skippedTracks.count)):")
+            for track in skippedTracks {
+                let who = track.artist.isEmpty ? "" : "\(track.artist) - "
+                lines.append("✓ \(who)\(track.title)")
+            }
+        }
         return lines.joined(separator: "\n")
     }
 }
@@ -348,9 +403,10 @@ struct ImportJobIssuesBar: View {
 
     var body: some View {
         let failed = job.failedCount
-        let stopped = job.isCancelled ? job.cancelledCount : 0
+        let stopped = job.cancelledCount
+        let skipped = job.skippedCount
         let identified = job.identifiedCount ?? 0
-        if failed > 0 || stopped > 0 || identified > 0 || job.discoveryError != nil {
+        if failed > 0 || stopped > 0 || skipped > 0 || identified > 0 || job.discoveryError != nil {
             HStack(spacing: 8) {
                 if identified > 0 {
                     Label("\(identified) identified", systemImage: "waveform.badge.magnifyingglass")
@@ -366,10 +422,14 @@ struct ImportJobIssuesBar: View {
                 } else if job.discoveryError != nil {
                     Label("Playlist loading failed", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
+                } else if skipped > 0 {
+                    Label("Skipped — already in library (\(skipped))", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.blue)
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                if failed > 0 || stopped > 0 || job.discoveryError != nil {
-                    Button("See why", action: onShowIssues)
+                if failed > 0 || stopped > 0 || skipped > 0 || job.discoveryError != nil {
+                    Button((failed > 0 || stopped > 0 || job.discoveryError != nil) ? "See why" : "See songs", action: onShowIssues)
                         .font(.caption2.weight(.semibold))
                         .buttonStyle(.bordered)
                         .controlSize(.mini)

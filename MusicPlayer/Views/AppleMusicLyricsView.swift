@@ -170,15 +170,17 @@ struct AppleMusicLyricsView: View {
     @State private var pronunciationCacheToken: String = ""
     @State private var translationByLineID: [UUID: String] = [:]
     @State private var isTranslatingLyrics = false
+    @State private var cachedEqualizerLatency: Double = 0.0
 
     var body: some View {
         let expectedKey = lyricsService.cacheKey(for: item)
+        let isFinalizing = !item.relativePath.hasPrefix("__remote__/") && lyricsService.finalizingKey == expectedKey
 
         return VStack(spacing: 0) {
             aiStatusHeaderBar
 
             ZStack(alignment: .bottom) {
-                if lyricsService.finalizingKey == expectedKey {
+                if isFinalizing {
                     // Lyrics are shown only once the models have finished timing them.
                     VStack(spacing: 14) {
                         ProgressView()
@@ -243,7 +245,7 @@ struct AppleMusicLyricsView: View {
                     }
 
                     HStack(spacing: 8) {
-                        if let script = songForeignScript, lyricsService.finalizingKey != expectedKey {
+                        if let script = songForeignScript, !isFinalizing {
                             Button {
                                 AppHaptics.selection()
                                 withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -270,7 +272,7 @@ struct AppleMusicLyricsView: View {
                         }
 
                         if #available(iOS 18.0, *),
-                           lyricsService.finalizingKey != expectedKey,
+                           !isFinalizing,
                            lyricsService.currentLyrics?.cacheKey == expectedKey,
                            !(lyricsService.currentLyrics?.lines.isEmpty ?? true) {
                             Button {
@@ -354,11 +356,25 @@ struct AppleMusicLyricsView: View {
             )
         )
         .onAppear {
+            cachedEqualizerLatency = equalizerLatencyCompensation()
             syncClockSnapshot()
             recordPlaybackDiagnostics()
             tiktokMedia.refreshIfDue()
             pickRandomTikTokGif()
             lyricsService.loadLyricsIfNeeded(for: item)
+        }
+        .onChange(of: expectedKey) { _, _ in
+            isUserScrolling = false
+            pinnedSeekIndex = nil
+            pinnedSeekExpiresAt = .distantPast
+            syncClockSnapshot()
+            lyricsService.loadLyricsIfNeeded(for: item)
+        }
+        .onChange(of: mediaManager.isUsingEqualizerBackend) { _, _ in
+            cachedEqualizerLatency = equalizerLatencyCompensation()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
+            cachedEqualizerLatency = equalizerLatencyCompensation()
         }
         .onChange(of: item.relativePath) { _, _ in
             isUserScrolling = false
@@ -790,8 +806,12 @@ struct AppleMusicLyricsView: View {
     }
 
     private var emptyOrErrorLyricsView: some View {
-        VStack(spacing: 16) {
-            Text("Analyzing Lyrics")
+        let isAnalyzing = wholeSongAI.isListening(to: item)
+            || songIDService.isIdentifying(item)
+            || lyricsService.isAIRecognizing
+
+        return VStack(spacing: 16) {
+            Text(isAnalyzing ? "Analyzing Lyrics" : "No Lyrics Found")
                 .font(.title3.weight(.bold))
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
@@ -848,6 +868,35 @@ struct AppleMusicLyricsView: View {
                         .foregroundStyle(.white.opacity(0.75))
                 }
                 .padding(.top, 2)
+            } else {
+                HStack(spacing: 12) {
+                    Button {
+                        AppHaptics.light()
+                        lyricsService.loadLyricsIfNeeded(for: item, forceReload: true)
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(.white.opacity(0.18), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        AppHaptics.light()
+                        onOpenGeniusWeb(item.displayTitle, item.displayArtist)
+                    } label: {
+                        Label("Search Genius", systemImage: "magnifyingglass")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(.white.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -857,7 +906,7 @@ struct AppleMusicLyricsView: View {
 
     private func syncClockSnapshot(explicitTime: Double? = nil) {
         let reported = explicitTime ?? mediaManager.currentTime
-        if Date() < pinnedSeekExpiresAt && reported < pinnedSeekRawTarget - 0.08 {
+        if Date() < pinnedSeekExpiresAt && abs(reported - pinnedSeekRawTarget) > 0.25 {
             return
         }
         let now = Date()
@@ -883,7 +932,7 @@ struct AppleMusicLyricsView: View {
         let rawTime: Double
         if mediaManager.isPlaying {
             let dt = max(0, min(0.25, now.timeIntervalSince(lastSyncWallTime)))
-            let hwLatency = equalizerLatencyCompensation()
+            let hwLatency = cachedEqualizerLatency
             rawTime = max(0, lastSyncPlaybackTime + dt * Double(mediaManager.playbackRate) - hwLatency)
         } else {
             rawTime = mediaManager.currentTime

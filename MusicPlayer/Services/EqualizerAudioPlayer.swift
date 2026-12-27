@@ -81,6 +81,15 @@ final class EqualizerAudioPlayer {
     private var lastObservedRenderTime: Double = 0
     private var lastRenderAdvanceUptime: TimeInterval = 0
     private var lastStallNotifyUptime: TimeInterval = 0
+    private var isBackgroundThrottled = false
+
+    func setBackgroundThrottled(_ throttled: Bool) {
+        guard isBackgroundThrottled != throttled else { return }
+        isBackgroundThrottled = throttled
+        if progressTimer != nil {
+            startProgressTimer()
+        }
+    }
 
     private static let gainsDefaultsKey = "pocketmedia.eq.gains"
     private static let enabledDefaultsKey = "pocketmedia.eq.enabled"
@@ -375,6 +384,11 @@ final class EqualizerAudioPlayer {
         deckA.volume = 1.0
         deckB.volume = 1.0
 
+        if engine.isRunning, deckFormat(isDeckA: activeDeckIsA) != format {
+            removeAudioCaptureTap()
+            engine.stop()
+        }
+
         try connectActiveDeck(format: format)
         // Pre-connect the idle alternate deck while stopped so same-format crossfades never
         // call engine.connect() on a live running AVAudioEngine graph.
@@ -543,7 +557,7 @@ final class EqualizerAudioPlayer {
     func pause() {
         guard currentFile != nil else { return }
         abortCrossfade()
-        updateElapsedTime()
+        updateElapsedTime(detectStall: false)
         activeNode.pause()
         if engine.isRunning {
             engine.pause()
@@ -814,7 +828,8 @@ final class EqualizerAudioPlayer {
         stopProgressTimer()
         lastObservedRenderTime = currentTime
         lastRenderAdvanceUptime = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+        let interval: TimeInterval = isBackgroundThrottled ? 0.5 : 0.05
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             self?.updateElapsedTime()
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -826,10 +841,16 @@ final class EqualizerAudioPlayer {
         progressTimer = nil
     }
 
-    private func updateElapsedTime() {
+    private func updateElapsedTime(detectStall: Bool = true) {
         guard currentFile != nil else { return }
         let nowUptime = ProcessInfo.processInfo.systemUptime
         let liveTime = liveCurrentTime()
+        if !detectStall {
+            lastObservedRenderTime = liveTime
+            lastRenderAdvanceUptime = nowUptime
+            currentTime = liveTime
+            return
+        }
         if abs(liveTime - lastObservedRenderTime) > 0.01 {
             lastObservedRenderTime = liveTime
             lastRenderAdvanceUptime = nowUptime

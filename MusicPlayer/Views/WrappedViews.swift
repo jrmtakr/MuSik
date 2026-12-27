@@ -98,6 +98,7 @@ struct WrappedDashboardSheet: View {
             }
             .songMenuHost()
         }
+        .actionFeedbackHUD()
     }
 
     // MARK: - Sections

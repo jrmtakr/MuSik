@@ -194,13 +194,12 @@ final class BackgroundWorkCoordinator {
     private init() {}
 
     var hasActiveCacheOrAnalysis: Bool {
-        let songIDRunnable = SongIdentificationService.shared.hasPendingWork
-            && !SongIdentificationService.shared.isPausedForHeat
         return PlaylistImportManager.shared.hasActiveBackgroundWork
             || WebMediaDownloader.shared.hasPendingWork
-            || songIDRunnable
+            || SongIdentificationService.shared.hasBackgroundRunnableWork
             || WholeSongAIService.shared.activeTrackPath != nil
             || MediaManager.shared.convertingItemID != nil
+            || LibraryBackupService.shared.isWorking
             // Downloading or preparing the speech model: keep the app awake so preparing (about 2 minutes) can
             // finish on the home screen instead of waiting for the app to be opened again.
             || SpeechModelStatus.shared.isBusy
@@ -315,7 +314,7 @@ final class BackgroundWorkCoordinator {
     private func beginBackgroundAssertionIfNeeded() {
         guard bgTaskID == .invalid else { return }
         bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.CacheAndAnalysis") { [weak self] in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 guard let self else { return }
                 self.scheduleBGProcessingTaskIfNeeded()
                 self.endBackgroundAssertion()

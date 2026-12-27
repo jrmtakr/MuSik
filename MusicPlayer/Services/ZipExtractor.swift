@@ -6,6 +6,7 @@ enum ZipExtractorError: LocalizedError {
     case invalidArchive
     case unsupportedCompression(UInt16)
     case decompressionFailed
+    case entryTooLarge
 
     var errorDescription: String? {
         switch self {
@@ -17,50 +18,81 @@ enum ZipExtractorError: LocalizedError {
             return "Unsupported ZIP compression method (\(method))."
         case .decompressionFailed:
             return "Failed to decompress entry inside ZIP archive."
+        case .entryTooLarge:
+            return "An entry inside the ZIP archive exceeds the maximum supported size."
         }
     }
 }
 
 enum ZipExtractor {
+    private static let maxEntryUncompressedBytes: UInt64 = 512 * 1024 * 1024 // 512 MB
+    private static let maxCentralDirectoryBytes: UInt64 = 64 * 1024 * 1024   // 64 MB
+    private static let streamChunkSize = 65_536
+
     static func extract(archiveURL: URL, to destinationFolder: URL) throws -> Int {
-        guard let data = try? Data(contentsOf: archiveURL) else {
+        guard let fh = try? FileHandle(forReadingFrom: archiveURL) else {
             throw ZipExtractorError.unreadableFile
         }
-        guard let eocdOffset = findEndOfCentralDirectory(in: data) else {
+        defer { try? fh.close() }
+
+        let fileSize: UInt64
+        do {
+            fileSize = try fh.seekToEnd()
+        } catch {
+            throw ZipExtractorError.unreadableFile
+        }
+        guard fileSize >= 22 else {
             throw ZipExtractorError.invalidArchive
         }
 
-        let totalEntries = Int(readUInt16(data, at: eocdOffset + 10))
-        let centralDirOffset = Int(readUInt32(data, at: eocdOffset + 16))
-        guard centralDirOffset >= 0, centralDirOffset < data.count else {
+        let tailLength = Int(min(fileSize, 65_557))
+        let tailStart = fileSize - UInt64(tailLength)
+        try fh.seek(toOffset: tailStart)
+        guard let tailData = try fh.read(upToCount: tailLength), tailData.count >= 22,
+              let eocdOffset = findEndOfCentralDirectory(in: tailData) else {
+            throw ZipExtractorError.invalidArchive
+        }
+
+        let totalEntries = Int(readUInt16(tailData, at: eocdOffset + 10))
+        let centralDirSize = UInt64(readUInt32(tailData, at: eocdOffset + 12))
+        let centralDirOffset = UInt64(readUInt32(tailData, at: eocdOffset + 16))
+        guard centralDirOffset < fileSize,
+              centralDirSize <= fileSize - centralDirOffset,
+              centralDirSize <= maxCentralDirectoryBytes else {
+            throw ZipExtractorError.invalidArchive
+        }
+
+        try fh.seek(toOffset: centralDirOffset)
+        guard let centralDir = try fh.read(upToCount: Int(centralDirSize)),
+              UInt64(centralDir.count) == centralDirSize else {
             throw ZipExtractorError.invalidArchive
         }
 
         try FileManager.default.createDirectory(at: destinationFolder, withIntermediateDirectories: true)
         let rootPath = destinationFolder.standardizedFileURL.path
 
-        var cursor = centralDirOffset
+        var cursor = 0
         var extractedCount = 0
 
         for _ in 0..<totalEntries {
-            guard cursor + 46 <= data.count, readUInt32(data, at: cursor) == 0x02014b50 else {
+            guard cursor + 46 <= centralDir.count, readUInt32(centralDir, at: cursor) == 0x02014b50 else {
                 break
             }
 
-            let method = readUInt16(data, at: cursor + 10)
-            let compressedSize = Int(readUInt32(data, at: cursor + 20))
-            let uncompressedSize = Int(readUInt32(data, at: cursor + 24))
-            let nameLen = Int(readUInt16(data, at: cursor + 28))
-            let extraLen = Int(readUInt16(data, at: cursor + 30))
-            let commentLen = Int(readUInt16(data, at: cursor + 32))
-            let localHeaderOffset = Int(readUInt32(data, at: cursor + 42))
+            let method = readUInt16(centralDir, at: cursor + 10)
+            let compressedSize = UInt64(readUInt32(centralDir, at: cursor + 20))
+            let uncompressedSize = UInt64(readUInt32(centralDir, at: cursor + 24))
+            let nameLen = Int(readUInt16(centralDir, at: cursor + 28))
+            let extraLen = Int(readUInt16(centralDir, at: cursor + 30))
+            let commentLen = Int(readUInt16(centralDir, at: cursor + 32))
+            let localHeaderOffset = UInt64(readUInt32(centralDir, at: cursor + 42))
 
             let nameStart = cursor + 46
             let nameEnd = nameStart + nameLen
-            guard nameEnd <= data.count else { break }
+            guard nameEnd <= centralDir.count else { break }
 
-            let rawName = String(data: data[nameStart..<nameEnd], encoding: .utf8)
-                ?? String(data: data[nameStart..<nameEnd], encoding: .isoLatin1)
+            let rawName = String(data: centralDir[nameStart..<nameEnd], encoding: .utf8)
+                ?? String(data: centralDir[nameStart..<nameEnd], encoding: .isoLatin1)
                 ?? ""
 
             cursor = nameEnd + extraLen + commentLen
@@ -82,65 +114,130 @@ enum ZipExtractor {
 
             guard targetURL.path.hasPrefix(rootPath + "/") else { continue }
 
-            guard localHeaderOffset + 30 <= data.count,
-                  readUInt32(data, at: localHeaderOffset) == 0x04034b50 else {
+            guard uncompressedSize <= maxEntryUncompressedBytes,
+                  compressedSize <= maxEntryUncompressedBytes else {
+                throw ZipExtractorError.entryTooLarge
+            }
+
+            guard localHeaderOffset <= fileSize, 30 <= fileSize - localHeaderOffset else {
+                continue
+            }
+            try fh.seek(toOffset: localHeaderOffset)
+            guard let localHeader = try fh.read(upToCount: 30),
+                  localHeader.count == 30,
+                  readUInt32(localHeader, at: 0) == 0x04034b50 else {
                 continue
             }
 
-            let localNameLen = Int(readUInt16(data, at: localHeaderOffset + 26))
-            let localExtraLen = Int(readUInt16(data, at: localHeaderOffset + 28))
+            let localNameLen = UInt64(readUInt16(localHeader, at: 26))
+            let localExtraLen = UInt64(readUInt16(localHeader, at: 28))
             let payloadStart = localHeaderOffset + 30 + localNameLen + localExtraLen
-            let payloadEnd = payloadStart + compressedSize
-            guard payloadStart >= 0, payloadEnd <= data.count else { continue }
-
-            let payload = data[payloadStart..<payloadEnd]
-            let outputData: Data
-
-            switch method {
-            case 0:
-                outputData = Data(payload)
-            case 8:
-                if uncompressedSize == 0 {
-                    outputData = Data()
-                } else {
-                    outputData = try inflateRawDeflate(Data(payload), expectedSize: uncompressedSize)
-                }
-            default:
-                throw ZipExtractorError.unsupportedCompression(method)
+            guard payloadStart <= fileSize, compressedSize <= fileSize - payloadStart else {
+                continue
             }
 
             try FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try outputData.write(to: targetURL, options: [.atomic])
+            try extractEntry(
+                from: fh,
+                payloadStart: payloadStart,
+                compressedSize: compressedSize,
+                uncompressedSize: uncompressedSize,
+                method: method,
+                to: targetURL
+            )
             extractedCount += 1
         }
 
         return extractedCount
     }
 
-    private static func inflateRawDeflate(_ compressed: Data, expectedSize: Int) throws -> Data {
-        let capacity = max(expectedSize, 1024)
-        var output = Data(count: capacity)
-
-        let decodedSize = compressed.withUnsafeBytes { srcRaw -> Int in
-            guard let srcPtr = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return output.withUnsafeMutableBytes { dstRaw -> Int in
-                guard let dstPtr = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return compression_decode_buffer(
-                    dstPtr,
-                    capacity,
-                    srcPtr,
-                    compressed.count,
-                    nil,
-                    COMPRESSION_ZLIB
-                )
+    private static func extractEntry(
+        from fh: FileHandle,
+        payloadStart: UInt64,
+        compressedSize: UInt64,
+        uncompressedSize: UInt64,
+        method: UInt16,
+        to targetURL: URL
+    ) throws {
+        let fm = FileManager.default
+        let tempURL = targetURL.deletingLastPathComponent()
+            .appendingPathComponent(".zip-extract-\(UUID().uuidString)")
+        fm.createFile(atPath: tempURL.path, contents: nil)
+        var succeeded = false
+        defer {
+            if !succeeded {
+                try? fm.removeItem(at: tempURL)
             }
         }
 
-        guard decodedSize > 0 else {
-            throw ZipExtractorError.decompressionFailed
+        let outHandle = try FileHandle(forWritingTo: tempURL)
+        defer { try? outHandle.close() }
+
+        try fh.seek(toOffset: payloadStart)
+
+        switch method {
+        case 0:
+            var remaining = compressedSize
+            while remaining > 0 {
+                let toRead = Int(min(UInt64(streamChunkSize), remaining))
+                guard let chunk = try fh.read(upToCount: toRead), !chunk.isEmpty else {
+                    throw ZipExtractorError.invalidArchive
+                }
+                try outHandle.write(contentsOf: chunk)
+                remaining -= UInt64(chunk.count)
+            }
+
+        case 8:
+            if compressedSize > 0 || uncompressedSize > 0 {
+                var writtenBytes: UInt64 = 0
+                var callbackError: Error?
+                let filter = try OutputFilter(.decompress, using: .zlib, bufferCapacity: streamChunkSize) { chunk in
+                    guard callbackError == nil, let chunk, !chunk.isEmpty else { return }
+                    writtenBytes += UInt64(chunk.count)
+                    if writtenBytes > maxEntryUncompressedBytes {
+                        callbackError = ZipExtractorError.entryTooLarge
+                        return
+                    }
+                    do {
+                        try outHandle.write(contentsOf: chunk)
+                    } catch {
+                        callbackError = error
+                    }
+                }
+
+                var remaining = compressedSize
+                while remaining > 0 {
+                    if let callbackError { throw callbackError }
+                    let toRead = Int(min(UInt64(streamChunkSize), remaining))
+                    guard let chunk = try fh.read(upToCount: toRead), !chunk.isEmpty else {
+                        throw ZipExtractorError.decompressionFailed
+                    }
+                    do {
+                        try filter.write(chunk)
+                    } catch {
+                        throw ZipExtractorError.decompressionFailed
+                    }
+                    remaining -= UInt64(chunk.count)
+                }
+
+                do {
+                    try filter.finalize()
+                } catch {
+                    throw ZipExtractorError.decompressionFailed
+                }
+                if let callbackError { throw callbackError }
+            }
+
+        default:
+            throw ZipExtractorError.unsupportedCompression(method)
         }
-        output.count = decodedSize
-        return output
+
+        try outHandle.close()
+        if fm.fileExists(atPath: targetURL.path) {
+            try fm.removeItem(at: targetURL)
+        }
+        try fm.moveItem(at: tempURL, to: targetURL)
+        succeeded = true
     }
 
     private static func findEndOfCentralDirectory(in data: Data) -> Int? {

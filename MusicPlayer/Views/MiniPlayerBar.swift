@@ -6,9 +6,14 @@ struct MiniPlayerBar: View {
     let onExpand: () -> Void
     var onQueueTap: (() -> Void)? = nil
 
+    @GestureState private var dragTranslationX: CGFloat = 0
     @State private var swipeOffsetX: CGFloat = 0
     @State private var isDismissing = false
     @State private var dismissWorkItem: DispatchWorkItem?
+
+    private var effectiveOffsetX: CGFloat {
+        isDismissing ? swipeOffsetX : dragTranslationX
+    }
 
     private func cancelPendingDismiss() {
         dismissWorkItem?.cancel()
@@ -135,8 +140,8 @@ struct MiniPlayerBar: View {
             .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
-            .offset(x: swipeOffsetX)
-            .opacity(max(0.15, 1.0 - min(abs(swipeOffsetX) / 220.0, 0.85)))
+            .offset(x: effectiveOffsetX)
+            .opacity(max(0.15, 1.0 - min(abs(effectiveOffsetX) / 220.0, 0.85)))
             .contentShape(Rectangle())
             .onTapGesture {
                 guard !isDismissing else { return }
@@ -144,12 +149,12 @@ struct MiniPlayerBar: View {
             }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24, coordinateSpace: .local)
-                    .onChanged { value in
+                    .updating($dragTranslationX) { value, state, _ in
                         guard !isDismissing else { return }
                         let dx = value.translation.width
                         let dy = value.translation.height
                         if abs(dx) > abs(dy) * 1.15 {
-                            swipeOffsetX = dx
+                            state = dx
                         }
                     }
                     .onEnded { value in
@@ -157,13 +162,10 @@ struct MiniPlayerBar: View {
                         let dx = value.translation.width
                         let dy = value.translation.height
                         let predicted = value.predictedEndTranslation.width
-                        let isHorizontal = abs(dx) > abs(dy) * 1.15 && swipeOffsetX != 0
+                        let isHorizontal = abs(dx) > abs(dy) * 1.15
                         if isHorizontal && (abs(dx) > 90 || abs(predicted) > 150) {
+                            swipeOffsetX = dx
                             dismissMiniPlayer(direction: dx != 0 ? dx : predicted, itemPath: item.relativePath)
-                        } else {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                                swipeOffsetX = 0
-                            }
                         }
                     }
             )

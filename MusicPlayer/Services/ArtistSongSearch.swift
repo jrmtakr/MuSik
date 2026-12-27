@@ -315,6 +315,19 @@ final class ArtistSongSearchModel {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
 
+    deinit {
+        loadTask?.cancel()
+        searchTask?.cancel()
+    }
+
+    func cancel() {
+        loadTask?.cancel()
+        searchTask?.cancel()
+        loadTask = nil
+        searchTask = nil
+        isSearching = false
+    }
+
     /// Starts loading the artist's songs, so they are usually ready by the time a title has been typed.
     func prepare(for profile: ArtistProfileBundle) {
         let newTarget = ArtistSongSearchTarget(
@@ -331,8 +344,21 @@ final class ArtistSongSearchModel {
         // This runs on every keystroke, and Apple blocks apps that retry too eagerly.
         if let lastLoadStart, Date.now.timeIntervalSince(lastLoadStart) < 15 { return }
         lastLoadStart = .now
+        let needsPopularSongs = !hasPopularSongs
+        let collectionIDs = releaseIDs
         loadTask = Task { [weak self] in
-            await self?.loadCatalog(for: newTarget)
+            async let popularTask = needsPopularSongs ? ArtistSongSearch.fetchPopularSongs(target: newTarget) : nil
+            async let releasesTask = ArtistSongSearch.fetchReleaseSongs(collectionIDs: collectionIDs, target: newTarget)
+
+            let popular = await popularTask
+            guard !Task.isCancelled else { return }
+            if let popular {
+                await self?.applyPopularSongs(popular, for: newTarget)
+            }
+
+            let releases = await releasesTask
+            guard !Task.isCancelled else { return }
+            await self?.applyReleaseSongs(releases, for: newTarget)
         }
     }
 
@@ -368,21 +394,18 @@ final class ArtistSongSearchModel {
         couldNotLoad = false
     }
 
-    private func loadCatalog(for target: ArtistSongSearchTarget) async {
-        let (needsPopularSongs, collectionIDs) = (!hasPopularSongs, releaseIDs)
-        async let popularTask = needsPopularSongs ? ArtistSongSearch.fetchPopularSongs(target: target) : nil
-        async let releasesTask = ArtistSongSearch.fetchReleaseSongs(collectionIDs: collectionIDs, target: target)
-
-        let popular = await popularTask
+    private func applyPopularSongs(_ popular: [ArtistCatalogSong], for target: ArtistSongSearchTarget) async {
         guard !Task.isCancelled, self.target == target else { return }
-        if let popular {
-            hasPopularSongs = true
-            // Popular songs go first because catalog order breaks ties.
-            catalog = popular + catalog
-            await showMatches()
-        }
+        hasPopularSongs = true
+        // Popular songs go first because catalog order breaks ties.
+        catalog = popular + catalog
+        await showMatches()
+    }
 
-        let releases = await releasesTask
+    private func applyReleaseSongs(
+        _ releases: (songs: [ArtistCatalogSong], isComplete: Bool),
+        for target: ArtistSongSearchTarget
+    ) async {
         guard !Task.isCancelled, self.target == target else { return }
         hasReleaseSongs = releases.isComplete
         catalog += releases.songs

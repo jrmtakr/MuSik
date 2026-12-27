@@ -192,6 +192,8 @@ final class DiscoverQueueService {
     @ObservationIgnored private var lastSeedItem: MediaItem?
     @ObservationIgnored private var videoIDCacheByNormKey: [String: String] = [:]
     @ObservationIgnored private var pendingHistorySaveTask: Task<Void, Never>?
+    @ObservationIgnored private var mayOverwriteHistoryDisk = true
+    @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
 
     private static var historyFileURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -675,6 +677,7 @@ final class DiscoverQueueService {
 
         let removedIndex = items.firstIndex(where: { $0.id == discoverItem.id })
         let mm = MediaManager.shared
+        let startIntentGen = mm.playbackIntentGeneration
         if !shouldReseed {
             enterDiscoverPlaybackMode(preservingPlaylistID: mm.activePlaylistID)
         } else {
@@ -756,9 +759,11 @@ final class DiscoverQueueService {
                 resolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(videoID: videoID)?.result
             }
         }
-        // A newer tap took over, or the user paused while auto-advancing.
-        guard generation == playRequestGeneration, !Task.isCancelled else { return false }
-        if !userTapped && mm.isUserPaused { return false }
+        // A newer tap took over, or the user paused / got interrupted while resolving.
+        guard generation == playRequestGeneration,
+              !Task.isCancelled,
+              mm.playbackIntentGeneration == startIntentGen else { return false }
+        if (!userTapped && mm.isUserPaused) || mm.isAudioInterrupted { return false }
 
         var orderedCandidates = Self.prioritizedPlayableStreams(
             from: resolved?.streams ?? [],
@@ -774,8 +779,10 @@ final class DiscoverQueueService {
                 )
             }
         }
-        guard generation == playRequestGeneration, !Task.isCancelled else { return false }
-        if !userTapped && mm.isUserPaused { return false }
+        guard generation == playRequestGeneration,
+              !Task.isCancelled,
+              mm.playbackIntentGeneration == startIntentGen else { return false }
+        if (!userTapped && mm.isUserPaused) || mm.isAudioInterrupted { return false }
 
         guard let stream = orderedCandidates.first else {
             recordPlayedDiscoverItem(discoverItem)
@@ -900,6 +907,10 @@ final class DiscoverQueueService {
                 await LocalMediaCacheProxy.waitForStreamedCopy(of: stream.url)
             }
             guard !Task.isCancelled else { return }
+            guard DiscoverQueueService.shared.activePlayingID == capturedID
+                    || MediaManager.shared.currentItem?.relativePath == remotePath else {
+                return
+            }
 
             if let alreadySaved = MediaManager.shared.existingMediaItem(forVideoID: videoID) {
                 await MediaManager.shared.adoptSavedCopy(alreadySaved, forRemotePath: remotePath, sourceVideoID: videoID)
@@ -935,6 +946,11 @@ final class DiscoverQueueService {
                             requireAudio: true
                         )
                     }.value
+                    guard DiscoverQueueService.shared.activePlayingID == capturedID
+                            || MediaManager.shared.currentItem?.relativePath == remotePath else {
+                        try? FileManager.default.removeItem(at: tempCopy)
+                        return
+                    }
                     if let validated = validation,
                        let saved = MediaManager.shared.fastImportDownloadedFile(
                            from: tempCopy,
@@ -1542,23 +1558,59 @@ final class DiscoverQueueService {
     }
 
     private func loadPlayedHistoryFromDisk() {
-        guard let data = try? Data(contentsOf: Self.historyFileURL),
-              let decoded = try? JSONDecoder().decode([DiscoverPlayedEntry].self, from: data) else {
-            return
+        let url = Self.historyFileURL
+        do {
+            let data = try Data(contentsOf: url)
+            if let decoded = try? JSONDecoder().decode([DiscoverPlayedEntry].self, from: data) {
+                let inMemory = playedEntries
+                var merged: [DiscoverPlayedEntry] = []
+                var seenIDs = Set<String>()
+                for entry in inMemory where seenIDs.insert(entry.id).inserted {
+                    merged.append(entry)
+                }
+                for entry in decoded where seenIDs.insert(entry.id).inserted {
+                    merged.append(entry)
+                }
+                playedEntries = Array(merged.prefix(Self.maxPersistedHistoryCount))
+                rebuildPlayedLookupTables()
+            }
+            mayOverwriteHistoryDisk = true
+        } catch {
+            if FileManager.default.fileExists(atPath: url.path) {
+                // Pre-unlock read failure: never overwrite existing history on disk; reload once unlocked.
+                mayOverwriteHistoryDisk = false
+                observeProtectedDataIfNeeded()
+            } else {
+                mayOverwriteHistoryDisk = true
+            }
         }
-        playedEntries = Array(decoded.prefix(Self.maxPersistedHistoryCount))
-        rebuildPlayedLookupTables()
+    }
+
+    private func observeProtectedDataIfNeeded() {
+        guard protectedDataObserver == nil else { return }
+        protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.mayOverwriteHistoryDisk else { return }
+                self.loadPlayedHistoryFromDisk()
+            }
+        }
     }
 
     func flushPlayedHistoryToDisk() {
         pendingHistorySaveTask?.cancel()
         pendingHistorySaveTask = nil
+        guard mayOverwriteHistoryDisk else { return }
         if let data = try? JSONEncoder().encode(playedEntries) {
             try? data.write(to: Self.historyFileURL, options: [.atomic])
         }
     }
 
     private func schedulePlayedHistorySave() {
+        guard mayOverwriteHistoryDisk else { return }
         pendingHistorySaveTask?.cancel()
         let snapshot = playedEntries
         pendingHistorySaveTask = Task {

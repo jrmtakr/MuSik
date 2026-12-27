@@ -1344,7 +1344,7 @@ struct SearchHistoryDropdownView: View {
     }
 }
 
-private struct GroupMessageComposer: UIViewControllerRepresentable {
+struct GroupMessageComposer: UIViewControllerRepresentable {
     let text: String
     let onDone: (_ sent: Bool) -> Void
 
@@ -1372,14 +1372,16 @@ private struct GroupMessageComposer: UIViewControllerRepresentable {
     }
 }
 
-private struct GroupShareActivitySheet: UIViewControllerRepresentable {
+struct GroupShareActivitySheet: UIViewControllerRepresentable {
     let items: [Any]
     let onDone: (_ completed: Bool) -> Void
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
         let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
         vc.completionWithItemsHandler = { _, completed, _, _ in
-            onDone(completed)
+            Task { @MainActor in
+                onDone(completed)
+            }
         }
         return vc
     }

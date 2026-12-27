@@ -27,9 +27,19 @@ private final class ProxyRuntimeState: @unchecked Sendable {
         lock.unlock()
     }
 
-    func dropOpenings() {
+    func removeOpening(forKey key: String) {
         lock.lock()
-        openings.removeAll()
+        openings.removeAll { $0.key == key }
+        lock.unlock()
+    }
+
+    func dropOpenings(preservingKey activeKey: String? = nil) {
+        lock.lock()
+        if let activeKey {
+            openings.removeAll { $0.key != activeKey }
+        } else {
+            openings.removeAll()
+        }
         lock.unlock()
     }
 
@@ -109,11 +119,14 @@ private final class ProxyRuntimeState: @unchecked Sendable {
         lock.unlock()
     }
 
-    func clearHeaders() {
+    func clearHeaders(preservingKey activeKey: String? = nil) {
         lock.lock()
-        storedHeadersByKey.removeAll()
+        if let activeKey, let kept = storedHeadersByKey[activeKey] {
+            storedHeadersByKey = [activeKey: kept]
+        } else {
+            storedHeadersByKey.removeAll()
+        }
         upstreamFailuresByKey.removeAll()
-        prefetchInFlightKeys.removeAll()
         lock.unlock()
     }
 
@@ -671,12 +684,34 @@ final class LocalMediaCacheProxy {
         }
     }
 
+    nonisolated static func removeOpening(forKey key: String) {
+        runtimeState.removeOpening(forKey: key)
+    }
+
     func clearCache() {
-        try? FileManager.default.removeItem(at: Self.proxyCacheDirectory)
-        try? FileManager.default.createDirectory(at: Self.proxyCacheDirectory, withIntermediateDirectories: true)
-        Self.runtimeState.clearHeaders()
-        Self.runtimeState.dropOpenings()
-        cachedBytes = 0
+        let fm = FileManager.default
+        let dir = Self.proxyCacheDirectory
+        let activeKey = Self.runtimeState.getActivePlaybackKey()
+        var preservedBytes: Int64 = 0
+        if let files = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for file in files {
+                if let activeKey,
+                   file.deletingPathExtension().lastPathComponent == activeKey,
+                   (file.pathExtension == "bin" || file.pathExtension == "meta") {
+                    preservedBytes += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                    continue
+                }
+                try? fm.removeItem(at: file)
+            }
+        }
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.runtimeState.clearHeaders(preservingKey: activeKey)
+        Self.runtimeState.dropOpenings(preservingKey: activeKey)
+        cachedBytes = preservedBytes
     }
 
     nonisolated static func cacheKey(for urlString: String) -> String {
@@ -1241,9 +1276,10 @@ private final class ProxyStreamContext: @unchecked Sendable {
                     && cr?.start == expectedStart
                     && (expectedTotal == nil || cr?.total == expectedTotal)
                 let respMime = httpResp.mimeType ?? self.mime
-                if !validContinuation || LocalMediaCacheProxy.isBlockedCacheMIME(respMime) {
+                if !validContinuation || LocalMediaCacheProxy.isBlockedCacheMIME(respMime) || httpResp.statusCode >= 400 {
                     self.aborted = true
                     self.discardTempCache()
+                    LocalMediaCacheProxy.removeOpening(forKey: self.cacheKey)
                     if httpResp.statusCode != 206 || httpResp.statusCode >= 400 {
                         LocalMediaCacheProxy.recordUpstreamFailure(statusCode: httpResp.statusCode, forKey: self.cacheKey)
                     }

@@ -254,6 +254,7 @@ struct NowPlayingView: View {
                                 }
                             }
                     }
+                    .actionFeedbackHUD()
                 }
             }
             .sheet(item: $lyricsTarget) { target in

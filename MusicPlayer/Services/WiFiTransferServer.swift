@@ -387,14 +387,14 @@ private final class HTTPConnectionSession {
         if path == "/debug/accuracy/start" || path == "/debug/accuracy/stop" || path == "/debug/accuracy.txt" {
             let action = path
             let limit = min(50, max(1, Int(queryParam("limit") ?? "") ?? 20))
-            Task {
+            Task { [weak self] in
                 if action == "/debug/accuracy/start" {
                     await LyricAccuracyTest.shared.start(limit: limit)
                 } else if action == "/debug/accuracy/stop" {
                     await LyricAccuracyTest.shared.stop()
                 }
                 let text = await LyricAccuracyTest.shared.reportText
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.queue.async { [weak self] in
                     self?.sendResponse(status: "200 OK", contentType: "text/plain; charset=utf-8", body: Data(text.utf8))
                 }
             }
@@ -402,10 +402,10 @@ private final class HTTPConnectionSession {
         }
 
         if path == "/debug/modelcheck/start" || path == "/debug/modelcheck.json" {
-            Task {
+            Task { [weak self] in
                 if path == "/debug/modelcheck/start" { await ModelCheck.shared.start() }
                 let body = await ModelCheck.shared.reportJSON
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.queue.async { [weak self] in
                     self?.sendResponse(status: "200 OK", contentType: "application/json; charset=utf-8", body: body)
                 }
             }
@@ -450,9 +450,9 @@ private final class HTTPConnectionSession {
         }
 
         if path == "/api/backup.zip" {
-            Task {
+            Task { [weak self] in
                 let archiveURL = await LibraryBackupService.shared.createFullBackup()
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.queue.async { [weak self] in
                     guard let self else { return }
                     if let archiveURL {
                         self.streamFileDownload(at: archiveURL, fileName: archiveURL.lastPathComponent)
@@ -594,9 +594,13 @@ private final class HTTPConnectionSession {
                 return
             }
             let target = parentURL.appendingPathComponent(name, isDirectory: true)
-            try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-            onLibraryChanged()
-            sendJSON(["ok": true])
+            do {
+                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+                onLibraryChanged()
+                sendJSON(["ok": true])
+            } catch {
+                sendResponse(status: "500 Internal Server Error", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+            }
 
         case "/api/rename":
             guard let fromRel = safeRelativePath(json["from"] as? String),
@@ -616,9 +620,13 @@ private final class HTTPConnectionSession {
                 sendResponse(status: "409 Conflict", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
                 return
             }
-            try? FileManager.default.moveItem(at: fromURL, to: destURL)
-            onLibraryChanged()
-            sendJSON(["ok": true])
+            do {
+                try FileManager.default.moveItem(at: fromURL, to: destURL)
+                onLibraryChanged()
+                sendJSON(["ok": true])
+            } catch {
+                sendResponse(status: "500 Internal Server Error", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+            }
 
         case "/api/delete":
             guard let rel = safeRelativePath(json["path"] as? String),
@@ -628,9 +636,13 @@ private final class HTTPConnectionSession {
                 sendResponse(status: "404 Not Found", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
                 return
             }
-            try? FileManager.default.removeItem(at: targetURL)
-            onLibraryChanged()
-            sendJSON(["ok": true])
+            do {
+                try FileManager.default.removeItem(at: targetURL)
+                onLibraryChanged()
+                sendJSON(["ok": true])
+            } catch {
+                sendResponse(status: "500 Internal Server Error", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
+            }
 
         default:
             sendResponse(status: "404 Not Found", contentType: "application/json", body: Data("{\"ok\":false}".utf8))

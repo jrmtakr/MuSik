@@ -247,7 +247,7 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
     private func connect(_ peripheral: CBPeripheral) {
         if peripheral.state == .connected {
             peripheral.discoverServices([JamGATT.service])
-        } else {
+        } else if manager?.state == .poweredOn, peripheral.state == .disconnected {
             manager?.connect(peripheral)
         }
     }
@@ -257,6 +257,12 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
         round += 1
         guard let manager, manager.state == .poweredOn else { return }
         manager.stopScan()
+        // Keep a pending CoreBluetooth connection to any known host peripheral so reunited locked phones reconnect automatically.
+        if let joined, !isLinked {
+            for phone in phones.values where phone.card?.code == joined.code && phone.peripheral.state == .disconnected {
+                manager.connect(phone.peripheral)
+            }
+        }
         let isSearching = joined != nil && !isLinked && Date() < searchUntil
         guard isBrowsing || isSearching else { return }
         manager.scanForPeripherals(withServices: [JamGATT.service])
@@ -330,8 +336,13 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
 
     private func lost(_ peripheral: CBPeripheral) {
         let wasLinked = phones[peripheral.identifier]?.side != nil
+        let isKnownHost = joined != nil && phones[peripheral.identifier]?.card?.code == joined?.code
         close(peripheral.identifier)
-        if wasLinked { look() }
+        if wasLinked {
+            look()
+        } else if isKnownHost, !isLinked {
+            connect(peripheral)
+        }
     }
 
     // MARK: Linking
@@ -359,13 +370,17 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         let id = peripheral.identifier
-        guard let value = characteristic.value else { return }
         if characteristic.uuid == JamGATT.toGuest {
-            guard let side = phones[id]?.side, let packet = phones[id]!.inbox.add(value) else { return }
+            guard error == nil, let value = characteristic.value,
+                  let side = phones[id]?.side, let packet = phones[id]!.inbox.add(value) else { return }
             joined?.driver.sideReceived(packet, from: side)
             return
         }
-        guard characteristic.uuid == JamGATT.card, let card = JamBeacon(encoded: value) else { return }
+        guard characteristic.uuid == JamGATT.card else { return }
+        guard error == nil, let value = characteristic.value, let card = JamBeacon(encoded: value) else {
+            if phones[id]?.side == nil { manager?.cancelPeripheralConnection(peripheral) }
+            return
+        }
         phones[id]?.card = card
         phones[id]?.cardReadAt = .now
         report()
@@ -382,9 +397,14 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic,
                     error: Error?) {
         let id = peripheral.identifier
-        guard characteristic.isNotifying, let joined, let link = phones[id]?.card?.link,
+        guard error == nil, characteristic.isNotifying, let joined, let link = phones[id]?.card?.link,
               let invite = JamInvite(encoded: link), phones[id]?.side == nil,
-              let toHost = characteristic.service?.characteristics?.first(where: { $0.uuid == JamGATT.toHost }) else { return }
+              let toHost = characteristic.service?.characteristics?.first(where: { $0.uuid == JamGATT.toHost }) else {
+            if (error != nil || !characteristic.isNotifying), phones[id]?.side == nil {
+                manager?.cancelPeripheralConnection(peripheral)
+            }
+            return
+        }
         phones[id]!.toHost = toHost
         phones[id]!.side = joined.driver.openSide(port: JamLinkCore.bluetoothPort, peer: invite.peerID) { [weak self] packet in
             guard let self else { return }

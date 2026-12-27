@@ -74,6 +74,15 @@ final class SongIdentificationService {
         }
     }
     var hasPendingWork: Bool { activePath != nil || !queue.isEmpty || pendingCount > 0 }
+    var hasBackgroundRunnableWork: Bool {
+        if isPausedForHeat { return false }
+        if activePath != nil { return true }
+        guard !queue.isEmpty else { return false }
+        if Self.isAppBackgrounded && queue.allSatisfy(\.isVocalDeferredPass) {
+            return false
+        }
+        return true
+    }
     private(set) var isWaitingForImports = false
     private(set) var lastStatus: String?
     /// Per-track live analysis progress (`0.0 ... 1.0`) and step label for imported songs/videos.
@@ -276,12 +285,17 @@ final class SongIdentificationService {
         return !isNonEnglishTrack && !isAuthoritativeSource(source)
     }
 
-    /// Prefers embedded track artwork, then the YouTube video thumbnail, then a decoded video frame.
+    /// Prefers embedded track artwork, then sibling folder cover art, then the YouTube video thumbnail, then a decoded video frame.
     private static func loadLocalOrYouTubeCover(fileURL: URL, ytThumbnailURL: URL?, allowVideoFrame: Bool = true) async -> UIImage? {
         if let embedded = await Task.detached(priority: .utility, operation: {
             FFmpegMediaService.extractEmbeddedArtwork(from: fileURL)
         }).value {
             return embedded
+        }
+        if let siblingCover = await Task.detached(priority: .utility, operation: {
+            Self.loadSiblingFolderCover(for: fileURL)
+        }).value {
+            return siblingCover
         }
         if let ytThumb = ytThumbnailURL, let downloaded = await downloadImage(ytThumb) {
             return downloaded
@@ -290,6 +304,36 @@ final class SongIdentificationService {
         return await Task.detached(priority: .utility) {
             FFmpegMediaService.extractArtworkOrFrame(from: fileURL, at: 2.0, maxDimension: 640)
         }.value
+    }
+
+    nonisolated private static func loadSiblingFolderCover(for fileURL: URL) -> UIImage? {
+        let parentDir = fileURL.deletingLastPathComponent()
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: parentDir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        let imageExts: Set<String> = ["jpg", "jpeg", "png", "webp"]
+        let imageFiles = entries.filter { url in
+            guard imageExts.contains(url.pathExtension.lowercased()) else { return false }
+            let vals = try? url.resourceValues(forKeys: [.isRegularFileKey])
+            return vals?.isRegularFile != false
+        }
+        guard !imageFiles.isEmpty else { return nil }
+
+        let preferredStems = ["cover", "folder", "front", "artwork", "album"]
+        for stem in preferredStems {
+            if let match = imageFiles.first(where: { $0.deletingPathExtension().lastPathComponent.lowercased() == stem }),
+               let image = UIImage(contentsOfFile: match.path) {
+                return image
+            }
+        }
+        if imageFiles.count == 1, let sole = imageFiles.first, let image = UIImage(contentsOfFile: sole.path) {
+            return image
+        }
+        return nil
     }
 
     private init() {}
@@ -433,6 +477,11 @@ final class SongIdentificationService {
                     // background Siri / Discover playback never hits iOS Jetsam memory limits.
                     await ForcedAligner.shared.releaseModelKeepingReadyStatus()
                     await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
+                    if self.queue.allSatisfy(\.isVocalDeferredPass) {
+                        self.worker = nil
+                        BackgroundWorkCoordinator.shared.refreshBackgroundState()
+                        return
+                    }
                     let sleepTask = Task<Void, Never> {
                         try? await Task.sleep(nanoseconds: 3_000_000_000)
                     }
@@ -820,6 +869,9 @@ final class SongIdentificationService {
             (!hasRealEmbeddedArtist && fileParsed.artistHint == nil && fileHintParsed.artistHint != nil)
         )
         let effectiveParsed = preferFileHint ? fileHintParsed : fileParsed
+        let folderCtx: (isUnreleasedFolder: Bool, artistHint: String?, albumHint: String?) = isLocalFileImport
+            ? Self.folderContext(forRelativePath: request.relativePath)
+            : (false, nil, nil)
         let bestSeedTitle: String
         let bestSeedArtist: String
         var localSmallLabels: [String] = []
@@ -843,7 +895,7 @@ final class SongIdentificationService {
             let strippedTitle = ArtistDatabase.stripSmallLabelsAndNoiseForSearch(localDetails.title)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             bestSeedTitle = strippedTitle.isEmpty ? localDetails.title : strippedTitle
-            bestSeedArtist = localDetails.artist ?? ""
+            bestSeedArtist = (localDetails.artist?.isEmpty == false ? localDetails.artist! : nil) ?? folderCtx.artistHint ?? ""
         } else {
             let rawTitleForSeed = effectiveParsed.songTitle.isEmpty ? seedTitle : effectiveParsed.songTitle
             let strippedTitle = ArtistDatabase.stripSmallLabelsAndNoiseForSearch(rawTitleForSeed)
@@ -860,11 +912,16 @@ final class SongIdentificationService {
             bestSeedArtist = rawSeedArtist ?? ""
         }
         let releaseTagsToPersist: [String]? = localSmallLabels.isEmpty ? nil : localSmallLabels
-        let hasUnreleasedOrAlternate = isLocalFileImport && Self.hasUnreleasedOrAlternateMarker(
-            smallLabels: localSmallLabels,
-            rawTitles: [seedTitle, request.hintTitle, bareFileTitle]
+        let hasUnreleasedOrAlternate = isLocalFileImport && (
+            folderCtx.isUnreleasedFolder || Self.hasUnreleasedOrAlternateMarker(
+                smallLabels: localSmallLabels,
+                rawTitles: [seedTitle, request.hintTitle, bareFileTitle]
+            )
         )
-        let fileAlbumOrProject = (embedded.album?.isEmpty == false ? embedded.album : nil) ?? effectiveParsed.albumHint ?? fileHintParsed.albumHint
+        let fileAlbumOrProject = (embedded.album?.isEmpty == false ? embedded.album : nil)
+            ?? effectiveParsed.albumHint
+            ?? fileHintParsed.albumHint
+            ?? folderCtx.albumHint
 
         SyncDiagnosticsService.shared.updateTrack(relativePath: request.relativePath, fileName: request.fileURL.lastPathComponent) { diag in
             diag.durationSeconds = effectiveDuration
@@ -1365,7 +1422,14 @@ final class SongIdentificationService {
                     Self.stripVersionNoise(bestSeedTitle, keepVersionTags: false),
                     Self.stripVersionNoise(geniusHit.title, keepVersionTags: false)
                 )
-                var acceptable = geniusTitleSim >= 0.45
+                let hasHeardAudio = (heard != nil && !(heard?.isEmpty ?? true))
+                var acceptable: Bool
+                if hasHeardAudio {
+                    acceptable = geniusTitleSim >= 0.45
+                } else {
+                    let artistMatches = bestSeedArtist.isEmpty || Self.artistsAgree(bestSeedArtist, geniusHit.artist)
+                    acceptable = geniusTitleSim >= 0.72 && artistMatches
+                }
                 if acceptable, !blockEnglishAudioGuess, let heard, !heard.isEmpty {
                     if heard.count >= SyncedLyricsService.minimumHeardWordsForCoverageCheck {
                         let cov = SyncedLyricsService.heardWordsCoverage(lyrics: geniusHit.lyrics, heard: heard)
@@ -1477,6 +1541,13 @@ final class SongIdentificationService {
             if frameCover == nil && missingDiskCover {
                 frameCover = existingThumb
             }
+            if frameCover == nil,
+               !ArtistDatabase.isUnknownArtistPlaceholder(fallbackArtist) {
+                await TrendingArtistsService.shared.ensureArtistPhotos(for: [fallbackArtist])
+                if let artistURL = TrendingArtistsService.shared.cachedArtistImageURL(for: fallbackArtist) {
+                    frameCover = await Self.downloadImage(artistURL)
+                }
+            }
 
             let userEditedDuringAnalysis = MediaManager.shared.customMetadata(forRelativePath: request.relativePath)?.userEditedAt != initialUserEditedAt
             let existingMetaNow = MediaManager.shared.customMetadata(forRelativePath: request.relativePath)
@@ -1556,6 +1627,13 @@ final class SongIdentificationService {
         }
         if cover == nil && missingDiskCover {
             cover = MediaManager.shared.thumbnails[request.relativePath]
+        }
+        if cover == nil,
+           !ArtistDatabase.isUnknownArtistPlaceholder(finalSong.artist) {
+            await TrendingArtistsService.shared.ensureArtistPhotos(for: [finalSong.artist])
+            if let artistURL = TrendingArtistsService.shared.cachedArtistImageURL(for: finalSong.artist) {
+                cover = await Self.downloadImage(artistURL)
+            }
         }
 
         let needsMetadataUpdate = !earlyApplied
@@ -3815,6 +3893,133 @@ final class SongIdentificationService {
             }
         }
         return false
+    }
+
+    nonisolated private static let unreleasedFolderKeywords: Set<String> = [
+        "unreleased", "leak", "leaks", "leaked", "demo", "demos", "vault", "og",
+        "bootleg", "bootlegs", "comp", "comps", "archive", "throwaway", "throwaways",
+        "snippet", "snippets", "sessions", "yedits", "tracker", "ref", "refs", "reference",
+        "yandhi", "turbografx16", "shmg", "swish", "narcissist"
+    ]
+
+    nonisolated private static let unreleasedFolderPhrases: [String] = [
+        "so help me god", "good ass job", "turbo grafx", "donda 2", "love everyone",
+        "cruel winter", "whole lotta red v1", "wlr v1", "wlr v2", "16 29", "16*29",
+        "eternal atake v1", "barter 16", "unreleased era"
+    ]
+
+    nonisolated private static let genericRootFolders: Set<String> = [
+        "downloads", "download", "music", "songs", "extracted", "new folder",
+        "favorites", "favourites", "audio", "imports", "import", "media",
+        "library", "tracks", "files", "desktop", "documents", "inbox",
+        "my music", "local", "offline", "videos", "video", "folder", "untitled folder"
+    ]
+
+    nonisolated private static let pureUnreleasedContainerNames: Set<String> = [
+        "unreleased", "leak", "leaks", "leaked", "demo", "demos", "vault",
+        "og", "bootleg", "bootlegs", "comp", "comps", "archive", "throwaways",
+        "snippets", "sessions", "edits", "yedits", "tracker", "misc"
+    ]
+
+    nonisolated static func isUnreleasedFolder(relativePath: String) -> Bool {
+        let rawSegments = relativePath.split(separator: "/").map(String.init)
+        guard rawSegments.count > 1 else { return false }
+        let folderSegments = rawSegments.dropLast()
+        for segment in folderSegments {
+            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let lower = trimmed.lowercased()
+            let tokens = Set(normalize(lower))
+            if !tokens.isDisjoint(with: unreleasedFolderKeywords) {
+                return true
+            }
+            if unreleasedFolderPhrases.contains(where: { lower.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated static func folderContext(forRelativePath relativePath: String) -> (isUnreleasedFolder: Bool, artistHint: String?, albumHint: String?) {
+        let rawSegments = relativePath.split(separator: "/").map(String.init)
+        guard rawSegments.count > 1 else {
+            return (false, nil, nil)
+        }
+        let isUnreleased = isUnreleasedFolder(relativePath: relativePath)
+        let folderSegments = rawSegments.dropLast()
+
+        var artistHint: String?
+        var albumHint: String?
+
+        func stripFolderQualifiers(_ text: String) -> String {
+            var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let pattern = #"(?i)\s+(?:unreleased|leaks?|leaked|vault|archive|demos?|bootlegs?|comps?|sessions?|throwaways?|era|files?|collection)\s*$"#
+            for _ in 0..<2 {
+                let next = cleaned
+                    .replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if next == cleaned || next.isEmpty { break }
+                cleaned = next
+            }
+            return cleaned
+        }
+
+        for segment in folderSegments {
+            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let normSeg = ArtistDatabase.normalizeLookupKey(trimmed)
+            if genericRootFolders.contains(normSeg) || pureUnreleasedContainerNames.contains(normSeg) {
+                continue
+            }
+
+            // Check "Artist - Album" or "Album - Artist" patterns inside a single folder name.
+            var didSplit = false
+            for sep in [" - ", " — ", " – "] {
+                if let range = trimmed.range(of: sep) {
+                    let left = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let right = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !left.isEmpty, !right.isEmpty {
+                        let leftStripped = stripFolderQualifiers(left)
+                        let rightStripped = stripFolderQualifiers(right)
+                        let leftArtist = ArtistDatabase.lookup(left)?.canonicalName ?? ArtistDatabase.lookup(leftStripped)?.canonicalName
+                        let rightArtist = ArtistDatabase.lookup(right)?.canonicalName ?? ArtistDatabase.lookup(rightStripped)?.canonicalName
+
+                        if let la = leftArtist, rightArtist == nil {
+                            if artistHint == nil { artistHint = la }
+                            let rightNorm = ArtistDatabase.normalizeLookupKey(right)
+                            if !pureUnreleasedContainerNames.contains(rightNorm) && !genericRootFolders.contains(rightNorm) {
+                                albumHint = right
+                            }
+                            didSplit = true
+                            break
+                        } else if let ra = rightArtist, leftArtist == nil {
+                            if artistHint == nil { artistHint = ra }
+                            let leftNorm = ArtistDatabase.normalizeLookupKey(left)
+                            if !pureUnreleasedContainerNames.contains(leftNorm) && !genericRootFolders.contains(leftNorm) {
+                                albumHint = left
+                            }
+                            didSplit = true
+                            break
+                        }
+                    }
+                }
+            }
+            if didSplit { continue }
+
+            let stripped = stripFolderQualifiers(trimmed)
+            if let catalogArtist = ArtistDatabase.lookup(trimmed)?.canonicalName ?? ArtistDatabase.lookup(stripped)?.canonicalName {
+                if artistHint == nil {
+                    artistHint = catalogArtist
+                }
+            } else {
+                let strippedNorm = ArtistDatabase.normalizeLookupKey(stripped)
+                if !strippedNorm.isEmpty && !pureUnreleasedContainerNames.contains(strippedNorm) && !genericRootFolders.contains(strippedNorm) {
+                    albumHint = trimmed
+                }
+            }
+        }
+
+        return (isUnreleased, artistHint, albumHint)
     }
 
     /// Removes video/marketing noise ("Official Video", "[HD]", "(Lyrics)", "feat. X", "- Remastered 2011").

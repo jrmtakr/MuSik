@@ -1,3 +1,4 @@
+import MessageUI
 import SwiftUI
 
 private enum CollabComposerMediaTab: String, CaseIterable {
@@ -26,6 +27,9 @@ struct CollabMessagesView: View {
     @State private var attachCurrentTrack: Bool = false
     @State private var showCreateSheet = false
     @State private var showJoinSheet = false
+    @State private var pendingOutgoingPayload: GroupOutgoingSyncPayload?
+    @State private var shareFileItem: GroupOutgoingSyncPayload?
+    @State private var copiedSyncFeedback: String?
 
     private var activeGroup: GroupPlaylist? {
         if let selectedGroupID, let match = groupService.groups.first(where: { $0.id == selectedGroupID }) {
@@ -48,6 +52,11 @@ struct CollabMessagesView: View {
                     .padding(.bottom, 10)
 
                 if let group = activeGroup {
+                    if !group.pendingOutbox.isEmpty || group.isOutOfSync || copiedSyncFeedback != nil {
+                        unsentSyncBar(for: group)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 8)
+                    }
                     messagesFeed(for: group)
                     Divider()
                         .overlay(isEmbeddedDarkGlass ? Color.white.opacity(0.14) : Color.secondary.opacity(0.2))
@@ -77,6 +86,105 @@ struct CollabMessagesView: View {
             JoinGroupPlaylistSheet { joinedID in
                 selectedGroupID = joinedID
             }
+        }
+        .sheet(item: $pendingOutgoingPayload) { payload in
+            GroupMessageComposer(text: payload.text) { sent in
+                pendingOutgoingPayload = nil
+                if sent {
+                    groupService.markOutgoingEventsSent(
+                        payload.eventIDs,
+                        for: payload.groupID,
+                        clearOutOfSync: payload.includesFullSnapshot
+                    )
+                    copiedSyncFeedback = nil
+                }
+            }
+            .ignoresSafeArea()
+        }
+        .sheet(item: $shareFileItem) { payload in
+            GroupShareActivitySheet(items: payload.fileURL.map { [$0 as Any] } ?? [payload.text as Any]) { completed in
+                shareFileItem = nil
+                if completed {
+                    groupService.markOutgoingEventsSent(
+                        payload.eventIDs,
+                        for: payload.groupID,
+                        clearOutOfSync: payload.includesFullSnapshot
+                    )
+                    copiedSyncFeedback = nil
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func unsentSyncBar(for group: GroupPlaylist) -> some View {
+        let count = group.pendingOutbox.count
+        HStack(spacing: 10) {
+            if let feedback = copiedSyncFeedback, count == 0 && !group.isOutOfSync {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.green)
+                Text(feedback)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.85) : .secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    copiedSyncFeedback = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.6) : .secondary)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    AppHaptics.selection()
+                    sendUnsentUpdates(for: group)
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "paperplane.fill")
+                            .font(.caption.weight(.bold))
+                        Text(
+                            count > 0
+                                ? "Send \(count) unsent in Messages"
+                                : "Resync in Messages"
+                        )
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.bold))
+                            .opacity(0.75)
+                    }
+                    .foregroundStyle(isEmbeddedDarkGlass ? .black : .white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(isEmbeddedDarkGlass ? Color.white : (group.isOutOfSync ? Color.orange : Color.accentColor))
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func sendUnsentUpdates(for group: GroupPlaylist) {
+        let fullSnapshot = group.isOutOfSync || group.pendingOutbox.isEmpty
+        guard let payload = groupService.prepareOutgoingSync(for: group.id, includeFullSnapshot: fullSnapshot) else { return }
+        if payload.isLarge, payload.fileURL != nil {
+            shareFileItem = payload
+        } else if MFMessageComposeViewController.canSendText() {
+            pendingOutgoingPayload = payload
+        } else {
+            UIPasteboard.general.string = payload.text
+            groupService.markOutgoingEventsSent(
+                payload.eventIDs,
+                for: group.id,
+                clearOutOfSync: payload.includesFullSnapshot
+            )
+            copiedSyncFeedback = "Copied sync text — paste in Messages"
         }
     }
 
@@ -463,7 +571,7 @@ struct CollabMessagesView: View {
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
+                LazyHStack(spacing: 7) {
                     if mediaTab == .stickers {
                         ForEach(tiktokMedia.stickers) { asset in
                             let isSelected = selectedSticker == asset.urlString
@@ -622,9 +730,29 @@ struct CollabMessagesView: View {
     private func submitComposerMessage(to group: GroupPlaylist) {
         let attached: GroupPlaylistTrack?
         if attachCurrentTrack, let current = mediaManager.currentItem {
-            attached = group.tracks.first(where: {
-                $0.title.localizedCaseInsensitiveCompare(current.displayTitle) == .orderedSame
-            })
+            let currentVideoID = mediaManager.sourceVideoID(for: current)
+            let normalizedCurrentTitle = current.displayTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let activeID = groupService.activeGroupTrackID,
+               let byActiveID = group.tracks.first(where: { $0.id == activeID }) {
+                attached = byActiveID
+            } else if let vid = currentVideoID, !vid.isEmpty,
+                      let byVideoID = group.tracks.first(where: { $0.youtubeVideoID == vid }) {
+                attached = byVideoID
+            } else if let byTitle = group.tracks.first(where: {
+                $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedCurrentTitle
+            }) {
+                attached = byTitle
+            } else {
+                attached = GroupPlaylistTrack(
+                    id: UUID(),
+                    title: current.displayTitle,
+                    artist: (current.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+                    youtubeVideoID: currentVideoID,
+                    durationSeconds: current.durationSeconds,
+                    addedBy: groupService.userDisplayName,
+                    addedAt: Date().timeIntervalSince1970
+                )
+            }
         } else {
             attached = nil
         }
@@ -789,7 +917,7 @@ struct CollabSongNoteComposerSheet: View {
                     }
 
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
+                        LazyHStack(spacing: 10) {
                             ForEach(tiktokMedia.gifs.prefix(18)) { gifAsset in
                                 let selected = selectedGifURL == gifAsset.urlString
                                 Button {

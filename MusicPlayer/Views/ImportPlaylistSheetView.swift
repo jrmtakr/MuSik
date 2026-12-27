@@ -10,13 +10,25 @@ struct ImportPlaylistSheetView: View {
     var initialURL: String? = nil
     var onPlaylistImported: ((UUID) -> Void)? = nil
 
+    private enum ActiveSheet: Identifiable {
+        case issues(UUID)
+        case appleMusicPicker
+        case pasteText
+
+        var id: String {
+            switch self {
+            case .issues(let jobID): return "issues-\(jobID.uuidString)"
+            case .appleMusicPicker: return "apple-music-picker"
+            case .pasteText: return "paste-text"
+            }
+        }
+    }
+
     @State private var playlistURL = ""
     @State private var preferredFormat: PlaylistImportPreferredFormat = .audioOnly
     @State private var inputError: String?
-    @State private var issuesJobID: IdentifiedUUID?
-    @State private var showAppleMusicPicker = false
+    @State private var activeSheet: ActiveSheet?
     @State private var showFileImporter = false
-    @State private var showPasteTextSheet = false
 
     init(initialURL: String? = nil, onPlaylistImported: ((UUID) -> Void)? = nil) {
         self.initialURL = initialURL
@@ -46,39 +58,40 @@ struct ImportPlaylistSheetView: View {
                     }
                 }
             }
-            .sheet(item: $issuesJobID) { wrapped in
-                ImportIssuesView(jobID: wrapped.id)
-            }
-            .sheet(isPresented: $showAppleMusicPicker) {
-                AppleMusicLibraryPickerSheet { devicePlaylist in
-                    startPreloadedImport(
-                        name: devicePlaylist.name,
-                        sourceID: "apple-library://playlist/\(devicePlaylist.id)",
-                        tracks: devicePlaylist.tracks
-                    )
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .issues(let jobID):
+                    ImportIssuesView(jobID: jobID)
+                case .appleMusicPicker:
+                    AppleMusicLibraryPickerSheet { devicePlaylist in
+                        startPreloadedImport(
+                            name: devicePlaylist.name,
+                            sourceID: "apple-library://playlist/\(devicePlaylist.id)",
+                            tracks: devicePlaylist.tracks
+                        )
+                    }
+                case .pasteText:
+                    PastePlaylistTextSheet { name, tracks in
+                        startPreloadedImport(
+                            name: name,
+                            sourceID: "text-import://\(UUID().uuidString)",
+                            tracks: tracks
+                        )
+                    }
                 }
-            }
-            .sheet(isPresented: $showPasteTextSheet) {
-                PastePlaylistTextSheet { name, tracks in
-                    startPreloadedImport(
-                        name: name,
-                        sourceID: "text-import://\(UUID().uuidString)",
-                        tracks: tracks
-                    )
-                }
-            }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: Self.supportedPlaylistFileTypes,
-                allowsMultipleSelection: false
-            ) { result in
-                handlePlaylistFileImport(result)
             }
             .task {
                 if let initialURL, !initialURL.isEmpty, playlistURL.isEmpty {
                     playlistURL = initialURL
                 }
             }
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: Self.supportedPlaylistFileTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            handlePlaylistFileImport(result)
         }
     }
 
@@ -163,7 +176,7 @@ struct ImportPlaylistSheetView: View {
         Section {
             Button {
                 inputError = nil
-                showAppleMusicPicker = true
+                activeSheet = .appleMusicPicker
             } label: {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
@@ -199,7 +212,7 @@ struct ImportPlaylistSheetView: View {
 
             Button {
                 inputError = nil
-                showPasteTextSheet = true
+                activeSheet = .pasteText
             } label: {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
@@ -293,7 +306,7 @@ struct ImportPlaylistSheetView: View {
                                 .foregroundStyle(.orange)
                         }
                         Spacer()
-                        Text("\(job.completedCount) saved • \(job.skippedCount) cached\(job.failedCount > 0 ? " • \(job.failedCount) failed" : "")")
+                        Text("\(job.completedCount) saved\(job.skippedCount > 0 ? " • \(job.skippedCount) already in library" : "")\(job.failedCount > 0 ? " • \(job.failedCount) failed" : "")")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -301,7 +314,7 @@ struct ImportPlaylistSheetView: View {
                     ImportJobActiveTracksView(job: job)
 
                     ImportJobIssuesBar(job: job) {
-                        issuesJobID = IdentifiedUUID(id: job.id)
+                        activeSheet = .issues(job.id)
                     }
                 }
                 .padding(.vertical, 4)
@@ -399,10 +412,8 @@ private struct PastePlaylistTextSheet: View {
     @State private var playlistName = ""
     @State private var rawText = ""
     @State private var errorMessage: String?
-
-    private var previewCount: Int {
-        PlaylistFileParser.parseText(rawText).count
-    }
+    @State private var previewCount = 0
+    @State private var parseDebounceTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
@@ -415,6 +426,9 @@ private struct PastePlaylistTextSheet: View {
                     TextEditor(text: $rawText)
                         .frame(minHeight: 220)
                         .autocorrectionDisabled()
+                        .onChange(of: rawText) { _, newValue in
+                            schedulePreviewCountUpdate(for: newValue)
+                        }
                 } header: {
                     HStack {
                         Text("Songs (one per line)")
@@ -441,6 +455,9 @@ private struct PastePlaylistTextSheet: View {
             }
             .navigationTitle("Paste Song List")
             .navigationBarTitleDisplayMode(.inline)
+            .onDisappear {
+                parseDebounceTask?.cancel()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") { dismiss() }
@@ -460,6 +477,23 @@ private struct PastePlaylistTextSheet: View {
                     .disabled(rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+        }
+    }
+
+    private func schedulePreviewCountUpdate(for text: String) {
+        parseDebounceTask?.cancel()
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            previewCount = 0
+            return
+        }
+        parseDebounceTask = Task {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            let count = await Task.detached(priority: .userInitiated) {
+                PlaylistFileParser.parseText(text).count
+            }.value
+            guard !Task.isCancelled else { return }
+            previewCount = count
         }
     }
 }

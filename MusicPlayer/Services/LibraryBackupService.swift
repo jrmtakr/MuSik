@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 
 struct LibraryBackupSummary: Sendable {
     var mediaCount: Int
@@ -110,6 +111,8 @@ final class LibraryBackupService {
 
     private func begin(restoring: Bool, status: String) {
         isWorking = true
+        UIApplication.shared.isIdleTimerDisabled = true
+        BackgroundWorkCoordinator.shared.refreshBackgroundState()
         isBackingUp = !restoring
         isRestoring = restoring
         lastRunWasRestore = restoring
@@ -125,6 +128,8 @@ final class LibraryBackupService {
 
     private func end(status: String) {
         isWorking = false
+        UIApplication.shared.isIdleTimerDisabled = false
+        BackgroundWorkCoordinator.shared.refreshBackgroundState()
         isBackingUp = false
         isRestoring = false
         isInstalling = false
@@ -258,7 +263,14 @@ final class LibraryBackupService {
         let groups = GroupPlaylistService.shared
         let timeMachine = PlaylistTimeMachineService.shared
         timeMachine.flushDiskSave()
-        ListeningWrappedService.shared.flushDiskSave()
+        let wrappedURL = restore.appSupport.appendingPathComponent("listening_wrapped.json")
+        if replacing || FileManager.default.fileExists(atPath: wrappedURL.path) {
+            ListeningWrappedService.shared.flushDiskSave()
+        }
+        if replacing {
+            MediaManager.shared.stop()
+            MediaManager.shared.activePlaylistID = nil
+        }
         try MediaManager.shared.installRestoredLibrary(replacing: replacing, records: prepared.recordsToMerge) {
             try restore.install(prepared)
         }
@@ -369,7 +381,7 @@ final class LibraryBackupService {
 
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
-        df.dateFormat = "yyyy-MM-dd_HHmm"
+        df.dateFormat = "yyyy-MM-dd_HHmmss"
         let finished = backupFolder.appendingPathComponent("MuseJRM-Backup-\(df.string(from: .now)).zip")
         try fm.moveItem(at: unfinished, to: finished)
         return (finished, fileCount, leftOut)

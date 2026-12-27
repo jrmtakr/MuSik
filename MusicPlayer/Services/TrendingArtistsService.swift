@@ -471,16 +471,22 @@ final class TrendingArtistsService {
     var autoDailyRefresh: Bool {
         get { state.autoDailyRefresh ?? state.autoMonthlyRefresh }
         set {
-            state.autoDailyRefresh = newValue
-            state.autoMonthlyRefresh = newValue
-            saveToDisk()
-            Task { @MainActor [weak self] in
+            let apply: @MainActor () -> Void = { [weak self] in
+                guard let self else { return }
+                self.state.autoDailyRefresh = newValue
+                self.state.autoMonthlyRefresh = newValue
+                self.saveToDisk()
                 if newValue {
-                    self?.scheduleDailyMidnightRefresh()
+                    self.scheduleDailyMidnightRefresh()
                 } else {
-                    self?.midnightRefreshTimer?.invalidate()
-                    self?.midnightRefreshTimer = nil
+                    self.midnightRefreshTimer?.invalidate()
+                    self.midnightRefreshTimer = nil
                 }
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { apply() }
+            } else {
+                Task { @MainActor in apply() }
             }
         }
     }
@@ -676,7 +682,8 @@ final class TrendingArtistsService {
     // MARK: - Daily 12:00 AM Social, Underground & Chart Refresh
 
     func refreshIfDue() async {
-        guard needsDailyRefresh else { return }
+        let due = await MainActor.run { self.needsDailyRefresh }
+        guard due else { return }
         await refreshTrendingArtists(force: false)
     }
 
@@ -1288,6 +1295,7 @@ final class TrendingArtistsService {
         activePlayRequestGeneration &+= 1
         let myGeneration = activePlayRequestGeneration
         activePlayRequestKey = requestKey
+        let initialPlaybackGen = MediaManager.shared.playbackIntentGeneration
         defer {
             if activePlayRequestGeneration == myGeneration {
                 activePlayRequestKey = nil
@@ -1324,8 +1332,11 @@ final class TrendingArtistsService {
                 expectedDurationSeconds: expectedDurationSeconds
             )
         }
-        // If another song was tapped while we were resolving, abort cleanly so we never hijack or double-cache.
-        guard activePlayRequestGeneration == myGeneration else {
+        // If another song was tapped, or playback intent changed / user paused / audio interrupted while resolving, abort cleanly.
+        guard activePlayRequestGeneration == myGeneration,
+              MediaManager.shared.playbackIntentGeneration == initialPlaybackGen,
+              !MediaManager.shared.isUserPaused,
+              !MediaManager.shared.isAudioSessionInterrupted else {
             return false
         }
         guard let resolved = found, !resolved.streams.isEmpty else {
@@ -1419,6 +1430,8 @@ final class TrendingArtistsService {
                 excluding: otherSavedVersions
             ) != nil
         }
+        let postPlayGen = MediaManager.shared.playbackIntentGeneration
+        let expectedRemotePath = "__remote__/\(stream.url.absoluteString)"
         let alreadyOffline = isSavedOffline()
         if !alreadyOffline {
             let cacheMedia = DetectedBrowserMedia(
@@ -1440,9 +1453,20 @@ final class TrendingArtistsService {
                 } else {
                     await NetworkStatus.waitUntilSongIsPlaying()
                 }
+                // Verify this track is still active before launching a full background download.
+                guard self.activePlayRequestGeneration == myGeneration,
+                      MediaManager.shared.playbackIntentGeneration == postPlayGen,
+                      let activeItem = MediaManager.shared.currentItem,
+                      (activeItem.relativePath == expectedRemotePath || MediaManager.shared.sourceVideoID(for: activeItem) == resolvedVID) else {
+                    return
+                }
                 // The player is already downloading this song; let it finish and save that copy.
                 if stream.isAudio, !stream.isHLS, stream.pairedAudioURL == nil {
                     await LocalMediaCacheProxy.waitForStreamedCopy(of: stream.url)
+                }
+                guard self.activePlayRequestGeneration == myGeneration,
+                      MediaManager.shared.playbackIntentGeneration == postPlayGen else {
+                    return
                 }
                 // Re-check offline & in-flight download status after the head-start delay so duplicate taps never re-cache.
                 let nowOffline = isSavedOffline()
@@ -2193,16 +2217,18 @@ final class TrendingArtistsService {
 
     func refreshTrendingSongsIfNeeded(force: Bool = false) async {
         // A list still holding songs from the old playlist source ("tt:") is replaced right away.
-        if !force, let songs = state.trendingSongs, !songs.isEmpty,
-           !songs.contains(where: { $0.id.hasPrefix("tt:") }),
-           let refreshed = state.lastSongsRefreshedAt,
-           Date().timeIntervalSince(refreshed) < 4 * 3600 {
-            return
-        }
-        guard !isLoadingSongs else { return }
-        await MainActor.run {
+        let shouldLoad: Bool = await MainActor.run {
+            if !force, let songs = self.state.trendingSongs, !songs.isEmpty,
+               !songs.contains(where: { $0.id.hasPrefix("tt:") }),
+               let refreshed = self.state.lastSongsRefreshedAt,
+               Date().timeIntervalSince(refreshed) < 4 * 3600 {
+                return false
+            }
+            guard !self.isLoadingSongs else { return false }
             self.isLoadingSongs = true
+            return true
         }
+        guard shouldLoad else { return }
 
         let year = Calendar.current.component(.year, from: .now)
         async let ytExploreTask = Self.fetchYouTubeExploreTrendingSongs()
@@ -2249,15 +2275,34 @@ final class TrendingArtistsService {
             return true
         }
 
+        let requestKey = "trending|\(song.id)|\(isVideo)"
+        if activePlayRequestKey == requestKey {
+            return true
+        }
+        activePlayRequestGeneration &+= 1
+        let myGeneration = activePlayRequestGeneration
+        activePlayRequestKey = requestKey
+        let initialPlaybackGen = mm.playbackIntentGeneration
         resolvingSongID = song.id
         defer {
+            if activePlayRequestGeneration == myGeneration {
+                activePlayRequestKey = nil
+            }
             if resolvingSongID == song.id {
                 resolvingSongID = nil
             }
         }
 
         guard let resolved = await resolvePlayableTrendingStream(for: song) else {
-            MediaManager.shared.errorMessage = "Could not load stream for \"\(song.title)\"."
+            if activePlayRequestGeneration == myGeneration && mm.playbackIntentGeneration == initialPlaybackGen {
+                MediaManager.shared.errorMessage = "Could not load stream for \"\(song.title)\"."
+            }
+            return false
+        }
+        guard activePlayRequestGeneration == myGeneration,
+              mm.playbackIntentGeneration == initialPlaybackGen,
+              !mm.isUserPaused,
+              !mm.isAudioSessionInterrupted else {
             return false
         }
 
@@ -2330,6 +2375,7 @@ final class TrendingArtistsService {
         )
         // Save a copy in the background, the way tapping a YouTube video does, without stopping the stream: the
         // song then shows up in Last Played, and its lyrics and timing are analysed from the saved file.
+        let postPlayGen = mm.playbackIntentGeneration
         let remotePath = "__remote__/\(stream.url.absoluteString)"
         Task { @MainActor in
             // The same upload that's playing is saved (searching again sometimes found a different video). On
@@ -2337,6 +2383,12 @@ final class TrendingArtistsService {
             let cellular = NetworkStatus.shared.isOnCellular
             if cellular {
                 await NetworkStatus.waitForPlaybackHeadStart()
+            }
+            guard self.activePlayRequestGeneration == myGeneration,
+                  MediaManager.shared.playbackIntentGeneration == postPlayGen,
+                  let activeItem = MediaManager.shared.currentItem,
+                  (activeItem.relativePath == remotePath || MediaManager.shared.sourceVideoID(for: activeItem) == resolvedVID) else {
+                return
             }
             guard let saved = await self.cacheTrendingSongOffline(
                 song, downloader: WebMediaDownloader.shared, showsProgress: false,

@@ -986,12 +986,53 @@ struct QueueNextSongIntent: AudioPlaybackIntent {
         return .result(dialog: IntentDialog(stringLiteral: dialog))
     }
 
+    @MainActor
+    private final class QueueBackgroundTaskHolder {
+        private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+        func begin(name: String) {
+            guard taskID == .invalid else { return }
+            taskID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.end()
+                }
+            }
+        }
+
+        func end() {
+            guard taskID != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(taskID)
+            taskID = .invalid
+        }
+    }
+
     static func executeQueue(
         query: String,
         switchDiscoverVibe: Bool,
         searchTracks: (String, Int) async -> [PlaySongIntent.YouTubeSearchHit] = { q, limit in
             await PlaylistURLImporter.searchYouTubeTracks(query: q, limit: limit)
         }
+    ) async -> String {
+        let bgTask = await MainActor.run { () -> QueueBackgroundTaskHolder in
+            let holder = QueueBackgroundTaskHolder()
+            holder.begin(name: "MuseJRM.QueueNextSongIntent")
+            return holder
+        }
+        let result = await executeQueueBody(
+            query: query,
+            switchDiscoverVibe: switchDiscoverVibe,
+            searchTracks: searchTracks
+        )
+        await MainActor.run {
+            bgTask.end()
+        }
+        return result
+    }
+
+    private static func executeQueueBody(
+        query: String,
+        switchDiscoverVibe: Bool,
+        searchTracks: (String, Int) async -> [PlaySongIntent.YouTubeSearchHit]
     ) async -> String {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {

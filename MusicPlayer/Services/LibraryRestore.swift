@@ -198,6 +198,20 @@ struct LibraryRestore {
                     .filter { !Self.ignoredFolders.contains(Self.firstComponent($0)) }
                     .map { "media/\($0)" }
                 if prepared.hasRecords {
+                    for name in Self.recordFiles {
+                        let url = appSupport.appendingPathComponent(name)
+                        if fm.fileExists(atPath: url.path) {
+                            existing.append("metadata/\(name)")
+                        }
+                    }
+                    if let topLevel = try? fm.contentsOfDirectory(atPath: appSupport.path) {
+                        for name in topLevel where name.hasSuffix(".spare.json") {
+                            let metaPath = "metadata/\(name)"
+                            if !existing.contains(metaPath) {
+                                existing.append(metaPath)
+                            }
+                        }
+                    }
                     for folder in Self.recordFolders {
                         existing += Self.files(in: appSupport.appendingPathComponent(folder)).map { "metadata/\(folder)/\($0)" }
                     }

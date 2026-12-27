@@ -1413,17 +1413,30 @@ enum ArtistDatabase {
             guard let rawA = rawArtistTag?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !rawA.isEmpty,
                   !isUnknownArtistPlaceholder(rawA),
-                  !isJunkArtistString(rawA),
-                  !isExactKnownChannel(rawA, customIgnoredChannels: ignoredChannels) else {
+                  !isJunkArtistString(rawA) else {
                 return nil
             }
-            let stripped = rawA
+            var stripped = rawA
                 .replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            return stripped.isEmpty ? nil : canonicalizeDualScriptArtist(stripped)
+            if lookup(stripped) == nil {
+                let withoutLeakSuffix = stripped
+                    .replacingOccurrences(of: #"(?i)\s+(unreleased|leaks?|vault|archive)$"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !withoutLeakSuffix.isEmpty {
+                    stripped = withoutLeakSuffix
+                }
+            }
+            guard !stripped.isEmpty,
+                  !isUnknownArtistPlaceholder(stripped),
+                  !isJunkArtistString(stripped),
+                  !isExactKnownChannel(stripped, customIgnoredChannels: ignoredChannels) else {
+                return nil
+            }
+            return canonicalizeDualScriptArtist(stripped)
         }()
 
-        // Strip leading disc/track prefix (`01. `, `04 - Artist - Song`) without mangling numbered song titles like `24 - Kanye West`.
+        // Strip leading disc/track prefix (`01. `, `04 - Artist - Song`, `01 - Chakras`) without mangling numbered song titles like `24 - Kanye West`.
         let stripFileTrackPrefix: (String) -> String = { text in
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if cleanedTag != nil {
@@ -1434,6 +1447,19 @@ enum ArtistDatabase {
                 let cleaned = regex.stringByReplacingMatches(in: trimmed, range: ns, withTemplate: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty { return cleaned }
+            }
+            if let dashNumRegex = try? NSRegularExpression(pattern: #"^\d{1,2}\s*[-–—]\s+(.+)$"#) {
+                let ns = NSRange(trimmed.startIndex..., in: trimmed)
+                if let match = dashNumRegex.firstMatch(in: trimmed, range: ns),
+                   let rightRange = Range(match.range(at: 1), in: trimmed) {
+                    let right = String(trimmed[rightRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rightBase = right
+                        .replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]\s*$"#, with: "", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !right.isEmpty && lookup(right) == nil && lookup(rightBase) == nil {
+                        return right
+                    }
+                }
             }
             return trimmed
         }
@@ -2276,20 +2302,28 @@ enum ArtistDatabase {
         youtubeSongs: [(title: String, artist: String, genre: String?)] = [],
         allowLongDurationFallback: Bool = false
     ) -> CompilationDetection? {
+        let titleAndFile = [rawTitle, fileName ?? ""].joined(separator: " ")
+        let titleAndFileLower = titleAndFile.lowercased()
         let combined = [rawTitle, fileName ?? "", embeddedAlbum ?? ""].joined(separator: " ")
-        let lower = combined.lowercased()
 
-        let singleSongMixGuard = lower.range(
+        let singleSongMixGuard = titleAndFileLower.range(
             of: #"\b(remix|club\s+mix|extended\s+mix|radio\s+mix|acoustic\s+mix|clean\s+mix|instrumental\s+mix|vocal\s+mix|dub\s+mix|vip\s+mix|slowed|reverb|sped\s+up)\b"#,
             options: .regularExpression
         ) != nil
 
-        let explicitComp = lower.range(
-            of: #"\b(compilation|comp|megamix|medley|mashup|mixtape|non[- ]?stop|full\s+album|full\s+ep|special\s+collection|collection|soundtrack\s+playlist|playlist|all\s+songs|best\s+of|greatest\s+hits|top\s+\d+|dj\s+set|live\s+set|jukebox|\d+\s*(?:hr|hrs|hour|hours|min|mins|minute|minutes)\s*(?:of\s+)?(?:mix|music|songs|hits|beats)?)\b"#,
+        let strongExplicitComp = titleAndFileLower.range(
+            of: #"\b(full\s+album|megamix|non[- ]?stop|\d+\s*(?:hr|hrs|hour|hours)\s*(?:of\s+)?(?:mix|music|songs|hits|beats)?)\b"#,
             options: .regularExpression
         ) != nil
 
-        let genreOrEraMix = !singleSongMixGuard && lower.range(
+        let broadExplicitComp = titleAndFileLower.range(
+            of: #"\b(compilation|comp|medley|mashup|mixtape|full\s+ep|special\s+collection|collection|soundtrack\s+playlist|playlist|all\s+songs|best\s+of|greatest\s+hits|top\s+\d+|dj\s+set|live\s+set|jukebox|\d+\s*(?:min|mins|minute|minutes)\s*(?:of\s+)?(?:mix|music|songs|hits|beats)?)\b"#,
+            options: .regularExpression
+        ) != nil
+
+        let explicitComp = strongExplicitComp || (broadExplicitComp && (durationSeconds ?? 0) >= 480)
+
+        let genreOrEraMix = !singleSongMixGuard && titleAndFileLower.range(
             of: #"\b(?:hip[- ]?hop|rap|trap|r&b|rnb|pop|rock|country|jazz|lofi|lo[- ]?fi|chill|study|workout|gym|summer|party|80s|90s|2000s|2010s|2020s|hits|throwback|unreleased|leaks?|songs|beats)\s+mix\b"#,
             options: .regularExpression
         ) != nil
@@ -2299,7 +2333,7 @@ enum ArtistDatabase {
             distinctYTSongs.count >= 4 || (distinctYTSongs.count >= 3 && (durationSeconds ?? 0) >= 480)
         )
         let genericMixWithLongDuration = !singleSongMixGuard && (durationSeconds ?? 0) >= 540
-            && lower.range(of: #"\bmix\b"#, options: .regularExpression) != nil
+            && titleAndFileLower.range(of: #"\bmix\b"#, options: .regularExpression) != nil
         let longUnknownFallback = allowLongDurationFallback && (durationSeconds ?? 0) >= 1500 && !singleSongMixGuard
 
         guard explicitComp || genreOrEraMix || multiSongYT || genericMixWithLongDuration || longUnknownFallback else {
@@ -2402,12 +2436,24 @@ enum ArtistDatabase {
             }
         }
 
+        if lookup(text) == nil {
+            let withoutLeakSuffix = text
+                .replacingOccurrences(of: #"(?i)\s+(unreleased|leaks?|vault|archive)$"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !withoutLeakSuffix.isEmpty {
+                text = withoutLeakSuffix
+            }
+        }
+
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func isJunkArtistString(_ raw: String) -> Bool {
         let low = normalizeLookupKey(raw)
         if low.isEmpty { return true }
+        if low.allSatisfy(\.isNumber) && lookup(low) == nil {
+            return true
+        }
         let junkSet: Set<String> = [
             "unknown", "unknown artist", "various", "various artists",
             "music player video", "musejrm video", "artist", "none", "n a", "na",

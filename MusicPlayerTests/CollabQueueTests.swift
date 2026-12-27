@@ -653,4 +653,39 @@ final class CollabQueueTests: XCTestCase {
         XCTAssertEqual(textTracks[1].title, "Pyramids")
         XCTAssertEqual(textTracks[1].artist, "Frank Ocean")
     }
+
+    func testUnreleasedFolderContextAndNumberedFilenameSanitization() {
+        XCTAssertTrue(SongIdentificationService.isUnreleasedFolder(relativePath: "Kanye Unreleased/Yandhi/01 - Chakras.mp3"))
+        XCTAssertFalse(SongIdentificationService.isUnreleasedFolder(relativePath: "Downloads/Official/Track.mp3"))
+
+        let ctx = SongIdentificationService.folderContext(forRelativePath: "Kanye Unreleased/Yandhi/01 - Chakras.mp3")
+        XCTAssertTrue(ctx.isUnreleasedFolder)
+        XCTAssertEqual(ctx.albumHint, "Yandhi")
+
+        XCTAssertTrue(ArtistDatabase.isJunkArtistString("01"))
+        let numbered = ArtistDatabase.sanitizeLocalFileTrackDetails(
+            rawTitle: "01 - Chakras.mp3",
+            rawArtistTag: nil,
+            fileName: "01 - Chakras.mp3"
+        )
+        XCTAssertNotEqual(numbered.artist, "01")
+        XCTAssertEqual(numbered.title, "Chakras")
+
+        let leakTrack = ArtistDatabase.detectCompilation(
+            rawTitle: "Chakras",
+            rawArtistTag: "Kanye West",
+            fileName: "01 - Chakras.mp3",
+            embeddedAlbum: "Yandhi Comp",
+            durationSeconds: 185
+        )
+        XCTAssertNil(leakTrack)
+    }
+
+    func testGroupPlaylistReplayedTokenDoesNotFlagOutOfSync() throws {
+        let groupID = makeGroup()
+        let first = try XCTUnwrap(groups.prepareOutgoingSync(for: groupID, includeFullSnapshot: true))
+        groups.markOutgoingEventsSent(first.eventIDs, for: groupID, clearOutOfSync: true)
+        let _ = groups.importIncomingTokens(first.shareText)
+        XCTAssertFalse(try group(groupID).isOutOfSync)
+    }
 }

@@ -106,6 +106,9 @@ struct ArtistProfileView: View {
         .onChange(of: artistName) {
             songQuery = ""
         }
+        .onDisappear {
+            songSearch.cancel()
+        }
         .applyAppTheme()
         .navigationTitle(profile?.canonicalName ?? artistName)
         .navigationBarTitleDisplayMode(.inline)
@@ -271,10 +274,11 @@ struct ArtistProfileView: View {
         if currentYearStats != nil || !offlineArtistTracks.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 if let stats = currentYearStats {
+                    let year = Calendar.current.component(.year, from: .now)
                     HStack(spacing: 10) {
                         Image(systemName: "crown.fill")
                             .foregroundStyle(.yellow)
-                        Text("Your 2026 Listening: \(ListeningWrappedService.formatHoursMinutes(stats.totalSeconds)) • \(stats.playCount) streams")
+                        Text("Your \(String(year)) Listening: \(ListeningWrappedService.formatHoursMinutes(stats.totalSeconds)) • \(stats.playCount) streams")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.primary)
                         Spacer()
@@ -394,7 +398,9 @@ struct ArtistProfileView: View {
                             artworkURL: song.artworkURL,
                             durationSeconds: song.durationSeconds
                         )
-                        busyStreamKey = nil
+                        if busyStreamKey == song.id {
+                            busyStreamKey = nil
+                        }
                     }
                 },
                 onGoToArtist: nil,
@@ -469,7 +475,9 @@ struct ArtistProfileView: View {
             artworkURL: video.artworkURL,
             expectedDurationSeconds: video.durationSeconds
         )
-        busyStreamKey = nil
+        if busyStreamKey == key {
+            busyStreamKey = nil
+        }
         if played {
             playerSheetBinding.wrappedValue = true
         }
@@ -1005,7 +1013,9 @@ struct ArtistReleaseDetailView: View {
                                             artworkURL: release.artworkURL,
                                             durationSeconds: track.durationSeconds
                                         )
-                                        busyTrackKey = nil
+                                        if busyTrackKey == track.id {
+                                            busyTrackKey = nil
+                                        }
                                     }
                                 },
                                 onGoToArtist: goToArtist(resolvedTrackArtist),
@@ -1019,7 +1029,9 @@ struct ArtistReleaseDetailView: View {
                                             downloader: downloader,
                                             expectedDurationSeconds: track.durationSeconds
                                         )
-                                        busyTrackKey = nil
+                                        if busyTrackKey == track.id {
+                                            busyTrackKey = nil
+                                        }
                                     }
                                 }
                             )
@@ -1912,8 +1924,8 @@ struct LookupTabView: View {
                         if busySongID == upload.id { busySongID = nil }
                     }
                 },
-                onGoToArtist: labels.artist.isEmpty ? nil : {
-                    navigateToArtistName = labels.artist
+                onGoToArtist: SongMenuArtist.pageName(for: labels.artist).map { page in
+                    { navigateToArtistName = page }
                 },
                 onSaveOffline: {
                     Task {
@@ -2159,8 +2171,8 @@ struct LookupTabView: View {
                                         }
                                     }
                                 },
-                                onGoToArtist: song.artistName.isEmpty ? nil : {
-                                    navigateToArtistName = song.artistName
+                                onGoToArtist: SongMenuArtist.pageName(for: song.artistName).map { page in
+                                    { navigateToArtistName = page }
                                 },
                                 onSaveOffline: {
                                     Task {
@@ -2426,11 +2438,13 @@ struct LookupTabView: View {
                                         artworkURL: song.artworkURL,
                                         durationSeconds: song.durationSeconds
                                     )
-                                    busySongID = nil
+                                    if busySongID == song.id {
+                                        busySongID = nil
+                                    }
                                 }
                             },
-                            onGoToArtist: song.artistName.isEmpty ? nil : {
-                                navigateToArtistName = song.artistName
+                            onGoToArtist: SongMenuArtist.pageName(for: song.artistName).map { page in
+                                { navigateToArtistName = page }
                             },
                             onSaveOffline: {
                                 Task {
@@ -2442,7 +2456,9 @@ struct LookupTabView: View {
                                         downloader: downloader,
                                         expectedDurationSeconds: song.durationSeconds
                                     )
-                                    busySongID = nil
+                                    if busySongID == song.id {
+                                        busySongID = nil
+                                    }
                                 }
                             }
                         )

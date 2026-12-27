@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import os
 @preconcurrency import Speech
+import UIKit
 
 struct LyricWordTiming: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
@@ -533,6 +534,7 @@ final class SyncedLyricsService {
     @ObservationIgnored private var autoAttemptedKeys: Set<String> = []
     @ObservationIgnored private var syncCheckedPaths: Set<String> = []
     @ObservationIgnored private var activeSyncCheckTask: Task<Void, Never>?
+    @ObservationIgnored private var geniusArtworkURLByKey: [String: URL] = [:]
 
     private static var cacheDirectoryURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -643,10 +645,6 @@ final class SyncedLyricsService {
                 lastError = nil
                 recordCachedLyricsPlaybackDiagnostics(for: item, lyrics: disk)
                 let needsRecheck = Self.needsModelUpgradeRecheck(disk)
-                if needsRecheck, item.relativePath.hasPrefix("__remote__/") {
-                    // A stream can't be timed; its lyrics show once the saved copy has been.
-                    finalizingKey = key
-                }
                 if needsRecheck,
                    !item.relativePath.hasPrefix("__remote__/"),
                    !item.isHLS,
@@ -774,8 +772,12 @@ final class SyncedLyricsService {
         }
 
         // Lyrics found now are shown only after the models have timed them (or right away when nothing is
-        // left to time).
-        finalizingKey = key
+        // left to time). Remote streams skip on-device refinement, so never set finalizingKey for them.
+        if !item.relativePath.hasPrefix("__remote__/") {
+            finalizingKey = key
+        } else if finalizingKey == key {
+            finalizingKey = nil
+        }
         activeFetchTask = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -784,11 +786,9 @@ final class SyncedLyricsService {
                     if self.currentLoadingKey == key {
                         self.currentLoadingKey = nil
                     }
-                    // Clear finalizing spinner if no refinement is running (and never leave remote tracks stuck spinning when no lyrics were found).
+                    // Clear finalizing spinner if no refinement is running.
                     if self.refiningKey != key, self.finalizingKey == key {
-                        if !item.relativePath.hasPrefix("__remote__/") || self.currentLyrics?.cacheKey != key {
-                            self.finalizingKey = nil
-                        }
+                        self.finalizingKey = nil
                     }
                 }
             }
@@ -1586,11 +1586,15 @@ final class SyncedLyricsService {
         )
         memoryCache[key] = normalized
         saveToDisk(normalized)
+        if finalizingKey == key {
+            finalizingKey = nil
+        }
         if MediaManager.shared.currentItem?.relativePath == item.relativePath {
             currentLoadingKey = nil
             currentLyrics = normalized
             lastError = nil
         }
+        applyGeniusArtworkIfMissing(for: item, lyrics: normalized)
     }
 
     /// Collects candidates from all lyrics sources and picks the version-verified match for this audio.
@@ -1729,13 +1733,8 @@ final class SyncedLyricsService {
                 aiErrorMessage = outcome.errorMessage
             }
 
-            if let updated = outcome.alignedLyrics {
-                storeAlignedLyrics(updated, for: item)
-                if isStillCurrentTrack, let saved = memoryCache[key] {
-                    currentLyrics = saved
-                    lastError = nil
-                }
-            }
+            var effectiveItem = item
+            var effectiveKey = key
 
             if let rawTitle = outcome.identifiedTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
                !rawTitle.isEmpty,
@@ -1782,11 +1781,15 @@ final class SyncedLyricsService {
                         genre: resolvedGenre
                     )
                     autoSaved = true
+                    if let refreshed = MediaManager.shared.items.first(where: { $0.relativePath == item.relativePath }) {
+                        effectiveItem = refreshed
+                        effectiveKey = cacheKey(for: refreshed)
+                    }
                 }
 
                 lastRecognizedTrackInfo = AIRecognizedTrackInfo(
-                    cacheKey: key,
-                    relativePath: item.relativePath,
+                    cacheKey: effectiveKey,
+                    relativePath: effectiveItem.relativePath,
                     songTitle: finalTitle,
                     artistName: canonicalArtist,
                     genre: resolvedGenre,
@@ -1795,6 +1798,17 @@ final class SyncedLyricsService {
                     transcriptSnippet: outcome.transcriptSnippet,
                     wasAutoSaved: autoSaved
                 )
+            }
+
+            if let updated = outcome.alignedLyrics {
+                if effectiveKey != key {
+                    memoryCache.removeValue(forKey: key)
+                }
+                storeAlignedLyrics(updated, for: effectiveItem)
+                if isStillCurrentTrack, let saved = memoryCache[effectiveKey] {
+                    currentLyrics = saved
+                    lastError = nil
+                }
             }
         }
     }
@@ -2644,6 +2658,38 @@ final class SyncedLyricsService {
         }
     }
 
+    private static let unreleasedMetadataMarkers: Set<String> = [
+        "unreleased", "leak", "leaked", "demo", "og", "v1", "v2", "v3",
+        "alt", "alternate", "snippet", "ref", "reference", "freestyle", "unfinished"
+    ]
+
+    private static func isUnreleasedOrAlternateTrack(
+        item: MediaItem,
+        meta: MediaManager.CustomTrackMetadata?
+    ) -> Bool {
+        if SongIdentificationService.isUnreleasedFolder(relativePath: item.relativePath) {
+            return true
+        }
+        if meta?.autoIdentifiedSource?.localizedCaseInsensitiveContains("Unreleased") == true {
+            return true
+        }
+        let candidates = [item.displayTitle, item.name, item.fileName, item.artist ?? ""]
+        if SongIdentificationService.hasUnreleasedOrAlternateMarker(smallLabels: [], rawTitles: candidates) {
+            return true
+        }
+        for raw in candidates where !raw.isEmpty {
+            let tokens = Set(
+                raw.lowercased()
+                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                    .filter { !$0.isEmpty }
+            )
+            if !tokens.isDisjoint(with: unreleasedMetadataMarkers) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Saves lyrics that were already re-timed against this exact file, so playback uses them as-is
     /// (and the play-time auto-sync doesn't shift them a second time).
     func storeAlignedLyrics(_ lyrics: ResolvedTrackLyrics, for item: MediaItem, heard: [HeardWord]? = nil, isFinal: Bool = true) {
@@ -2659,8 +2705,10 @@ final class SyncedLyricsService {
                 let artistChanged = !Self.areArtistsCompatible(target: item.artist ?? "", candidate: candArtist)
                 if titleChanged || artistChanged {
                     let meta = MediaManager.shared.customMetadata(forRelativePath: item.relativePath)
-                    let userLocked = (meta?.isArtistVerified == true && meta?.autoIdentifiedSource == nil)
-                    if !userLocked {
+                    let userLocked = meta?.userEditedAt != nil
+                        || (meta?.isArtistVerified == true && meta?.autoIdentifiedSource == nil)
+                    let isUnreleased = Self.isUnreleasedOrAlternateTrack(item: item, meta: meta)
+                    if !userLocked && !isUnreleased {
                         _ = MediaManager.shared.applyAutoIdentifiedMetadata(
                             relativePath: item.relativePath,
                             title: candTitle,
@@ -2741,6 +2789,7 @@ final class SyncedLyricsService {
             }
             lastError = nil
         }
+        applyGeniusArtworkIfMissing(for: effectiveItem, lyrics: stored, oldKey: oldKey)
     }
 
     @discardableResult
@@ -4109,11 +4158,100 @@ final class SyncedLyricsService {
         }
     }
 
+    nonisolated static func isUsableGeniusArtworkURL(_ urlString: String) -> Bool {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return false
+        }
+        let lower = trimmed.lowercased()
+        if lower.contains("default_cover_image")
+            || lower.contains("default_avatar")
+            || lower.contains("default_cover_art") {
+            return false
+        }
+        return true
+    }
+
+    nonisolated private static func geniusArtworkLookupKey(title: String, artist: String) -> String {
+        "genius_art::\(normalizeComparable(title))|\(normalizeComparable(artist))"
+    }
+
+    func cachedGeniusArtworkURL(for cacheKey: String, title: String? = nil, artist: String? = nil) -> URL? {
+        if let direct = geniusArtworkURLByKey[cacheKey] {
+            return direct
+        }
+        if let title, let artist, !title.isEmpty {
+            let lookupKey = Self.geniusArtworkLookupKey(title: title, artist: artist)
+            if let byMeta = geniusArtworkURLByKey[lookupKey] {
+                return byMeta
+            }
+        }
+        return nil
+    }
+
+    private func applyGeniusArtworkIfMissing(for item: MediaItem, lyrics: ResolvedTrackLyrics, oldKey: String? = nil) {
+        guard !item.relativePath.hasPrefix("__remote__/"),
+              lyrics.attributionText?.localizedCaseInsensitiveContains("Genius") == true else {
+            return
+        }
+        let path = item.relativePath
+        let existingMeta = MediaManager.shared.customMetadata(forRelativePath: path)
+        guard existingMeta?.coverFileName == nil,
+              MediaManager.shared.thumbnails[path] == nil else {
+            return
+        }
+        let artworkURL = cachedGeniusArtworkURL(for: lyrics.cacheKey, title: lyrics.trackTitle, artist: lyrics.artistName)
+            ?? oldKey.flatMap { cachedGeniusArtworkURL(for: $0) }
+        guard let artworkURL else { return }
+
+        let fallbackTitle = item.displayTitle
+        let fallbackArtist = item.artist ?? ""
+        let fallbackAlbum = existingMeta?.album ?? item.album
+        let fallbackGenre = existingMeta?.genre
+        let fallbackISRC = existingMeta?.isrc
+        let fallbackSource = existingMeta?.autoIdentifiedSource ?? "Genius Cover Art"
+
+        Task(priority: .utility) {
+            var req = URLRequest(url: artworkURL)
+            req.timeoutInterval = 12
+            req.setValue(WebMediaDownloader.browserUserAgent, forHTTPHeaderField: "User-Agent")
+            guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                  let http = resp as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let image = UIImage(data: data),
+                  image.size.width >= 60,
+                  image.size.height >= 60 else {
+                return
+            }
+            await MainActor.run {
+                let latestMeta = MediaManager.shared.customMetadata(forRelativePath: path)
+                guard latestMeta?.coverFileName == nil,
+                      MediaManager.shared.thumbnails[path] == nil else {
+                    return
+                }
+                _ = MediaManager.shared.applyAutoIdentifiedMetadata(
+                    relativePath: path,
+                    title: latestMeta?.title ?? fallbackTitle,
+                    artist: latestMeta?.artist ?? fallbackArtist,
+                    album: latestMeta?.album ?? fallbackAlbum,
+                    genre: latestMeta?.genre ?? fallbackGenre,
+                    isrc: latestMeta?.isrc ?? fallbackISRC,
+                    coverImage: image,
+                    source: latestMeta?.autoIdentifiedSource ?? fallbackSource,
+                    forceOverwriteVerified: false
+                )
+            }
+        }
+    }
+
     func fetchGeniusTrackDetails(
         cacheKey: String = "genius_lookup",
         song: String,
         artist: String
-    ) async -> (title: String, artist: String, album: String?, lyrics: ResolvedTrackLyrics)? {
+    ) async -> (title: String, artist: String, album: String?, artworkURL: URL?, lyrics: ResolvedTrackLyrics)? {
         let querySong = Self.normalizeSmartPunctuation(song)
         let rawArtist = Self.normalizeSmartPunctuation(artist)
         let canonicalArtist = ArtistDatabase.canonicalizeSingle(rawArtist)
@@ -4146,7 +4284,7 @@ final class SyncedLyricsService {
         targetSong: String,
         coreSong: String,
         targetArtist: String
-    ) async -> (url: URL, title: String, artist: String, score: Int)? {
+    ) async -> (url: URL, title: String, artist: String, artworkURL: URL?, score: Int)? {
         await findTopGeniusHits(
             query: query,
             targetSong: targetSong,
@@ -4162,7 +4300,7 @@ final class SyncedLyricsService {
         coreSong: String,
         targetArtist: String,
         maxResults: Int = 2
-    ) async -> [(url: URL, title: String, artist: String, score: Int)] {
+    ) async -> [(url: URL, title: String, artist: String, artworkURL: URL?, score: Int)] {
         guard !query.isEmpty,
               let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let searchURL = URL(string: "https://genius.com/api/search/multi?q=\(encoded)&per_page=6") else {
@@ -4181,7 +4319,7 @@ final class SyncedLyricsService {
             return []
         }
 
-        var scoredHits: [(url: URL, title: String, artist: String, score: Int)] = []
+        var scoredHits: [(url: URL, title: String, artist: String, artworkURL: URL?, score: Int)] = []
         var seenURLs = Set<URL>()
         let normSong = Self.normalizeComparable(targetSong)
         let normCore = Self.normalizeComparable(coreSong)
@@ -4200,6 +4338,12 @@ final class SyncedLyricsService {
                       seenURLs.insert(url).inserted else { continue }
                 let hTitle = (result["title"] as? String) ?? ""
                 let hArtist = (result["artist_names"] as? String) ?? ""
+                let rawArtwork = [
+                    result["song_art_image_url"] as? String,
+                    result["header_image_url"] as? String
+                ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                 .first { Self.isUsableGeniusArtworkURL($0) }
+                let artworkURL = rawArtwork.flatMap { URL(string: $0) }
                 let normHitSong = Self.normalizeComparable(hTitle)
                 let normHitArtist = Self.normalizeComparable(hArtist)
 
@@ -4219,7 +4363,7 @@ final class SyncedLyricsService {
                     candidateText: "\(hTitle) \(hArtist)",
                     includeDurationScore: false
                 )
-                scoredHits.append((url, hTitle, hArtist, s))
+                scoredHits.append((url, hTitle, hArtist, artworkURL, s))
             }
         }
 
@@ -4227,16 +4371,16 @@ final class SyncedLyricsService {
     }
 
     private func loadGeniusPage(
-        hit: (url: URL, title: String, artist: String, score: Int),
+        hit: (url: URL, title: String, artist: String, artworkURL: URL?, score: Int),
         cacheKey: String
     ) async -> ResolvedTrackLyrics? {
         await loadGeniusPageWithAlbum(hit: hit, cacheKey: cacheKey)?.lyrics
     }
 
     private func loadGeniusPageWithAlbum(
-        hit: (url: URL, title: String, artist: String, score: Int),
+        hit: (url: URL, title: String, artist: String, artworkURL: URL?, score: Int),
         cacheKey: String
-    ) async -> (title: String, artist: String, album: String?, lyrics: ResolvedTrackLyrics)? {
+    ) async -> (title: String, artist: String, album: String?, artworkURL: URL?, lyrics: ResolvedTrackLyrics)? {
         var pageReq = URLRequest(url: hit.url)
         pageReq.timeoutInterval = 12
         pageReq.setValue(WebMediaDownloader.browserUserAgent, forHTTPHeaderField: "User-Agent")
@@ -4289,7 +4433,11 @@ final class SyncedLyricsService {
             syncedOffsetSeconds: 0,
             lines: parsed.lines
         )
-        return (resolved.trackTitle, resolved.artistName, extractedAlbum, resolved)
+        if let artworkURL = hit.artworkURL {
+            geniusArtworkURLByKey[cacheKey] = artworkURL
+            geniusArtworkURLByKey[Self.geniusArtworkLookupKey(title: resolved.trackTitle, artist: resolved.artistName)] = artworkURL
+        }
+        return (resolved.trackTitle, resolved.artistName, extractedAlbum, hit.artworkURL, resolved)
     }
 
     // MARK: - YouTube Creator-Uploaded Timed Subtitles Fallback (Non-ASR)

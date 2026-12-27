@@ -177,16 +177,16 @@ struct MusicPlayerApp: App {
                 .task {
                     LocalMediaCacheProxy.shared.start()
                     SystemActionRouter.registerHomeQuickActions()
-                    await requestAllStartupPermissionsIfNeeded()
-                    await trendingService.refreshIfDue()
-                    Task.detached(priority: .utility) {
-                        await WhisperTranscriptionEngine.shared.warmUpInBackground()
-                    }
                     wifiServer.onFileReceived = { tempURL, fileName, folderPath in
                         mediaManager.importTemporaryFile(from: tempURL, preferredFileName: fileName, inFolder: folderPath)
                     }
                     wifiServer.onLibraryChanged = {
                         mediaManager.loadLocalFiles()
+                    }
+                    await requestAllStartupPermissionsIfNeeded()
+                    await trendingService.refreshIfDue()
+                    Task.detached(priority: .utility) {
+                        await WhisperTranscriptionEngine.shared.warmUpInBackground()
                     }
                 }
                 .onChange(of: scenePhase) { _, phase in

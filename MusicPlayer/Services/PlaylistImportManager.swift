@@ -173,6 +173,8 @@ struct PlaylistImportJob: Identifiable, Codable, Sendable {
     var completedCount: Int = 0
     var skippedCount: Int = 0
     var failedCount: Int = 0
+    var cancelledCount: Int = 0
+    var remainingCount: Int = 0
 
     // Optional so older saved queues still decode.
     /// True once every page of the source playlist has been discovered.
@@ -182,22 +184,131 @@ struct PlaylistImportJob: Identifiable, Codable, Sendable {
     /// Number of imported songs the song-ID AI corrected (title/artist/album/cover).
     var identifiedCount: Int?
 
+    init(
+        id: UUID,
+        sourceURLString: String,
+        playlistName: String,
+        targetPlaylistID: UUID,
+        preferredFormat: PlaylistImportPreferredFormat,
+        alwaysUseBrowserResolver: Bool,
+        respectMaxDurationLimit: Bool,
+        isDiscoveringPages: Bool,
+        discoveryError: String?,
+        isPaused: Bool,
+        isCancelled: Bool,
+        createdAt: Date,
+        updatedAt: Date,
+        tracks: [PlaylistImportTrackJob],
+        completedCount: Int = 0,
+        skippedCount: Int = 0,
+        failedCount: Int = 0,
+        discoveryCompleted: Bool? = nil,
+        allowsRediscovery: Bool? = nil,
+        identifiedCount: Int? = nil
+    ) {
+        self.id = id
+        self.sourceURLString = sourceURLString
+        self.playlistName = playlistName
+        self.targetPlaylistID = targetPlaylistID
+        self.preferredFormat = preferredFormat
+        self.alwaysUseBrowserResolver = alwaysUseBrowserResolver
+        self.respectMaxDurationLimit = respectMaxDurationLimit
+        self.isDiscoveringPages = isDiscoveringPages
+        self.discoveryError = discoveryError
+        self.isPaused = isPaused
+        self.isCancelled = isCancelled
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.tracks = tracks
+        self.completedCount = completedCount
+        self.skippedCount = skippedCount
+        self.failedCount = failedCount
+        self.discoveryCompleted = discoveryCompleted
+        self.allowsRediscovery = allowsRediscovery
+        self.identifiedCount = identifiedCount
+        var cancelled = 0
+        var remaining = 0
+        for track in tracks {
+            switch track.status {
+            case .cancelled:
+                cancelled += 1
+            case .pending, .resolving, .downloading:
+                remaining += 1
+            default:
+                break
+            }
+        }
+        self.cancelledCount = cancelled
+        self.remainingCount = remaining
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        sourceURLString = try container.decode(String.self, forKey: .sourceURLString)
+        playlistName = try container.decode(String.self, forKey: .playlistName)
+        targetPlaylistID = try container.decode(UUID.self, forKey: .targetPlaylistID)
+        preferredFormat = try container.decode(PlaylistImportPreferredFormat.self, forKey: .preferredFormat)
+        alwaysUseBrowserResolver = try container.decode(Bool.self, forKey: .alwaysUseBrowserResolver)
+        respectMaxDurationLimit = try container.decode(Bool.self, forKey: .respectMaxDurationLimit)
+        isDiscoveringPages = try container.decode(Bool.self, forKey: .isDiscoveringPages)
+        discoveryError = try container.decodeIfPresent(String.self, forKey: .discoveryError)
+        isPaused = try container.decode(Bool.self, forKey: .isPaused)
+        isCancelled = try container.decode(Bool.self, forKey: .isCancelled)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        tracks = try container.decode([PlaylistImportTrackJob].self, forKey: .tracks)
+        discoveryCompleted = try container.decodeIfPresent(Bool.self, forKey: .discoveryCompleted)
+        allowsRediscovery = try container.decodeIfPresent(Bool.self, forKey: .allowsRediscovery)
+        identifiedCount = try container.decodeIfPresent(Int.self, forKey: .identifiedCount)
+
+        var completed = 0
+        var skipped = 0
+        var failed = 0
+        var cancelled = 0
+        var remaining = 0
+        for track in tracks {
+            switch track.status {
+            case .completed: completed += 1
+            case .skippedAlreadyCached: skipped += 1
+            case .failed: failed += 1
+            case .cancelled: cancelled += 1
+            case .pending, .resolving, .downloading: remaining += 1
+            }
+        }
+        completedCount = completed
+        skippedCount = skipped
+        failedCount = failed
+        cancelledCount = cancelled
+        remainingCount = remaining
+    }
+
+    mutating func updateTrackStatus(at index: Int, to newStatus: PlaylistImportTrackStatus) {
+        let oldStatus = tracks[index].status
+        guard oldStatus != newStatus else { return }
+        tracks[index].status = newStatus
+        switch oldStatus {
+        case .completed: completedCount = max(0, completedCount - 1)
+        case .skippedAlreadyCached: skippedCount = max(0, skippedCount - 1)
+        case .failed: failedCount = max(0, failedCount - 1)
+        case .cancelled: cancelledCount = max(0, cancelledCount - 1)
+        case .pending, .resolving, .downloading: remainingCount = max(0, remainingCount - 1)
+        }
+        switch newStatus {
+        case .completed: completedCount += 1
+        case .skippedAlreadyCached: skippedCount += 1
+        case .failed: failedCount += 1
+        case .cancelled: cancelledCount += 1
+        case .pending, .resolving, .downloading: remainingCount += 1
+        }
+    }
+
     var totalCount: Int { tracks.count }
-    var cancelledCount: Int { tracks.reduce(0) { $0 + ($1.status == .cancelled ? 1 : 0) } }
     var failedTracks: [PlaylistImportTrackJob] { tracks.filter { $0.status == .failed } }
+    var skippedTracks: [PlaylistImportTrackJob] { tracks.filter { $0.status == .skippedAlreadyCached } }
     /// Stopped jobs (or jobs with failures/cancelled tracks) can be retried/restarted.
     var canRetry: Bool { failedCount > 0 || cancelledCount > 0 || (isCancelled && discoveryCompleted != true) }
     var processedCount: Int { completedCount + skippedCount + failedCount }
-    var remainingCount: Int {
-        tracks.reduce(0) { count, track in
-            switch track.status {
-            case .pending, .resolving, .downloading:
-                return count + 1
-            default:
-                return count
-            }
-        }
-    }
     var isFinished: Bool { !isDiscoveringPages && (isCancelled || remainingCount == 0) }
     var progressFraction: Double {
         guard totalCount > 0 else { return 0 }
@@ -300,6 +411,7 @@ final class PlaylistImportManager {
     @ObservationIgnored private var saveDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var importedSinceLastLibraryFlush = 0
     @ObservationIgnored private var cachedMediaByVideoID: [String: MediaItem] = [:]
+    @ObservationIgnored private var cachedMediaByTitleArtistKey: [String: MediaItem] = [:]
     @ObservationIgnored private var didRegisterBGTask = false
     @ObservationIgnored private var pendingBGProcessingTask: BGProcessingTask?
 
@@ -326,6 +438,10 @@ final class PlaylistImportManager {
     @ObservationIgnored private var rateLimitedUntil: Date = .distantPast
     @ObservationIgnored private var inAppDownloadTroubleUntil: Date = .distantPast
     @ObservationIgnored private var videoUpgradeTask: Task<Void, Never>?
+    @ObservationIgnored private var skippedUpgradeTrackIDs: Set<UUID> = []
+    @ObservationIgnored private var skippedUpgradeResetAt: Date = .now
+    @ObservationIgnored private var videoUpgradeMuxFailuresByTrackID: [UUID: Int] = [:]
+    @ObservationIgnored private let persistQueue = DispatchQueue(label: "com.personal.musicplayer.playlist.persist", qos: .utility)
 
     /// After a song's streams all failed to download, imports go back to two songs at a time for a minute, in case
     /// YouTube is pushing back. An explicit block drops to one, through `noteRateLimitHit`.
@@ -408,9 +524,10 @@ final class PlaylistImportManager {
         isUnconstrainedWiFi: Bool,
         isLowPowerMode: Bool,
         thermalState: ProcessInfo.ThermalState,
-        availableStorageBytes: Int64
+        availableStorageBytes: Int64,
+        isRateLimited: Bool = false
     ) -> Bool {
-        guard isUnconstrainedWiFi, !isLowPowerMode else { return false }
+        guard isUnconstrainedWiFi, !isLowPowerMode, !isRateLimited else { return false }
         guard thermalState == .nominal || thermalState == .fair else { return false }
         return availableStorageBytes > minimumFreeStorageForVideoUpgradeBytes
     }
@@ -528,13 +645,15 @@ final class PlaylistImportManager {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                self?.skippedUpgradeTrackIDs.removeAll()
+                self?.skippedUpgradeResetAt = .now
                 self?.triggerPendingVideoUpgradesIfEligible()
             }
         }
     }
 
     private func handleDidEnterBackground() {
-        persistJobsNow()
+        persistJobsSynchronously()
         if let active = primaryActiveJob {
             MediaManager.shared.flushBatchPlaylistImport(
                 playlistID: active.targetPlaylistID,
@@ -555,9 +674,10 @@ final class PlaylistImportManager {
         scheduleNextBGProcessingTaskIfNeeded()
         if bgExecutionTaskID == .invalid {
             bgExecutionTaskID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.PlaylistBgQueue") { [weak self] in
-                Task { @MainActor in
-                    self?.persistJobsNow()
-                    if let self, self.bgExecutionTaskID != .invalid {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.persistJobsSynchronously()
+                    if self.bgExecutionTaskID != .invalid {
                         UIApplication.shared.endBackgroundTask(self.bgExecutionTaskID)
                         self.bgExecutionTaskID = .invalid
                     }
@@ -572,10 +692,7 @@ final class PlaylistImportManager {
     /// so it's one tap to continue. The import resumes automatically on the next launch.
     private func handleWillTerminate() {
         ImportKeepAlive.shared.stop()
-        let snapshot = Array(jobs.prefix(20))
-        if let data = try? JSONEncoder().encode(snapshot) {
-            try? data.write(to: Self.jobsFileURL, options: [.atomic])
-        }
+        persistJobsSynchronously()
         MediaManager.shared.flushBatchPlaylistImport(playlistID: nil, summary: nil, reloadLibrary: false)
 
         let unfinished = activeJobs.filter { !$0.isCancelled }
@@ -737,7 +854,7 @@ final class PlaylistImportManager {
         }
         for i in jobs[idx].tracks.indices {
             if jobs[idx].tracks[i].status == .resolving || jobs[idx].tracks[i].status == .downloading {
-                jobs[idx].tracks[i].status = .pending
+                jobs[idx].updateTrackStatus(at: i, to: .pending)
             }
         }
         MediaManager.shared.flushBatchPlaylistImport(
@@ -777,6 +894,7 @@ final class PlaylistImportManager {
     /// Tracks discovered after Stop were also dropped, and discovery was never restarted.
     func retryFailedTracks(inJobID id: UUID) {
         guard let idx = jobs.firstIndex(where: { $0.id == id }) else { return }
+        let shouldClearVideoID = sourcePlatform(forJobID: id) != .youtubeMusic
         var resetFailed = 0
         var resetCancelled = 0
         for tIdx in jobs[idx].tracks.indices {
@@ -784,7 +902,10 @@ final class PlaylistImportManager {
             guard status == .failed || status == .cancelled else { continue }
             abortInFlightWork(forTrackID: jobs[idx].tracks[tIdx].id)
             if status == .failed { resetFailed += 1 } else { resetCancelled += 1 }
-            jobs[idx].tracks[tIdx].status = .pending
+            jobs[idx].updateTrackStatus(at: tIdx, to: .pending)
+            if shouldClearVideoID {
+                jobs[idx].tracks[tIdx].youtubeVideoID = nil
+            }
             jobs[idx].tracks[tIdx].errorMessage = nil
             jobs[idx].tracks[tIdx].failureReason = nil
             jobs[idx].tracks[tIdx].failureStage = nil
@@ -793,12 +914,10 @@ final class PlaylistImportManager {
         // Anything still flagged resolving/downloading without live work behind it is stuck too.
         resetStuckInFlightTracks(jobIndex: idx)
 
-        let wasCancelled = jobs[idx].isCancelled
-        jobs[idx].failedCount = max(0, jobs[idx].failedCount - resetFailed)
         jobs[idx].isPaused = false
         jobs[idx].isCancelled = false
         jobs[idx].updatedAt = .now
-        if wasCancelled {
+        if jobs[idx].discoveryCompleted == false {
             restartDiscoveryIfInterrupted(jobIndex: idx)
         }
         // Refresh cookies (a stale sign-in is a common reason for the first failure).
@@ -818,10 +937,10 @@ final class PlaylistImportManager {
         let status = jobs[jIdx].tracks[tIdx].status
         guard status == .failed || status == .cancelled else { return }
         abortInFlightWork(forTrackID: trackID)
-        if status == .failed {
-            jobs[jIdx].failedCount = max(0, jobs[jIdx].failedCount - 1)
+        jobs[jIdx].updateTrackStatus(at: tIdx, to: .pending)
+        if sourcePlatform(forJobID: jobID) != .youtubeMusic {
+            jobs[jIdx].tracks[tIdx].youtubeVideoID = nil
         }
-        jobs[jIdx].tracks[tIdx].status = .pending
         jobs[jIdx].tracks[tIdx].errorMessage = nil
         jobs[jIdx].tracks[tIdx].failureReason = nil
         jobs[jIdx].tracks[tIdx].failureStage = nil
@@ -840,7 +959,7 @@ final class PlaylistImportManager {
             let track = jobs[idx].tracks[tIdx]
             let isLive = activeDownloadTasksByTrackID[track.id] != nil || resolveAttemptByTrackID[track.id] != nil
             if (track.status == .resolving || track.status == .downloading) && !isLive {
-                jobs[idx].tracks[tIdx].status = .pending
+                jobs[idx].updateTrackStatus(at: tIdx, to: .pending)
             }
         }
     }
@@ -868,7 +987,7 @@ final class PlaylistImportManager {
             abortInFlightWork(forTrackID: tid)
             let st = jobs[idx].tracks[i].status
             if st == .pending || st == .resolving || st == .downloading {
-                jobs[idx].tracks[i].status = .cancelled
+                jobs[idx].updateTrackStatus(at: i, to: .cancelled)
             }
         }
         MediaManager.shared.flushBatchPlaylistImport(
@@ -1019,29 +1138,30 @@ final class PlaylistImportManager {
             }
             if let cleanVID, !cleanVID.isEmpty {
                 guard existingVideoIDs.insert(cleanVID).inserted else { continue }
-                if let cached = cachedMediaByVideoID[cleanVID] {
-                    existingCacheItemsToAdd.append(cached)
-                    itemsToAppend.append(
-                        PlaylistImportTrackJob(
-                            id: UUID(),
-                            index: baseIndex + offset,
-                            title: track.title,
-                            artist: track.artist,
-                            youtubeVideoID: cleanVID,
-                            durationText: track.durationText,
-                            status: .skippedAlreadyCached,
-                            errorMessage: nil,
-                            resolvedViaBrowser: false,
-                            retryCount: 0,
-                            uploader: track.uploader,
-                            smallLabels: track.smallLabels.isEmpty ? nil : track.smallLabels,
-                            rawVideoTitle: track.rawTitle,
-                            rawChannelName: track.rawChannel
-                        )
+            }
+            if let cached = existingLibraryMatch(videoID: cleanVID, title: track.title, artist: track.artist) {
+                existingCacheItemsToAdd.append(cached)
+                itemsToAppend.append(
+                    PlaylistImportTrackJob(
+                        id: UUID(),
+                        index: baseIndex + offset,
+                        title: track.title,
+                        artist: track.artist,
+                        youtubeVideoID: cleanVID,
+                        durationText: track.durationText,
+                        status: .skippedAlreadyCached,
+                        errorMessage: nil,
+                        resolvedViaBrowser: false,
+                        retryCount: 0,
+                        uploader: track.uploader,
+                        smallLabels: track.smallLabels.isEmpty ? nil : track.smallLabels,
+                        rawVideoTitle: track.rawTitle,
+                        rawChannelName: track.rawChannel,
+                        savedRelativePath: cached.relativePath
                     )
-                    jobs[idx].skippedCount += 1
-                    continue
-                }
+                )
+                jobs[idx].skippedCount += 1
+                continue
             }
 
             itemsToAppend.append(
@@ -1062,6 +1182,7 @@ final class PlaylistImportManager {
                     rawChannelName: track.rawChannel
                 )
             )
+            jobs[idx].remainingCount += 1
         }
 
         if !existingCacheItemsToAdd.isEmpty {
@@ -1077,8 +1198,7 @@ final class PlaylistImportManager {
             )
             let added = playlistEntries().subtracting(before)
             for i in itemsToAppend.indices where itemsToAppend[i].status == .skippedAlreadyCached {
-                if let videoID = itemsToAppend[i].youtubeVideoID,
-                   let path = cachedMediaByVideoID[videoID]?.relativePath, added.contains(path) {
+                if let path = itemsToAppend[i].savedRelativePath, added.contains(path) {
                     itemsToAppend[i].addedPlaylistPath = path
                 }
             }
@@ -1383,6 +1503,15 @@ final class PlaylistImportManager {
 
         currentStatusMessage = "Finding \"\(track.title)\"..."
 
+        // Step 0: Skip re-downloading if already in library (by video ID or normalized title + artist)
+        if let cached = existingLibraryMatch(videoID: track.youtubeVideoID, title: track.title, artist: track.artist) {
+            if MediaManager.shared.addExistingItemToPlaylistFast(cached, playlistID: job.targetPlaylistID, flushState: false) {
+                keepPlaylistOrder(jobID: jobID, trackID: trackID, path: cached.relativePath)
+            }
+            markTrackSkippedAlreadyCached(jobID: jobID, trackID: trackID, savedRelativePath: cached.relativePath)
+            return
+        }
+
         // Step 1: Ensure YouTube Video ID
         var videoID = track.youtubeVideoID
         var usedBrowser = false
@@ -1420,12 +1549,12 @@ final class PlaylistImportManager {
         }
 
         // Step 2: Re-check offline cache deduplication after finding video ID
-        if let cached = cachedMediaByVideoID[resolvedVideoID] ?? MediaManager.shared.existingMediaItem(forVideoID: resolvedVideoID) {
+        if let cached = existingLibraryMatch(videoID: resolvedVideoID, title: track.title, artist: track.artist) {
             cachedMediaByVideoID[resolvedVideoID] = cached
             if MediaManager.shared.addExistingItemToPlaylistFast(cached, playlistID: job.targetPlaylistID, flushState: false) {
                 keepPlaylistOrder(jobID: jobID, trackID: trackID, path: cached.relativePath)
             }
-            markTrackSkippedAlreadyCached(jobID: jobID, trackID: trackID)
+            markTrackSkippedAlreadyCached(jobID: jobID, trackID: trackID, savedRelativePath: cached.relativePath)
             return
         }
 
@@ -1552,7 +1681,9 @@ final class PlaylistImportManager {
         let effectiveFormat = downloadDecision.format
         let deferVideoUpgrade = downloadDecision.deferVideoUpgrade
 
+        var triedForegroundInAppDownload = false
         if track.retryCount > 0 || UIApplication.shared.applicationState == .active {
+            triedForegroundInAppDownload = true
             beginInAppDownload(jobID: jobID, trackID: trackID)
             if let primaryCandidate = resolvedResult.streams.first {
                 let labeledPrimary = DetectedBrowserMedia(
@@ -1603,51 +1734,53 @@ final class PlaylistImportManager {
 
         // Select best stream & enqueue into URLSession
         guard let picked = selectBestStream(from: resolvedResult.streams, format: effectiveFormat) else {
-            // HLS-only fallback via foreground WebMediaDownloader if available
+            // HLS-only fallback via foreground WebMediaDownloader if available (skip if foreground attempt already tried all streams including HLS)
             if let rawHLS = resolvedResult.streams.first(where: { $0.isHLS }) {
-                beginInAppDownload(jobID: jobID, trackID: trackID)
-                let labeledHLS = DetectedBrowserMedia(
-                    url: rawHLS.url,
-                    pairedAudioURL: rawHLS.pairedAudioURL,
-                    isHLS: rawHLS.isHLS,
-                    isAudio: rawHLS.isAudio,
-                    title: givenNames.title,
-                    author: givenNames.artist,
-                    uploader: givenNames.uploader,
-                    releaseTags: givenNames.releaseTags,
-                    qualityLabel: rawHLS.qualityLabel,
-                    referer: rawHLS.referer,
-                    customHeaders: rawHLS.customHeaders,
-                    durationSeconds: rawHLS.durationSeconds ?? resolvedResult.durationSeconds,
-                    isActivelyPlaying: false
-                )
-                if let downloaded = await WebMediaDownloader.shared.downloadTrackIntoPlaylist(
-                    labeledHLS,
-                    fallbackStreams: resolvedResult.streams,
-                    targetPlaylistID: job.targetPlaylistID,
-                    maxDurationMinutes: 0,
-                    sourceVideoID: resolvedVideoID,
-                    preferAudioOnly: effectiveFormat == .audioOnly,
-                    flushState: false,
-                    publishToActiveDownloads: false,
-                    isVerifiedCatalogMetadata: isCatalogPlaylist,
-                    namesTask: namesTask
-                ) {
-                    let names = await namesTask?.value ?? givenNames
-                    guard stillValid() else { return }
-                    recordImportedTrackSuccess(
-                        imported: downloaded,
-                        videoID: resolvedVideoID,
-                        title: names.title ?? rawTitleForImport,
-                        artist: names.artist,
-                        jobID: jobID,
-                        trackID: trackID,
-                        usedBrowser: usedBrowser,
-                        pendingVideoUpgrade: deferVideoUpgrade && !downloaded.isVideo
+                if !triedForegroundInAppDownload {
+                    beginInAppDownload(jobID: jobID, trackID: trackID)
+                    let labeledHLS = DetectedBrowserMedia(
+                        url: rawHLS.url,
+                        pairedAudioURL: rawHLS.pairedAudioURL,
+                        isHLS: rawHLS.isHLS,
+                        isAudio: rawHLS.isAudio,
+                        title: givenNames.title,
+                        author: givenNames.artist,
+                        uploader: givenNames.uploader,
+                        releaseTags: givenNames.releaseTags,
+                        qualityLabel: rawHLS.qualityLabel,
+                        referer: rawHLS.referer,
+                        customHeaders: rawHLS.customHeaders,
+                        durationSeconds: rawHLS.durationSeconds ?? resolvedResult.durationSeconds,
+                        isActivelyPlaying: false
                     )
-                    return
+                    if let downloaded = await WebMediaDownloader.shared.downloadTrackIntoPlaylist(
+                        labeledHLS,
+                        fallbackStreams: resolvedResult.streams,
+                        targetPlaylistID: job.targetPlaylistID,
+                        maxDurationMinutes: 0,
+                        sourceVideoID: resolvedVideoID,
+                        preferAudioOnly: effectiveFormat == .audioOnly,
+                        flushState: false,
+                        publishToActiveDownloads: false,
+                        isVerifiedCatalogMetadata: isCatalogPlaylist,
+                        namesTask: namesTask
+                    ) {
+                        let names = await namesTask?.value ?? givenNames
+                        guard stillValid() else { return }
+                        recordImportedTrackSuccess(
+                            imported: downloaded,
+                            videoID: resolvedVideoID,
+                            title: names.title ?? rawTitleForImport,
+                            artist: names.artist,
+                            jobID: jobID,
+                            trackID: trackID,
+                            usedBrowser: usedBrowser,
+                            pendingVideoUpgrade: deferVideoUpgrade && !downloaded.isVideo
+                        )
+                        return
+                    }
+                    guard stillValid() else { return }
                 }
-                guard stillValid() else { return }
                 markTrackFailed(
                     jobID: jobID,
                     trackID: trackID,
@@ -2026,6 +2159,12 @@ final class PlaylistImportManager {
         pendingVideoUpgrade: Bool = false
     ) {
         cachedMediaByVideoID[videoID] = imported
+        if let artist, let key = Self.normalizedLibraryMatchKey(title: title, artist: artist) {
+            cachedMediaByTitleArtistKey[key] = imported
+        } else if imported.hasKnownArtist,
+                  let key = Self.normalizedLibraryMatchKey(title: imported.displayTitle, artist: imported.displayArtist) {
+            cachedMediaByTitleArtistKey[key] = imported
+        }
         keepPlaylistOrder(jobID: jobID, trackID: trackID, path: imported.relativePath)
         markTrackCompleted(jobID: jobID, trackID: trackID, viaBrowser: usedBrowser)
         if let jIdx = jobs.firstIndex(where: { $0.id == jobID }),
@@ -2141,6 +2280,16 @@ final class PlaylistImportManager {
                 activeDownloadTasksByTrackID.removeValue(forKey: metadata.trackID)
                 activeDownloadProgressByTrackID.removeValue(forKey: metadata.trackID)
             }
+            if metadata.stage == .pairedVideo,
+               let audioName = metadata.pairedAudioStagingFileName,
+               !audioName.isEmpty {
+                try? FileManager.default.removeItem(at: Self.stagingDirectoryURL.appendingPathComponent(audioName))
+            }
+            if (metadata.stage == .pairedAudio || metadata.stage == .pairedVideo),
+               activeDownloadTasksByTrackID[metadata.trackID] == nil {
+                removePairedVideoURL(forTrackID: metadata.trackID)
+                cleanupStagedAudioFiles(forTrackID: metadata.trackID)
+            }
             return
         }
         guard isCurrentDownload(trackID: metadata.trackID, jobID: metadata.jobID, taskIdentifier: taskIdentifier) else { return }
@@ -2208,6 +2357,7 @@ final class PlaylistImportManager {
     // MARK: - Reconcile & Persistence
 
     private func reconcileExistingBackgroundTasks() async {
+        refreshCachedVideoMap()
         let tasks = await backgroundSession.allTasks
         var activeIDs = Set<UUID>()
         for case let dlTask as URLSessionDownloadTask in tasks {
@@ -2238,7 +2388,7 @@ final class PlaylistImportManager {
             for tIdx in jobs[jIdx].tracks.indices {
                 let track = jobs[jIdx].tracks[tIdx]
                 if track.status == .resolving || (track.status == .downloading && !activeIDs.contains(track.id)) {
-                    jobs[jIdx].tracks[tIdx].status = .pending
+                    jobs[jIdx].updateTrackStatus(at: tIdx, to: .pending)
                     changed = true
                 }
             }
@@ -2262,6 +2412,55 @@ final class PlaylistImportManager {
 
     private func refreshCachedVideoMap() {
         cachedMediaByVideoID = MediaManager.shared.existingMediaMapByVideoID()
+        var byTitleArtist: [String: MediaItem] = [:]
+        byTitleArtist.reserveCapacity(MediaManager.shared.items.count)
+        for item in MediaManager.shared.items {
+            guard item.hasKnownArtist else { continue }
+            if let key = Self.normalizedLibraryMatchKey(title: item.displayTitle, artist: item.displayArtist) {
+                byTitleArtist[key] = item
+            }
+            if let metaTitle = item.metadataTitle, !metaTitle.isEmpty, metaTitle != item.name,
+               let key = Self.normalizedLibraryMatchKey(title: item.name, artist: item.displayArtist),
+               byTitleArtist[key] == nil {
+                byTitleArtist[key] = item
+            }
+        }
+        cachedMediaByTitleArtistKey = byTitleArtist
+    }
+
+    private func existingLibraryMatch(videoID: String?, title: String, artist: String) -> MediaItem? {
+        if let cleanVID = videoID?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanVID.isEmpty {
+            if let cached = cachedMediaByVideoID[cleanVID] ?? MediaManager.shared.existingMediaItem(forVideoID: cleanVID) {
+                cachedMediaByVideoID[cleanVID] = cached
+                return cached
+            }
+        }
+        if let key = Self.normalizedLibraryMatchKey(title: title, artist: artist),
+           let cached = cachedMediaByTitleArtistKey[key] {
+            return cached
+        }
+        return nil
+    }
+
+    nonisolated static func normalizedLibraryMatchKey(title: String, artist: String) -> String? {
+        let normTitle = normalizeLibraryMatchComponent(title, stripVideoTags: true)
+        let normArtist = normalizeLibraryMatchComponent(artist, stripVideoTags: false)
+        guard !normTitle.isEmpty, !normArtist.isEmpty, normArtist != "unknown artist" else { return nil }
+        return "\(normTitle)|\(normArtist)"
+    }
+
+    nonisolated private static func normalizeLibraryMatchComponent(_ raw: String, stripVideoTags: Bool) -> String {
+        var text = raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+        if stripVideoTags {
+            let pattern = #"[\(\[]\s*(official\s*(music\s*)?(video|audio|lyric\s*video|visualizer)|lyric\s*video|lyrics|visualizer|hd|4k)\s*[\)\]]"#
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
+            }
+        }
+        return text
+            .split { !$0.isLetter && !$0.isNumber }
+            .joined(separator: " ")
     }
 
     private func finalizeCompletedJobsIfNeeded() {
@@ -2312,17 +2511,27 @@ final class PlaylistImportManager {
         return 0
     }
 
+    private enum VideoUpgradeOutcome {
+        case upgraded
+        case skipped
+        case rateLimited
+        case permanentFailure
+    }
+
     func triggerPendingVideoUpgradesIfEligible() {
         guard videoUpgradeTask == nil else { return }
-        let hasPending = jobs.contains { job in
-            job.tracks.contains { $0.pendingVideoUpgrade == true && $0.youtubeVideoID != nil && $0.savedRelativePath != nil }
+        // Reset session skips after a 5-minute cooldown so transiently skipped tracks can be retried later.
+        if !skippedUpgradeTrackIDs.isEmpty && Date().timeIntervalSince(skippedUpgradeResetAt) >= 300 {
+            skippedUpgradeTrackIDs.removeAll()
+            skippedUpgradeResetAt = .now
         }
-        guard hasPending else { return }
+        guard nextPendingVideoUpgradeTrack() != nil else { return }
         guard Self.canRunBackgroundVideoUpgrades(
             isUnconstrainedWiFi: NetworkStatus.shared.isUnconstrainedWiFi,
             isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
             thermalState: ProcessInfo.processInfo.thermalState,
-            availableStorageBytes: Self.availableDiskStorageBytes()
+            availableStorageBytes: Self.availableDiskStorageBytes(),
+            isRateLimited: isRateLimited()
         ) else {
             return
         }
@@ -2335,12 +2544,16 @@ final class PlaylistImportManager {
                     isUnconstrainedWiFi: NetworkStatus.shared.isUnconstrainedWiFi,
                     isLowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
                     thermalState: ProcessInfo.processInfo.thermalState,
-                    availableStorageBytes: Self.availableDiskStorageBytes()
+                    availableStorageBytes: Self.availableDiskStorageBytes(),
+                    isRateLimited: self.isRateLimited()
                 ) else {
                     break
                 }
                 guard let next = self.nextPendingVideoUpgradeTrack() else { break }
-                await self.upgradeSingleTrackToVideo(jobID: next.jobID, trackID: next.trackID)
+                let outcome = await self.upgradeSingleTrackToVideo(jobID: next.jobID, trackID: next.trackID)
+                if outcome == .rateLimited {
+                    break
+                }
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
         }
@@ -2349,7 +2562,10 @@ final class PlaylistImportManager {
     private func nextPendingVideoUpgradeTrack() -> (jobID: UUID, trackID: UUID)? {
         for job in jobs where !job.isCancelled {
             if let track = job.tracks.first(where: {
-                $0.pendingVideoUpgrade == true && $0.youtubeVideoID != nil && $0.savedRelativePath != nil
+                $0.pendingVideoUpgrade == true
+                    && $0.youtubeVideoID != nil
+                    && $0.savedRelativePath != nil
+                    && !skippedUpgradeTrackIDs.contains($0.id)
             }) {
                 return (job.id, track.id)
             }
@@ -2357,29 +2573,35 @@ final class PlaylistImportManager {
         return nil
     }
 
-    private func upgradeSingleTrackToVideo(jobID: UUID, trackID: UUID) async {
+    private func upgradeSingleTrackToVideo(jobID: UUID, trackID: UUID) async -> VideoUpgradeOutcome {
         guard let (_, track) = lookup(jobID: jobID, trackID: trackID),
               let videoID = track.youtubeVideoID,
               let relPath = track.savedRelativePath,
               let oldItem = MediaManager.shared.items.first(where: { $0.relativePath == relPath }),
               !oldItem.isVideo else {
             clearPendingVideoUpgrade(jobID: jobID, trackID: trackID, newRelativePath: nil)
-            return
+            return .permanentFailure
         }
         // Never replace a track while it is actively playing.
-        guard MediaManager.shared.currentItem?.relativePath != oldItem.relativePath else { return }
+        guard MediaManager.shared.currentItem?.relativePath != oldItem.relativePath else {
+            skippedUpgradeTrackIDs.insert(trackID)
+            return .skipped
+        }
 
         guard let watchURL = URL(string: "https://www.youtube.com/watch?v=\(videoID)"),
               let resolved = await YouTubeStreamResolver.resolveStreams(
                   for: watchURL,
                   preferAudio: false
               ) else {
-            return
+            skippedUpgradeTrackIDs.insert(trackID)
+            return .skipped
         }
 
         // Prefer a direct H.264/MP4 video stream to mux onto the existing .m4a without re-downloading audio.
         guard let videoStream = resolved.streams.first(where: { !$0.isAudio && !$0.isHLS }) else {
-            return
+            // Permanent failure: no non-HLS video stream exists for this video.
+            clearPendingVideoUpgrade(jobID: jobID, trackID: trackID, newRelativePath: nil)
+            return .permanentFailure
         }
 
         var req = URLRequest(url: videoStream.url)
@@ -2399,25 +2621,43 @@ final class PlaylistImportManager {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 200
             if status == 429 {
                 noteRateLimitHit()
-                return
+                return .rateLimited
             }
-            guard (200..<300).contains(status) else { return }
+            guard (200..<300).contains(status) else {
+                skippedUpgradeTrackIDs.insert(trackID)
+                return .skipped
+            }
             try? FileManager.default.removeItem(at: tempVideoURL)
             try FileManager.default.moveItem(at: downloadedTmp, to: tempVideoURL)
         } catch {
-            return
+            skippedUpgradeTrackIDs.insert(trackID)
+            return .skipped
         }
 
         let audioURL = oldItem.fileURL
         let muxOK = await Task.detached(priority: .utility) {
             FFmpegMediaService.muxVideoAndAudioToMP4(videoURL: tempVideoURL, audioURL: audioURL, outputURL: tempMuxedURL)
         }.value
-        guard muxOK else { return }
+        guard muxOK else {
+            let failures = (videoUpgradeMuxFailuresByTrackID[trackID] ?? 0) + 1
+            videoUpgradeMuxFailuresByTrackID[trackID] = failures
+            if failures >= 2 {
+                videoUpgradeMuxFailuresByTrackID.removeValue(forKey: trackID)
+                clearPendingVideoUpgrade(jobID: jobID, trackID: trackID, newRelativePath: nil)
+                return .permanentFailure
+            }
+            skippedUpgradeTrackIDs.insert(trackID)
+            return .skipped
+        }
 
         if let upgraded = MediaManager.shared.upgradeAudioTrackToVideo(from: oldItem, muxedMP4URL: tempMuxedURL) {
             cachedMediaByVideoID[videoID] = upgraded
+            videoUpgradeMuxFailuresByTrackID.removeValue(forKey: trackID)
             clearPendingVideoUpgrade(jobID: jobID, trackID: trackID, newRelativePath: upgraded.relativePath)
+            return .upgraded
         }
+        skippedUpgradeTrackIDs.insert(trackID)
+        return .skipped
     }
 
     private func clearPendingVideoUpgrade(jobID: UUID, trackID: UUID, newRelativePath: String?) {
@@ -2459,6 +2699,17 @@ final class PlaylistImportManager {
         try? FileManager.default.removeItem(at: pairedRefURL(forTrackID: id))
     }
 
+    private func cleanupStagedAudioFiles(forTrackID id: UUID) {
+        let suffix = "_\(id.uuidString).m4a"
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: Self.stagingDirectoryURL,
+            includingPropertiesForKeys: nil
+        ) else { return }
+        for url in entries where url.lastPathComponent.hasSuffix(suffix) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     // MARK: - Job State Mutations & Persistence
 
     private func lookup(jobID: UUID, trackID: UUID) -> (job: PlaylistImportJob, track: PlaylistImportTrackJob)? {
@@ -2478,7 +2729,7 @@ final class PlaylistImportManager {
     private func setTrackStatus(jobID: UUID, trackID: UUID, status: PlaylistImportTrackStatus) {
         guard let jIdx = jobs.firstIndex(where: { $0.id == jobID }),
               let tIdx = jobs[jIdx].tracks.firstIndex(where: { $0.id == trackID }) else { return }
-        jobs[jIdx].tracks[tIdx].status = status
+        jobs[jIdx].updateTrackStatus(at: tIdx, to: status)
         jobs[jIdx].updatedAt = .now
     }
 
@@ -2486,7 +2737,7 @@ final class PlaylistImportManager {
         guard let jIdx = jobs.firstIndex(where: { $0.id == jobID }),
               let tIdx = jobs[jIdx].tracks.firstIndex(where: { $0.id == trackID }) else { return }
         jobs[jIdx].tracks[tIdx].retryCount += 1
-        jobs[jIdx].tracks[tIdx].status = .pending
+        jobs[jIdx].updateTrackStatus(at: tIdx, to: .pending)
         jobs[jIdx].tracks[tIdx].errorMessage = nil
         jobs[jIdx].updatedAt = .now
         scheduleDebouncedSave()
@@ -2495,29 +2746,26 @@ final class PlaylistImportManager {
     private func markTrackCompleted(jobID: UUID, trackID: UUID, viaBrowser: Bool) {
         guard let jIdx = jobs.firstIndex(where: { $0.id == jobID }),
               let tIdx = jobs[jIdx].tracks.firstIndex(where: { $0.id == trackID }) else { return }
-        let prev = jobs[jIdx].tracks[tIdx].status
-        guard prev != .completed else { return }
-        if prev == .failed { jobs[jIdx].failedCount = max(0, jobs[jIdx].failedCount - 1) }
-        jobs[jIdx].tracks[tIdx].status = .completed
+        guard jobs[jIdx].tracks[tIdx].status != .completed else { return }
+        jobs[jIdx].updateTrackStatus(at: tIdx, to: .completed)
         jobs[jIdx].tracks[tIdx].errorMessage = nil
         jobs[jIdx].tracks[tIdx].failureReason = nil
         jobs[jIdx].tracks[tIdx].failureStage = nil
         jobs[jIdx].tracks[tIdx].resolvedViaBrowser = viaBrowser
-        jobs[jIdx].completedCount += 1
         jobs[jIdx].updatedAt = .now
         scheduleDebouncedSave()
     }
 
-    private func markTrackSkippedAlreadyCached(jobID: UUID, trackID: UUID) {
+    private func markTrackSkippedAlreadyCached(jobID: UUID, trackID: UUID, savedRelativePath: String? = nil) {
         guard let jIdx = jobs.firstIndex(where: { $0.id == jobID }),
               let tIdx = jobs[jIdx].tracks.firstIndex(where: { $0.id == trackID }) else { return }
-        let prev = jobs[jIdx].tracks[tIdx].status
-        guard prev != .skippedAlreadyCached else { return }
-        if prev == .failed { jobs[jIdx].failedCount = max(0, jobs[jIdx].failedCount - 1) }
-        jobs[jIdx].tracks[tIdx].status = .skippedAlreadyCached
+        guard jobs[jIdx].tracks[tIdx].status != .skippedAlreadyCached else { return }
+        jobs[jIdx].updateTrackStatus(at: tIdx, to: .skippedAlreadyCached)
         jobs[jIdx].tracks[tIdx].failureReason = nil
         jobs[jIdx].tracks[tIdx].errorMessage = nil
-        jobs[jIdx].skippedCount += 1
+        if let savedRelativePath {
+            jobs[jIdx].tracks[tIdx].savedRelativePath = savedRelativePath
+        }
         jobs[jIdx].updatedAt = .now
         scheduleDebouncedSave()
     }
@@ -2541,7 +2789,11 @@ final class PlaylistImportManager {
         }
         if retryable && jobs[jIdx].tracks[tIdx].retryCount < 2 && !jobs[jIdx].isPaused && !jobs[jIdx].isCancelled {
             jobs[jIdx].tracks[tIdx].retryCount += 1
-            jobs[jIdx].tracks[tIdx].status = .pending
+            jobs[jIdx].updateTrackStatus(at: tIdx, to: .pending)
+            if (effectiveReason == .videoUnavailable || effectiveReason == .noPlayableStream),
+               sourcePlatform(forJobID: jobID) != .youtubeMusic {
+                jobs[jIdx].tracks[tIdx].youtubeVideoID = nil
+            }
             // Keep the first error around so the report can show it if the retry fails differently.
             jobs[jIdx].tracks[tIdx].errorMessage = error
             jobs[jIdx].tracks[tIdx].failureReason = effectiveReason
@@ -2549,11 +2801,7 @@ final class PlaylistImportManager {
             scheduleDebouncedSave()
             return
         }
-        let prev = jobs[jIdx].tracks[tIdx].status
-        if prev != .failed {
-            jobs[jIdx].failedCount += 1
-        }
-        jobs[jIdx].tracks[tIdx].status = .failed
+        jobs[jIdx].updateTrackStatus(at: tIdx, to: .failed)
         jobs[jIdx].tracks[tIdx].errorMessage = error
         jobs[jIdx].tracks[tIdx].failureReason = effectiveReason
         jobs[jIdx].tracks[tIdx].failureStage = stage
@@ -2582,9 +2830,20 @@ final class PlaylistImportManager {
 
     private func persistJobsNow() {
         saveDebounceTask?.cancel()
-        let snapshot = jobs.prefix(20).map { $0 }
+        let snapshot = Array(jobs.prefix(20))
         let targetURL = Self.jobsFileURL
-        Task.detached(priority: .utility) {
+        persistQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: targetURL, options: [.atomic])
+            }
+        }
+    }
+
+    private func persistJobsSynchronously() {
+        saveDebounceTask?.cancel()
+        let snapshot = Array(jobs.prefix(20))
+        let targetURL = Self.jobsFileURL
+        persistQueue.sync {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: targetURL, options: [.atomic])
             }

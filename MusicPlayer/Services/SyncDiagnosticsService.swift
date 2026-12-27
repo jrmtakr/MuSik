@@ -102,6 +102,7 @@ final class SyncDiagnosticsService: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let ioQueue = DispatchQueue(label: "com.personal.musicplayer.syncdiagnostics.io", qos: .utility)
     private let maxEntries = 50
     private let maxPlaybackLogEntries = 500
     private var entries: [TrackEntry] = []
@@ -330,8 +331,12 @@ final class SyncDiagnosticsService: @unchecked Sendable {
         entries.removeAll()
         playbackEntries.removeAll()
         lock.unlock()
-        try? FileManager.default.removeItem(at: storageURL)
-        try? FileManager.default.removeItem(at: playbackLogURL)
+        let diagURL = storageURL
+        let logURL = playbackLogURL
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: diagURL)
+            try? FileManager.default.removeItem(at: logURL)
+        }
     }
 
     func playbackLogData() -> Data? {
@@ -396,7 +401,7 @@ final class SyncDiagnosticsService: @unchecked Sendable {
 
     private func saveSnapshot(_ snapshot: [TrackEntry]) {
         let url = storageURL
-        DispatchQueue.global(qos: .utility).async {
+        ioQueue.async {
             guard let data = try? JSONEncoder().encode(snapshot) else { return }
             try? data.write(to: url, options: [.atomic])
         }
@@ -404,7 +409,7 @@ final class SyncDiagnosticsService: @unchecked Sendable {
 
     private func savePlaybackLogSnapshot(_ snapshot: [PlaybackLogEntry]) {
         let url = playbackLogURL
-        DispatchQueue.global(qos: .utility).async {
+        ioQueue.async {
             guard let data = Self.encodePlaybackLog(snapshot) else { return }
             try? data.write(to: url, options: [.atomic])
         }

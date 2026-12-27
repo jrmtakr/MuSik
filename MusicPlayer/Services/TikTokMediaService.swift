@@ -37,8 +37,17 @@ final class TikTokMediaService {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private static let refreshIntervalSeconds: TimeInterval = 4 * 3600
 
-    var stickers: [TikTokMediaAsset] = []
-    var gifs: [TikTokMediaAsset] = []
+    private var defaultStickers: [TikTokMediaAsset] = []
+    private var defaultGifs: [TikTokMediaAsset] = []
+    private var searchStickers: [TikTokMediaAsset] = []
+    private var searchGifs: [TikTokMediaAsset] = []
+
+    var stickers: [TikTokMediaAsset] {
+        activeSearchQuery.isEmpty ? defaultStickers : searchStickers
+    }
+    var gifs: [TikTokMediaAsset] {
+        activeSearchQuery.isEmpty ? defaultGifs : searchGifs
+    }
     var isRefreshing: Bool = false
     var lastRefreshedAt: Date?
     var lastAddedCount: Int = 0
@@ -62,11 +71,11 @@ final class TikTokMediaService {
         let now = Date()
         if let lastRefreshedAt,
            now.timeIntervalSince(lastRefreshedAt) < Self.refreshIntervalSeconds,
-           !stickers.isEmpty,
-           !gifs.isEmpty {
+           !defaultStickers.isEmpty,
+           !defaultGifs.isEmpty {
             return
         }
-        refreshCatalog(query: activeSearchQuery, force: false)
+        refreshCatalog(query: "", force: false)
     }
 
     func refreshCatalog(query: String? = nil, force: Bool = true) {
@@ -82,34 +91,54 @@ final class TikTokMediaService {
             let fetched = await Self.fetchLiveFeeds(query: trimmedQuery)
             guard !Task.isCancelled else { return }
 
-            let mergedStickers = Self.mergeUnique(
-                incoming: fetched.stickers,
-                existing: trimmedQuery.isEmpty ? stickers : Self.seededStickers
-            )
-            let mergedGifs = Self.mergeUnique(
-                incoming: fetched.gifs,
-                existing: trimmedQuery.isEmpty ? gifs : Self.seededGifs
-            )
-
-            let existingIDs = Set(stickers.map(\.id) + gifs.map(\.id))
-            let newDiscoveries = (fetched.stickers + fetched.gifs).filter { !existingIDs.contains($0.id) }.count
-
-            stickers = mergedStickers
-            gifs = mergedGifs
-            lastAddedCount = newDiscoveries
-            lastRefreshedAt = .now
-            isRefreshing = false
-
-            if newDiscoveries > 0 {
-                statusText = "Refreshed • +\(newDiscoveries) new"
-            } else if !fetched.stickers.isEmpty || !fetched.gifs.isEmpty {
-                statusText = "Up to date • \(mergedStickers.count) stickers, \(mergedGifs.count) GIFs"
-            } else {
-                statusText = "Showing cached Stickers & GIFs"
-            }
-
             if trimmedQuery.isEmpty {
+                let mergedStickers = Self.mergeUnique(
+                    incoming: fetched.stickers,
+                    existing: defaultStickers
+                )
+                let mergedGifs = Self.mergeUnique(
+                    incoming: fetched.gifs,
+                    existing: defaultGifs
+                )
+
+                let existingIDs = Set(defaultStickers.map(\.id) + defaultGifs.map(\.id))
+                let newDiscoveries = (fetched.stickers + fetched.gifs).filter { !existingIDs.contains($0.id) }.count
+
+                defaultStickers = mergedStickers
+                defaultGifs = mergedGifs
+                lastAddedCount = newDiscoveries
+                lastRefreshedAt = .now
+                isRefreshing = false
+
+                if newDiscoveries > 0 {
+                    statusText = "Refreshed • +\(newDiscoveries) new"
+                } else if !fetched.stickers.isEmpty || !fetched.gifs.isEmpty {
+                    statusText = "Up to date • \(mergedStickers.count) stickers, \(mergedGifs.count) GIFs"
+                } else {
+                    statusText = "Showing cached Stickers & GIFs"
+                }
+
                 saveToDisk()
+            } else {
+                let mergedStickers = Self.mergeUnique(
+                    incoming: fetched.stickers,
+                    existing: Self.seededStickers
+                )
+                let mergedGifs = Self.mergeUnique(
+                    incoming: fetched.gifs,
+                    existing: Self.seededGifs
+                )
+
+                searchStickers = mergedStickers
+                searchGifs = mergedGifs
+                lastAddedCount = fetched.stickers.count + fetched.gifs.count
+                isRefreshing = false
+
+                if !fetched.stickers.isEmpty || !fetched.gifs.isEmpty {
+                    statusText = "Found \(fetched.stickers.count) stickers, \(fetched.gifs.count) GIFs"
+                } else {
+                    statusText = "No results for \"\(trimmedQuery)\""
+                }
             }
         }
     }
@@ -314,19 +343,19 @@ final class TikTokMediaService {
         if let data = try? Data(contentsOf: catalogFileURL),
            let decoded = try? JSONDecoder().decode(TikTokCatalogCacheFile.self, from: data),
            (!decoded.stickers.isEmpty || !decoded.gifs.isEmpty) {
-            stickers = decoded.stickers
-            gifs = decoded.gifs
+            defaultStickers = decoded.stickers
+            defaultGifs = decoded.gifs
             lastRefreshedAt = Date(timeIntervalSince1970: decoded.lastRefreshedAt)
             return
         }
-        stickers = Self.seededStickers
-        gifs = Self.seededGifs
+        defaultStickers = Self.seededStickers
+        defaultGifs = Self.seededGifs
     }
 
     private func saveToDisk() {
         let payload = TikTokCatalogCacheFile(
-            stickers: stickers,
-            gifs: gifs,
+            stickers: defaultStickers,
+            gifs: defaultGifs,
             lastRefreshedAt: (lastRefreshedAt ?? .now).timeIntervalSince1970
         )
         let url = catalogFileURL
@@ -362,7 +391,7 @@ final class TikTokMediaService {
     }
 
     func randomGifURL(excluding previousURL: URL? = nil) -> URL? {
-        let candidates = (gifs.isEmpty ? Self.seededGifs : gifs).compactMap(\.mediaURL)
+        let candidates = (defaultGifs.isEmpty ? Self.seededGifs : defaultGifs).compactMap(\.mediaURL)
         guard !candidates.isEmpty else { return nil }
         if candidates.count > 1, let previousURL {
             let filtered = candidates.filter { $0 != previousURL }
@@ -374,9 +403,20 @@ final class TikTokMediaService {
 
 // MARK: - Native 60fps Animated GIF/WebP Disk + Memory Cache View
 
-private final class AnimatedImageCache {
+private final class AnimatedImageCache: @unchecked Sendable {
     static let shared = AnimatedImageCache()
-    let memory = NSCache<NSString, UIImage>()
+    private static let maxDiskBytes: Int = 60 * 1024 * 1024
+    private static let maxPixelSize: Int = 280
+    private static let maxFrames: Int = 36
+
+    let memory: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 24
+        cache.totalCostLimit = 40 * 1024 * 1024
+        return cache
+    }()
+
+    private init() {}
 
     private var diskDir: URL {
         let base = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -392,21 +432,82 @@ private final class AnimatedImageCache {
         return diskDir.appendingPathComponent(String(safe.suffix(80)) + ".dat")
     }
 
+    func bitmapCost(of image: UIImage) -> Int {
+        if let frames = image.images, !frames.isEmpty {
+            return frames.reduce(0) { sum, frame in
+                if let cg = frame.cgImage {
+                    return sum + cg.bytesPerRow * cg.height
+                }
+                let w = Int(frame.size.width * frame.scale)
+                let h = Int(frame.size.height * frame.scale)
+                return sum + max(1, w * h * 4)
+            }
+        }
+        if let cg = image.cgImage {
+            return cg.bytesPerRow * cg.height
+        }
+        let w = Int(image.size.width * image.scale)
+        let h = Int(image.size.height * image.scale)
+        return max(1, w * h * 4)
+    }
+
+    func storeOnDisk(_ data: Data, at url: URL) {
+        try? data.write(to: url, options: [.atomic])
+        trimDiskCacheIfNeeded()
+    }
+
+    private func trimDiskCacheIfNeeded() {
+        let fm = FileManager.default
+        let dir = diskDir
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
+        guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: .skipsHiddenFiles) else {
+            return
+        }
+        var entries: [(url: URL, size: Int, modified: Date)] = []
+        var totalBytes = 0
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: Set(keys)) else { continue }
+            let size = vals.fileSize ?? 0
+            totalBytes += size
+            entries.append((url, size, vals.contentModificationDate ?? .distantPast))
+        }
+        guard totalBytes > Self.maxDiskBytes else { return }
+        entries.sort { $0.modified < $1.modified }
+        for entry in entries {
+            guard totalBytes > Self.maxDiskBytes else { break }
+            try? fm.removeItem(at: entry.url)
+            totalBytes -= entry.size
+        }
+    }
+
     func decodeAnimatedImage(from data: Data) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let count = CGImageSourceGetCount(source)
         guard count > 0 else { return nil }
 
-        if count == 1, let cg = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: Self.maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+
+        if count == 1 {
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
             return UIImage(cgImage: cg)
         }
 
+        let strideStep = max(1, Int(ceil(Double(count) / Double(Self.maxFrames))))
         var frames: [UIImage] = []
+        frames.reserveCapacity(min(count, Self.maxFrames))
         var totalDuration: Double = 0
         for idx in 0..<count {
-            guard let cg = CGImageSourceCreateImageAtIndex(source, idx, nil) else { continue }
             let delay = frameDelay(source: source, index: idx)
             totalDuration += delay
+            guard idx % strideStep == 0 else { continue }
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(source, idx, thumbOptions as CFDictionary)
+                ?? CGImageSourceCreateImageAtIndex(source, idx, nil) else { continue }
             frames.append(UIImage(cgImage: cg))
         }
         guard !frames.isEmpty else { return nil }
@@ -469,11 +570,13 @@ struct AnimatedTikTokImageView: View {
         animatedImage = nil
         loadFailed = false
 
-        if Task.isCancelled { return }
+        guard !Task.isCancelled else { return }
         if let img = await fetchOrDecodeGIF(from: url) {
+            guard !Task.isCancelled else { return }
             animatedImage = img
             return
         }
+        guard !Task.isCancelled else { return }
         loadFailed = true
     }
 
@@ -488,27 +591,32 @@ struct AnimatedTikTokImageView: View {
             guard let diskData = try? Data(contentsOf: diskURL) else { return nil }
             return AnimatedImageCache.shared.decodeAnimatedImage(from: diskData)
         }).value {
-            AnimatedImageCache.shared.memory.setObject(decoded, forKey: key)
+            guard !Task.isCancelled else { return nil }
+            let cost = AnimatedImageCache.shared.bitmapCost(of: decoded)
+            AnimatedImageCache.shared.memory.setObject(decoded, forKey: key, cost: cost)
             return decoded
         }
 
+        guard !Task.isCancelled else { return nil }
         var req = URLRequest(url: targetURL)
         req.timeoutInterval = 12
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X)", forHTTPHeaderField: "User-Agent")
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              !Task.isCancelled,
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode) else {
             return nil
         }
-        try? data.write(to: diskURL, options: [.atomic])
+        Task.detached(priority: .utility) {
+            AnimatedImageCache.shared.storeOnDisk(data, at: diskURL)
+        }
         let decoded = await Task.detached(priority: .userInitiated) {
             AnimatedImageCache.shared.decodeAnimatedImage(from: data)
         }.value
-        if let decoded {
-            AnimatedImageCache.shared.memory.setObject(decoded, forKey: key)
-            return decoded
-        }
-        return nil
+        guard !Task.isCancelled, let decoded else { return nil }
+        let cost = AnimatedImageCache.shared.bitmapCost(of: decoded)
+        AnimatedImageCache.shared.memory.setObject(decoded, forKey: key, cost: cost)
+        return decoded
     }
 }
 

@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
 import UserNotifications
 
 struct WrappedTrackSummary: Codable, Hashable {
@@ -153,6 +154,8 @@ final class ListeningWrappedService {
     @ObservationIgnored private var didCountPlayForCurrentSession = false
     @ObservationIgnored private var pendingDiskSaveTask: Task<Void, Never>?
     @ObservationIgnored private var lastNotificationRefreshAt: Date?
+    @ObservationIgnored private var mayOverwriteDisk = true
+    @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
 
     private var storageFileURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -731,6 +734,53 @@ final class ListeningWrappedService {
         return reassignedCount
     }
 
+    func rekeyPath(from oldPath: String, to newPath: String) {
+        guard oldPath != newPath else { return }
+        var didModify = false
+
+        if activeRelativePath == oldPath {
+            activeRelativePath = newPath
+        }
+        if let activeKey = activeTrackKey, activeKey.hasPrefix("\(oldPath)|") {
+            activeTrackKey = "\(newPath)\(activeKey.dropFirst(oldPath.count))"
+        }
+
+        for year in Array(db.years.keys) {
+            guard var stats = db.years[year] else { continue }
+            var yearChanged = false
+
+            for artistKey in Array(stats.artists.keys) {
+                guard var rec = stats.artists[artistKey] else { continue }
+                var artistChanged = false
+                for (tTitle, path) in rec.trackPaths where path == oldPath {
+                    rec.trackPaths[tTitle] = newPath
+                    artistChanged = true
+                }
+                if artistChanged {
+                    stats.artists[artistKey] = rec
+                    yearChanged = true
+                }
+            }
+
+            for trackKey in Array(stats.tracksMeta.keys) {
+                if stats.tracksMeta[trackKey]?.relativePath == oldPath {
+                    stats.tracksMeta[trackKey]?.relativePath = newPath
+                    yearChanged = true
+                }
+            }
+
+            if yearChanged {
+                db.years[year] = stats
+                didModify = true
+            }
+        }
+
+        if didModify {
+            lastUpdatedTick = .now
+            scheduleDiskSave(immediate: true)
+        }
+    }
+
     func removeIgnoredChannel(_ key: String) {
         let norm = ArtistDatabase.normalizeLookupKey(key)
         guard var list = db.ignoredChannelNames else { return }
@@ -1135,6 +1185,17 @@ final class ListeningWrappedService {
     }
 
     private func writeToDisk() {
+        guard mayOverwriteDisk else { return }
+        let isEffectivelyEmpty = db.years.isEmpty
+            && db.customArtistAliases.isEmpty
+            && (db.ignoredChannelNames?.isEmpty ?? true)
+            && db.revealedYears.isEmpty
+        if isEffectivelyEmpty,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: storageFileURL.path),
+           let size = attrs[.size] as? NSNumber,
+           size.int64Value > 0 {
+            return
+        }
         let encoder = JSONEncoder()
         guard let data = try? encoder.encode(db) else { return }
         try? data.write(to: storageFileURL, options: [.atomic])
@@ -1149,11 +1210,42 @@ final class ListeningWrappedService {
     }
 
     private func loadFromDisk() {
-        guard let data = try? Data(contentsOf: storageFileURL),
-              let decoded = try? JSONDecoder().decode(WrappedPersistedDatabase.self, from: data) else {
+        guard FileManager.default.fileExists(atPath: storageFileURL.path) else {
+            mayOverwriteDisk = true
             return
         }
-        db = decoded
+        do {
+            let data = try Data(contentsOf: storageFileURL)
+            if let decoded = try? JSONDecoder().decode(WrappedPersistedDatabase.self, from: data) {
+                db = decoded
+                mayOverwriteDisk = true
+            } else {
+                mayOverwriteDisk = data.isEmpty
+            }
+        } catch {
+            // Protected data unavailable before first unlock (e.g. NSFileReadNoPermissionError):
+            // refuse to overwrite listening_wrapped.json until unlock + reload succeeds.
+            mayOverwriteDisk = false
+            observeProtectedDataAvailabilityIfNeeded()
+        }
+    }
+
+    private func observeProtectedDataAvailabilityIfNeeded() {
+        guard protectedDataObserver == nil else { return }
+        protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            if let obs = self.protectedDataObserver {
+                NotificationCenter.default.removeObserver(obs)
+                self.protectedDataObserver = nil
+            }
+            if !self.mayOverwriteDisk {
+                self.reloadFromDisk()
+            }
+        }
     }
 
     private static let dayKeyFormatter: DateFormatter = {

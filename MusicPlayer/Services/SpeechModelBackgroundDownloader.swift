@@ -31,7 +31,19 @@ final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegat
     /// Set by the app delegate when iOS wakes the app for finished background downloads.
     var backgroundEventsCompletionHandler: (() -> Void)?
 
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+        let progress: @Sendable (Double) -> Void
+    }
+
+    private struct QueuedStarter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
     private let lock = NSLock()
+    private var activeVariant: String?
     private var pending: Set<String> = []
     private var expectedBytes: [String: Int64] = [:]
     private var writtenBytes: [String: Int64] = [:]
@@ -39,8 +51,8 @@ final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegat
     private var totalBytes: Int64 = 0
     private var failed = false
     private var lastReportedFraction = -1.0
-    private var progressHandler: (@Sendable (Double) -> Void)?
-    private var continuation: CheckedContinuation<Bool, Never>?
+    private var waiters: [Waiter] = []
+    private var queuedStarters: [QueuedStarter] = []
 
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
@@ -113,6 +125,7 @@ final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegat
     /// Downloads every file of `variant` that's missing. Returns the model folder, or nil if the listing or any
     /// file failed (the caller then falls back to WhisperKit's own download).
     func download(variant: String, base: URL, progress: @escaping @Sendable (Double) -> Void) async -> URL? {
+        guard !Task.isCancelled else { return nil }
         guard let listURL = URL(string: "https://huggingface.co/api/models/\(Self.repoID(forVariant: variant))/tree/main/\(variant)?recursive=true"),
               let fetched = try? await URLSession.shared.data(for: ModelCatalog.request(for: listURL)),
               (fetched.1 as? HTTPURLResponse)?.statusCode == 200,
@@ -120,6 +133,7 @@ final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegat
             Self.logger.notice("MJRM speechModel background listing failed")
             return nil
         }
+        guard !Task.isCancelled else { return nil }
         let folder = Self.variantFolder(base: base, variant: variant)
         let plan = Self.plan(listing: listing, variant: variant, base: base, existingSize: Self.fileSize)
         let allFiles = listing.filter { $0.type == "file" && $0.path.hasPrefix(variant + "/") }
@@ -131,39 +145,208 @@ final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegat
         let total = allFiles.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
         let remaining = plan.reduce(Int64(0)) { $0 + $1.size }
 
-        let running = await withCheckedContinuation { (cont: CheckedContinuation<[URLSessionTask], Never>) in
-            session.getAllTasks { cont.resume(returning: $0) }
+        enum SlotAction {
+            case start
+            case join
+            case waitForOther
         }
-        let alreadyRunning = Set(running.compactMap { $0.originalRequest?.url?.absoluteString })
 
-        let ok = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
-            lock.lock()
-            continuation = cont
-            progressHandler = progress
-            failed = false
-            lastReportedFraction = -1
-            totalBytes = max(1, total)
-            doneBytes = total - remaining
-            pending = []
-            writtenBytes = [:]
-            expectedBytes = [:]
-            for file in plan {
-                guard let url = Self.remoteURL(for: file.remotePath) else { continue }
-                pending.insert(url.absoluteString)
-                expectedBytes[url.absoluteString] = file.size
-            }
-            let toStart = plan.compactMap { Self.remoteURL(for: $0.remotePath) }.filter { !alreadyRunning.contains($0.absoluteString) }
-            let nothingPending = pending.isEmpty
-            lock.unlock()
-            if nothingPending {
-                finish(success: false)
-                return
-            }
-            for url in toStart {
-                session.downloadTask(with: ModelCatalog.request(for: url)).resume()
+        while true {
+            if Task.isCancelled { return nil }
+            let action: SlotAction = {
+                lock.lock()
+                defer { lock.unlock() }
+                if activeVariant == nil {
+                    activeVariant = variant
+                    return .start
+                } else if activeVariant == variant {
+                    return .join
+                } else {
+                    return .waitForOther
+                }
+            }()
+
+            switch action {
+            case .start:
+                let running = await withCheckedContinuation { (cont: CheckedContinuation<[URLSessionTask], Never>) in
+                    session.getAllTasks { cont.resume(returning: $0) }
+                }
+                let alreadyRunning = Set(
+                    running.compactMap { task -> String? in
+                        guard task.state == .running else { return nil }
+                        return task.originalRequest?.url?.absoluteString
+                    }
+                )
+
+                let waiterID = UUID()
+                let ok = await withTaskCancellationHandler {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                        lock.lock()
+                        if Task.isCancelled {
+                            if waiters.isEmpty {
+                                activeVariant = nil
+                                let starters = queuedStarters
+                                queuedStarters.removeAll()
+                                lock.unlock()
+                                for starter in starters { starter.continuation.resume() }
+                                cont.resume(returning: false)
+                                return
+                            }
+                            let (toStart, immediateResult) = setupPendingLocked(
+                                plan: plan,
+                                total: total,
+                                remaining: remaining,
+                                alreadyRunning: alreadyRunning
+                            )
+                            lock.unlock()
+                            cont.resume(returning: false)
+                            if let immediateResult {
+                                finish(success: immediateResult)
+                            } else {
+                                for url in toStart {
+                                    session.downloadTask(with: ModelCatalog.request(for: url)).resume()
+                                }
+                            }
+                            return
+                        }
+
+                        waiters.append(Waiter(id: waiterID, continuation: cont, progress: progress))
+                        let (toStart, immediateResult) = setupPendingLocked(
+                            plan: plan,
+                            total: total,
+                            remaining: remaining,
+                            alreadyRunning: alreadyRunning
+                        )
+                        lock.unlock()
+
+                        if let immediateResult {
+                            finish(success: immediateResult)
+                            return
+                        }
+                        for url in toStart {
+                            session.downloadTask(with: ModelCatalog.request(for: url)).resume()
+                        }
+                    }
+                } onCancel: { [weak self] in
+                    self?.cancelWaiter(id: waiterID)
+                }
+                return ok ? folder : nil
+
+            case .join:
+                let ok = await joinActiveDownload(variant: variant, progress: progress)
+                if ok { return folder }
+                if !Task.isCancelled,
+                   Self.plan(listing: listing, variant: variant, base: base, existingSize: Self.fileSize).isEmpty {
+                    progress(1)
+                    return folder
+                }
+                return nil
+
+            case .waitForOther:
+                await waitForActiveDownloadToFinish()
             }
         }
-        return ok ? folder : nil
+    }
+
+    /// Must be called while holding `lock`. Re-checks disk sizes before populating `pending` so files that
+    /// completed while waiting on `getAllTasks` are never queued forever.
+    private func setupPendingLocked(
+        plan: [PlannedFile],
+        total: Int64,
+        remaining: Int64,
+        alreadyRunning: Set<String>
+    ) -> (toStart: [URL], immediateResult: Bool?) {
+        var activePlan: [PlannedFile] = []
+        var alreadyDoneBytes = total - remaining
+        for file in plan {
+            if let have = Self.fileSize(file.destination), file.size > 0, have == file.size {
+                alreadyDoneBytes += file.size
+                continue
+            }
+            activePlan.append(file)
+        }
+        if activePlan.isEmpty {
+            return ([], true)
+        }
+
+        failed = false
+        lastReportedFraction = -1
+        totalBytes = max(1, total)
+        doneBytes = max(0, alreadyDoneBytes)
+        pending = []
+        writtenBytes = [:]
+        expectedBytes = [:]
+        var toStart: [URL] = []
+        for file in activePlan {
+            guard let url = Self.remoteURL(for: file.remotePath) else { continue }
+            pending.insert(url.absoluteString)
+            expectedBytes[url.absoluteString] = file.size
+            if !alreadyRunning.contains(url.absoluteString) {
+                toStart.append(url)
+            }
+        }
+        if pending.isEmpty {
+            return ([], false)
+        }
+        return (toStart, nil)
+    }
+
+    private func joinActiveDownload(variant: String, progress: @escaping @Sendable (Double) -> Void) async -> Bool {
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                lock.lock()
+                if Task.isCancelled || activeVariant != variant {
+                    lock.unlock()
+                    cont.resume(returning: false)
+                    return
+                }
+                waiters.append(Waiter(id: waiterID, continuation: cont, progress: progress))
+                lock.unlock()
+            }
+        } onCancel: { [weak self] in
+            self?.cancelWaiter(id: waiterID)
+        }
+    }
+
+    private func waitForActiveDownloadToFinish() async {
+        let starterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if Task.isCancelled || activeVariant == nil {
+                    lock.unlock()
+                    cont.resume()
+                    return
+                }
+                queuedStarters.append(QueuedStarter(id: starterID, continuation: cont))
+                lock.unlock()
+            }
+        } onCancel: { [weak self] in
+            self?.cancelQueuedStarter(id: starterID)
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        lock.lock()
+        guard let idx = waiters.firstIndex(where: { $0.id == id }) else {
+            lock.unlock()
+            return
+        }
+        let removed = waiters.remove(at: idx)
+        lock.unlock()
+        removed.continuation.resume(returning: false)
+    }
+
+    private func cancelQueuedStarter(id: UUID) {
+        lock.lock()
+        guard let idx = queuedStarters.firstIndex(where: { $0.id == id }) else {
+            lock.unlock()
+            return
+        }
+        let removed = queuedStarters.remove(at: idx)
+        lock.unlock()
+        removed.continuation.resume()
     }
 
     private static func baseFolderForCompletedDownloads() -> URL {
@@ -178,18 +361,29 @@ final class SpeechModelBackgroundDownloader: NSObject, URLSessionDownloadDelegat
         // Only pass on changes of half a percent or more, so the progress bar doesn't flood the screen with updates.
         let shouldReport = fraction - lastReportedFraction >= 0.005 || fraction >= 1
         if shouldReport { lastReportedFraction = fraction }
-        let handler = progressHandler
+        let handlers = waiters.map(\.progress)
         lock.unlock()
-        if shouldReport { handler?(fraction) }
+        if shouldReport {
+            for handler in handlers { handler(fraction) }
+        }
     }
 
     private func finish(success: Bool) {
         lock.lock()
-        let cont = continuation
-        continuation = nil
-        progressHandler = nil
+        let currentWaiters = waiters
+        waiters.removeAll()
+        let starters = queuedStarters
+        queuedStarters.removeAll()
+        activeVariant = nil
+        pending.removeAll()
+        writtenBytes.removeAll()
+        expectedBytes.removeAll()
         lock.unlock()
-        cont?.resume(returning: success)
+        if success {
+            for waiter in currentWaiters { waiter.progress(1) }
+        }
+        for waiter in currentWaiters { waiter.continuation.resume(returning: success) }
+        for starter in starters { starter.continuation.resume() }
     }
 
     private func markDone(_ key: String, success: Bool) {

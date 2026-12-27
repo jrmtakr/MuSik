@@ -13,6 +13,13 @@ enum AppleMusicLibraryImporter {
         var trackCount: Int { tracks.count }
     }
 
+    struct DevicePlaylistSummary: Identifiable, Sendable {
+        let id: String
+        let persistentID: MPMediaEntityPersistentID
+        let name: String
+        let trackCount: Int
+    }
+
     static func authorizationStatus() -> MPMediaLibraryAuthorizationStatus {
         MPMediaLibrary.authorizationStatus()
     }
@@ -23,6 +30,67 @@ enum AppleMusicLibraryImporter {
                 continuation.resume(returning: status)
             }
         }
+    }
+
+    /// Loads lightweight playlist metadata using `playlist.count` (instant even for 10,000+ song libraries).
+    static func loadDevicePlaylistSummaries() -> [DevicePlaylistSummary] {
+        guard MPMediaLibrary.authorizationStatus() == .authorized else { return [] }
+        let query = MPMediaQuery.playlists()
+        guard let collections = query.collections as? [MPMediaPlaylist] else { return [] }
+
+        var results: [DevicePlaylistSummary] = []
+        var seenIDs = Set<String>()
+        for playlist in collections {
+            let count = playlist.count
+            guard count > 0 else { continue }
+            let persistentID = playlist.persistentID
+            let pid = String(persistentID)
+            guard seenIDs.insert(pid).inserted else { continue }
+            let rawName = playlist.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let name = rawName.isEmpty ? "Apple Music Playlist" : rawName
+            results.append(DevicePlaylistSummary(id: pid, persistentID: persistentID, name: name, trackCount: count))
+        }
+        return results.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Extracts tracks only for the selected playlist.
+    static func loadTracks(forPlaylistPersistentID persistentID: MPMediaEntityPersistentID) -> [ExternalPlaylistTrack] {
+        guard MPMediaLibrary.authorizationStatus() == .authorized else { return [] }
+        let query = MPMediaQuery.playlists()
+        query.addFilterPredicate(
+            MPMediaPropertyPredicate(
+                value: NSNumber(value: persistentID),
+                forProperty: MPMediaPlaylistPropertyPersistentID
+            )
+        )
+        guard let playlist = (query.collections as? [MPMediaPlaylist])?.first else { return [] }
+        return extractTracks(from: playlist)
+    }
+
+    private static func extractTracks(from playlist: MPMediaPlaylist) -> [ExternalPlaylistTrack] {
+        let items = playlist.items
+        var tracks: [ExternalPlaylistTrack] = []
+        tracks.reserveCapacity(items.count)
+        for item in items {
+            guard let title = item.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { continue }
+            let artist = (item.artist ?? item.albumArtist ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let durText: String? = {
+                let secs = Int(item.playbackDuration.rounded())
+                guard secs > 0 else { return nil }
+                return String(format: "%d:%02d", secs / 60, secs % 60)
+            }()
+            tracks.append(
+                ExternalPlaylistTrack(
+                    title: title,
+                    artist: artist,
+                    youtubeVideoID: nil,
+                    durationText: durText
+                )
+            )
+        }
+        return tracks
     }
 
     /// Loads every non-empty playlist from the iPhone's Music app with zero track cap.
@@ -38,27 +106,7 @@ enum AppleMusicLibraryImporter {
             guard seenIDs.insert(pid).inserted else { continue }
             let rawName = playlist.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let name = rawName.isEmpty ? "Apple Music Playlist" : rawName
-            var tracks: [ExternalPlaylistTrack] = []
-            tracks.reserveCapacity(playlist.items.count)
-            for item in playlist.items {
-                guard let title = item.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !title.isEmpty else { continue }
-                let artist = (item.artist ?? item.albumArtist ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let durText: String? = {
-                    let secs = Int(item.playbackDuration.rounded())
-                    guard secs > 0 else { return nil }
-                    return String(format: "%d:%02d", secs / 60, secs % 60)
-                }()
-                tracks.append(
-                    ExternalPlaylistTrack(
-                        title: title,
-                        artist: artist,
-                        youtubeVideoID: nil,
-                        durationText: durText
-                    )
-                )
-            }
+            let tracks = extractTracks(from: playlist)
             if !tracks.isEmpty {
                 results.append(DevicePlaylist(id: pid, name: name, tracks: tracks))
             }
@@ -69,15 +117,17 @@ enum AppleMusicLibraryImporter {
 
 struct AppleMusicLibraryPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     let onSelect: (AppleMusicLibraryImporter.DevicePlaylist) -> Void
 
     @State private var authStatus: MPMediaLibraryAuthorizationStatus = AppleMusicLibraryImporter.authorizationStatus()
-    @State private var playlists: [AppleMusicLibraryImporter.DevicePlaylist] = []
+    @State private var playlists: [AppleMusicLibraryImporter.DevicePlaylistSummary] = []
     @State private var isLoading = false
+    @State private var loadingPlaylistID: String?
     @State private var searchText = ""
 
-    private var filteredPlaylists: [AppleMusicLibraryImporter.DevicePlaylist] {
+    private var filteredPlaylists: [AppleMusicLibraryImporter.DevicePlaylistSummary] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return playlists }
         return playlists.filter { $0.name.localizedCaseInsensitiveContains(q) }
@@ -100,8 +150,7 @@ struct AppleMusicLibraryPickerSheet: View {
                     } else {
                         List(filteredPlaylists) { pl in
                             Button {
-                                onSelect(pl)
-                                dismiss()
+                                selectPlaylist(pl)
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
@@ -114,10 +163,15 @@ struct AppleMusicLibraryPickerSheet: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Image(systemName: "arrow.down.circle")
-                                        .foregroundStyle(.tint)
+                                    if loadingPlaylistID == pl.id {
+                                        ProgressView()
+                                    } else {
+                                        Image(systemName: "arrow.down.circle")
+                                            .foregroundStyle(.tint)
+                                    }
                                 }
                             }
+                            .disabled(loadingPlaylistID != nil)
                         }
                         .searchable(text: $searchText, prompt: "Search playlists")
                     }
@@ -151,17 +205,48 @@ struct AppleMusicLibraryPickerSheet: View {
             .task {
                 await loadIfAuthorized()
             }
+            .onChange(of: scenePhase) { _, newPhase in
+                guard newPhase == .active else { return }
+                let latest = AppleMusicLibraryImporter.authorizationStatus()
+                if latest != authStatus {
+                    authStatus = latest
+                }
+                if latest == .authorized && playlists.isEmpty && !isLoading {
+                    Task {
+                        await loadIfAuthorized()
+                    }
+                }
+            }
+        }
+    }
+
+    private func selectPlaylist(_ summary: AppleMusicLibraryImporter.DevicePlaylistSummary) {
+        guard loadingPlaylistID == nil else { return }
+        loadingPlaylistID = summary.id
+        Task {
+            let tracks = await Task.detached(priority: .userInitiated) {
+                AppleMusicLibraryImporter.loadTracks(forPlaylistPersistentID: summary.persistentID)
+            }.value
+            loadingPlaylistID = nil
+            let devicePlaylist = AppleMusicLibraryImporter.DevicePlaylist(
+                id: summary.id,
+                name: summary.name,
+                tracks: tracks
+            )
+            onSelect(devicePlaylist)
+            dismiss()
         }
     }
 
     private func loadIfAuthorized() async {
+        authStatus = AppleMusicLibraryImporter.authorizationStatus()
         if authStatus == .notDetermined {
             authStatus = await AppleMusicLibraryImporter.requestAuthorization()
         }
         guard authStatus == .authorized else { return }
         isLoading = true
         let loaded = await Task.detached(priority: .userInitiated) {
-            AppleMusicLibraryImporter.loadDevicePlaylists()
+            AppleMusicLibraryImporter.loadDevicePlaylistSummaries()
         }.value
         playlists = loaded
         isLoading = false

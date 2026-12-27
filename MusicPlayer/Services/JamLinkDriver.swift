@@ -122,17 +122,25 @@ final class JamLinkDriver: @unchecked Sendable {
     func networkChanged(_ new: Network) {
         queue.async { [self] in
             guard timer != nil, !closed else { return }
+            let primaryPathChanged = new.router != network.router
+                || new.pathGeneration != network.pathGeneration
+                || new.isOnMobileOnly != network.isOnMobileOnly
             if new != network {
                 network = new
-                opened = nil
-                routerAddress = nil
-                routerPort = nil
-                routerTries = 0
-                nextRouterAsk = 0
-                door = nil
-                sockets.values.forEach { $0.clearRewriteCache() }
+                if primaryPathChanged {
+                    opened = nil
+                    routerAddress = nil
+                    routerPort = nil
+                    routerTries = 0
+                    nextRouterAsk = 0
+                    if let oldDoor = door {
+                        door = nil
+                        Task { await oldDoor.close() }
+                    }
+                    sockets.values.forEach { $0.clearRewriteCache() }
+                }
             }
-            openSockets()
+            openSockets(forceEndpointRefresh: primaryPathChanged)
         }
     }
 
@@ -253,7 +261,7 @@ final class JamLinkDriver: @unchecked Sendable {
         refreshSnapshot()
     }
 
-    private func openSockets(fresh: Bool = false) {
+    private func openSockets(fresh: Bool = false, forceEndpointRefresh: Bool = false) {
         if fresh {
             // The same port numbers, so invites and friends' firewalls still match.
             for (id, old) in sockets {
@@ -277,7 +285,7 @@ final class JamLinkDriver: @unchecked Sendable {
             sockets[Self.mobilePort] = mobile.flatMap { makeSocket(Self.mobilePort, interface: $0, port: nil) }
         }
         core.setPorts(Set(sockets.keys))
-        updateAddresses()
+        updateAddresses(force: forceEndpointRefresh)
         if fresh { core.nudge(now: JamClock.now) }
     }
 
@@ -297,7 +305,7 @@ final class JamLinkDriver: @unchecked Sendable {
         }
     }
 
-    private func updateAddresses() {
+    private func updateAddresses(force: Bool = false) {
         var list: [JamEndpoint] = []
         if let main = sockets[Self.wifiPort] {
             if let v6 = main.ownAddress(ipv6: true), v6.isPublic { list.append(v6) }
@@ -309,7 +317,7 @@ final class JamLinkDriver: @unchecked Sendable {
             if let v6 = mobile.ownAddress(ipv6: true), v6.isPublic { list.append(v6) }
             if let v4 = mobile.ownAddress(ipv6: false), v4.isPublic { list.append(v4) }
         }
-        core.setLocalEndpoints(list, now: JamClock.now)
+        core.setLocalEndpoints(list, now: JamClock.now, force: force)
         refreshSnapshot()
         onAddressesChanged()
     }

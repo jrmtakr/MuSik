@@ -204,6 +204,7 @@ struct PlaylistTimeMachineSheet: View {
                 Text("Pinned checkpoints and deleted-playlist backups will not be removed.")
             }
         }
+        .actionFeedbackHUD()
     }
 
     @ViewBuilder

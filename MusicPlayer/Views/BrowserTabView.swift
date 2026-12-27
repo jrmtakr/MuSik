@@ -699,14 +699,20 @@ struct WebViewWrapper: UIViewRepresentable {
             } catch (err) {}
         }, true);
 
-        function scanNodeTree(root) {
-            if (!root || !root.querySelectorAll) return;
-            root.querySelectorAll('video, video source, audio, audio source').forEach(function(el) {
-                inspectMediaElement(el, !el.paused);
-            });
-            root.querySelectorAll('*').forEach(function(el) {
-                if (el.shadowRoot) scanNodeTree(el.shadowRoot);
-            });
+        function scanMediaElements(root) {
+            if (!root) return;
+            if (root.nodeType === 1) {
+                var tag = root.tagName ? root.tagName.toLowerCase() : '';
+                if (tag === 'video' || tag === 'audio' || tag === 'source') {
+                    inspectMediaElement(root, !root.paused);
+                }
+                if (root.shadowRoot) scanMediaElements(root.shadowRoot);
+            }
+            if (root.querySelectorAll) {
+                root.querySelectorAll('video, video source, audio, audio source').forEach(function(el) {
+                    inspectMediaElement(el, !el.paused);
+                });
+            }
         }
 
         function scanPerformance() {
@@ -741,8 +747,7 @@ struct WebViewWrapper: UIViewRepresentable {
 
         function scan() {
             checkYouTubeState();
-            scanNodeTree(document);
-            scanPerformance();
+            scanMediaElements(document);
         }
 
         function hookHistoryMethod(name, isReplace) {
@@ -824,8 +829,31 @@ struct WebViewWrapper: UIViewRepresentable {
             var root = document.documentElement || document;
             if (!root || window.__mpMediaObserverInstalled) return;
             window.__mpMediaObserverInstalled = true;
+            var pendingNodes = new Set();
+            var mutationTimer = null;
+            function flushMutations() {
+                mutationTimer = null;
+                var nodes = Array.from(pendingNodes);
+                pendingNodes.clear();
+                nodes.forEach(function(n) { scanMediaElements(n); });
+            }
             try {
-                new MutationObserver(function() { scanNodeTree(document); }).observe(root, {
+                new MutationObserver(function(mutations) {
+                    for (var i = 0; i < mutations.length; i++) {
+                        var m = mutations[i];
+                        if (m.type === 'attributes' && m.target) {
+                            pendingNodes.add(m.target);
+                        } else if (m.addedNodes && m.addedNodes.length) {
+                            for (var j = 0; j < m.addedNodes.length; j++) {
+                                var node = m.addedNodes[j];
+                                if (node && node.nodeType === 1) pendingNodes.add(node);
+                            }
+                        }
+                    }
+                    if (pendingNodes.size > 0 && !mutationTimer) {
+                        mutationTimer = setTimeout(flushMutations, 300);
+                    }
+                }).observe(root, {
                     childList: true,
                     subtree: true,
                     attributes: true,
@@ -837,8 +865,9 @@ struct WebViewWrapper: UIViewRepresentable {
 
         window.addEventListener('DOMContentLoaded', function() {
             installImmediateMutationObserver();
+            scanPerformance();
             scan();
-            setInterval(scan, 1000);
+            setInterval(checkYouTubeState, 1000);
         });
     })();
     """
@@ -1424,6 +1453,19 @@ struct BrowserTabView: View {
 
     @Binding var showPlayerSheet: Bool
     var isModal: Bool = false
+    @State private var showLocalPlayerSheet = false
+
+    private var effectivePlayerSheetBinding: Binding<Bool> {
+        isModal ? $showLocalPlayerSheet : $showPlayerSheet
+    }
+
+    private func openPlayerSheet() {
+        if isModal {
+            showLocalPlayerSheet = true
+        } else {
+            showPlayerSheet = true
+        }
+    }
 
     @State private var urlString = ""
     @State private var activeURL = URL(string: "https://www.google.com")!
@@ -1447,6 +1489,7 @@ struct BrowserTabView: View {
     @State private var activeCacheVideoID: String?
     @State private var activeYouTubeResolveToken: UUID?
     @State private var activeYouTubeResolveTask: Task<Void, Never>?
+    @State private var activeYouTubeWatchdogTask: Task<Void, Never>?
     @State private var isResolvingYouTubeCache = false
     @State private var resolvingStepLabel: String?
     @State private var cachingOverlayTitle: String?
@@ -1626,6 +1669,16 @@ struct BrowserTabView: View {
                     syncTabState()
                 }
             }
+            .onDisappear {
+                activeYouTubeResolveTask?.cancel()
+                activeYouTubeResolveTask = nil
+                activeYouTubeWatchdogTask?.cancel()
+                activeYouTubeWatchdogTask = nil
+                activeYouTubeResolveToken = nil
+                inFlightYouTubeResolveID = nil
+                isResolvingYouTubeCache = false
+                downloader.setResolvingBrowserStream(false)
+            }
             .onChange(of: browserStore.activeTabID) { _, _ in
                 syncTabState()
             }
@@ -1657,7 +1710,7 @@ struct BrowserTabView: View {
                         songIDService.prioritize(cachedItem)
                     }
                     if mediaManager.play(cachedItem) {
-                        showPlayerSheet = true
+                        openPlayerSheet()
                     }
                 } else {
                     awaitingAutoOpenPlayer = false
@@ -1939,7 +1992,7 @@ struct BrowserTabView: View {
                     }
                 }
             }
-            .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+            .miniPlayerInset(showPlayerSheet: effectivePlayerSheetBinding)
             .fullScreenCover(item: $browserMangaReaderTarget) { target in
                 ImageReaderView(target: target)
             }
@@ -2118,7 +2171,11 @@ struct BrowserTabView: View {
             .sheet(isPresented: $showingPlaylistImportSheet) {
                 ImportPlaylistSheetView(initialURL: playlistImportSheetURL)
             }
+            .sheet(isPresented: $showLocalPlayerSheet) {
+                NowPlayingView()
+            }
         }
+        .actionFeedbackHUD()
     }
 
     private func syncTabState(forceReload: Bool = false) {
@@ -2128,6 +2185,8 @@ struct BrowserTabView: View {
         autoStreamedYouTubeIDs.removeAll()
         activeYouTubeResolveTask?.cancel()
         activeYouTubeResolveTask = nil
+        activeYouTubeWatchdogTask?.cancel()
+        activeYouTubeWatchdogTask = nil
         activeYouTubeResolveToken = nil
         currentYouTubeVideoID = nil
         inFlightYouTubeResolveID = nil
@@ -2228,7 +2287,7 @@ struct BrowserTabView: View {
             isAddressFieldFocused = false
             UIApplication.shared.dismissKeyboard()
             if mediaManager.play(item) {
-                showPlayerSheet = true
+                openPlayerSheet()
             }
         } label: {
             HStack(spacing: 10) {
@@ -2740,7 +2799,7 @@ struct BrowserTabView: View {
             isAddressFieldFocused = false
             UIApplication.shared.dismissKeyboard()
             if mediaManager.play(existingItem) {
-                showPlayerSheet = true
+                openPlayerSheet()
             }
             return
         }
@@ -2768,6 +2827,8 @@ struct BrowserTabView: View {
 
         activeYouTubeResolveTask?.cancel()
         activeYouTubeResolveTask = nil
+        activeYouTubeWatchdogTask?.cancel()
+        activeYouTubeWatchdogTask = nil
         startedYouTubeCacheIDs.remove(videoID)
         autoStreamedYouTubeIDs.remove(videoID)
         if currentYouTubeVideoID != videoID {
@@ -2790,6 +2851,7 @@ struct BrowserTabView: View {
             guard !Task.isCancelled, activeYouTubeResolveToken == resolveToken else { return }
             activeYouTubeResolveTask?.cancel()
             activeYouTubeResolveTask = nil
+            activeYouTubeWatchdogTask = nil
             activeYouTubeResolveToken = nil
             if inFlightYouTubeResolveID == videoID {
                 inFlightYouTubeResolveID = nil
@@ -2808,6 +2870,7 @@ struct BrowserTabView: View {
             downloadStatus = msg
             mediaManager.errorMessage = msg
         }
+        activeYouTubeWatchdogTask = watchdogTask
 
         activeYouTubeResolveTask = Task {
             var handedOffToCache = false
@@ -3179,7 +3242,7 @@ struct BrowserTabView: View {
                     }
                 }
             )
-            showPlayerSheet = true
+            openPlayerSheet()
         }
     }
 

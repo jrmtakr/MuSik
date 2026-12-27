@@ -121,13 +121,50 @@ final class JamIncomingSong: @unchecked Sendable {
     /// The next pieces to ask for that aren't on their way already.
     fileprivate func wanted(_ count: Int, except asked: (Int) -> Bool) -> [Int] {
         lock.withLock {
-            guard !isClosed, missing > 0 else { return [] }
-            // Prioritize the earliest active waiting reader so concurrent AVPlayer range probes never starve playback.
-            let targetOffset = waiting.map(\.offset).min() ?? readAt
-            let first = max(0, min(has.count - 1, targetOffset / Self.piece))
+            guard !isClosed, missing > 0, count > 0 else { return [] }
             var list: [Int] = []
-            for index in Array(first..<has.count) + Array(0..<first) where list.count < count {
-                if !has[index], !asked(index) { list.append(index) }
+            var picked = Set<Int>()
+
+            // Round-robin across distinct active waiting reader offsets so non-faststart MP4/M4A `moov` tail probes
+            // progress alongside sequential offset-0 reads without starving either reader.
+            if !waiting.isEmpty {
+                var cursors: [Int] = []
+                var seenPieces = Set<Int>()
+                for reader in waiting {
+                    let startPiece = max(0, min(has.count - 1, reader.offset / Self.piece))
+                    if seenPieces.insert(startPiece).inserted {
+                        cursors.append(startPiece)
+                    }
+                }
+                var advanced = true
+                while list.count < count && advanced {
+                    advanced = false
+                    for i in cursors.indices where list.count < count {
+                        var idx = cursors[i]
+                        while idx < has.count && (has[idx] || asked(idx) || picked.contains(idx)) {
+                            idx += 1
+                        }
+                        if idx < has.count {
+                            list.append(idx)
+                            picked.insert(idx)
+                            cursors[i] = idx + 1
+                            advanced = true
+                        } else {
+                            cursors[i] = has.count
+                        }
+                    }
+                }
+            }
+
+            if list.count < count {
+                let targetOffset = waiting.map(\.offset).min() ?? readAt
+                let first = max(0, min(has.count - 1, targetOffset / Self.piece))
+                for index in Array(first..<has.count) + Array(0..<first) where list.count < count {
+                    if !has[index], !asked(index), !picked.contains(index) {
+                        list.append(index)
+                        picked.insert(index)
+                    }
+                }
             }
             return list
         }

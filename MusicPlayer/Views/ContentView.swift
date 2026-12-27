@@ -38,7 +38,7 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showBrowserSheet) {
-                BrowserTabView(showPlayerSheet: $showPlayerSheet)
+                BrowserTabView(showPlayerSheet: $showPlayerSheet, isModal: true)
                     .preferredColorScheme(settings.appearanceMode.colorScheme)
                     .applyCustomTextStyle()
             }

@@ -149,7 +149,7 @@ actor WhisperTranscriptionEngine {
 
     private func handleMemoryWarning() {
         recentTranscripts.removeAll()
-        if activeTranscriptions == 0 && initTask == nil && whisperKit != nil {
+        if activeTranscriptions == 0 && initTask == nil && !upgrading && whisperKit != nil {
             idleUnloadTask?.cancel()
             idleUnloadTask = nil
             whisperKit = nil
@@ -1590,7 +1590,15 @@ actor AnalysisGate {
             return
         }
         let playing = await MainActor.run { MediaManager.shared.currentItem?.fileURL.path }
+        guard !waiters.isEmpty else {
+            busy = false
+            return
+        }
         let index = Self.nextIndex(waiting: waiters.map(\.path), playing: playing)
+        guard waiters.indices.contains(index) else {
+            busy = false
+            return
+        }
         let next = waiters.remove(at: index)
         next.resume.resume(returning: true)
     }

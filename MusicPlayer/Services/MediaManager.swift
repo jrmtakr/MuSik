@@ -144,18 +144,29 @@ final class MediaManager {
 
     var currentItem: MediaItem? {
         didSet {
-            guard let item = currentItem, item.id != oldValue?.id else { return }
-            SyncDiagnosticsService.shared.recordSongPlayed(
-                relativePath: item.relativePath,
-                fileName: item.fileName,
-                title: item.displayTitle,
-                artist: item.artist ?? "",
-                durationSeconds: item.durationSeconds
-            )
-            // Find lyrics and check their timing as soon as a song starts, even when it was started from the lock
-            // screen, a widget or the home screen and no lyrics screen is open to ask for them.
-            Task { @MainActor in
-                SyncedLyricsService.shared.loadLyricsIfNeeded(for: item)
+            guard let item = currentItem else { return }
+            let idChanged = item.id != oldValue?.id
+            if idChanged {
+                SyncDiagnosticsService.shared.recordSongPlayed(
+                    relativePath: item.relativePath,
+                    fileName: item.fileName,
+                    title: item.displayTitle,
+                    artist: item.artist ?? "",
+                    durationSeconds: item.durationSeconds
+                )
+                // Find lyrics and check their timing as soon as a song starts, even when it was started from the lock
+                // screen, a widget or the home screen and no lyrics screen is open to ask for them.
+                Task { @MainActor in
+                    SyncedLyricsService.shared.loadLyricsIfNeeded(for: item)
+                }
+            } else if let prev = oldValue {
+                Task { @MainActor in
+                    let newKey = SyncedLyricsService.shared.cacheKey(for: item)
+                    let oldKey = SyncedLyricsService.shared.cacheKey(for: prev)
+                    if newKey != oldKey {
+                        SyncedLyricsService.shared.loadLyricsIfNeeded(for: item)
+                    }
+                }
             }
         }
     }
@@ -253,8 +264,9 @@ final class MediaManager {
         didSet {
             let active = convertingItemID != nil
             SongIdentificationService.setConvertingActive(active)
-            if oldValue != nil, !active {
-                Task { @MainActor in
+            Task { @MainActor in
+                BackgroundWorkCoordinator.shared.refreshBackgroundState()
+                if oldValue != nil, !active {
                     SongIdentificationService.shared.notifyImportStateChanged()
                 }
             }
@@ -350,7 +362,7 @@ final class MediaManager {
     private var memoryWarningObserver: NSObjectProtocol?
     private var didBecomeActiveObserver: NSObjectProtocol?
     private var networkPathObserver: NSObjectProtocol?
-    @ObservationIgnored private var isAudioInterrupted = false
+    @ObservationIgnored private(set) var isAudioInterrupted = false
     @ObservationIgnored private var shouldResumeAfterInterruption = false
     @ObservationIgnored private var isRecoveringFromConfigChange = false
     @ObservationIgnored private var lastUnintendedConfigPauseAt = Date.distantPast
@@ -366,6 +378,7 @@ final class MediaManager {
     @ObservationIgnored private var playbackStallRecoveryTask: Task<Void, Never>?
     @ObservationIgnored private var routeChangeVerifyTask: Task<Void, Never>?
     @ObservationIgnored private var externalVideoPauseDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var audioPlayerPausedDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var suppressExternalVideoPauseUntil = Date.distantPast
     @ObservationIgnored private var lastAudioPlayerPausedKickUptime: TimeInterval = 0
     var isAudioSessionInterrupted: Bool { isAudioInterrupted }
@@ -592,6 +605,7 @@ final class MediaManager {
             guard let self else { return }
             self.isInBackground = true
             self.isAppActive = false
+            self.updateProgressTimersForBackgroundState(true)
             self.externalVideoPauseDebounceTask?.cancel()
             self.externalVideoPauseDebounceTask = nil
             self.flushLibraryStateInBackground()
@@ -661,6 +675,7 @@ final class MediaManager {
             guard let self else { return }
             self.isAppActive = true
             self.isInBackground = false
+            self.updateProgressTimersForBackgroundState(false)
         }
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
@@ -671,6 +686,7 @@ final class MediaManager {
             MainActor.assumeIsolated { LocalMediaCacheProxy.shared.start() }
             guard let self else { return }
             self.isInBackground = false
+            self.updateProgressTimersForBackgroundState(false)
             self.lockScreenGuardTask?.cancel()
             self.lockScreenGuardTask = nil
             SongIdentificationService.shared.notifyImportStateChanged()
@@ -779,7 +795,7 @@ final class MediaManager {
             lockScreenTransitionTaskID = .invalid
         }
         lockScreenTransitionTaskID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.LockScreenPlayback") { [weak self] in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.endLockScreenTransitionTask()
             }
         }
@@ -954,6 +970,8 @@ final class MediaManager {
                 self.shouldResumeAfterInterruption = wasActive
                 self.interruptionResumeTask?.cancel()
                 self.interruptionResumeTask = nil
+                self.audioPlayerPausedDebounceTask?.cancel()
+                self.audioPlayerPausedDebounceTask = nil
                 if self.isPlaying || (self.playerIsRunning == true) {
                     self.pausePlayback(clearInterruptionIntent: false)
                 }
@@ -971,6 +989,11 @@ final class MediaManager {
                 if shouldResume && self.currentItem != nil {
                     self.userDidPause = false
                     self.resumeAfterInterruptionWithRetries()
+                } else if self.isPlaying && self.playerIsRunning != true {
+                    self.isPlaying = false
+                    if let item = self.currentItem {
+                        self.updateNowPlayingInfo(for: item)
+                    }
                 }
             @unknown default:
                 break
@@ -2140,14 +2163,17 @@ final class MediaManager {
             loadLocalFiles()
             return false
         }
-        if !isPlayableCachedMediaItem(item) {
-            try? FileManager.default.removeItem(at: item.fileURL)
-            errorMessage = "Cached file for \"\(item.displayTitle)\" was incomplete — please tap again to re-cache."
-            loadLocalFiles()
-            return false
-        }
         if !Self.ensureLockScreenReadableProtection(at: item.fileURL) {
             needsProtectionRepairRetry = true
+        }
+        if !FileManager.default.isReadableFile(atPath: item.fileURL.path) {
+            needsProtectionRepairRetry = true
+            errorMessage = "Unlock your device to play \"\(item.displayTitle)\"."
+            return false
+        }
+        if !isPlayableCachedMediaItem(item) {
+            errorMessage = "File for \"\(item.displayTitle)\" could not be played."
+            return false
         }
         // Auto-heal any already-cached .m4a whose MP4 header was inflated to 2x length (e.g. 9:38 for a 4:49 song).
         // Fast <1ms header check on healthy files; ~30ms lossless atomic remux on broken cached files.
@@ -2483,6 +2509,7 @@ final class MediaManager {
         durationSeconds: Double?
     ) {
         let title = Self.stripYouTubeTagNoise(from: title)
+        playbackIntentGeneration &+= 1
         startupAutoPlayTask?.cancel()
         startupAutoPlayTask = nil
         interruptionResumeTask?.cancel()
@@ -3047,12 +3074,12 @@ final class MediaManager {
             stopCurrentEngines()
             isPlaying = false
             Task { @MainActor [weak self] in
-                guard let self, self.remoteAttemptToken == retryToken, !self.userDidPause else { return }
+                guard let self, self.remoteAttemptToken == retryToken, !self.userDidPause, !self.isAudioInterrupted else { return }
                 DebugLogBuffer.shared.append("MJRM remote stream candidates exhausted (attempt \(self.remoteFreshRetryCount)/3); resolving fresh stream")
                 if let fresh = await retryHandler(),
                    !fresh.isEmpty,
                    self.remoteAttemptToken == retryToken {
-                    guard !self.userDidPause else {
+                    guard !self.userDidPause, !self.isAudioInterrupted else {
                         self.isPlaying = false
                         return
                     }
@@ -3205,11 +3232,24 @@ final class MediaManager {
         }
     }
 
+    private func updateProgressTimersForBackgroundState(_ inBackground: Bool) {
+        equalizerPlayer.setBackgroundThrottled(inBackground)
+        if ffmpegTimeTimer != nil {
+            startFFmpegTimer()
+        }
+        if let player, let playerItem = player.currentItem, let token = timeObserverToken {
+            player.removeTimeObserver(token)
+            timeObserverToken = nil
+            attachTimeObserver(to: player, playerItem: playerItem)
+        }
+    }
+
     private func startFFmpegTimer() {
         ffmpegTimeTimer?.invalidate()
         lastFFmpegObservedTime = currentTime
         lastFFmpegAdvanceUptime = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+        let interval: TimeInterval = isInBackground ? 0.5 : 0.05
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self, self.isUsingFFmpegBackend, let ks = self.ffmpegPlayer else { return }
             let nowUptime = ProcessInfo.processInfo.systemUptime
             if !self.isScrubbing {
@@ -3654,13 +3694,36 @@ final class MediaManager {
                               !self.isAudioInterrupted,
                               !self.isScrubbing,
                               !atEOF,
-                              self.interruptionResumeTask == nil {
-                        // Audio AVPlayer (or a video paused transiently during screen lock / sheet detach) dropped to `.paused`
-                        // unexpectedly — recover cleanly with bounded backoff instead of staying frozen with `isPlaying == true`.
-                        let nowUptime = ProcessInfo.processInfo.systemUptime
-                        if nowUptime - self.lastAudioPlayerPausedKickUptime >= 0.40 {
-                            self.lastAudioPlayerPausedKickUptime = nowUptime
-                            self.resumeAfterInterruptionWithRetries()
+                              self.interruptionResumeTask == nil,
+                              !AVAudioSession.sharedInstance().isOtherAudioPlaying,
+                              !(self.currentItem?.isVideo == true && self.isAppActive && !self.isInBackground && observedPlayer.rate == 0) {
+                        // Debounce ~180ms before auto-recovering an unexpected `.paused` state so racing
+                        // interruptions (`.began`), other-app audio takeovers, or user pauses cancel cleanly.
+                        self.audioPlayerPausedDebounceTask?.cancel()
+                        let gen = self.playbackIntentGeneration
+                        self.audioPlayerPausedDebounceTask = Task { @MainActor [weak self, weak observedPlayer] in
+                            try? await Task.sleep(nanoseconds: 180_000_000)
+                            guard !Task.isCancelled,
+                                  let self,
+                                  let observedPlayer,
+                                  self.player === observedPlayer,
+                                  self.playbackIntentGeneration == gen,
+                                  self.isPlaying,
+                                  !self.userDidPause,
+                                  !self.isAudioInterrupted,
+                                  !self.isScrubbing,
+                                  self.interruptionResumeTask == nil,
+                                  !AVAudioSession.sharedInstance().isOtherAudioPlaying,
+                                  observedPlayer.timeControlStatus == .paused,
+                                  !(self.currentItem?.isVideo == true && self.isAppActive && !self.isInBackground && observedPlayer.rate == 0),
+                                  !(self.duration > 1 && self.livePlaybackTimeNow() >= self.duration - 0.35) else {
+                                return
+                            }
+                            let nowUptime = ProcessInfo.processInfo.systemUptime
+                            if nowUptime - self.lastAudioPlayerPausedKickUptime >= 0.40 {
+                                self.lastAudioPlayerPausedKickUptime = nowUptime
+                                self.resumeAfterInterruptionWithRetries()
+                            }
                         }
                     }
                 @unknown default:
@@ -4072,10 +4135,13 @@ final class MediaManager {
     }
 
     func pause() {
+        playbackIntentGeneration &+= 1
         pausePlayback(clearInterruptionIntent: true)
     }
 
     private func pausePlayback(clearInterruptionIntent: Bool) {
+        audioPlayerPausedDebounceTask?.cancel()
+        audioPlayerPausedDebounceTask = nil
         if clearInterruptionIntent {
             userDidPause = true
             pausedByOutputDisconnect = false
@@ -4168,6 +4234,8 @@ final class MediaManager {
         shouldResumeAfterInterruption = false
         interruptionResumeTask?.cancel()
         interruptionResumeTask = nil
+        audioPlayerPausedDebounceTask?.cancel()
+        audioPlayerPausedDebounceTask = nil
         pendingAutoDiscoverTask?.cancel()
         pendingAutoDiscoverTask = nil
         bluetoothTakeoverTask?.cancel()
@@ -5044,8 +5112,11 @@ final class MediaManager {
             return
         }
         if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
-            Task { @MainActor [weak self] in
+            pendingAutoDiscoverTask?.cancel()
+            pendingAutoDiscoverTask = Task { @MainActor [weak self] in
+                defer { self?.pendingAutoDiscoverTask = nil }
                 let handled = await DiscoverQueueService.shared.playPreviousDiscoverItem()
+                guard !Task.isCancelled else { return }
                 if !handled {
                     self?.seek(to: 0)
                 }
@@ -5228,6 +5299,13 @@ final class MediaManager {
         releaseTags: [String]? = nil
     ) -> Bool {
         var entry = customMetadataByPath[relativePath] ?? CustomTrackMetadata()
+        if source == "Whisper + LRCLIB Match",
+           (entry.userEditedAt != nil
+                || entry.metadataVerifiedByCatalog == true
+                || !(entry.releaseTags?.isEmpty ?? true)
+                || SongIdentificationService.isUnreleasedFolder(relativePath: relativePath)) {
+            return false
+        }
         if !forceOverwriteVerified && (entry.isArtistVerified == true || entry.metadataVerifiedByCatalog == true || entry.userEditedAt != nil) {
             let existingArtist = entry.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let existingTitle = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -5239,9 +5317,11 @@ final class MediaManager {
                 return false
             }
         }
+        let previousItem = items.first(where: { $0.relativePath == relativePath })
+        let previousMeta = previousItem.map { resolvedTitleAndRawArtist(for: $0) }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        let blockedUploader = (source == "On-File Audio Match") && ArtistDatabase.looksLikeUploaderChannel(rawArtist)
+        let blockedUploader = (source == "On-File Audio Match") && ArtistDatabase.isExactKnownChannel(rawArtist)
         let hasKnownArtist = !ArtistDatabase.isUnknownArtistPlaceholder(rawArtist)
             && !ArtistDatabase.isJunkArtistString(rawArtist)
             && !blockedUploader
@@ -5252,7 +5332,9 @@ final class MediaManager {
         entry.artist = cleanArtist
         if let cleanArtist, !cleanArtist.isEmpty {
             entry.verifiedArtist = cleanArtist
-            entry.isArtistVerified = (source != "On-File Audio Match")
+            let hasEmbeddedArtist = !(artistsByPath[relativePath]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let isCatalogArtist = ArtistDatabase.lookup(cleanArtist) != nil
+            entry.isArtistVerified = (source != "On-File Audio Match") || isCatalogArtist || hasEmbeddedArtist
         } else {
             entry.verifiedArtist = nil
             entry.isArtistVerified = false
@@ -5283,6 +5365,16 @@ final class MediaManager {
         }
         customMetadataByPath[relativePath] = entry
 
+        if let cleanArtist, !cleanArtist.isEmpty {
+            ListeningWrappedService.shared.reattributeTrack(
+                relativePath: relativePath,
+                oldTrackTitle: previousMeta?.title ?? cleanTitle,
+                newTrackTitle: cleanTitle,
+                toVerifiedArtist: cleanArtist,
+                genre: entry.genre
+            )
+        }
+
         if let idx = items.firstIndex(where: { $0.relativePath == relativePath }) {
             items[idx].metadataTitle = cleanTitle
             items[idx].artist = cleanArtist
@@ -5293,6 +5385,9 @@ final class MediaManager {
             if currentItem?.relativePath == relativePath {
                 currentItem = items[idx]
                 updateNowPlayingInfo(for: items[idx])
+                if isPlaying {
+                    syncWrappedSessionStart(for: items[idx])
+                }
             }
         }
         saveLibraryState()
@@ -7001,9 +7096,31 @@ final class MediaManager {
         var protected = Set<String>()
         if let cur = currentItem?.relativePath { protected.insert(cur) }
         if let restore = pendingRestoreRelativePath { protected.insert(restore) }
-        if Thread.isMainThread,
-           let idActive = MainActor.assumeIsolated({ SongIdentificationService.shared.activePath }) {
-            protected.insert(idActive)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                if let idActive = SongIdentificationService.shared.activePath {
+                    protected.insert(idActive)
+                }
+                if let aiActive = WholeSongAIService.shared.activeTrackPath {
+                    protected.insert(aiActive)
+                }
+                for localPath in DiscoverQueueService.shared.items.compactMap(\.localRelativePath) {
+                    protected.insert(localPath)
+                }
+                let groupVideoIDs = Set(
+                    GroupPlaylistService.shared.groups
+                        .flatMap(\.tracks)
+                        .compactMap(\.youtubeVideoID)
+                        .filter { !$0.isEmpty }
+                )
+                if !groupVideoIDs.isEmpty {
+                    for item in items {
+                        if let vid = sourceVideoID(for: item), groupVideoIDs.contains(vid) {
+                            protected.insert(item.relativePath)
+                        }
+                    }
+                }
+            }
         }
         for path in upNextPaths { protected.insert(path) }
         for path in manualQueuePaths { protected.insert(path) }
@@ -7483,7 +7600,16 @@ final class MediaManager {
 
         do {
             let count = try ZipExtractor.extract(archiveURL: file.fileURL, to: destURL)
-            loadLocalFiles()
+            let alreadyEnqueued = reloadLocalFiles()
+            let prefix = relFolder + "/"
+            let extractedMedia = items.filter { item in
+                !item.isHLS
+                    && (item.relativePath == relFolder || item.relativePath.hasPrefix(prefix))
+                    && !alreadyEnqueued.contains(item.relativePath)
+            }
+            for (idx, mediaItem) in extractedMedia.enumerated() {
+                markAIAnalysisPendingIfNeeded(for: mediaItem, flushState: idx == extractedMedia.count - 1)
+            }
             statusMessage = "Extracted \(count) \(count == 1 ? "file" : "files") to \(destURL.lastPathComponent)"
             return relFolder
         } catch {
@@ -8016,6 +8142,7 @@ final class MediaManager {
         Task { @MainActor in
             WholeSongAIService.shared.rekeyPath(from: oldPath, to: newPath)
             SongIdentificationService.shared.rekeyPath(from: oldPath, to: newPath)
+            ListeningWrappedService.shared.rekeyPath(from: oldPath, to: newPath)
         }
         saveLibraryState()
     }
@@ -8219,7 +8346,7 @@ final class MediaManager {
     private func attachTimeObserver(to player: AVPlayer, playerItem: AVPlayerItem) {
         // Streams: only the link's own length is exact enough. Saved files: `duration` was just read by FFmpeg.
         let knownDuration = remoteStreamSourceURL == nil ? duration : Self.streamLinkDuration(remoteStreamSourceURL)
-        let interval = CMTime(seconds: 0.05, preferredTimescale: 600)
+        let interval = CMTime(seconds: isInBackground ? 0.5 : 0.05, preferredTimescale: 600)
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak player] time in
             guard let self, let player, self.player === player else { return }
             let elapsed = CMTimeGetSeconds(time)
@@ -8634,6 +8761,9 @@ final class MediaManager {
         let isBufferingRemoteAtStart = item.relativePath.hasPrefix("__remote__/")
             && !hasObservedPlaybackAdvance
             && currentTime <= 0.05
+        let effectiveRate = (isPlaying && !isBufferingRemoteAtStart && !isAudioInterrupted && playerIsRunning != false)
+            ? Double(playbackRate)
+            : 0.0
         NowPlayingManager.updateNowPlayingInfo(
             title: resolvedTitle,
             artist: resolvedArtist,
@@ -8641,7 +8771,7 @@ final class MediaManager {
             duration: duration,
             elapsed: isScrubbing ? currentTime : livePlaybackTimeNow(),
             artworkImage: thumbnails[item.relativePath],
-            playbackRate: (isPlaying && !isBufferingRemoteAtStart) ? Double(playbackRate) : 0.0,
+            playbackRate: effectiveRate,
             mediaType: item.isVideo ? .movie : .music,
             isFavorite: isFavorite(item),
             queueIndex: queueIdx,
@@ -9045,7 +9175,7 @@ final class MediaManager {
                     }
                     guard !ArtistDatabase.isUnknownArtistPlaceholder(metadata.artist),
                           !ArtistDatabase.isJunkArtistString(metadata.artist),
-                          !ArtistDatabase.looksLikeUploaderChannel(metadata.artist) else {
+                          !ArtistDatabase.isExactKnownChannel(metadata.artist) else {
                         return nil
                     }
                     return metadata.artist

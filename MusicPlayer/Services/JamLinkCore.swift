@@ -291,9 +291,9 @@ final class JamLinkCore {
     }
 
     /// This phone's own addresses, and any its router handed out. Call again whenever the network changes.
-    func setLocalEndpoints(_ endpoints: [JamEndpoint], now: TimeInterval) {
+    func setLocalEndpoints(_ endpoints: [JamEndpoint], now: TimeInterval, force: Bool = false) {
         self.now = now
-        guard endpoints != localEndpoints else { return }
+        guard force || endpoints != localEndpoints else { return }
         localEndpoints = endpoints
         seenAs.removeAll()
         refreshOwnEntry()
@@ -642,12 +642,15 @@ final class JamLinkCore {
 
         var budget = Self.resendBatch
         for (source, log) in logs {
-            var seq = (theirs[source] ?? 0) + 1
+            let theirHave = theirs[source] ?? 0
+            guard theirHave < log.have else { continue }
+            var seq = theirHave + 1
             while seq <= log.have, budget > 0 {
                 let wanted = MessageKey(origin: source, seq: seq)
                 if now - (peers[sender]!.resent[wanted] ?? -1) >= Self.resendAfter {
                     budget -= sendMessage(origin: source, seq: seq, body: log.messages[Int(seq) - 1], to: sender)
                 }
+                if seq == .max { break }
                 seq += 1
             }
         }

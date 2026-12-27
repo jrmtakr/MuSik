@@ -114,6 +114,9 @@ struct GroupPlaylistEventPayload: Codable, Hashable, Identifiable {
     var messages: [GroupPlaylistMessage]?
     var removedTrackTimestamps: [UUID: TimeInterval]?
     var members: [String]?
+    var nameUpdatedAt: TimeInterval?
+    var nameUpdatedBy: String?
+    var memberNamesBySenderID: [String: String]?
 }
 
 /// Compact wire envelope sent over Messages (or `.musegroup` file for large playlists).
@@ -304,6 +307,7 @@ struct GroupPlaylist: Identifiable, Hashable, Codable {
     var outgoingSequence: Int = 0
     var lastSequenceBySender: [String: Int] = [:]
     var isOutOfSync: Bool = false
+    var needsFullSnapshot: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -323,6 +327,7 @@ struct GroupPlaylist: Identifiable, Hashable, Codable {
         case outgoingSequence
         case lastSequenceBySender
         case isOutOfSync
+        case needsFullSnapshot
     }
 
     init(
@@ -342,7 +347,8 @@ struct GroupPlaylist: Identifiable, Hashable, Codable {
         pendingOutbox: [GroupPlaylistEventPayload] = [],
         outgoingSequence: Int = 0,
         lastSequenceBySender: [String: Int] = [:],
-        isOutOfSync: Bool = false
+        isOutOfSync: Bool = false,
+        needsFullSnapshot: Bool = false
     ) {
         self.id = id
         self.code = code
@@ -361,6 +367,7 @@ struct GroupPlaylist: Identifiable, Hashable, Codable {
         self.outgoingSequence = outgoingSequence
         self.lastSequenceBySender = lastSequenceBySender
         self.isOutOfSync = isOutOfSync
+        self.needsFullSnapshot = needsFullSnapshot
     }
 
     init(from decoder: Decoder) throws {
@@ -382,6 +389,7 @@ struct GroupPlaylist: Identifiable, Hashable, Codable {
         outgoingSequence = try c.decodeIfPresent(Int.self, forKey: .outgoingSequence) ?? 0
         lastSequenceBySender = try c.decodeIfPresent([String: Int].self, forKey: .lastSequenceBySender) ?? [:]
         isOutOfSync = try c.decodeIfPresent(Bool.self, forKey: .isOutOfSync) ?? false
+        needsFullSnapshot = try c.decodeIfPresent(Bool.self, forKey: .needsFullSnapshot) ?? false
     }
 
     var sortedMessages: [GroupPlaylistMessage] {
@@ -934,7 +942,7 @@ final class GroupPlaylistService {
         let sender = normalizedSenderName
         let nextSeq = group.outgoingSequence + 1
 
-        let generatesSnapshot = includeFullSnapshot || group.pendingOutbox.isEmpty
+        let generatesSnapshot = includeFullSnapshot || group.needsFullSnapshot || group.pendingOutbox.isEmpty
         let events: [GroupPlaylistEventPayload]
         if generatesSnapshot {
             let snapshot = GroupPlaylistEventPayload(
@@ -947,7 +955,10 @@ final class GroupPlaylistService {
                 tracks: group.tracks,
                 messages: Array(group.messages.suffix(80)),
                 removedTrackTimestamps: group.removedTrackTimestamps,
-                members: group.knownMembers
+                members: group.knownMembers,
+                nameUpdatedAt: group.nameUpdatedAt,
+                nameUpdatedBy: group.nameUpdatedBy,
+                memberNamesBySenderID: group.memberNamesBySenderID
             )
             events = [snapshot]
         } else {
@@ -966,7 +977,7 @@ final class GroupPlaylistService {
         )
         guard let token = GroupSyncCodec.encode(envelope) else { return nil }
 
-        let summary = humanSummary(for: events, group: group, includeFullSnapshot: includeFullSnapshot)
+        let summary = humanSummary(for: events, group: group, includeFullSnapshot: includeFullSnapshot || group.needsFullSnapshot)
         let messageText = "\(summary)\n\(token)"
         let isLarge = messageText.count > GroupSyncCodec.smsSafeCharacterLimit
         let fileURL: URL? = isLarge ? writeSyncFile(envelope: envelope, groupName: group.name) : nil
@@ -988,6 +999,9 @@ final class GroupPlaylistService {
         groups[idx].pendingOutbox.removeAll { sentSet.contains($0.id) }
         if clearOutOfSync {
             groups[idx].isOutOfSync = false
+        }
+        if clearOutOfSync || groups[idx].pendingOutbox.isEmpty {
+            groups[idx].needsFullSnapshot = false
         }
         groups[idx].outgoingSequence += 1
         groups[idx].lastSyncedAt = .now
@@ -1014,16 +1028,27 @@ final class GroupPlaylistService {
         var appliedCount = 0
         var touchedIDs: [UUID] = []
         var touchedNames: [String] = []
+        var appliedTokens: [String] = []
 
         for token in tokens {
             guard let envelope = GroupSyncCodec.decode(token: token) else { continue }
             if let group = applyEnvelope(envelope) {
                 appliedCount += 1
+                appliedTokens.append(token)
                 if !touchedIDs.contains(group.id) {
                     touchedIDs.append(group.id)
                     touchedNames.append(group.name)
                 }
             }
+        }
+        if appliedCount > 0 && !saveGroups() {
+            spoolPendingSyncTokens(appliedTokens)
+            return GroupSyncIngestResult(
+                appliedCount: 0,
+                groupIDs: touchedIDs,
+                groupNames: touchedNames,
+                spooledOffline: true
+            )
         }
         return GroupSyncIngestResult(
             appliedCount: appliedCount,
@@ -1070,14 +1095,19 @@ final class GroupPlaylistService {
         guard let spooled = d.stringArray(forKey: Self.pendingTokensSpoolKey), !spooled.isEmpty else { return 0 }
         if !groupsFile.isLoaded { loadGroups() }
         guard groupsFile.isLoaded else { return 0 }
-        d.removeObject(forKey: Self.pendingTokensSpoolKey)
         var applied = 0
         for token in spooled {
             if let envelope = GroupSyncCodec.decode(token: token), applyEnvelope(envelope) != nil {
                 applied += 1
             }
         }
-        return applied
+        if saveGroups() {
+            d.removeObject(forKey: Self.pendingTokensSpoolKey)
+            return applied
+        } else {
+            spoolPendingSyncTokens(spooled)
+            return 0
+        }
     }
 
     private func spoolPendingSyncTokens(_ tokens: [String]) {
@@ -1116,12 +1146,19 @@ final class GroupPlaylistService {
         }
 
         let hasSnapshot = envelope.events.contains { $0.kind == .snapshot }
+        let hadAllEventsBefore: Bool = {
+            guard let idx = groups.firstIndex(where: { $0.id == groupID }) else { return false }
+            let applied = Set(groups[idx].appliedEventIDs)
+            return !envelope.events.isEmpty && envelope.events.allSatisfy { applied.contains($0.id) }
+        }()
         if let idx = groups.firstIndex(where: { $0.id == groupID }),
            envelope.senderID != deviceSenderID,
            envelope.seq > 0 {
             let lastSeq = groups[idx].lastSequenceBySender[envelope.senderID] ?? 0
-            if !hasSnapshot && lastSeq > 0 && envelope.seq > lastSeq + 1 {
-                groups[idx].isOutOfSync = true
+            if !hasSnapshot && !hadAllEventsBefore && envelope.seq > lastSeq {
+                if (lastSeq > 0 && envelope.seq > lastSeq + 1) || (lastSeq == 0 && envelope.seq > 1) {
+                    groups[idx].isOutOfSync = true
+                }
             }
             groups[idx].lastSequenceBySender[envelope.senderID] = max(lastSeq, envelope.seq)
         }
@@ -1133,12 +1170,6 @@ final class GroupPlaylistService {
         if let idx = groups.firstIndex(where: { $0.id == groupID }) {
             if hasSnapshot {
                 groups[idx].isOutOfSync = false
-            } else if !envelope.digest.isEmpty,
-                      envelope.senderID != deviceSenderID,
-                      groups[idx].pendingOutbox.isEmpty,
-                      groups[idx].stateDigest != envelope.digest {
-                // Only flag mismatch if we have no unsent local edits of our own.
-                groups[idx].isOutOfSync = true
             }
             groups[idx].lastSyncedAt = .now
             saveGroups()
@@ -1235,8 +1266,9 @@ final class GroupPlaylistService {
         if !event.senderID.isEmpty, !cleanMember.isEmpty {
             groups[idx].memberNamesBySenderID[event.senderID] = cleanMember
             rebuildKnownMembers(at: idx, extraNames: [])
-        } else if !cleanMember.isEmpty && !groups[idx].knownMembers.contains(cleanMember) {
+        } else if !cleanMember.isEmpty && !groups[idx].knownMembers.contains(where: { $0.caseInsensitiveCompare(cleanMember) == .orderedSame }) {
             groups[idx].knownMembers.append(cleanMember)
+            groups[idx].knownMembers.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         }
 
         switch event.kind {
@@ -1293,14 +1325,29 @@ final class GroupPlaylistService {
 
         case .snapshot:
             if let title = event.playlistName?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !title.isEmpty,
-               (groups[idx].tracks.isEmpty || event.timestamp > groups[idx].nameUpdatedAt) {
-                groups[idx].name = title
-                groups[idx].nameUpdatedAt = max(groups[idx].nameUpdatedAt, event.timestamp)
-                groups[idx].nameUpdatedBy = event.senderID
+               !title.isEmpty {
+                let remoteTS = event.nameUpdatedAt ?? event.timestamp
+                let remoteBy = event.nameUpdatedBy ?? event.senderID
+                let currentTS = groups[idx].nameUpdatedAt
+                let currentBy = groups[idx].nameUpdatedBy
+                if remoteTS > currentTS || (remoteTS == currentTS && remoteBy >= currentBy) {
+                    groups[idx].name = title
+                    groups[idx].nameUpdatedAt = remoteTS
+                    groups[idx].nameUpdatedBy = remoteBy
+                }
+            }
+            if let remoteMemberMap = event.memberNamesBySenderID {
+                for (sid, name) in remoteMemberMap {
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !sid.isEmpty && !trimmed.isEmpty {
+                        groups[idx].memberNamesBySenderID[sid] = trimmed
+                    }
+                }
             }
             if let remoteMembers = event.members {
                 rebuildKnownMembers(at: idx, extraNames: remoteMembers)
+            } else if event.memberNamesBySenderID != nil {
+                rebuildKnownMembers(at: idx, extraNames: [])
             }
             if let remoteRemoved = event.removedTrackTimestamps {
                 for (tid, ts) in remoteRemoved {
@@ -1351,6 +1398,7 @@ final class GroupPlaylistService {
             groups[idx].pendingOutbox.append(event)
             if groups[idx].pendingOutbox.count > 120 {
                 groups[idx].pendingOutbox.removeFirst(groups[idx].pendingOutbox.count - 120)
+                groups[idx].needsFullSnapshot = true
             }
         }
 
@@ -1361,18 +1409,16 @@ final class GroupPlaylistService {
     private func rebuildKnownMembers(at idx: Int, extraNames: [String]) {
         var result: [String] = []
         var seen: Set<String> = []
-        for name in groups[idx].memberNamesBySenderID.values {
+        let mappedNames = groups[idx].memberNamesBySenderID
+            .sorted { $0.key < $1.key }
+            .map(\.value)
+        for name in mappedNames + extraNames {
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted {
                 result.append(trimmed)
             }
         }
-        for name in extraNames {
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted {
-                result.append(trimmed)
-            }
-        }
+        result.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         if !result.isEmpty {
             groups[idx].knownMembers = result
         }
@@ -1635,9 +1681,10 @@ final class GroupPlaylistService {
         url: LibraryRestore.appLibrary.appSupport.appendingPathComponent("group_playlists.json")
     )
 
-    private func saveGroups() {
+    @discardableResult
+    private func saveGroups() -> Bool {
         if !groupsFile.isLoaded { loadGroups() }
-        groupsFile.save(groups)
+        return groupsFile.save(groups)
     }
 
     private func loadGroups(forceReplace: Bool = false) {

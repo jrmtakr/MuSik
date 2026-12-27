@@ -66,7 +66,10 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
     }
 
     private let lock = NSLock()
+    private let diskQueue = DispatchQueue(label: "com.musicplayer.shazam.disk", qos: .utility)
     private var snapshot: DatabaseSnapshot
+    private var mayOverwriteDisk: Bool = true
+    private var protectedDataObserver: NSObjectProtocol?
     private let dbURL: URL
 
     private init() {
@@ -74,20 +77,56 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
         self.dbURL = supportDir.appendingPathComponent("shazam_fingerprints.json")
         _ = LibraryRestore.recoverAtLaunch
-        if let data = try? Data(contentsOf: dbURL),
-           let decoded = try? JSONDecoder().decode(DatabaseSnapshot.self, from: data) {
-            self.snapshot = decoded
+        if FileManager.default.fileExists(atPath: dbURL.path) {
+            do {
+                let data = try Data(contentsOf: dbURL)
+                if let decoded = try? JSONDecoder().decode(DatabaseSnapshot.self, from: data) {
+                    self.snapshot = decoded
+                    self.mayOverwriteDisk = true
+                } else {
+                    self.snapshot = DatabaseSnapshot()
+                    self.mayOverwriteDisk = data.isEmpty
+                }
+            } catch {
+                self.snapshot = DatabaseSnapshot()
+                self.mayOverwriteDisk = false
+                observeProtectedDataAvailabilityIfNeeded()
+            }
         } else {
             self.snapshot = DatabaseSnapshot()
+            self.mayOverwriteDisk = true
         }
     }
 
-    /// Used after a backup was restored.
+    private func observeProtectedDataAvailabilityIfNeeded() {
+        guard protectedDataObserver == nil else { return }
+        protectedDataObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            if let obs = self.protectedDataObserver {
+                NotificationCenter.default.removeObserver(obs)
+                self.protectedDataObserver = nil
+            }
+            self.reloadFromDisk()
+        }
+    }
+
+    /// Used after a backup was restored or after protected data becomes available.
     func reloadFromDisk() {
+        guard FileManager.default.fileExists(atPath: dbURL.path) else {
+            lock.lock()
+            mayOverwriteDisk = true
+            lock.unlock()
+            return
+        }
         guard let data = try? Data(contentsOf: dbURL),
               let decoded = try? JSONDecoder().decode(DatabaseSnapshot.self, from: data) else { return }
         lock.lock()
         snapshot = decoded
+        mayOverwriteDisk = true
         lock.unlock()
     }
 
@@ -360,9 +399,10 @@ final class ShazamFingerprintEngine: SongRecognitionEngine, @unchecked Sendable 
             }
         }
 
+        guard mayOverwriteDisk else { return }
         let copy = snapshot
         let url = dbURL
-        Task.detached(priority: .utility) {
+        diskQueue.async {
             if let data = try? JSONEncoder().encode(copy) {
                 try? data.write(to: url, options: [.atomic])
             }

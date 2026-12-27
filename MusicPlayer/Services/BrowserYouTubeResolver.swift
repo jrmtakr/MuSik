@@ -798,21 +798,20 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         await pollPlayerResponseFromDOM()
         guard activeResolveContinuation != nil else { return }
         let jsonMeta = pendingJSONResult
-        if !fallbackStreamURLs.isEmpty, let vid = activeVideoID {
-            let expectedDur = jsonMeta?.durationSeconds
-            let filteredFallbacks = fallbackStreamURLs.filter { stream in
-                guard let expectedDur, expectedDur >= 45 else { return true }
-                if let comps = URLComponents(url: stream.url, resolvingAgainstBaseURL: false),
-                   let durStr = comps.queryItems?.first(where: { $0.name.lowercased() == "dur" })?.value,
-                   let urlDur = Double(durStr), urlDur.isFinite, urlDur > 0 {
-                    // Reject short pre-roll ad videoplayback streams (e.g. 5s/15s/30s ads on a 3+ min song).
-                    if urlDur <= 35 && expectedDur >= 60 { return false }
-                    if urlDur < expectedDur * 0.55 { return false }
-                }
-                return true
+        let expectedDur = jsonMeta?.durationSeconds
+        let filteredFallbacks = fallbackStreamURLs.filter { stream in
+            guard let expectedDur, expectedDur >= 45 else { return true }
+            if let comps = URLComponents(url: stream.url, resolvingAgainstBaseURL: false),
+               let durStr = comps.queryItems?.first(where: { $0.name.lowercased() == "dur" })?.value,
+               let urlDur = Double(durStr), urlDur.isFinite, urlDur > 0 {
+                // Reject short pre-roll ad videoplayback streams (e.g. 5s/15s/30s ads on a 3+ min song).
+                if urlDur <= 35 && expectedDur >= 60 { return false }
+                if urlDur < expectedDur * 0.55 { return false }
             }
-            let usableFallbacks = filteredFallbacks.isEmpty ? fallbackStreamURLs : filteredFallbacks
-            var enriched = usableFallbacks.map { stream in
+            return true
+        }
+        if !filteredFallbacks.isEmpty, let vid = activeVideoID {
+            var enriched = filteredFallbacks.map { stream in
                 DetectedBrowserMedia(
                     url: stream.url,
                     pairedAudioURL: stream.pairedAudioURL,
@@ -1041,12 +1040,12 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 "useCred": useCred,
                 "useQueryRange": useQueryRange
             ]
-            let rawDict = (try? await wv.callAsyncJavaScript(
-                fetchChunkJS,
+            let rawDict = await callAsyncJavaScriptWithTimeout(
+                wv,
+                functionBody: fetchChunkJS,
                 arguments: args,
-                in: nil,
-                contentWorld: .page
-            )) as? [String: Any]
+                timeoutSeconds: 22.0
+            )
 
             guard let dict = rawDict else { return nil }
             let ok = dict["ok"] as? Bool ?? false
@@ -1249,17 +1248,61 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         })();
         return res;
         """
-        guard let dict = (try? await wv.callAsyncJavaScript(
-            fetchSingleJS,
+        guard let dict = await callAsyncJavaScriptWithTimeout(
+            wv,
+            functionBody: fetchSingleJS,
             arguments: ["targetUrl": url.absoluteString],
-            in: nil,
-            contentWorld: .page
-        )) as? [String: Any],
+            timeoutSeconds: 22.0
+        ),
               dict["ok"] as? Bool == true,
               let b64 = dict["b64"] as? String else {
             return nil
         }
         return Data(base64Encoded: b64)
+    }
+
+    @MainActor
+    private final class JSContinuationGate {
+        private var continuation: CheckedContinuation<[String: Any]?, Never>?
+
+        init(_ continuation: CheckedContinuation<[String: Any]?, Never>) {
+            self.continuation = continuation
+        }
+
+        func resume(with value: [String: Any]?) {
+            guard let cont = continuation else { return }
+            continuation = nil
+            cont.resume(returning: value)
+        }
+    }
+
+    private func callAsyncJavaScriptWithTimeout(
+        _ webView: WKWebView,
+        functionBody: String,
+        arguments: [String: Any],
+        timeoutSeconds: Double = 22.0
+    ) async -> [String: Any]? {
+        await withCheckedContinuation { continuation in
+            let gate = JSContinuationGate(continuation)
+            let timeoutTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                gate.resume(with: nil)
+            }
+            webView.callAsyncJavaScript(
+                functionBody,
+                arguments: arguments,
+                in: nil,
+                contentWorld: .page
+            ) { result in
+                timeoutTask.cancel()
+                switch result {
+                case .success(let value):
+                    gate.resume(with: value as? [String: Any])
+                case .failure:
+                    gate.resume(with: nil)
+                }
+            }
+        }
     }
 
     // MARK: - WKNavigationDelegate & WKScriptMessageHandler

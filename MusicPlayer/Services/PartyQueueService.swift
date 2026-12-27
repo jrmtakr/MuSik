@@ -164,7 +164,7 @@ private struct PartyQueueEventPayload: Codable {
     let id: UUID
     let senderID: String
     let senderName: String
-    let timestamp: TimeInterval
+    var timestamp: TimeInterval
     let kind: PartyQueueEventKind
     var partyName: String?
     var entry: PartyQueueEntry?
@@ -185,6 +185,7 @@ private struct PartyQueueEventPayload: Codable {
     var remoteAction: JamRemoteAction?
     var seekPosition: Double?
     var targetSenderID: String?
+    var kickedSenderIDs: [String]?
 }
 
 @MainActor
@@ -579,8 +580,15 @@ final class PartyQueueService {
         )
         applyEvent(evt, serverTime: nil, toPartyID: partyID)
         publishEvent(evt, in: partyID)
-        if link?.partyID == partyID, let id = JamLinkID.make(from: participantID) {
-            link?.driver.remove(id)
+        if let activeDriver = link?.partyID == partyID ? link?.driver : nil,
+           let id = JamLinkID.make(from: participantID) {
+            // Delay transport removal slightly so the reliable `.kickMember` packet can retransmit while
+            // app-level `kickedSenderIDs` already ignores any incoming events from the kicked peer.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.link?.driver === activeDriver else { return }
+                activeDriver.remove(id)
+            }
         }
     }
 
@@ -1168,15 +1176,18 @@ final class PartyQueueService {
                       !MediaManager.shared.isUserPaused,
                       self.activePartyID == partyID,
                       let party = self.parties.first(where: { $0.id == partyID }),
-                      party.isEnded != true,
-                      !party.upNext.isEmpty else {
+                      party.isEnded != true else {
                     return false
                 }
                 // A guest whose song won't load tries again with the host's next message, a few seconds later, instead
-                // of skipping it for everybody.
+                // of skipping it for everybody — even when `upNext` is empty.
                 guard self.isHost(of: partyID) else {
                     self.lastGuestSyncedTrackID = nil
+                    self.dropFriendSong()
                     return true
+                }
+                guard !party.upNext.isEmpty else {
+                    return false
                 }
                 Task { @MainActor [weak self] in
                     _ = await self?.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
@@ -1932,6 +1943,7 @@ final class PartyQueueService {
         liveConnectedPartyID = nil
         linkMonitors.forEach { $0.cancel() }
         linkMonitors = []
+        BackgroundWorkCoordinator.shared.refreshBackgroundState()
     }
 
     /// Knocks on everyone's phone again and asks for anything this phone missed.
@@ -2146,14 +2158,15 @@ final class PartyQueueService {
         guard event.senderID != deviceSenderID else { return }
         var event = event
         // The host's clock and this phone's never agree exactly. Shift the time so both play the same moment.
-        let ahead = event.playbackState == nil ? nil : link?.driver.hostClockOffset()
-        if let hostID = parties.first(where: { $0.id == partyID })?.hostSenderID, event.senderID == hostID, let ahead, abs(ahead) < 120 {
+        let ahead = link?.driver.hostClockOffset()
+        if let hostID = parties.first(where: { $0.id == partyID })?.hostSenderID, event.senderID == hostID, let ahead {
+            event.timestamp -= ahead
             event.playbackState?.updatedAt -= ahead
             if let measuredAt = event.playbackState?.measuredAt { event.playbackState?.measuredAt = measuredAt - ahead }
         } else {
             event.playbackState?.measuredAt = nil
         }
-        applyEvent(event, serverTime: nil, toPartyID: partyID)
+        applyEvent(event, serverTime: nil, toPartyID: partyID, isLiveDelivery: true)
 
         if event.kind == .joinPresence, event.needsSnapshot == true, answersSnapshot(for: event.senderID, partyID: partyID) {
             sendSnapshot(partyID)
@@ -2194,7 +2207,8 @@ final class PartyQueueService {
                 hostSenderID: party.hostSenderID,
                 hostName: party.hostName,
                 guestsCanControlPlayback: party.allowsGuestControls,
-                playbackState: party.livePlayback
+                playbackState: party.livePlayback,
+                kickedSenderIDs: party.kickedSenderIDs
             ),
             in: partyID
         )
@@ -2336,7 +2350,8 @@ final class PartyQueueService {
     private func applyEvent(
         _ event: PartyQueueEventPayload,
         serverTime: TimeInterval?,
-        toPartyID partyID: UUID
+        toPartyID partyID: UUID,
+        isLiveDelivery: Bool = false
     ) {
         guard let idx = parties.firstIndex(where: { $0.id == partyID }) else { return }
         // Ignore all events from kicked members.
@@ -2523,7 +2538,7 @@ final class PartyQueueService {
             if let state = event.playbackState {
                 parties[idx].livePlayback = state
                 let updatedParty = parties[idx]
-                let isFresh = !Self.isStaleTransientEvent(eventTimestamp: event.timestamp, serverTime: serverTime)
+                let isFresh = isLiveDelivery || !Self.isStaleTransientEvent(eventTimestamp: event.timestamp, serverTime: serverTime)
                 if event.senderID != deviceSenderID && activePartyID == partyID && isFresh {
                     if isHost(of: partyID) {
                         if let entry = parties[idx].nowPlayingEntry {
@@ -2558,7 +2573,7 @@ final class PartyQueueService {
         case .remoteCommand:
             guard event.senderID != deviceSenderID,
                   activePartyID == partyID,
-                  !Self.isStaleTransientEvent(eventTimestamp: event.timestamp, serverTime: serverTime),
+                  isLiveDelivery || !Self.isStaleTransientEvent(eventTimestamp: event.timestamp, serverTime: serverTime),
                   isHost(of: partyID),
                   parties[idx].allowsGuestControls,
                   let action = event.remoteAction else { break }
@@ -2603,12 +2618,32 @@ final class PartyQueueService {
                 parties[idx].hostSenderID = hostID
                 parties[idx].hostName = event.hostName
             }
+            if senderIsHost, let remoteKicked = event.kickedSenderIDs, !remoteKicked.isEmpty {
+                var kicked = parties[idx].kickedSenderIDs ?? []
+                for victim in remoteKicked where !kicked.contains(victim) {
+                    kicked.append(victim)
+                    parties[idx].participants?.removeAll { $0.id == victim }
+                }
+                parties[idx].kickedSenderIDs = kicked
+                if kicked.contains(deviceSenderID) {
+                    parties[idx].isEnded = true
+                    if activePartyID == partyID {
+                        activePartyID = nil
+                        hostSyncLoopTask?.cancel()
+                        hostSyncLoopTask = nil
+                        MediaManager.shared.externalQueueNextHandler = nil
+                        MediaManager.shared.externalQueuePreviousHandler = nil
+                    }
+                    if link?.partyID == partyID { stopObservingParty() }
+                    lastSyncError = "Removed from \"\(parties[idx].name)\" by the host."
+                }
+            }
             if let allow = event.guestsCanControlPlayback {
                 parties[idx].guestsCanControlPlayback = allow
             }
             if let title = event.partyName?.trimmingCharacters(in: .whitespacesAndNewlines),
                !title.isEmpty,
-               parties[idx].upNext.isEmpty && parties[idx].nowPlayingEntry == nil {
+               senderIsHost || (parties[idx].upNext.isEmpty && parties[idx].nowPlayingEntry == nil) {
                 parties[idx].name = title
             }
             if let remoteMembers = event.members {
@@ -2626,11 +2661,17 @@ final class PartyQueueService {
                     parties[idx].consumedEntryIDs[id] = max(parties[idx].consumedEntryIDs[id] ?? 0, ts)
                 }
             }
-            if parties[idx].nowPlayingEntry == nil, let remoteNow = event.nowPlayingEntry,
-               parties[idx].removedTimestamps[remoteNow.id] == nil {
+            let remoteStateIsNewer: Bool = {
+                guard let remoteState = event.playbackState else { return false }
+                let currentUpdated = parties[idx].livePlayback?.updatedAt ?? 0
+                return parties[idx].livePlayback == nil || (senderIsHost && remoteState.updatedAt > currentUpdated)
+            }()
+            if let remoteNow = event.nowPlayingEntry,
+               parties[idx].removedTimestamps[remoteNow.id] == nil,
+               parties[idx].nowPlayingEntry == nil || (senderIsHost && (remoteStateIsNewer || event.playbackState == nil)) {
                 parties[idx].nowPlayingEntry = remoteNow
             }
-            if let remoteState = event.playbackState, parties[idx].livePlayback == nil {
+            if remoteStateIsNewer, let remoteState = event.playbackState {
                 parties[idx].livePlayback = remoteState
             }
             if let remoteUpNext = event.upNext {

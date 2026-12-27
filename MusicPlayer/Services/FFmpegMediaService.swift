@@ -191,7 +191,7 @@ enum FFmpegMediaService {
                 }
 
                 // Truncated box extends past actual EOF -> file was cut off mid-download!
-                if offset + boxSize > fileSize {
+                if boxSize > fileSize - offset {
                     return false
                 }
                 if ["ftyp", "moov", "mdat", "free", "skip", "wide", "moof", "sidx", "styp", "meta", "udta"].contains(fourCC) {
@@ -319,7 +319,9 @@ enum FFmpegMediaService {
         guard avformat_find_stream_info(ctx, nil) >= 0 else { return false }
 
         let targetSec = max(1.0, claimedDuration - min(4.0, claimedDuration * 0.12))
-        let targetTS = Int64(targetSec * Double(AV_TIME_BASE))
+        let rawTargetTS = targetSec * Double(AV_TIME_BASE)
+        let clampedTargetTS = rawTargetTS.isFinite ? max(0, min(rawTargetTS, Double(Int64.max / 2))) : 0
+        let targetTS = Int64(clampedTargetTS)
         if av_seek_frame(ctx, -1, targetTS, AVSEEK_FLAG_BACKWARD) < 0 {
             // Some raw streams don't support byte seeking; allow if file already passed MP4 box / stream check.
             return true
@@ -1187,11 +1189,11 @@ enum FFmpegMediaService {
             data.append(Data(bytes: &le, count: 2))
         }
 
-        func writePCMFrame(_ f: UnsafeMutablePointer<AVFrame>) {
-            let sr = max(8000, Int(f.pointee.sample_rate))
+        func writePCMFrame(_ f: UnsafeMutablePointer<AVFrame>) -> Bool {
+            let sr = min(384_000, max(8000, Int(f.pointee.sample_rate)))
             let srcCh = max(1, Int(f.pointee.ch_layout.nb_channels))
             let nSamples = Int(f.pointee.nb_samples)
-            guard nSamples > 0 else { return }
+            guard nSamples > 0 else { return true }
 
             if !wroteHeader {
                 outChannels = min(2, srcCh)
@@ -1211,7 +1213,11 @@ enum FFmpegMediaService {
                 appendLE16(16, into: &header)
                 header.append(contentsOf: [0x64, 0x61, 0x74, 0x61]) // "data"
                 appendLE32(0, into: &header)
-                fh.write(header)
+                do {
+                    try fh.write(contentsOf: header)
+                } catch {
+                    return false
+                }
                 wroteHeader = true
             }
 
@@ -1221,7 +1227,7 @@ enum FFmpegMediaService {
                   srcCh > 0,
                   outChannels > 0,
                   let extData = f.pointee.extended_data,
-                  let rawPlane0 = extData[0] else { return }
+                  let rawPlane0 = extData[0] else { return true }
             let rawPlane1 = (outChannels > 1 && srcCh > 1) ? extData[1] : nil
 
             @inline(__always)
@@ -1316,25 +1322,34 @@ enum FFmpegMediaService {
                     }
                 }
             default:
-                return
+                return true
             }
 
-            outI16.withUnsafeBytes { rawBuf in
-                if let base = rawBuf.baseAddress {
-                    let bytesToWrite = rawBuf.count
-                    fh.write(Data(bytes: base, count: bytesToWrite))
-                    writtenBytes += UInt64(bytesToWrite)
-                    writtenFrames += Int64(count)
+            do {
+                try outI16.withUnsafeBytes { rawBuf in
+                    if let base = rawBuf.baseAddress {
+                        let bytesToWrite = rawBuf.count
+                        try fh.write(contentsOf: Data(bytes: base, count: bytesToWrite))
+                        writtenBytes += UInt64(bytesToWrite)
+                        writtenFrames += Int64(count)
+                    }
                 }
+            } catch {
+                return false
             }
+            return true
         }
 
         while av_read_frame(inputFmtCtx, pkt) >= 0 {
             if pkt.pointee.stream_index == audioStreamIndex {
                 if avcodec_send_packet(allocatedCtx, pkt) >= 0 {
                     while avcodec_receive_frame(allocatedCtx, frame) >= 0 {
-                        writePCMFrame(frame)
+                        let ok = writePCMFrame(frame)
                         av_frame_unref(frame)
+                        if !ok {
+                            av_packet_unref(pkt)
+                            return false
+                        }
                         if writtenFrames >= maxFrames { break }
                     }
                 }
@@ -1345,8 +1360,9 @@ enum FFmpegMediaService {
         // Flush buffered decoder frames.
         if writtenFrames < maxFrames && avcodec_send_packet(allocatedCtx, nil) >= 0 {
             while avcodec_receive_frame(allocatedCtx, frame) >= 0 {
-                writePCMFrame(frame)
+                let ok = writePCMFrame(frame)
                 av_frame_unref(frame)
+                if !ok { return false }
                 if writtenFrames >= maxFrames { break }
             }
         }
@@ -1356,8 +1372,14 @@ enum FFmpegMediaService {
         let safeRiffSize = safeDataBytes &+ 36
         var dSize = Data(); appendLE32(safeDataBytes, into: &dSize)
         var rSize = Data(); appendLE32(safeRiffSize, into: &rSize)
-        try? fh.seek(toOffset: 4); fh.write(rSize)
-        try? fh.seek(toOffset: 40); fh.write(dSize)
+        do {
+            try fh.seek(toOffset: 4)
+            try fh.write(contentsOf: rSize)
+            try fh.seek(toOffset: 40)
+            try fh.write(contentsOf: dSize)
+        } catch {
+            return false
+        }
         succeeded = true
         return true
     }
