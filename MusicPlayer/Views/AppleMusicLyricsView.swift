@@ -1038,6 +1038,23 @@ struct AppleMusicLyricsView: View {
 }
 
 
+enum LyricsClock {
+    /// Drift larger than this is a seek, stall or real slip and is applied at once.
+    static let snapThresholdSeconds = 0.15
+
+    static func anchor(predicted: Double, reported: Double) -> Double {
+        let drift = reported - predicted
+        if abs(drift) >= snapThresholdSeconds { return reported }
+        return predicted + drift * 0.2
+    }
+
+    /// The clock is re-anchored to the player about five times a second, or at once on a jump. (It runs on its
+    /// own for at most 0.25 s between anchors.)
+    static func needsReanchor(sinceLast: Double, predicted: Double, reported: Double) -> Bool {
+        sinceLast >= 0.2 || abs(reported - predicted) >= snapThresholdSeconds
+    }
+}
+
 /// Bridges Apple's built-in on-device iOS 18 Translation framework safely so older iOS versions stay untouched.
 private struct LyricsTranslationBridgeModifier: ViewModifier {
     let isEnabled: Bool
