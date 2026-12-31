@@ -5171,13 +5171,22 @@ final class MediaManager {
         }
 
         let artworkURL = track.artworkURLString.flatMap(URL.init(string:))
-        preparePendingRemoteTrack(
-            title: track.title,
-            artist: track.artist.isEmpty ? nil : track.artist,
-            artworkURL: artworkURL,
-            durationSeconds: track.durationSeconds,
-            keepExternalQueue: keepExternalQueue
-        )
+        let stagePending = {
+            MainActor.assumeIsolated {
+                self.preparePendingRemoteTrack(
+                    title: track.title,
+                    artist: track.artist.isEmpty ? nil : track.artist,
+                    artworkURL: artworkURL,
+                    durationSeconds: track.durationSeconds,
+                    keepExternalQueue: keepExternalQueue
+                )
+            }
+        }
+        if Thread.isMainThread {
+            stagePending()
+        } else {
+            DispatchQueue.main.sync(execute: stagePending)
+        }
         let intentGen = playbackIntentGeneration
         queuedRemoteResolveTask?.cancel()
         queuedRemoteResolveTask = Task { @MainActor [weak self] in
@@ -7358,7 +7367,7 @@ final class MediaManager {
             return
         }
         if let queued = popNextQueuedItem() {
-            play(queued)
+            playPoppedQueueEntry(queued, keepExternalQueue: false, fromDiscoverQueue: false)
             return
         }
         if let recent = recentItems.first ?? items.first {
