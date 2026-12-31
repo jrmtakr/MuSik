@@ -199,7 +199,7 @@ final class JamPlaybackTests: XCTestCase {
     func testJamSongsStayOutOfTheAppsHistory() {
         let media = MediaManager.shared
         let before = media.listeningHistory.count
-        media.externalQueueNextHandler = { true }
+        media.externalQueueNextHandler = { _ in true }
         media.isPlayingJam = true
         media.recordListeningHistory(title: "Jam only \(UUID())", artist: "Somebody")
         XCTAssertEqual(media.listeningHistory.count, before)

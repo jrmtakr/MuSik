@@ -701,11 +701,14 @@ final class CollabQueueTests: XCTestCase {
         XCTAssertEqual(groups.resolvedAdder(for: localTrack, in: groups.groups[idx]).label, "Added by You")
 
         let remoteTrack = GroupPlaylistTrack(
+            id: UUID(),
             title: "Friend Song",
             artist: "MF DOOM",
+            youtubeVideoID: nil,
+            durationSeconds: nil,
             addedBy: "Sam",
-            addedBySenderID: "remote-sam-id",
-            addedAt: localTrack.addedAt + 120
+            addedAt: localTrack.addedAt + 120,
+            addedBySenderID: "remote-sam-id"
         )
         groups.groups[idx].tracks.append(remoteTrack)
         groups.groups[idx].unseenTrackIDs.append(remoteTrack.id)
@@ -722,42 +725,35 @@ final class CollabQueueTests: XCTestCase {
     }
 
     func testLocalLyricsCacheKeyIsStableAcrossDurationAndTitleDrift() {
-        let baseURL = URL(fileURLWithPath: "/tmp/ThatsThat.m4a")
         let coldLaunch = MediaItem(
             id: UUID(),
-            fileURL: baseURL,
-            relativePath: "MF DOOM/ThatsThat.m4a",
+            name: "That's That",
             fileName: "ThatsThat.m4a",
-            isVideo: false,
+            relativePath: "MF DOOM/ThatsThat.m4a",
             fileSize: 4_000_000,
-            modifiedAt: Date(),
+            durationSeconds: nil,
             metadataTitle: "That's That",
-            artist: "MF DOOM",
-            durationSeconds: nil
+            artist: "MF DOOM"
         )
         let probed = MediaItem(
             id: UUID(),
-            fileURL: baseURL,
-            relativePath: "MF DOOM/ThatsThat.m4a",
+            name: "That's That",
             fileName: "ThatsThat.m4a",
-            isVideo: false,
+            relativePath: "MF DOOM/ThatsThat.m4a",
             fileSize: 4_000_000,
-            modifiedAt: Date(),
+            durationSeconds: 135.4,
             metadataTitle: "That’s That",
-            artist: "MF DOOM",
-            durationSeconds: 135.4
+            artist: "MF DOOM"
         )
         let jittered = MediaItem(
             id: UUID(),
-            fileURL: baseURL,
-            relativePath: "MF DOOM/ThatsThat.m4a",
+            name: "That's That",
             fileName: "ThatsThat.m4a",
-            isVideo: false,
+            relativePath: "MF DOOM/ThatsThat.m4a",
             fileSize: 4_000_000,
-            modifiedAt: Date(),
+            durationSeconds: 136.1,
             metadataTitle: "That's That",
-            artist: "MF DOOM",
-            durationSeconds: 136.1
+            artist: "MF DOOM"
         )
         let k1 = SyncedLyricsService.shared.cacheKey(for: coldLaunch)
         let k2 = SyncedLyricsService.shared.cacheKey(for: probed)
