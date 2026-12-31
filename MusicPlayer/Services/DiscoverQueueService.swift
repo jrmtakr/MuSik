@@ -194,6 +194,7 @@ final class DiscoverQueueService {
     @ObservationIgnored private var pendingHistorySaveTask: Task<Void, Never>?
     @ObservationIgnored private var mayOverwriteHistoryDisk = true
     @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
+    @ObservationIgnored private var networkPathObserver: NSObjectProtocol?
 
     private static var historyFileURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -212,6 +213,17 @@ final class DiscoverQueueService {
         Self.syncModeBox.setAutoPlayEnabled(initialEnabled)
         isInitializing = false
         loadPlayedHistoryFromDisk()
+        networkPathObserver = NotificationCenter.default.addObserver(
+            forName: NetworkStatus.pathDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.prefetchedStreams.removeAll()
+                self.scheduleDeferredPrefetch(afterSeconds: 0.6)
+            }
+        }
     }
 
     // MARK: - Queue Source Switching (Personal Queue / Playlist <-> Discover Queue)
@@ -654,7 +666,8 @@ final class DiscoverQueueService {
         _ discoverItem: DiscoverQueueItem,
         userTapped: Bool = false,
         autoAdvanceOnFailure: Bool = true,
-        reseedDiscoverQueue: Bool = false
+        reseedDiscoverQueue: Bool = false,
+        allowDuringInterruption: Bool = false
     ) async -> Bool {
         guard userTapped || !isResolvingPlayback else { return false }
         let shouldReseed = reseedDiscoverQueue || discoverItem.reseedDiscoverQueueOnPlay
@@ -718,6 +731,7 @@ final class DiscoverQueueService {
                 artworkURL: discoverItem.artworkURL,
                 expectedDurationSeconds: discoverItem.durationSeconds,
                 fromDiscoverQueue: !shouldReseed,
+                allowDuringInterruption: allowDuringInterruption,
                 onTerminalFailure: { [weak self] in
                     guard let self, !MediaManager.shared.isUserPaused else { return true }
                     if self.isPlayingFromDiscoverQueue || (!userTapped && self.isAutoPlayEnabled) {
@@ -763,7 +777,7 @@ final class DiscoverQueueService {
         guard generation == playRequestGeneration,
               !Task.isCancelled,
               mm.playbackIntentGeneration == startIntentGen else { return false }
-        if (!userTapped && mm.isUserPaused) || mm.isAudioInterrupted { return false }
+        if (!userTapped && mm.isUserPaused) || (!allowDuringInterruption && mm.isAudioInterrupted) { return false }
 
         var orderedCandidates = Self.prioritizedPlayableStreams(
             from: resolved?.streams ?? [],
@@ -782,7 +796,7 @@ final class DiscoverQueueService {
         guard generation == playRequestGeneration,
               !Task.isCancelled,
               mm.playbackIntentGeneration == startIntentGen else { return false }
-        if (!userTapped && mm.isUserPaused) || mm.isAudioInterrupted { return false }
+        if (!userTapped && mm.isUserPaused) || (!allowDuringInterruption && mm.isAudioInterrupted) { return false }
 
         guard let stream = orderedCandidates.first else {
             recordPlayedDiscoverItem(discoverItem)
@@ -1195,18 +1209,24 @@ final class DiscoverQueueService {
         prefetchedStreams = prefetchedStreams.filter {
             Self.prefetchIsUsable(cachedAt: $0.value.at, cachedPathGeneration: $0.value.pathGen, currentPathGeneration: currentGen)
         }
-        guard !isResolvingPlayback else { return }
+        if isResolvingPlayback {
+            scheduleDeferredPrefetch(afterSeconds: 1.5)
+            return
+        }
         let info = ProcessInfo.processInfo
+        guard info.thermalState != .critical else { return }
         let importingOnCellular = PlaylistImportManager.shared.hasActiveBackgroundWork && NetworkStatus.shared.isOnCellular
-        guard LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
+        let fullPrefetchAllowed = LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
             thermalState: info.thermalState,
             lowPowerModeEnabled: info.isLowPowerModeEnabled,
             isImportingOnCellular: importingOnCellular
-        ) else {
-            return
-        }
+        )
+        // Always allow at least 1 next-track pre-warm even in Low Power Mode / .serious thermal state
+        // (skipping only 160 KB opening bytes when Low Data Mode `isConstrained` is active).
+        let maxPrefetchCount = fullPrefetchAllowed ? 4 : 1
+        let maxOpeningCount = fullPrefetchAllowed ? 2 : 1
         let library = MediaManager.shared.items
-        let upcoming = Array(visibleItems.prefix(4)).filter { item in
+        let upcoming = Array(visibleItems.prefix(maxPrefetchCount)).filter { item in
             if findCachedLocalMatch(for: item, in: library) != nil { return false }
             if let vid = item.videoID, !vid.isEmpty {
                 return prefetchedStreams[vid] == nil
@@ -1214,18 +1234,20 @@ final class DiscoverQueueService {
             return true
         }
         guard !upcoming.isEmpty else { return }
-        let allowOpeningBuffer = !NetworkStatus.shared.isConstrained && !info.isLowPowerModeEnabled
+        let allowOpeningBuffer = !NetworkStatus.shared.isConstrained
         prefetchTask?.cancel()
         prefetchTask = Task { [weak self] in
             for (offset, item) in upcoming.enumerated() {
                 guard !Task.isCancelled else { break }
                 let proc = ProcessInfo.processInfo
+                guard proc.thermalState != .critical else { break }
                 let cellularImport = PlaylistImportManager.shared.hasActiveBackgroundWork && NetworkStatus.shared.isOnCellular
-                guard LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
+                let loopFullAllowed = LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
                     thermalState: proc.thermalState,
                     lowPowerModeEnabled: proc.isLowPowerModeEnabled,
                     isImportingOnCellular: cellularImport
-                ) else {
+                )
+                if !loopFullAllowed && offset >= 1 {
                     break
                 }
                 let pathGenBefore = NetworkStatus.shared.pathGeneration
@@ -1261,7 +1283,7 @@ final class DiscoverQueueService {
                 DebugLogBuffer.shared.append("MJRM discover ready: \(item.title)")
 
                 // Warm only the opening ~160 KB (~6-8s of audio) in RAM — zero disk writes, zero saved songs.
-                if allowOpeningBuffer, offset < 2, item.kind != .video {
+                if allowOpeningBuffer, !NetworkStatus.shared.isConstrained, offset < maxOpeningCount, item.kind != .video {
                     let audioStreams = Self.prioritizedPlayableStreams(from: result.streams, preferVideo: false)
                     if let nextAudio = audioStreams.first(where: {
                         LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(
@@ -1273,7 +1295,8 @@ final class DiscoverQueueService {
                         await LocalMediaCacheProxy.prepareOpening(
                             of: nextAudio.url,
                             headers: nextAudio.customHeaders,
-                            bytes: JamSongs.openingBytes
+                            bytes: JamSongs.openingBytes,
+                            imminent: offset == 0
                         )
                     }
                 }
@@ -1389,8 +1412,15 @@ final class DiscoverQueueService {
             insertPlayNextPreservingTapOrder(local, sequence: nextPlayNextSequence())
             return
         }
-        mm.statusMessage = "Playing Next: \(discoverItem.title)"
-        cacheOffline(discoverItem, downloader: downloader, playNextWhenSaved: true)
+        mm.addRemoteToQueue(
+            title: discoverItem.title,
+            artist: discoverItem.artist,
+            videoID: discoverItem.videoID,
+            artworkURLString: discoverItem.artworkURL?.absoluteString,
+            durationSeconds: discoverItem.durationSeconds,
+            isVideo: discoverItem.kind == .video,
+            playNext: true
+        )
     }
 
     func addToPersonalQueue(_ discoverItem: DiscoverQueueItem, downloader: WebMediaDownloader) {
@@ -1399,8 +1429,15 @@ final class DiscoverQueueService {
             mm.addToQueue(local)
             return
         }
-        mm.statusMessage = "Added to Queue: \(discoverItem.title)"
-        cacheOffline(discoverItem, downloader: downloader, addToQueueWhenSaved: true)
+        mm.addRemoteToQueue(
+            title: discoverItem.title,
+            artist: discoverItem.artist,
+            videoID: discoverItem.videoID,
+            artworkURLString: discoverItem.artworkURL?.absoluteString,
+            durationSeconds: discoverItem.durationSeconds,
+            isVideo: discoverItem.kind == .video,
+            playNext: false
+        )
     }
 
     func cacheOffline(

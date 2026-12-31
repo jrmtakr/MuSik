@@ -10,6 +10,7 @@ private final class ProxyRuntimeState: @unchecked Sendable {
     var storedHeadersByKey: [String: [String: String]] = [:]
     var upstreamFailuresByKey: [String: (statusCode: Int, at: Date)] = [:]
     var prefetchInFlightKeys: Set<String> = []
+    var openingInFlightKeys: Set<String> = []
     /// The first seconds of songs that are likely to play next, in memory only. Oldest first.
     private var openings: [(key: String, opening: LocalMediaCacheProxy.Opening)] = []
 
@@ -141,6 +142,18 @@ private final class ProxyRuntimeState: @unchecked Sendable {
         prefetchInFlightKeys.remove(key)
         lock.unlock()
     }
+
+    func beginOpeningPrefetch(forKey key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return openingInFlightKeys.insert(key).inserted
+    }
+
+    func endOpeningPrefetch(forKey key: String) {
+        lock.lock()
+        openingInFlightKeys.remove(key)
+        lock.unlock()
+    }
 }
 
 @MainActor
@@ -183,6 +196,19 @@ final class LocalMediaCacheProxy {
             waitsForConnectivity: false,
             backgroundNetwork: true
         )
+        return URLSession(configuration: config)
+    }()
+
+    /// Non-`.background` session for imminent next-track openings so iOS does not throttle them on Lock Screen / 5G.
+    private nonisolated static let imminentOpeningSession: URLSession = {
+        let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
+            timeoutRequest: 12,
+            timeoutResource: 60,
+            maxConnections: 2,
+            waitsForConnectivity: false,
+            backgroundNetwork: false
+        )
+        config.networkServiceType = .default
         return URLSession(configuration: config)
     }()
 
@@ -346,18 +372,27 @@ final class LocalMediaCacheProxy {
     }
 
     /// Fetches the start of a stream and keeps it in memory. The rest is fetched only once the song really plays.
-    nonisolated static func prepareOpening(of remoteURL: URL, headers: [String: String]?, bytes: Int) async {
+    nonisolated static func prepareOpening(
+        of remoteURL: URL,
+        headers: [String: String]?,
+        bytes: Int,
+        imminent: Bool = false
+    ) async {
         guard bytes > 0 else { return }
         let scheme = remoteURL.scheme?.lowercased() ?? ""
         guard scheme == "http" || scheme == "https" else { return }
         let key = cacheKey(for: remoteURL.absoluteString)
+        guard runtimeState.opening(forKey: key) == nil, cachedDataURL(for: remoteURL) == nil else { return }
+        guard runtimeState.beginOpeningPrefetch(forKey: key) else { return }
+        defer { runtimeState.endOpeningPrefetch(forKey: key) }
         guard runtimeState.opening(forKey: key) == nil, cachedDataURL(for: remoteURL) == nil else { return }
         var request = URLRequest(url: remoteURL)
         let extra = sanitizedRequestHeaders(headers)
         if !extra.isEmpty { runtimeState.setHeaders(extra, forKey: key) }
         extra.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         request.setValue("bytes=0-\(bytes - 1)", forHTTPHeaderField: "Range")
-        guard let (data, response) = try? await prefetchSession.data(for: request),
+        let session = imminent ? imminentOpeningSession : prefetchSession
+        guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 206,
               let contentRange = parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
               contentRange.start == 0 else { return }

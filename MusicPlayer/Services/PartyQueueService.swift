@@ -993,7 +993,7 @@ final class PartyQueueService {
     }
 
     private func installJamExternalQueueHandlers(for partyID: UUID) {
-        MediaManager.shared.externalQueueNextHandler = { [weak self] in
+        MediaManager.shared.externalQueueNextHandler = { [weak self] _ in
             guard let self,
                   self.activePartyID == partyID,
                   let party = self.parties.first(where: { $0.id == partyID }),
@@ -1814,7 +1814,8 @@ final class PartyQueueService {
     /// A guest's song ended. The host picks the next one, so this phone waits for it instead of playing something of its
     /// own. Without a host in reach, it carries on with the Jam's queue by itself.
     private func songEnded(in partyID: UUID) -> Bool {
-        guard activePartyID == partyID, !isHost(of: partyID), listenOnThisDevice,
+        guard MediaManager.shared.isPlayingJam,
+              activePartyID == partyID, !isHost(of: partyID), listenOnThisDevice,
               let party = parties.first(where: { $0.id == partyID }), party.isEnded != true else { return false }
         let endedID = lastGuestSyncedTrackID
         waitingForSongSince = .now

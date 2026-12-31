@@ -456,7 +456,8 @@ struct PlaySongIntent: AudioPlaybackIntent {
                 item,
                 userTapped: true,
                 autoAdvanceOnFailure: false,
-                reseedDiscoverQueue: true
+                reseedDiscoverQueue: true,
+                allowDuringInterruption: true
             )
         },
         playFromAnywhere: @escaping (String, String) async -> String? = { title, artist in
@@ -506,6 +507,7 @@ struct PlaySongIntent: AudioPlaybackIntent {
         // "Playing" is said only once the song is heard.
         let deadline = startedAt.addingTimeInterval(siriTimeBudgetSeconds)
         let answer = OnlineAnswer()
+        let initialGen = await MainActor.run { MediaManager.shared.playbackIntentGeneration }
         await SiriPlaybackStarter.shared.search {
             var result = OnlineResult.failed
             // A dropped signal on the road often comes back within seconds.
@@ -513,13 +515,23 @@ struct PlaySongIntent: AudioPlaybackIntent {
                 guard Date().timeIntervalSince(startedAt) < 30 else { break }
                 if pause > 0 { try? await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000)) }
                 guard !Task.isCancelled else { return }
+                let currentGen = await MainActor.run { MediaManager.shared.playbackIntentGeneration }
+                if currentGen != initialGen {
+                    result = .pickedSomethingElse
+                    break
+                }
                 result = await playOnline(
-                trimmed, parsed: parsed, searchTracks: searchTracks,
-                playDiscoverItem: playDiscoverItem, playFromAnywhere: playFromAnywhere
-            )
+                    trimmed, parsed: parsed, searchTracks: searchTracks,
+                    playDiscoverItem: playDiscoverItem, playFromAnywhere: playFromAnywhere
+                )
                 if !result.isWorthRetrying { break }
             }
             guard !Task.isCancelled else { return }
+            let finalGen = await MainActor.run { MediaManager.shared.playbackIntentGeneration }
+            if finalGen != initialGen && result.isWorthRetrying {
+                answer.result = .pickedSomethingElse
+                return
+            }
             DebugLogBuffer.shared.append("MJRM Siri song \(result) after \(String(format: "%.1f", Date().timeIntervalSince(startedAt)))s")
             if result.isWorthRetrying {
                 // The listener may be driving, so there is always music, and the app says what it is.
@@ -612,20 +624,23 @@ struct PlaySongIntent: AudioPlaybackIntent {
             return (item, spokenLabel)
         }
 
+        let songsStarted = await MainActor.run { MediaManager.shared.playbackIntentGeneration }
         for candidate in candidateItems {
             guard !Task.isCancelled else { return .failed }
-            let songsStarted = MediaManager.shared.playbackIntentGeneration
+            let alreadyTakenOver = await MainActor.run { MediaManager.shared.playbackIntentGeneration != songsStarted }
+            if alreadyTakenOver { return .pickedSomethingElse }
             if await playDiscoverItem(candidate.item) {
                 return .playing(candidate.spokenLabel)
             }
-            // They opened the app and picked something else while this was loading.
+            // The user picked something else (in-app, Lock Screen, CarPlay, or AirPods) while this was loading.
             let isTakenOver = await MainActor.run {
-                UIApplication.shared.applicationState == .active
-                    && MediaManager.shared.playbackIntentGeneration != songsStarted
+                MediaManager.shared.playbackIntentGeneration != songsStarted
             }
             if isTakenOver { return .pickedSomethingElse }
         }
         guard !Task.isCancelled else { return .failed }
+        let takenOverBeforeFallback = await MainActor.run { MediaManager.shared.playbackIntentGeneration != songsStarted }
+        if takenOverBeforeFallback { return .pickedSomethingElse }
         if let found = await playFromAnywhere(parsed.title, parsed.artist) { return .playing(found) }
         return candidateItems.isEmpty ? .notFound : .failed
     }
@@ -635,7 +650,7 @@ struct PlaySongIntent: AudioPlaybackIntent {
     private static func playFromAnywhere(title: String, artist: String) async -> String? {
         let player = TrendingArtistsService.shared
         let label = artist.isEmpty ? title : "\(title) by \(artist)"
-        if !artist.isEmpty, await player.playArtistTrackAdFree(title: title, artist: artist) { return label }
+        if !artist.isEmpty, await player.playArtistTrackAdFree(title: title, artist: artist, allowDuringInterruption: true) { return label }
         guard !Task.isCancelled else { return nil }
         let query = artist.isEmpty ? title : "\(title) \(artist)"
         var official: [LookupSongMatch] = []
@@ -647,13 +662,13 @@ struct PlaySongIntent: AudioPlaybackIntent {
             onUpdate: { sections = $0 }
         )
         if let song = official.first, !Task.isCancelled,
-           await player.playArtistTrackAdFree(title: song.title, artist: song.artistName) {
+           await player.playArtistTrackAdFree(title: song.title, artist: song.artistName, allowDuringInterruption: true) {
             return "\(song.title) by \(song.artistName)"
         }
         for upload in sections.flatMap(\.uploads).prefix(4) {
             guard !Task.isCancelled else { return nil }
             let (title, artist) = upload.trackLabels
-            if await player.playArtistTrackAdFree(title: title, artist: artist, exactUpload: upload) {
+            if await player.playArtistTrackAdFree(title: title, artist: artist, exactUpload: upload, allowDuringInterruption: true) {
                 return artist.isEmpty ? title : "\(title) by \(artist)"
             }
         }
@@ -1018,25 +1033,73 @@ struct QueueNextSongIntent: AudioPlaybackIntent {
             holder.begin(name: "MuseJRM.QueueNextSongIntent")
             return holder
         }
-        let result = await executeQueueBody(
+        let outcome = await executeQueueBody(
             query: query,
             switchDiscoverVibe: switchDiscoverVibe,
             searchTracks: searchTracks
         )
+        if let prewarmItem = outcome.prewarmItem {
+            await prewarmQueuedTrackBounded(prewarmItem, timeoutSeconds: 4.0)
+        }
         await MainActor.run {
             bgTask.end()
         }
-        return result
+        return outcome.dialog
+    }
+
+    private static func prewarmQueuedTrackBounded(_ item: DiscoverQueueItem, timeoutSeconds: Double) async {
+        guard let vid = item.videoID, !vid.isEmpty,
+              let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)") else {
+            return
+        }
+        let safeDur = TrendingArtistsService.trustworthyExpectedTrackDuration(item.durationSeconds)
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                guard let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                    for: watchURL,
+                    videoID: vid,
+                    titleHint: item.title,
+                    authorHint: item.artist,
+                    durationHint: safeDur,
+                    preferAudio: item.kind != .video
+                ), !resolved.streams.isEmpty else {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                let isConstrained = await MainActor.run { NetworkStatus.shared.isConstrained }
+                guard !isConstrained else { return }
+                let audioStreams = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: false)
+                if let nextAudio = audioStreams.first(where: {
+                    LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(
+                        url: $0.url,
+                        isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false),
+                        isHLS: $0.isHLS
+                    )
+                }) {
+                    await LocalMediaCacheProxy.prepareOpening(
+                        of: nextAudio.url,
+                        headers: nextAudio.customHeaders,
+                        bytes: JamSongs.openingBytes,
+                        imminent: true
+                    )
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+            }
+            _ = await group.next()
+            group.cancelAll()
+        }
     }
 
     private static func executeQueueBody(
         query: String,
         switchDiscoverVibe: Bool,
         searchTracks: (String, Int) async -> [PlaySongIntent.YouTubeSearchHit]
-    ) async -> String {
+    ) async -> (dialog: String, prewarmItem: DiscoverQueueItem?) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return "Tell me which song you want to queue next."
+            return ("Tell me which song you want to queue next.", nil)
         }
         let parsed = SongEntityQuery.parseSpokenQuery(trimmed)
 
@@ -1075,9 +1138,10 @@ struct QueueNextSongIntent: AudioPlaybackIntent {
             return nil
         }
         if let queuedOffline {
-            return switchDiscoverVibe
+            let dialog = switchDiscoverVibe
                 ? "Queued \(queuedOffline) up next, then switching Discover radio to match."
                 : "Queued \(queuedOffline) up next."
+            return (dialog, nil)
         }
 
         // 2. Online YouTube lookup.
@@ -1090,7 +1154,7 @@ struct QueueNextSongIntent: AudioPlaybackIntent {
         }
         let ranked = PlaySongIntent.rankSearchHits(hits, parsedTitle: parsed.title, parsedArtist: parsed.artist)
         guard let top = ranked.first else {
-            return "Couldn't find \"\(trimmed)\" to queue right now."
+            return ("Couldn't find \"\(trimmed)\" to queue right now.", nil)
         }
 
         let cleanTitle = top.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1124,9 +1188,10 @@ struct QueueNextSongIntent: AudioPlaybackIntent {
             }
         }
         let spoken = displayArtist.isEmpty ? displayTitle : "\(displayTitle) by \(displayArtist)"
-        return switchDiscoverVibe
+        let dialog = switchDiscoverVibe
             ? "Queued \(spoken) up next, then switching Discover radio to match."
             : "Queued \(spoken) up next."
+        return (dialog, discoverItem)
     }
 }
 
@@ -1334,6 +1399,7 @@ struct ImportGroupSyncIntent: AppIntent {
     init(messageText: String) { self.messageText = messageText }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        UserDefaults.standard.set(true, forKey: "groupPlaylistAutoSyncSetupDone")
         let result = await MainActor.run {
             GroupPlaylistService.shared.ingestSyncTextFromIntent(messageText)
         }

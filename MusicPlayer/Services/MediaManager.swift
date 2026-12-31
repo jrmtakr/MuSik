@@ -88,7 +88,25 @@ final class MediaManager {
         var listeningHistory: [ListeningHistoryEntry]? = nil
         var lastPlayedAtByPath: [String: Date]? = nil
         var likedStreams: [LikedStream]? = nil
+        var durationsByPath: [String: Double]? = nil
     }
+
+    struct QueuedRemoteTrack: Identifiable, Sendable {
+        let id: String
+        let itemID: UUID
+        let queuePath: String
+        let title: String
+        let artist: String
+        var videoID: String?
+        let artworkURLString: String?
+        let durationSeconds: Double?
+        let isVideo: Bool
+        var resolvedResult: YouTubeResolvedResult?
+        var resolvedAt: Date?
+        var resolvedPathGen: UInt64?
+    }
+
+    static let queuedRemotePathPrefix = "__queued_remote__/"
 
     enum OfflinePlaybackScope: Equatable, Sendable {
         case allOfflineMedia
@@ -135,6 +153,9 @@ final class MediaManager {
     var recentPaths: [String] = []
     var upNextPaths: [String] = []
     var manualQueuePaths: [String] = []
+    @ObservationIgnored private var queuedRemoteTracksByPath: [String: QueuedRemoteTrack] = [:]
+    @ObservationIgnored private var queuedRemotePrewarmTask: Task<Void, Never>?
+    @ObservationIgnored private var queuedRemoteResolveTask: Task<Void, Never>?
     var customMetadataByPath: [String: CustomTrackMetadata] = [:]
     @ObservationIgnored private var lastPlayedAtByPath: [String: Date] = [:]
     @ObservationIgnored private var didUserClearQueueThisSession = false
@@ -333,7 +354,7 @@ final class MediaManager {
     private(set) var isUsingEqualizerBackend = false
     @ObservationIgnored private var crossfadeTriggeredForCurrentTrack = false
 
-    @ObservationIgnored var externalQueueNextHandler: (() -> Bool)? {
+    @ObservationIgnored var externalQueueNextHandler: ((Bool) -> Bool)? {
         didSet { isPlayingJam = false }
     }
     /// The song belongs to a Jam, which keeps its own history. It stays out of the app's history, stats and suggestions.
@@ -424,6 +445,7 @@ final class MediaManager {
     @ObservationIgnored private var remoteTrackSourceVideoID: String?
     @ObservationIgnored private var remoteTrackDurationSeconds: Double?
     @ObservationIgnored private var remoteLoadWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var didRetryPrematureRemoteEOF = false
 
     private var existingIDsByPath: [String: UUID] = [:]
     private var existingOtherIDsByPath: [String: UUID] = [:]
@@ -701,8 +723,9 @@ final class MediaManager {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self,
-                  self.isActivePlayerRemote,
+            guard let self else { return }
+            self.prewarmNextQueuedTracks()
+            guard self.isActivePlayerRemote,
                   self.isPlaying,
                   !self.userDidPause,
                   !self.isAudioInterrupted else { return }
@@ -1499,8 +1522,8 @@ final class MediaManager {
         folders = loadedFolders
 
         let validPathSet = Set(loadedItems.map(\.relativePath))
-        let prunedUpNext = upNextPaths.filter { validPathSet.contains($0) }
-        let prunedManual = manualQueuePaths.filter { validPathSet.contains($0) }
+        let prunedUpNext = upNextPaths.filter { validPathSet.contains($0) || queuedRemoteTracksByPath[$0] != nil }
+        let prunedManual = manualQueuePaths.filter { validPathSet.contains($0) || queuedRemoteTracksByPath[$0] != nil }
         if prunedUpNext.count != upNextPaths.count || prunedManual.count != manualQueuePaths.count {
             upNextPaths = prunedUpNext
             manualQueuePaths = prunedManual
@@ -2445,6 +2468,7 @@ final class MediaManager {
         remotePlaybackFallbackQueue = []
         remoteFallbackRetryHandler = nil
         remoteFreshRetryCount = 0
+        didRetryPrematureRemoteEOF = false
         lastCleanProgressAdvanceAnchor = 0
         remoteTerminalFailureHandler = nil
         remoteTrackTitle = ""
@@ -2519,7 +2543,8 @@ final class MediaManager {
         title: String,
         artist: String?,
         artworkURL: URL?,
-        durationSeconds: Double?
+        durationSeconds: Double?,
+        keepExternalQueue: Bool = false
     ) {
         let title = Self.stripYouTubeTagNoise(from: title)
         playbackIntentGeneration &+= 1
@@ -2532,8 +2557,10 @@ final class MediaManager {
         remoteStreamSourceURL = nil
         activePlaylistID = nil
         activeOfflineScope = nil
-        externalQueueNextHandler = nil
-        externalQueuePreviousHandler = nil
+        if !keepExternalQueue {
+            externalQueueNextHandler = nil
+            externalQueuePreviousHandler = nil
+        }
         let placeholderURL = URL(string: "https://music.youtube.com/pending/\(UUID().uuidString)")!
         let candidate = RemoteStreamCandidate(url: placeholderURL, headers: nil, isVideo: false)
         let pendingItem = makeRemoteVirtualItem(
@@ -2770,6 +2797,9 @@ final class MediaManager {
                       self.isPlaying,
                       !self.userDidPause,
                       !self.isAudioInterrupted,
+                      !AVAudioSession.sharedInstance().isOtherAudioPlaying,
+                      !self.lastSessionActivationFailed,
+                      !self.shouldResumeAfterInterruption,
                       self.remoteAttemptToken == token,
                       self.player?.currentItem === playerItem,
                       abs(self.livePlaybackTimeNow() - initialSnap) <= 0.15 else {
@@ -2787,6 +2817,9 @@ final class MediaManager {
                       self.isPlaying,
                       !self.userDidPause,
                       !self.isAudioInterrupted,
+                      !AVAudioSession.sharedInstance().isOtherAudioPlaying,
+                      !self.lastSessionActivationFailed,
+                      !self.shouldResumeAfterInterruption,
                       self.remoteAttemptToken == token,
                       self.player?.currentItem === playerItem,
                       abs(self.livePlaybackTimeNow() - initialSnap) <= 0.15 else {
@@ -3013,6 +3046,9 @@ final class MediaManager {
                       self.isPlaying,
                       !self.userDidPause,
                       !self.isAudioInterrupted,
+                      !AVAudioSession.sharedInstance().isOtherAudioPlaying,
+                      !self.lastSessionActivationFailed,
+                      !self.shouldResumeAfterInterruption,
                       self.isUsingFFmpegBackend,
                       self.ffmpegPlayer === ksPlayer,
                       self.remoteAttemptToken == activeToken,
@@ -3078,40 +3114,55 @@ final class MediaManager {
         }
 
         // Allow up to 3 fresh stream re-resolutions per song (counter resets whenever >10s of clean playback passes)
-        // so walking through multiple 5G dead zones / Wi-Fi handoffs during a song recovers seamlessly at `resumeAt`.
+        // with brief backoff so a 5G dead zone / Wi-Fi handoff never skips a song on attempt 1.
         if remoteFreshRetryCount < 3, let retryHandler = remoteFallbackRetryHandler {
-            remoteFreshRetryCount += 1
             let retryToken = token
             let previousPath = currentItem?.relativePath
             let savedResumeAt = resumeAt
             stopCurrentEngines()
             isPlaying = false
             Task { @MainActor [weak self] in
-                guard let self, self.remoteAttemptToken == retryToken, !self.userDidPause, !self.isAudioInterrupted else { return }
-                DebugLogBuffer.shared.append("MJRM remote stream candidates exhausted (attempt \(self.remoteFreshRetryCount)/3); resolving fresh stream")
-                if let fresh = await retryHandler(),
-                   !fresh.isEmpty,
-                   self.remoteAttemptToken == retryToken {
-                    guard !self.userDidPause, !self.isAudioInterrupted else {
-                        self.isPlaying = false
+                guard let self else { return }
+                let backoffsNs: [UInt64] = [0, 1_500_000_000, 3_000_000_000]
+                var attemptIdx = 0
+                while self.remoteFreshRetryCount < 3 {
+                    let delay = backoffsNs[min(attemptIdx, backoffsNs.count - 1)]
+                    attemptIdx += 1
+                    if delay > 0 {
+                        try? await Task.sleep(nanoseconds: delay)
+                    }
+                    guard !Task.isCancelled,
+                          self.remoteAttemptToken == retryToken,
+                          !self.userDidPause,
+                          !self.isAudioInterrupted else {
                         return
                     }
-                    let firstFresh = fresh[0]
-                    self.remotePlaybackFallbackQueue = Array(fresh.dropFirst())
-                    let nextToken = UUID()
-                    self.remoteAttemptToken = nextToken
-                    let nextVirtualItem = self.makeRemoteVirtualItem(
-                        for: firstFresh,
-                        title: self.remoteTrackTitle.isEmpty ? (self.currentItem?.displayTitle ?? "Stream Media") : self.remoteTrackTitle,
-                        artist: self.remoteTrackArtist ?? self.currentItem?.artist,
-                        sourceVideoID: self.remoteTrackSourceVideoID,
-                        durationSeconds: self.remoteTrackDurationSeconds ?? self.currentItem?.durationSeconds,
-                        previousArtworkPath: previousPath
-                    )
-                    self.startRemoteCandidate(firstFresh, virtualItem: nextVirtualItem, token: nextToken, resumeAt: savedResumeAt)
-                    return
+                    self.remoteFreshRetryCount += 1
+                    DebugLogBuffer.shared.append("MJRM remote stream candidates exhausted (attempt \(self.remoteFreshRetryCount)/3); resolving fresh stream")
+                    if let fresh = await retryHandler(),
+                       !fresh.isEmpty,
+                       self.remoteAttemptToken == retryToken {
+                        guard !self.userDidPause, !self.isAudioInterrupted else {
+                            self.isPlaying = false
+                            return
+                        }
+                        let firstFresh = fresh[0]
+                        self.remotePlaybackFallbackQueue = Array(fresh.dropFirst())
+                        let nextToken = UUID()
+                        self.remoteAttemptToken = nextToken
+                        let nextVirtualItem = self.makeRemoteVirtualItem(
+                            for: firstFresh,
+                            title: self.remoteTrackTitle.isEmpty ? (self.currentItem?.displayTitle ?? "Stream Media") : self.remoteTrackTitle,
+                            artist: self.remoteTrackArtist ?? self.currentItem?.artist,
+                            sourceVideoID: self.remoteTrackSourceVideoID,
+                            durationSeconds: self.remoteTrackDurationSeconds ?? self.currentItem?.durationSeconds,
+                            previousArtworkPath: previousPath
+                        )
+                        self.startRemoteCandidate(firstFresh, virtualItem: nextVirtualItem, token: nextToken, resumeAt: savedResumeAt)
+                        return
+                    }
                 }
-                guard !self.userDidPause else {
+                guard self.remoteAttemptToken == retryToken, !self.userDidPause else {
                     self.isPlaying = false
                     return
                 }
@@ -3481,6 +3532,18 @@ final class MediaManager {
             ListeningWrappedService.shared.pauseSession()
             errorMessage = "Playback error: \(error.localizedDescription)"
             return
+        }
+        if isActivePlayerRemote,
+           !didRetryPrematureRemoteEOF,
+           duration > 15,
+           !isScrubbing {
+            let pos = livePlaybackTimeNow()
+            if pos < duration - 4.0 {
+                didRetryPrematureRemoteEOF = true
+                DebugLogBuffer.shared.append(String(format: "MJRM FFmpeg premature remote EOF at %.1f/%.1fs; retrying stream", pos, duration))
+                handleRemotePlaybackFailure(forToken: remoteAttemptToken, errorDescription: "Premature remote EOF", resumeAt: pos)
+                return
+            }
         }
         handlePlaybackEnded()
     }
@@ -4305,6 +4368,30 @@ final class MediaManager {
         return time.isFinite && time > 0 ? time : nil
     }
 
+    /// High-resolution live playback clock for synced lyrics (avoids waiting on 0.25s UI ticks).
+    func liveLyricsTime() -> Double {
+        guard isPlaying else { return currentTime }
+        if isUsingEqualizerBackend {
+            if let t = equalizerPlayer.audibleTime(), t.isFinite {
+                return max(0, t)
+            }
+            return currentTime
+        }
+        if isUsingFFmpegBackend {
+            if let ks = ffmpegPlayer, ks.currentPlaybackTime.isFinite, ks.currentPlaybackTime >= 0 {
+                return ks.currentPlaybackTime
+            }
+            return currentTime
+        }
+        if let player {
+            let t = player.currentTime().seconds
+            if t.isFinite, t >= 0 {
+                return t
+            }
+        }
+        return currentTime
+    }
+
     /// Plays a touch faster or slower without changing the speed the user picked. Every new song starts at 1.
     func setPace(_ pace: Double) {
         let pace = Float(pace)
@@ -4551,7 +4638,11 @@ final class MediaManager {
         for item in items where wanted.contains(item.relativePath) && byPath[item.relativePath] == nil {
             byPath[item.relativePath] = item
         }
-        return upNextPaths.compactMap { byPath[$0] }
+        return upNextPaths.compactMap { path in
+            if let local = byPath[path] { return local }
+            if let remote = queuedRemoteTracksByPath[path] { return makeQueuedRemoteMediaItem(for: remote) }
+            return nil
+        }
     }
 
     var favoriteItems: [MediaItem] {
@@ -4755,11 +4846,15 @@ final class MediaManager {
         }
         var seenUpNext = Set<String>()
         let validUpNext = upNextPaths.filter {
-            validSet.contains($0) && $0 != currentItem?.relativePath && seenUpNext.insert($0).inserted
+            (validSet.contains($0) || queuedRemoteTracksByPath[$0] != nil)
+                && $0 != currentItem?.relativePath
+                && seenUpNext.insert($0).inserted
         }
         var seenManual = Set<String>()
         let pinned = manualQueuePaths.filter {
-            validSet.contains($0) && $0 != currentItem?.relativePath && seenManual.insert($0).inserted
+            (validSet.contains($0) || queuedRemoteTracksByPath[$0] != nil)
+                && $0 != currentItem?.relativePath
+                && seenManual.insert($0).inserted
         }
         let missingPinned = pinned.filter { !seenUpNext.contains($0) }
         manualQueuePaths = pinned
@@ -4870,6 +4965,293 @@ final class MediaManager {
         saveLibraryState()
     }
 
+    private static func stableQueuedRemoteKey(for input: String) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for byte in input.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return String(hash, radix: 16)
+    }
+
+    private func makeQueuedRemoteMediaItem(for track: QueuedRemoteTrack) -> MediaItem {
+        MediaItem(
+            id: track.itemID,
+            name: track.title,
+            fileName: "\(track.id).m4a",
+            relativePath: track.queuePath,
+            durationSeconds: track.durationSeconds,
+            metadataTitle: track.title,
+            artist: track.artist.isEmpty ? nil : track.artist
+        )
+    }
+
+    /// Queues a remote track in memory (zero disk writes) and pre-warms the next 2 queued remote tracks in RAM.
+    @discardableResult
+    func addRemoteToQueue(
+        title: String,
+        artist: String,
+        videoID: String? = nil,
+        artworkURLString: String? = nil,
+        durationSeconds: Double? = nil,
+        isVideo: Bool = false,
+        playNext: Bool
+    ) -> String {
+        let cleanTitle = Self.stripYouTubeTagNoise(from: title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = cleanTitle.isEmpty ? title : cleanTitle
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedVID = videoID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let keyID: String
+        if let trimmedVID, !trimmedVID.isEmpty {
+            keyID = trimmedVID
+        } else {
+            let norm = "\(ArtistDatabase.normalizeLookupKey(displayTitle))|\(ArtistDatabase.normalizeLookupKey(cleanArtist))"
+            keyID = Self.stableQueuedRemoteKey(for: norm)
+        }
+        let queuePath = "\(Self.queuedRemotePathPrefix)\(keyID)"
+        let existing = queuedRemoteTracksByPath[queuePath]
+        let track = QueuedRemoteTrack(
+            id: keyID,
+            itemID: existing?.itemID ?? UUID(),
+            queuePath: queuePath,
+            title: displayTitle,
+            artist: cleanArtist,
+            videoID: (trimmedVID?.isEmpty == false ? trimmedVID : existing?.videoID),
+            artworkURLString: artworkURLString ?? existing?.artworkURLString,
+            durationSeconds: durationSeconds ?? existing?.durationSeconds,
+            isVideo: isVideo,
+            resolvedResult: existing?.resolvedResult,
+            resolvedAt: existing?.resolvedAt,
+            resolvedPathGen: existing?.resolvedPathGen
+        )
+        queuedRemoteTracksByPath[queuePath] = track
+
+        if let artStr = track.artworkURLString, let artURL = URL(string: artStr), thumbnails[queuePath] == nil {
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let (data, _) = try? await URLSession.shared.data(from: artURL),
+                      let img = UIImage(data: data) else { return }
+                self.cacheThumbnail(img, forPath: queuePath, maxDimension: 280)
+            }
+        }
+
+        didUserClearQueueThisSession = false
+        upNextPaths.removeAll { $0 == queuePath }
+        manualQueuePaths.removeAll { $0 == queuePath }
+        if playNext {
+            upNextPaths.insert(queuePath, at: 0)
+            manualQueuePaths.insert(queuePath, at: 0)
+            statusMessage = "Playing Next: \(displayTitle)"
+        } else {
+            let safeIdx = min(manualQueuePaths.count, upNextPaths.count)
+            upNextPaths.insert(queuePath, at: safeIdx)
+            manualQueuePaths.append(queuePath)
+            statusMessage = "Added to Queue: \(displayTitle)"
+        }
+        saveLibraryState()
+        prewarmNextQueuedTracks()
+        return queuePath
+    }
+
+    /// Pre-resolves stream URLs and warms ~160 KB in RAM (0 disk writes) for the next 2 queued remote tracks.
+    func prewarmNextQueuedTracks() {
+        let upcomingRemotes: [QueuedRemoteTrack] = upNextPaths.compactMap { queuedRemoteTracksByPath[$0] }.prefix(2).map { $0 }
+        guard !upcomingRemotes.isEmpty else {
+            queuedRemotePrewarmTask?.cancel()
+            queuedRemotePrewarmTask = nil
+            return
+        }
+        queuedRemotePrewarmTask?.cancel()
+        queuedRemotePrewarmTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let proc = ProcessInfo.processInfo
+            guard proc.thermalState != .critical else { return }
+            let allowOpeningBytes = !NetworkStatus.shared.isConstrained
+
+            for target in upcomingRemotes {
+                guard !Task.isCancelled else { break }
+                guard var track = self.queuedRemoteTracksByPath[target.queuePath] else { continue }
+                let currentGen = NetworkStatus.shared.pathGeneration
+                var resolved: YouTubeResolvedResult?
+                if let cached = track.resolvedResult,
+                   let at = track.resolvedAt,
+                   let gen = track.resolvedPathGen,
+                   DiscoverQueueService.prefetchIsUsable(cachedAt: at, cachedPathGeneration: gen, currentPathGeneration: currentGen) {
+                    resolved = cached
+                } else {
+                    var vid = track.videoID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if vid == nil || vid?.isEmpty == true {
+                        vid = await PlaylistURLImporter.findBestYouTubeVideoID(
+                            title: track.title,
+                            artist: track.artist,
+                            expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(track.durationSeconds)
+                        )
+                        guard !Task.isCancelled, self.queuedRemoteTracksByPath[target.queuePath] != nil else { continue }
+                        if let found = vid, !found.isEmpty {
+                            track.videoID = found
+                            self.queuedRemoteTracksByPath[target.queuePath]?.videoID = found
+                        }
+                    }
+                    guard let finalVID = vid, !finalVID.isEmpty,
+                          let watchURL = URL(string: "https://www.youtube.com/watch?v=\(finalVID)") else { continue }
+                    let pathGenBefore = NetworkStatus.shared.pathGeneration
+                    let fetched = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                        for: watchURL,
+                        videoID: finalVID,
+                        titleHint: track.title,
+                        authorHint: track.artist,
+                        durationHint: track.durationSeconds,
+                        preferAudio: !track.isVideo
+                    )
+                    guard !Task.isCancelled,
+                          let fetched,
+                          !fetched.streams.isEmpty,
+                          NetworkStatus.shared.pathGeneration == pathGenBefore,
+                          self.queuedRemoteTracksByPath[target.queuePath] != nil else { continue }
+                    track.resolvedResult = fetched
+                    track.resolvedAt = Date()
+                    track.resolvedPathGen = pathGenBefore
+                    self.queuedRemoteTracksByPath[target.queuePath] = track
+                    resolved = fetched
+                }
+
+                if allowOpeningBytes, !track.isVideo, let resolved {
+                    let audioStreams = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: false)
+                    if let nextAudio = audioStreams.first(where: {
+                        LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(
+                            url: $0.url,
+                            isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false),
+                            isHLS: $0.isHLS
+                        )
+                    }) {
+                        await LocalMediaCacheProxy.prepareOpening(
+                            of: nextAudio.url,
+                            headers: nextAudio.customHeaders,
+                            bytes: JamSongs.openingBytes,
+                            imminent: true
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func playQueuedRemoteTrack(
+        _ track: QueuedRemoteTrack,
+        keepExternalQueue: Bool,
+        fromDiscoverQueue: Bool
+    ) {
+        if let vid = track.videoID, !vid.isEmpty, let local = existingMediaItem(forVideoID: vid) {
+            play(
+                local,
+                inPlaylist: activePlaylistID,
+                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
+                resetExhaustedShuffle: false,
+                keepExternalQueue: keepExternalQueue,
+                fromDiscoverQueue: fromDiscoverQueue
+            )
+            prewarmNextQueuedTracks()
+            return
+        }
+        if let local = findVerifiedLocalMatch(
+            title: track.title,
+            artist: track.artist,
+            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(track.durationSeconds)
+        ) {
+            play(
+                local,
+                inPlaylist: activePlaylistID,
+                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
+                resetExhaustedShuffle: false,
+                keepExternalQueue: keepExternalQueue,
+                fromDiscoverQueue: fromDiscoverQueue
+            )
+            prewarmNextQueuedTracks()
+            return
+        }
+
+        let artworkURL = track.artworkURLString.flatMap(URL.init(string:))
+        preparePendingRemoteTrack(
+            title: track.title,
+            artist: track.artist.isEmpty ? nil : track.artist,
+            artworkURL: artworkURL,
+            durationSeconds: track.durationSeconds,
+            keepExternalQueue: keepExternalQueue
+        )
+        let intentGen = playbackIntentGeneration
+        queuedRemoteResolveTask?.cancel()
+        queuedRemoteResolveTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let currentGen = NetworkStatus.shared.pathGeneration
+            var resolved: YouTubeResolvedResult?
+            var finalVID = track.videoID?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if let cached = track.resolvedResult,
+               let at = track.resolvedAt,
+               let gen = track.resolvedPathGen,
+               DiscoverQueueService.prefetchIsUsable(cachedAt: at, cachedPathGeneration: gen, currentPathGeneration: currentGen) {
+                resolved = cached
+            } else {
+                if finalVID == nil || finalVID?.isEmpty == true {
+                    finalVID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                        title: track.title,
+                        artist: track.artist,
+                        expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(track.durationSeconds)
+                    )
+                }
+                if let vid = finalVID, !vid.isEmpty,
+                   let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)") {
+                    resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                        for: watchURL,
+                        videoID: vid,
+                        titleHint: track.title,
+                        authorHint: track.artist,
+                        durationHint: track.durationSeconds,
+                        preferAudio: !track.isVideo
+                    )
+                }
+            }
+
+            guard !Task.isCancelled, self.playbackIntentGeneration == intentGen else { return }
+            guard let resolved, !resolved.streams.isEmpty else {
+                if !self.userDidPause {
+                    self.playNext(fromQueueOnly: true)
+                }
+                return
+            }
+
+            let ordered = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: track.isVideo)
+            guard let primary = ordered.first else {
+                if !self.userDidPause {
+                    self.playNext(fromQueueOnly: true)
+                }
+                return
+            }
+            let primaryIsVideo = DiscoverQueueService.candidateIsVideo(primary, preferVideo: track.isVideo)
+            let fallbacks = ordered.dropFirst().map { stream in
+                RemoteStreamCandidate(
+                    url: stream.url,
+                    headers: stream.customHeaders,
+                    isVideo: DiscoverQueueService.candidateIsVideo(stream, preferVideo: track.isVideo)
+                )
+            }
+            self.playRemoteStream(
+                url: primary.url,
+                title: track.title,
+                artist: track.artist.isEmpty ? nil : track.artist,
+                headers: primary.customHeaders,
+                isVideo: primaryIsVideo,
+                keepExternalQueue: keepExternalQueue,
+                sourceVideoID: finalVID,
+                artworkURL: artworkURL,
+                durationSeconds: track.durationSeconds ?? resolved.durationSeconds,
+                fromDiscoverQueue: fromDiscoverQueue,
+                fallbackCandidates: fallbacks
+            )
+            self.prewarmNextQueuedTracks()
+        }
+    }
+
     func playQueuedItem(at queueIndex: Int) {
         if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
             if let restoredPlaylistID = DiscoverQueueService.exitDiscoverModeSync() {
@@ -4883,16 +5265,25 @@ final class MediaManager {
         guard currentUpNext.indices.contains(queueIndex) else { return }
         let selected = currentUpNext[queueIndex]
         let remainingPaths = Array(currentUpNext.dropFirst(queueIndex + 1)).map(\.relativePath)
+        let queuedRemote = queuedRemoteTracksByPath.removeValue(forKey: selected.relativePath)
         upNextPaths = remainingPaths
         let remainingSet = Set(remainingPaths)
         manualQueuePaths.removeAll { $0 == selected.relativePath || !remainingSet.contains($0) }
+        for key in Array(queuedRemoteTracksByPath.keys) where !remainingSet.contains(key) {
+            queuedRemoteTracksByPath.removeValue(forKey: key)
+        }
         saveLibraryState()
-        play(
-            selected,
-            inPlaylist: activePlaylistID,
-            offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
-            resetExhaustedShuffle: false
-        )
+        if let queuedRemote {
+            playQueuedRemoteTrack(queuedRemote, keepExternalQueue: false, fromDiscoverQueue: false)
+        } else {
+            play(
+                selected,
+                inPlaylist: activePlaylistID,
+                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
+                resetExhaustedShuffle: false
+            )
+            prewarmNextQueuedTracks()
+        }
     }
 
     func moveQueuedItemToTop(at queueIndex: Int) {
@@ -4904,15 +5295,20 @@ final class MediaManager {
         saveLibraryState()
         if let moved = items.first(where: { $0.relativePath == path }) {
             statusMessage = "Playing Next: \(moved.displayTitle)"
+        } else if let remote = queuedRemoteTracksByPath[path] {
+            statusMessage = "Playing Next: \(remote.title)"
         }
+        prewarmNextQueuedTracks()
     }
 
     func removeFromUpNext(at offsets: IndexSet) {
         for idx in offsets.sorted(by: >) where upNextPaths.indices.contains(idx) {
             let removed = upNextPaths.remove(at: idx)
             manualQueuePaths.removeAll { $0 == removed }
+            queuedRemoteTracksByPath.removeValue(forKey: removed)
         }
         saveLibraryState()
+        prewarmNextQueuedTracks()
     }
 
     func moveUpNext(from source: IndexSet, to destination: Int) {
@@ -4920,6 +5316,7 @@ final class MediaManager {
         upNextPaths.move(fromOffsets: source, toOffset: destination)
         manualQueuePaths = upNextPaths.filter { manualSet.contains($0) }
         saveLibraryState()
+        prewarmNextQueuedTracks()
     }
 
     func clearUpNext() {
@@ -4927,6 +5324,9 @@ final class MediaManager {
         copyComparisonTask?.cancel()
         copyComparisonTask = nil
         shuffleAllSkippedCopies = [:]
+        queuedRemotePrewarmTask?.cancel()
+        queuedRemotePrewarmTask = nil
+        queuedRemoteTracksByPath.removeAll()
         upNextPaths.removeAll()
         manualQueuePaths.removeAll()
         saveLibraryState()
@@ -4940,7 +5340,12 @@ final class MediaManager {
         return listeningHistory.prefix(5).contains { $0.relativePath == nil && $0.sourceVideoID == videoID }
     }
 
-    private func popNextQueuedItem() -> MediaItem? {
+    private enum PoppedQueueEntry {
+        case local(MediaItem)
+        case remote(QueuedRemoteTrack)
+    }
+
+    private func popNextQueuedItem() -> PoppedQueueEntry? {
         let byPath = Dictionary(items.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
         for idx in upNextPaths.indices {
             let nextPath = upNextPaths[idx]
@@ -4948,13 +5353,19 @@ final class MediaManager {
                 upNextPaths.remove(at: idx)
                 manualQueuePaths.removeAll { $0 == nextPath }
                 saveLibraryState()
-                return match
+                return .local(match)
+            }
+            if let remote = queuedRemoteTracksByPath.removeValue(forKey: nextPath) {
+                upNextPaths.remove(at: idx)
+                manualQueuePaths.removeAll { $0 == nextPath }
+                saveLibraryState()
+                return .remote(remote)
             }
         }
         return nil
     }
 
-    private func popNextManualQueuedItem() -> MediaItem? {
+    private func popNextManualQueuedItem() -> PoppedQueueEntry? {
         let byPath = Dictionary(items.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
         var didMutate = false
         while !manualQueuePaths.isEmpty {
@@ -4963,27 +5374,53 @@ final class MediaManager {
             didMutate = true
             if let match = byPath[nextPath] {
                 saveLibraryState()
-                return match
+                return .local(match)
+            }
+            if let remote = queuedRemoteTracksByPath.removeValue(forKey: nextPath) {
+                saveLibraryState()
+                return .remote(remote)
             }
         }
         if didMutate { saveLibraryState() }
         return nil
     }
 
+    private func playPoppedQueueEntry(
+        _ entry: PoppedQueueEntry,
+        keepExternalQueue: Bool,
+        fromDiscoverQueue: Bool
+    ) {
+        switch entry {
+        case .local(let item):
+            play(
+                item,
+                inPlaylist: activePlaylistID,
+                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
+                resetExhaustedShuffle: false,
+                keepExternalQueue: keepExternalQueue,
+                fromDiscoverQueue: fromDiscoverQueue
+            )
+            prewarmNextQueuedTracks()
+        case .remote(let track):
+            playQueuedRemoteTrack(
+                track,
+                keepExternalQueue: keepExternalQueue,
+                fromDiscoverQueue: fromDiscoverQueue
+            )
+        }
+    }
+
     func playNext(fromQueueOnly: Bool = false) {
         holdLockScreenTransitionAssertion()
         AppHaptics.light()
-        if isPlayingJam, let nextHandler = externalQueueNextHandler, nextHandler() {
+        if isPlayingJam, let nextHandler = externalQueueNextHandler, nextHandler(true) {
             return
         }
         // Always honor manually queued "Play Next" / "Add to Queue" tracks first, even while Discover Queue or an external queue is active,
         // without tearing down the active Discover Queue or external Jam/Collab queue behind them.
         if !manualQueuePaths.isEmpty, let queued = popNextManualQueuedItem() {
-            play(
+            playPoppedQueueEntry(
                 queued,
-                inPlaylist: activePlaylistID,
-                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
-                resetExhaustedShuffle: false,
                 keepExternalQueue: true,
                 fromDiscoverQueue: DiscoverQueueService.isPlayingFromDiscoverQueueSync
             )
@@ -5004,17 +5441,12 @@ final class MediaManager {
             return
         }
 
-        if let queued = popNextQueuedItem() {
-            play(
-                queued,
-                inPlaylist: activePlaylistID,
-                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
-                resetExhaustedShuffle: false
-            )
+        if let nextHandler = externalQueueNextHandler, nextHandler(true) {
             return
         }
 
-        if let nextHandler = externalQueueNextHandler, nextHandler() {
+        if let queued = popNextQueuedItem() {
+            playPoppedQueueEntry(queued, keepExternalQueue: false, fromDiscoverQueue: false)
             return
         }
 
@@ -7868,6 +8300,9 @@ final class MediaManager {
         pendingRestoreTimestamp = state.lastPlayedTimestamp ?? 0
         listeningHistory = state.listeningHistory ?? []
         lastPlayedAtByPath = state.lastPlayedAtByPath ?? [:]
+        if let savedDurations = state.durationsByPath {
+            durationsByPath.merge(savedDurations) { current, _ in current }
+        }
         videoIDIndexValid = false
         capturedImportPlaylistBaselines.removeAll()
     }
@@ -7958,6 +8393,8 @@ final class MediaManager {
         merged.recentPaths = Array((current.recentPaths + backup.recentPaths.filter { !recent.contains($0) }).prefix(2000))
         merged.customMetadataByPath.merge(backup.customMetadataByPath) { now, _ in now }
         merged.lastPlayedAtByPath = (current.lastPlayedAtByPath ?? [:]).merging(backup.lastPlayedAtByPath ?? [:]) { max($0, $1) }
+        let mergedDurations = (current.durationsByPath ?? [:]).merging(backup.durationsByPath ?? [:]) { now, _ in now }
+        merged.durationsByPath = mergedDurations.isEmpty ? nil : mergedDurations
         let history = current.listeningHistory ?? []
         let known = Set(history.map(\.id))
         merged.listeningHistory = Array((history + (backup.listeningHistory ?? []).filter { !known.contains($0.id) })
@@ -8009,11 +8446,13 @@ final class MediaManager {
             return path
         }()
         let savedTime: Double? = savedRelPath != nil ? currentTime : nil
+        let persistedUpNext = upNextPaths.filter { !$0.hasPrefix(Self.queuedRemotePathPrefix) }
+        let persistedManual = manualQueuePaths.filter { !$0.hasPrefix(Self.queuedRemotePathPrefix) }
         return LibraryPersistedState(
             likedPaths: Array(likedPaths),
             recentPaths: recentPaths,
-            upNextPaths: upNextPaths,
-            manualQueuePaths: manualQueuePaths,
+            upNextPaths: persistedUpNext,
+            manualQueuePaths: persistedManual,
             customMetadataByPath: customMetadataByPath,
             lastPlaylistID: lastPlaylistID,
             repeatMode: repeatMode,
@@ -8021,7 +8460,8 @@ final class MediaManager {
             lastPlayedTimestamp: savedTime,
             listeningHistory: Array(listeningHistory.prefix(35)),
             lastPlayedAtByPath: lastPlayedAtByPath,
-            likedStreams: likedStreams
+            likedStreams: likedStreams,
+            durationsByPath: durationsByPath.isEmpty ? nil : durationsByPath
         )
     }
 
@@ -8428,6 +8868,18 @@ final class MediaManager {
             queue: .main
         ) { [weak self] _ in
             guard let self, self.player?.currentItem === playerItem else { return }
+            if self.isActivePlayerRemote,
+               !self.didRetryPrematureRemoteEOF,
+               self.duration > 15,
+               !self.isScrubbing {
+                let pos = self.livePlaybackTimeNow()
+                if pos < self.duration - 4.0 {
+                    self.didRetryPrematureRemoteEOF = true
+                    DebugLogBuffer.shared.append(String(format: "MJRM AVPlayer premature remote EOF at %.1f/%.1fs; retrying stream", pos, self.duration))
+                    self.handleRemotePlaybackFailure(forToken: self.remoteAttemptToken, errorDescription: "Premature remote EOF", resumeAt: pos)
+                    return
+                }
+            }
             self.handlePlaybackEnded()
         }
         playbackStalledObserver = NotificationCenter.default.addObserver(
@@ -8648,13 +9100,13 @@ final class MediaManager {
                                             DiscoverQueueService.isPlayingFromDiscoverQueueSync ? "yes" : "no",
                                             upNextPaths.count))
         ListeningWrappedService.shared.endSession(didFinishTrack: true)
-        if let songEndedHandler, songEndedHandler() {
+        if isPlayingJam, let songEndedHandler, songEndedHandler() {
             isPlaying = false
             if let currentItem { updateNowPlayingInfo(for: currentItem) }
             return
         }
         // In a live Jam, the Jam queue always takes priority over Repeat One, personal manual queue, and Discover Queue.
-        if isPlayingJam, let nextHandler = externalQueueNextHandler, nextHandler() {
+        if isPlayingJam, let nextHandler = externalQueueNextHandler, nextHandler(false) {
             return
         }
         if repeatMode == .one {
@@ -8665,11 +9117,8 @@ final class MediaManager {
         // Always honor manually queued "Play Next" / "Add to Queue" tracks first, even while Discover Queue or an external queue is active,
         // without tearing down the active Discover Queue or external queue behind them.
         if !manualQueuePaths.isEmpty, let queued = popNextManualQueuedItem() {
-            play(
+            playPoppedQueueEntry(
                 queued,
-                inPlaylist: activePlaylistID,
-                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
-                resetExhaustedShuffle: false,
                 keepExternalQueue: true,
                 fromDiscoverQueue: DiscoverQueueService.isPlayingFromDiscoverQueueSync
             )
@@ -8699,17 +9148,12 @@ final class MediaManager {
             return
         }
 
-        if let queued = popNextQueuedItem() {
-            play(
-                queued,
-                inPlaylist: activePlaylistID,
-                offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
-                resetExhaustedShuffle: false
-            )
+        if let nextHandler = externalQueueNextHandler, nextHandler(false) {
             return
         }
 
-        if let nextHandler = externalQueueNextHandler, nextHandler() {
+        if let queued = popNextQueuedItem() {
+            playPoppedQueueEntry(queued, keepExternalQueue: false, fromDiscoverQueue: false)
             return
         }
 
@@ -9032,6 +9476,7 @@ final class MediaManager {
         let pinned = pinnedThumbnailPaths()
         var eagerCoverDecodes = thumbnails.count
         var persistedCoverCount = 0
+        var persistedDurationCount = 0
         for item in snapshot {
             if Task.isCancelled { break }
             let path = item.relativePath
@@ -9093,11 +9538,14 @@ final class MediaManager {
                 }
                 if let seconds = resolvedSec, seconds > 0 {
                     durationsByPath[path] = seconds
+                    persistedDurationCount += 1
+                    if persistedDurationCount % 25 == 0 { saveLibraryState() }
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {
                         items[idx].durationSeconds = seconds
                         itemsByPath[path] = items[idx]
                     }
                     if currentItem?.relativePath == path {
+                        currentItem?.durationSeconds = seconds
                         duration = seconds
                         updateNowPlayingInfo(for: items.first(where: { $0.relativePath == path }) ?? item)
                     }
@@ -9228,7 +9676,7 @@ final class MediaManager {
                 }
             }
         }
-        if persistedCoverCount > 0 {
+        if persistedCoverCount > 0 || persistedDurationCount > 0 {
             saveLibraryState()
         }
     }

@@ -159,18 +159,18 @@ extension View {
 // MARK: - Tapping a row
 
 extension MediaManager {
-    /// Tapping a song row: starts the song, or pauses and resumes it when it is already the current one.
+    /// Tapping a song row: starts the song and opens the player, or opens/resumes when it is already the current one.
     func playFromRow(_ item: MediaItem, showPlayerSheet: Binding<Bool>? = nil, start: () -> Bool) {
         if currentItem?.relativePath == item.relativePath {
             // The second tap of an accidental double tap must not pause the song that just started.
             guard Date().timeIntervalSince(lastPlaybackStartAt) >= 0.6 else { return }
-            guard item.isVideo, let showPlayerSheet else {
-                togglePlayPause()
+            if let showPlayerSheet {
+                showPlayerSheet.wrappedValue = true
+                if !isPlaying { resume() }
                 return
             }
-            showPlayerSheet.wrappedValue = true
-            if !isPlaying { resume() }
-        } else if start(), item.isVideo {
+            togglePlayPause()
+        } else if start() {
             showPlayerSheet?.wrappedValue = true
         }
     }
@@ -386,6 +386,9 @@ struct SongEntryMenuButton: View {
     let artist: String
     let durationSeconds: Double?
     let localMatch: MediaItem?
+    var videoID: String? = nil
+    var artworkURLString: String? = nil
+    var excludeGroupID: UUID? = nil
     var tint: Color = .secondary
     var onPlay: (() -> Void)? = nil
     var onPlayNext: (() -> Void)? = nil
@@ -393,6 +396,65 @@ struct SongEntryMenuButton: View {
     var onSaveOffline: (() -> Void)? = nil
     var removeLabel = "Remove"
     var onRemove: (() -> Void)? = nil
+
+    static func exactYouTubeUpload(
+        videoID: String?,
+        title: String,
+        artist: String,
+        durationSeconds: Double?,
+        artworkURLString: String?
+    ) -> LookupOtherUpload? {
+        guard let raw = videoID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let pageURL = URL(string: "https://www.youtube.com/watch?v=\(raw)") else {
+            return nil
+        }
+        return LookupOtherUpload(
+            source: .youtube,
+            uploadID: raw,
+            rawTitle: title,
+            uploader: artist,
+            durationSeconds: durationSeconds,
+            playCount: 0,
+            artworkURL: artworkURLString.flatMap(URL.init(string:))
+                ?? URL(string: "https://i.ytimg.com/vi/\(raw)/hqdefault.jpg"),
+            pageURL: pageURL,
+            directAudioURL: nil,
+            isOfficial: true
+        )
+    }
+
+    private var matchedStreamLike: LikedStream? {
+        mediaManager.likedStreams.first {
+            $0.isSameSong(videoID: videoID, title: title, artist: artist, durationSeconds: durationSeconds)
+        }
+    }
+
+    private func toggleStreamFavorite() {
+        AppHaptics.selection()
+        if let existing = matchedStreamLike {
+            mediaManager.removeStreamLike(existing)
+            mediaManager.statusMessage = "Removed from Favorites"
+        } else {
+            let cleanVID = videoID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedArtwork = artworkURLString
+                ?? cleanVID.flatMap { $0.isEmpty ? nil : "https://i.ytimg.com/vi/\($0)/hqdefault.jpg" }
+            let like = LikedStream(
+                videoID: (cleanVID?.isEmpty == false) ? cleanVID : nil,
+                title: title,
+                artist: artist,
+                durationSeconds: durationSeconds,
+                artworkURLString: resolvedArtwork,
+                isVideo: false
+            )
+            mediaManager.likedStreams.insert(like, at: 0)
+            // Persist library state cleanly via removeStreamLike with a non-matching sentinel.
+            mediaManager.removeStreamLike(
+                LikedStream(videoID: "__persist_\(UUID().uuidString)__", title: "", artist: "")
+            )
+            mediaManager.statusMessage = "Added to Favorites"
+        }
+    }
 
     var body: some View {
         Menu {
@@ -432,8 +494,20 @@ struct SongEntryMenuButton: View {
     private var savedSongActions: some View {
         if let localMatch {
             FavoriteMenuItem(item: localMatch, mediaManager: mediaManager)
-            LocalPlaylistMenu(item: localMatch, mediaManager: mediaManager, router: router)
+            LocalPlaylistMenu(
+                item: localMatch,
+                mediaManager: mediaManager,
+                router: router,
+                excludeGroupID: excludeGroupID
+            )
         } else {
+            let isLiked = matchedStreamLike != nil
+            Button {
+                toggleStreamFavorite()
+            } label: {
+                Label(isLiked ? "Remove Favorite" : "Favorite", systemImage: isLiked ? "heart.slash" : "heart")
+            }
+
             if let onSaveOffline {
                 Button(action: onSaveOffline) {
                     Label("Save Offline", systemImage: "arrow.down.circle")
@@ -457,13 +531,21 @@ struct SongEntryMenuButton: View {
 
     private func saveToPlaylist(_ playlist: Playlist) {
         mediaManager.statusMessage = "Adding to \"\(playlist.name)\": \(title)"
+        let exact = Self.exactYouTubeUpload(
+            videoID: videoID,
+            title: title,
+            artist: artist,
+            durationSeconds: durationSeconds,
+            artworkURLString: artworkURLString
+        )
         Task {
             _ = await TrendingArtistsService.shared.downloadArtistTrackOffline(
                 title: title,
                 artist: artist,
                 downloader: WebMediaDownloader.shared,
                 targetPlaylistID: playlist.id,
-                expectedDurationSeconds: durationSeconds
+                expectedDurationSeconds: durationSeconds,
+                exactUpload: exact
             )
         }
     }
@@ -556,6 +638,7 @@ private struct LocalPlaylistMenu: View {
     let item: MediaItem
     let mediaManager: MediaManager
     let router: SongMenuRouter?
+    var excludeGroupID: UUID? = nil
 
     var body: some View {
         Menu {
@@ -581,9 +664,10 @@ private struct LocalPlaylistMenu: View {
                 }
             }
 
-            if !GroupPlaylistService.shared.groups.isEmpty {
+            let targetGroups = GroupPlaylistService.shared.groups.filter { $0.id != excludeGroupID }
+            if !targetGroups.isEmpty {
                 Divider()
-                ForEach(GroupPlaylistService.shared.groups) { group in
+                ForEach(targetGroups) { group in
                     Button {
                         router?.sheet = .sendToGroup(
                             CollabSongNoteTarget(

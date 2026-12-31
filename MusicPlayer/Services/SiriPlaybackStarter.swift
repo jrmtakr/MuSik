@@ -39,12 +39,22 @@ final class SiriPlaybackStarter {
 
         let result = await command()
         guard current == request else { return result }
+        let postCommandGeneration: UInt64? = searchTask == nil ? MediaManager.shared.playbackIntentGeneration : nil
+        var heardDuringRun = false
         if searchTask == nil, MediaManager.shared.playbackIntentGeneration != songsStartedBefore {
-            _ = await Self.waitUntilHeard(until: Date().addingTimeInterval(1.5))
+            heardDuringRun = await Self.waitUntilHeard(until: Date().addingTimeInterval(1.5))
         }
         guard current == request else { return result }
+        if let postCommandGeneration, MediaManager.shared.playbackIntentGeneration != postCommandGeneration {
+            finish()
+            return result
+        }
         watchTask = Task { [weak self] in
-            await self?.keepTrying(songsStartedBefore: songsStartedBefore)
+            await self?.keepTrying(
+                songsStartedBefore: songsStartedBefore,
+                postStartGeneration: postCommandGeneration,
+                alreadyHeard: heardDuringRun
+            )
             guard let self, self.request == current, !Task.isCancelled else { return }
             self.finish()
         }
@@ -70,8 +80,9 @@ final class SiriPlaybackStarter {
             await say("No signal for \(label) yet. Ask me again in a minute.")
             return
         }
+        let genBeforeSay = manager.playbackIntentGeneration
         await say("\(label) is still out of reach, so here's something you've saved.")
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, manager.playbackIntentGeneration == genBeforeSay else { return }
         if let byArtist, manager.play(byArtist) { return }
         manager.shuffleAllOfflineMusic()
     }
@@ -113,24 +124,38 @@ final class SiriPlaybackStarter {
         (startedASong || wasPlayingAlready) && !userDidPause && !isStillSearching
     }
 
-    private func keepTrying(songsStartedBefore: UInt64) async {
+    private func keepTrying(
+        songsStartedBefore: UInt64,
+        postStartGeneration: UInt64? = nil,
+        alreadyHeard: Bool = false
+    ) async {
         let manager = MediaManager.shared
         let giveUp = Date().addingTimeInterval(120)
         var deadline = Date().addingTimeInterval(Self.retrySeconds)
         var secondsHeard = 0
+        var everHeard = alreadyHeard
         var tries = 0
         var last = manager.soundPosition
+        var expectedGeneration = postStartGeneration
         while Date() < min(deadline, giveUp) {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
             if searchTask != nil {
+                expectedGeneration = nil
                 deadline = Date().addingTimeInterval(Self.retrySeconds)
                 last = manager.soundPosition
                 if silence?.isPlaying != true { stayAwake() }
                 continue
             }
+            let currentGen = manager.playbackIntentGeneration
+            if let expectedGen = expectedGeneration {
+                // Any track change (foreground, background, lock screen, CarPlay, AirPods) stops keepTrying immediately.
+                if currentGen != expectedGen { return }
+            } else {
+                expectedGeneration = currentGen
+            }
             guard Self.shouldBePlaying(
-                startedASong: manager.playbackIntentGeneration != songsStartedBefore,
+                startedASong: currentGen != songsStartedBefore,
                 wasPlayingAlready: manager.hasActiveOrInterruptedPlayback,
                 userDidPause: manager.isUserPaused,
                 isStillSearching: false
@@ -140,10 +165,14 @@ final class SiriPlaybackStarter {
             defer { last = now }
             if Self.isMoving(from: last, to: now) {
                 secondsHeard += 1
+                everHeard = true
                 stopSilence()
                 // Siri can still cut in when it speaks its answer, so make sure the song lasts.
                 if secondsHeard >= 3 { return }
                 continue
+            }
+            if let now, now > 0.5 {
+                everHeard = true
             }
             secondsHeard = 0
             // A song in another app, or Siri still talking.
@@ -154,7 +183,14 @@ final class SiriPlaybackStarter {
         }
         DebugLogBuffer.shared.append("MJRM Siri start gave up")
         // The speaker is free but the stream never came through.
-        guard secondsHeard == 0, !manager.needsPlaybackRetry, let song = manager.currentItem else { return }
+        guard !everHeard,
+              secondsHeard == 0,
+              manager.soundPosition == nil,
+              !manager.needsPlaybackRetry,
+              let song = manager.currentItem,
+              song.relativePath.hasPrefix("__remote__/"),
+              !(manager.isPlaying && (manager.bufferedAheadSeconds > 0 || manager.currentTime > 0.5)) else { return }
+        if let expectedGen = expectedGeneration, manager.playbackIntentGeneration != expectedGen { return }
         await playSavedInstead(of: song.displayTitle, artist: song.artist ?? "")
     }
 

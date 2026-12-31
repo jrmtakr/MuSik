@@ -15,6 +15,7 @@ struct GroupPlaylistTrack: Identifiable, Hashable, Codable {
     var note: String? = nil
     var sticker: String? = nil
     var gifURL: String? = nil
+    var addedBySenderID: String? = nil
 
     var formattedDuration: String? {
         guard let durationSeconds, durationSeconds.isFinite, durationSeconds > 0 else { return nil }
@@ -117,6 +118,8 @@ struct GroupPlaylistEventPayload: Codable, Hashable, Identifiable {
     var nameUpdatedAt: TimeInterval?
     var nameUpdatedBy: String?
     var memberNamesBySenderID: [String: String]?
+    var memberNameUpdatedAt: [String: TimeInterval]? = nil
+    var lastSequenceBySender: [String: Int]? = nil
 }
 
 /// Compact wire envelope sent over Messages (or `.musegroup` file for large playlists).
@@ -303,11 +306,13 @@ struct GroupPlaylist: Identifiable, Hashable, Codable {
     var nameUpdatedAt: TimeInterval = 0
     var nameUpdatedBy: String = ""
     var memberNamesBySenderID: [String: String] = [:]
+    var memberNameUpdatedAt: [String: TimeInterval] = [:]
     var pendingOutbox: [GroupPlaylistEventPayload] = []
     var outgoingSequence: Int = 0
     var lastSequenceBySender: [String: Int] = [:]
     var isOutOfSync: Bool = false
     var needsFullSnapshot: Bool = false
+    var unseenTrackIDs: [UUID] = []
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -323,11 +328,13 @@ struct GroupPlaylist: Identifiable, Hashable, Codable {
         case nameUpdatedAt
         case nameUpdatedBy
         case memberNamesBySenderID
+        case memberNameUpdatedAt
         case pendingOutbox
         case outgoingSequence
         case lastSequenceBySender
         case isOutOfSync
         case needsFullSnapshot
+        case unseenTrackIDs
     }
 
     init(
@@ -344,11 +351,13 @@ struct GroupPlaylist: Identifiable, Hashable, Codable {
         nameUpdatedAt: TimeInterval = 0,
         nameUpdatedBy: String = "",
         memberNamesBySenderID: [String: String] = [:],
+        memberNameUpdatedAt: [String: TimeInterval] = [:],
         pendingOutbox: [GroupPlaylistEventPayload] = [],
         outgoingSequence: Int = 0,
         lastSequenceBySender: [String: Int] = [:],
         isOutOfSync: Bool = false,
-        needsFullSnapshot: Bool = false
+        needsFullSnapshot: Bool = false,
+        unseenTrackIDs: [UUID] = []
     ) {
         self.id = id
         self.code = code
@@ -363,11 +372,13 @@ struct GroupPlaylist: Identifiable, Hashable, Codable {
         self.nameUpdatedAt = nameUpdatedAt
         self.nameUpdatedBy = nameUpdatedBy
         self.memberNamesBySenderID = memberNamesBySenderID
+        self.memberNameUpdatedAt = memberNameUpdatedAt
         self.pendingOutbox = pendingOutbox
         self.outgoingSequence = outgoingSequence
         self.lastSequenceBySender = lastSequenceBySender
         self.isOutOfSync = isOutOfSync
         self.needsFullSnapshot = needsFullSnapshot
+        self.unseenTrackIDs = unseenTrackIDs
     }
 
     init(from decoder: Decoder) throws {
@@ -385,11 +396,13 @@ struct GroupPlaylist: Identifiable, Hashable, Codable {
         nameUpdatedAt = try c.decodeIfPresent(TimeInterval.self, forKey: .nameUpdatedAt) ?? 0
         nameUpdatedBy = try c.decodeIfPresent(String.self, forKey: .nameUpdatedBy) ?? ""
         memberNamesBySenderID = try c.decodeIfPresent([String: String].self, forKey: .memberNamesBySenderID) ?? [:]
+        memberNameUpdatedAt = try c.decodeIfPresent([String: TimeInterval].self, forKey: .memberNameUpdatedAt) ?? [:]
         pendingOutbox = try c.decodeIfPresent([GroupPlaylistEventPayload].self, forKey: .pendingOutbox) ?? []
         outgoingSequence = try c.decodeIfPresent(Int.self, forKey: .outgoingSequence) ?? 0
         lastSequenceBySender = try c.decodeIfPresent([String: Int].self, forKey: .lastSequenceBySender) ?? [:]
         isOutOfSync = try c.decodeIfPresent(Bool.self, forKey: .isOutOfSync) ?? false
         needsFullSnapshot = try c.decodeIfPresent(Bool.self, forKey: .needsFullSnapshot) ?? false
+        unseenTrackIDs = try c.decodeIfPresent([UUID].self, forKey: .unseenTrackIDs) ?? []
     }
 
     var sortedMessages: [GroupPlaylistMessage] {
@@ -435,10 +448,25 @@ struct GroupPlaylist: Identifiable, Hashable, Codable {
 final class GroupPlaylistService {
     static let shared = GroupPlaylistService()
 
+    enum GroupTrackSortOrder: String, CaseIterable {
+        case mostRecent
+        case playlistOrder
+    }
+
     var groups: [GroupPlaylist] = []
     var userDisplayName: String {
         didSet {
             UserDefaults.standard.set(userDisplayName, forKey: Self.memberNameDefaultsKey)
+        }
+    }
+    var hasConfirmedDisplayName: Bool {
+        didSet {
+            UserDefaults.standard.set(hasConfirmedDisplayName, forKey: Self.hasConfirmedNameDefaultsKey)
+        }
+    }
+    var trackSortOrder: GroupTrackSortOrder {
+        didSet {
+            UserDefaults.standard.set(trackSortOrder.rawValue, forKey: Self.trackSortOrderDefaultsKey)
         }
     }
     var autoSaveIncomingTracks: Bool {
@@ -455,10 +483,32 @@ final class GroupPlaylistService {
 
     var localSenderID: String { deviceSenderID }
 
+    var needsDisplayNameSetup: Bool {
+        if !hasConfirmedDisplayName { return true }
+        let trimmed = userDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let lower = trimmed.lowercased()
+        if lower == "iphone" || lower == "ipad" || lower == "guest" || lower == "me" {
+            return true
+        }
+        let deviceName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !deviceName.isEmpty && trimmed.caseInsensitiveCompare(deviceName) == .orderedSame {
+            return true
+        }
+        return false
+    }
+
     @ObservationIgnored private let deviceSenderID: String
     @ObservationIgnored private var groupPlayGeneration: UInt64 = 0
+    @ObservationIgnored private var shuffleBag = ShuffleBag()
+    @ObservationIgnored private var nextTrackPrewarmTask: Task<Void, Never>?
+    @ObservationIgnored private var networkObserver: NSObjectProtocol?
+    @ObservationIgnored private var leftGroupCodes: Set<String> = []
 
     private static let memberNameDefaultsKey = "musicplayer.group.memberName"
+    private static let hasConfirmedNameDefaultsKey = "musicplayer.group.hasConfirmedName"
+    private static let trackSortOrderDefaultsKey = "musicplayer.group.trackSortOrder"
+    private static let leftGroupCodesDefaultsKey = "musicplayer.group.leftGroupCodes"
     private static let senderIDDefaultsKey = "musicplayer.group.senderID"
     private static let autoSaveDefaultsKey = "musicplayer.group.autoSave"
     private static let pendingTokensSpoolKey = "musicplayer.group.pendingSyncTokens"
@@ -476,10 +526,118 @@ final class GroupPlaylistService {
 
         let storedName = d.string(forKey: Self.memberNameDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.userDisplayName = storedName.isEmpty ? UIDevice.current.name : storedName
+        self.hasConfirmedDisplayName = d.bool(forKey: Self.hasConfirmedNameDefaultsKey)
+        if let rawSort = d.string(forKey: Self.trackSortOrderDefaultsKey),
+           let parsedSort = GroupTrackSortOrder(rawValue: rawSort) {
+            self.trackSortOrder = parsedSort
+        } else {
+            self.trackSortOrder = .mostRecent
+        }
         self.autoSaveIncomingTracks = d.bool(forKey: Self.autoSaveDefaultsKey)
+        if let savedLeft = d.stringArray(forKey: Self.leftGroupCodesDefaultsKey) {
+            self.leftGroupCodes = Set(savedLeft.map { Self.normalizeCode($0) }.filter { !$0.isEmpty })
+        }
         _ = LibraryRestore.recoverAtLaunch
         loadGroups()
         _ = drainPendingSyncTokens()
+
+        networkObserver = NotificationCenter.default.addObserver(
+            forName: NetworkStatus.pathDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let gid = self.activeGroupID, let tid = self.activeGroupTrackID else { return }
+                self.prewarmNextGroupTrack(after: tid, in: gid)
+            }
+        }
+    }
+
+    // MARK: - Identity, Unseen & Track Ordering
+
+    func updateDisplayName(_ raw: String, broadcast: Bool = true) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        userDisplayName = trimmed
+        hasConfirmedDisplayName = true
+        let now = Date().timeIntervalSince1970
+
+        for idx in groups.indices {
+            groups[idx].memberNamesBySenderID[deviceSenderID] = trimmed
+            groups[idx].memberNameUpdatedAt[deviceSenderID] = max(groups[idx].memberNameUpdatedAt[deviceSenderID] ?? 0, now)
+            rebuildKnownMembers(at: idx, extraNames: [])
+            for tIdx in groups[idx].tracks.indices {
+                if groups[idx].tracks[tIdx].addedBySenderID == deviceSenderID {
+                    groups[idx].tracks[tIdx].addedBy = trimmed
+                }
+            }
+            for mIdx in groups[idx].messages.indices {
+                if groups[idx].messages[mIdx].senderID == deviceSenderID {
+                    groups[idx].messages[mIdx].senderName = trimmed
+                }
+            }
+            if broadcast {
+                let joinEvt = GroupPlaylistEventPayload(
+                    id: UUID(),
+                    senderID: deviceSenderID,
+                    senderName: trimmed,
+                    timestamp: now,
+                    kind: .joinPresence
+                )
+                applyEvent(joinEvt, toGroupID: groups[idx].id, queueInOutbox: true, deferSave: true)
+            }
+        }
+        if !groups.isEmpty {
+            saveGroups()
+        }
+    }
+
+    func resolvedAdder(for track: GroupPlaylistTrack, in group: GroupPlaylist) -> (label: String, isYou: Bool) {
+        if let sid = track.addedBySenderID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            if sid == deviceSenderID {
+                return ("You", true)
+            }
+            if let mapped = group.memberNamesBySenderID[sid]?.trimmingCharacters(in: .whitespacesAndNewlines), !mapped.isEmpty {
+                return (mapped, false)
+            }
+        }
+        let raw = track.addedBy.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty && raw.caseInsensitiveCompare(normalizedSenderName) == .orderedSame {
+            return ("You", true)
+        }
+        return (raw.isEmpty ? "Friend" : raw, false)
+    }
+
+    func unseenCount(for group: GroupPlaylist) -> Int {
+        guard !group.unseenTrackIDs.isEmpty else { return 0 }
+        let existingIDs = Set(group.tracks.map(\.id))
+        return group.unseenTrackIDs.filter { existingIDs.contains($0) }.count
+    }
+
+    func markGroupViewed(id: UUID) {
+        guard let idx = groups.firstIndex(where: { $0.id == id }) else { return }
+        guard !groups[idx].unseenTrackIDs.isEmpty else { return }
+        groups[idx].unseenTrackIDs = []
+        saveGroups()
+    }
+
+    func orderedTracks(for group: GroupPlaylist) -> [GroupPlaylistTrack] {
+        switch trackSortOrder {
+        case .mostRecent:
+            return group.tracks.sorted { lhs, rhs in
+                if lhs.addedAt != rhs.addedAt { return lhs.addedAt > rhs.addedAt }
+                return lhs.id.uuidString > rhs.id.uuidString
+            }
+        case .playlistOrder:
+            return group.tracks.sorted { lhs, rhs in
+                if lhs.addedAt != rhs.addedAt { return lhs.addedAt < rhs.addedAt }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+        }
+    }
+
+    private func persistLeftGroupCodes() {
+        UserDefaults.standard.set(Array(leftGroupCodes).sorted(), forKey: Self.leftGroupCodesDefaultsKey)
     }
 
     // MARK: - Code / Link Parsing
@@ -557,8 +715,12 @@ final class GroupPlaylistService {
             lastSyncedAt: .now,
             nameUpdatedAt: now,
             nameUpdatedBy: deviceSenderID,
-            memberNamesBySenderID: [deviceSenderID: sender]
+            memberNamesBySenderID: [deviceSenderID: sender],
+            memberNameUpdatedAt: [deviceSenderID: now]
         )
+        if leftGroupCodes.remove(normCode) != nil {
+            persistLeftGroupCodes()
+        }
         groups.insert(group, at: 0)
         saveGroups()
 
@@ -581,7 +743,15 @@ final class GroupPlaylistService {
         // If the input contains an embedded Messages sync token, ingest it immediately so the full playlist arrives!
         let tokens = GroupSyncCodec.extractTokens(from: input)
         if !tokens.isEmpty {
-            let ingest = ingestSyncText(input)
+            for tok in tokens {
+                if let env = GroupSyncCodec.decode(token: tok) {
+                    let code = Self.normalizeCode(env.code)
+                    if leftGroupCodes.remove(code) != nil {
+                        persistLeftGroupCodes()
+                    }
+                }
+            }
+            let ingest = ingestSyncText(input, allowRejoin: true)
             if let firstID = ingest.groupIDs.first,
                let joined = groups.first(where: { $0.id == firstID }) {
                 pendingOpenGroupID = joined.id
@@ -592,6 +762,10 @@ final class GroupPlaylistService {
         guard let parsed = Self.parseInviteInput(input) else {
             lastSyncError = "Enter a valid 8-character Group Code, Invite Link, or Messages Sync Update."
             return nil
+        }
+
+        if leftGroupCodes.remove(parsed.code) != nil {
+            persistLeftGroupCodes()
         }
 
         if let existing = groups.first(where: { Self.normalizeCode($0.code) == parsed.code }) {
@@ -615,7 +789,8 @@ final class GroupPlaylistService {
             lastSyncedAt: .now,
             nameUpdatedAt: 0,
             nameUpdatedBy: "",
-            memberNamesBySenderID: [deviceSenderID: sender]
+            memberNamesBySenderID: [deviceSenderID: sender],
+            memberNameUpdatedAt: [deviceSenderID: now]
         )
         groups.insert(newGroup, at: 0)
         saveGroups()
@@ -634,6 +809,13 @@ final class GroupPlaylistService {
     }
 
     func leaveGroupPlaylist(id: UUID) {
+        if let leaving = groups.first(where: { $0.id == id }) {
+            let normCode = Self.normalizeCode(leaving.code)
+            if !normCode.isEmpty {
+                leftGroupCodes.insert(normCode)
+                persistLeftGroupCodes()
+            }
+        }
         groups.removeAll { $0.id == id }
         saveGroups()
         if activeGroupID == id {
@@ -644,6 +826,9 @@ final class GroupPlaylistService {
     func clearActiveGroupPlaybackState() {
         activeGroupID = nil
         activeGroupTrackID = nil
+        shuffleBag.reset()
+        nextTrackPrewarmTask?.cancel()
+        nextTrackPrewarmTask = nil
     }
 
     func renameGroupPlaylist(id: UUID, to newName: String) {
@@ -681,6 +866,43 @@ final class GroupPlaylistService {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    private nonisolated static func normalizedTrackField(_ raw: String) -> String {
+        let folded = raw.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        let kept = folded.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
+        return String(kept).split(separator: " ").joined(separator: " ")
+    }
+
+    private func containsDuplicateTrack(
+        in group: GroupPlaylist,
+        title: String,
+        artist: String,
+        youtubeVideoID: String?,
+        durationSeconds: Double?
+    ) -> Bool {
+        if let vid = normalizedOptional(youtubeVideoID),
+           group.tracks.contains(where: { $0.youtubeVideoID == vid }) {
+            return true
+        }
+        let normTitle = Self.normalizedTrackField(title)
+        guard !normTitle.isEmpty else { return false }
+        let normArtist = Self.normalizedTrackField(artist)
+        for existing in group.tracks {
+            guard Self.normalizedTrackField(existing.title) == normTitle else { continue }
+            let existingArtist = Self.normalizedTrackField(existing.artist)
+            let artistMatches = (normArtist.isEmpty && existingArtist.isEmpty)
+                || (!normArtist.isEmpty && existingArtist == normArtist)
+            guard artistMatches else { continue }
+            if let d1 = durationSeconds, d1 > 0, let d2 = existing.durationSeconds, d2 > 0 {
+                if abs(d1 - d2) <= 5.0 {
+                    return true
+                }
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+
     func sendLocalItem(
         _ item: MediaItem,
         to groupID: UUID,
@@ -689,11 +911,22 @@ final class GroupPlaylistService {
         gifURL: String? = nil
     ) {
         guard let group = groups.first(where: { $0.id == groupID }) else { return }
-        let existingVID = MediaManager.shared.sourceVideoID(for: item)
+        let existingVID = normalizedOptional(MediaManager.shared.sourceVideoID(for: item))
         let cleanArtist = (item.artist ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if containsDuplicateTrack(
+            in: group,
+            title: item.displayTitle,
+            artist: cleanArtist,
+            youtubeVideoID: existingVID,
+            durationSeconds: item.durationSeconds
+        ) {
+            MediaManager.shared.statusMessage = "Already in \(group.name)"
+            return
+        }
         let cleanNote = normalizedOptional(note)
         let cleanSticker = normalizedOptional(sticker)
         let cleanGif = normalizedOptional(gifURL)
+        let derivedArt = existingVID.map { "https://i.ytimg.com/vi/\($0)/hqdefault.jpg" }
         let nowTS = Date().timeIntervalSince1970
 
         let track = GroupPlaylistTrack(
@@ -702,11 +935,13 @@ final class GroupPlaylistService {
             artist: cleanArtist,
             youtubeVideoID: existingVID,
             durationSeconds: item.durationSeconds,
+            artworkURLString: derivedArt,
             addedBy: normalizedSenderName,
             addedAt: nowTS,
             note: cleanNote,
             sticker: cleanSticker,
-            gifURL: cleanGif
+            gifURL: cleanGif,
+            addedBySenderID: deviceSenderID
         )
 
         var attachedMessage: GroupPlaylistMessage?
@@ -778,11 +1013,22 @@ final class GroupPlaylistService {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return }
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanVID = normalizedOptional(youtubeVideoID)
+        if containsDuplicateTrack(
+            in: group,
+            title: cleanTitle,
+            artist: cleanArtist,
+            youtubeVideoID: cleanVID,
+            durationSeconds: durationSeconds
+        ) {
+            MediaManager.shared.statusMessage = "Already in \(group.name)"
+            return
+        }
         let cleanNote = normalizedOptional(note)
         let cleanSticker = normalizedOptional(sticker)
         let cleanGif = normalizedOptional(gifURL)
         let cleanArt = normalizedOptional(artworkURLString)
-        let cleanVID = normalizedOptional(youtubeVideoID)
+            ?? cleanVID.map { "https://i.ytimg.com/vi/\($0)/hqdefault.jpg" }
         let nowTS = Date().timeIntervalSince1970
 
         let track = GroupPlaylistTrack(
@@ -796,7 +1042,8 @@ final class GroupPlaylistService {
             addedAt: nowTS,
             note: cleanNote,
             sticker: cleanSticker,
-            gifURL: cleanGif
+            gifURL: cleanGif,
+            addedBySenderID: deviceSenderID
         )
 
         var attachedMessage: GroupPlaylistMessage?
@@ -945,6 +1192,15 @@ final class GroupPlaylistService {
         let generatesSnapshot = includeFullSnapshot || group.needsFullSnapshot || group.pendingOutbox.isEmpty
         let events: [GroupPlaylistEventPayload]
         if generatesSnapshot {
+            let compactTracks = group.tracks.map { track -> GroupPlaylistTrack in
+                var wireTrack = track
+                if let vid = wireTrack.youtubeVideoID, !vid.isEmpty {
+                    wireTrack.artworkURLString = nil
+                }
+                return wireTrack
+            }
+            var seqSnapshot = group.lastSequenceBySender
+            seqSnapshot[deviceSenderID] = max(seqSnapshot[deviceSenderID] ?? 0, nextSeq)
             let snapshot = GroupPlaylistEventPayload(
                 id: UUID(),
                 senderID: deviceSenderID,
@@ -952,13 +1208,15 @@ final class GroupPlaylistService {
                 timestamp: Date().timeIntervalSince1970,
                 kind: .snapshot,
                 playlistName: group.name,
-                tracks: group.tracks,
-                messages: Array(group.messages.suffix(80)),
+                tracks: compactTracks,
+                messages: Array(group.messages.suffix(25)),
                 removedTrackTimestamps: group.removedTrackTimestamps,
                 members: group.knownMembers,
                 nameUpdatedAt: group.nameUpdatedAt,
                 nameUpdatedBy: group.nameUpdatedBy,
-                memberNamesBySenderID: group.memberNamesBySenderID
+                memberNamesBySenderID: group.memberNamesBySenderID,
+                memberNameUpdatedAt: group.memberNameUpdatedAt,
+                lastSequenceBySender: seqSnapshot
             )
             events = [snapshot]
         } else {
@@ -1010,7 +1268,7 @@ final class GroupPlaylistService {
 
     /// Processes one or more `MJRM1....END` tokens from pasted text, a deep link, or the Shortcuts Automation intent.
     @discardableResult
-    func ingestSyncText(_ rawText: String) -> GroupSyncIngestResult {
+    func ingestSyncText(_ rawText: String, allowRejoin: Bool = false) -> GroupSyncIngestResult {
         let tokens = GroupSyncCodec.extractTokens(from: rawText)
         guard !tokens.isEmpty else {
             return GroupSyncIngestResult(appliedCount: 0, groupIDs: [], groupNames: [], spooledOffline: false)
@@ -1032,7 +1290,7 @@ final class GroupPlaylistService {
 
         for token in tokens {
             guard let envelope = GroupSyncCodec.decode(token: token) else { continue }
-            if let group = applyEnvelope(envelope) {
+            if let group = applyEnvelope(envelope, allowRejoin: allowRejoin, deferSave: true) {
                 appliedCount += 1
                 appliedTokens.append(token)
                 if !touchedIDs.contains(group.id) {
@@ -1073,13 +1331,30 @@ final class GroupPlaylistService {
             lastSyncError = "Could not open group playlist sync file."
             return nil
         }
-        if let envelope = try? JSONDecoder().decode(GroupSyncEnvelope.self, from: data),
-           let group = applyEnvelope(envelope) {
-            pendingOpenGroupID = group.id
-            return group
+        if let envelope = try? JSONDecoder().decode(GroupSyncEnvelope.self, from: data) {
+            let code = Self.normalizeCode(envelope.code)
+            if leftGroupCodes.remove(code) != nil {
+                persistLeftGroupCodes()
+            }
+            if let group = applyEnvelope(envelope, allowRejoin: true, deferSave: false) {
+                pendingOpenGroupID = group.id
+                return group
+            }
+            if let existing = groups.first(where: { Self.normalizeCode($0.code) == code }) {
+                pendingOpenGroupID = existing.id
+                return existing
+            }
         }
         if let text = String(data: data, encoding: .utf8) {
-            let res = ingestSyncText(text)
+            for tok in GroupSyncCodec.extractTokens(from: text) {
+                if let env = GroupSyncCodec.decode(token: tok) {
+                    let code = Self.normalizeCode(env.code)
+                    if leftGroupCodes.remove(code) != nil {
+                        persistLeftGroupCodes()
+                    }
+                }
+            }
+            let res = ingestSyncText(text, allowRejoin: true)
             if let gid = res.groupIDs.first, let group = groups.first(where: { $0.id == gid }) {
                 pendingOpenGroupID = group.id
                 return group
@@ -1097,9 +1372,14 @@ final class GroupPlaylistService {
         guard groupsFile.isLoaded else { return 0 }
         var applied = 0
         for token in spooled {
-            if let envelope = GroupSyncCodec.decode(token: token), applyEnvelope(envelope) != nil {
+            if let envelope = GroupSyncCodec.decode(token: token),
+               applyEnvelope(envelope, allowRejoin: false, deferSave: true) != nil {
                 applied += 1
             }
+        }
+        if applied == 0 {
+            d.removeObject(forKey: Self.pendingTokensSpoolKey)
+            return 0
         }
         if saveGroups() {
             d.removeObject(forKey: Self.pendingTokensSpoolKey)
@@ -1123,15 +1403,29 @@ final class GroupPlaylistService {
     }
 
     @discardableResult
-    private func applyEnvelope(_ envelope: GroupSyncEnvelope) -> GroupPlaylist? {
+    private func applyEnvelope(
+        _ envelope: GroupSyncEnvelope,
+        allowRejoin: Bool = false,
+        deferSave: Bool = false
+    ) -> GroupPlaylist? {
         let normCode = Self.normalizeCode(envelope.code)
         guard normCode.count >= 6 else { return nil }
+        if !allowRejoin && leftGroupCodes.contains(normCode) {
+            return nil
+        }
 
         let groupID: UUID
+        var didAutoCreate = false
         if let existing = groups.first(where: { Self.normalizeCode($0.code) == normCode }) {
             groupID = existing.id
         } else {
             let cleanName = envelope.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasNameEvent = envelope.events.contains {
+                $0.kind == .createRoom || $0.kind == .renamePlaylist || $0.kind == .snapshot
+            }
+            let now = Date().timeIntervalSince1970
+            let initialNameTS = hasNameEvent ? 0 : (envelope.events.map(\.timestamp).min() ?? now)
+            let initialNameBy = hasNameEvent ? "" : envelope.senderID
             let created = GroupPlaylist(
                 id: UUID(),
                 code: normCode,
@@ -1139,10 +1433,14 @@ final class GroupPlaylistService {
                 knownMembers: [normalizedSenderName],
                 createdAt: .now,
                 lastSyncedAt: .now,
-                memberNamesBySenderID: [deviceSenderID: normalizedSenderName]
+                nameUpdatedAt: initialNameTS,
+                nameUpdatedBy: initialNameBy,
+                memberNamesBySenderID: [deviceSenderID: normalizedSenderName],
+                memberNameUpdatedAt: [deviceSenderID: now]
             )
             groups.insert(created, at: 0)
             groupID = created.id
+            didAutoCreate = true
         }
 
         let hasSnapshot = envelope.events.contains { $0.kind == .snapshot }
@@ -1151,31 +1449,53 @@ final class GroupPlaylistService {
             let applied = Set(groups[idx].appliedEventIDs)
             return !envelope.events.isEmpty && envelope.events.allSatisfy { applied.contains($0.id) }
         }()
-        if let idx = groups.firstIndex(where: { $0.id == groupID }),
-           envelope.senderID != deviceSenderID,
-           envelope.seq > 0 {
-            let lastSeq = groups[idx].lastSequenceBySender[envelope.senderID] ?? 0
-            if !hasSnapshot && !hadAllEventsBefore && envelope.seq > lastSeq {
-                if (lastSeq > 0 && envelope.seq > lastSeq + 1) || (lastSeq == 0 && envelope.seq > 1) {
+        let prevLastSeq: Int = {
+            guard let idx = groups.firstIndex(where: { $0.id == groupID }) else { return 0 }
+            return groups[idx].lastSequenceBySender[envelope.senderID] ?? 0
+        }()
+
+        var newEventsApplied = 0
+        for event in envelope.events {
+            if applyEvent(event, toGroupID: groupID, queueInOutbox: false, deferSave: true) {
+                newEventsApplied += 1
+            }
+        }
+
+        guard let idx = groups.firstIndex(where: { $0.id == groupID }) else { return nil }
+
+        // Ignore no-op Tapback replays: don't bump timestamps, don't save disk, don't report updated.
+        if newEventsApplied == 0 && !didAutoCreate {
+            if groups[idx].isOutOfSync,
+               !envelope.digest.isEmpty,
+               envelope.digest == groups[idx].stateDigest {
+                groups[idx].isOutOfSync = false
+                if !deferSave {
+                    saveGroups()
+                }
+            }
+            return nil
+        }
+
+        if envelope.senderID != deviceSenderID, envelope.seq > 0 {
+            if !hasSnapshot && !hadAllEventsBefore && envelope.seq > prevLastSeq {
+                if (prevLastSeq > 0 && envelope.seq > prevLastSeq + 1) || (prevLastSeq == 0 && envelope.seq > 1) {
                     groups[idx].isOutOfSync = true
                 }
             }
-            groups[idx].lastSequenceBySender[envelope.senderID] = max(lastSeq, envelope.seq)
-        }
-
-        for event in envelope.events {
-            applyEvent(event, toGroupID: groupID, queueInOutbox: false)
-        }
-
-        if let idx = groups.firstIndex(where: { $0.id == groupID }) {
-            if hasSnapshot {
+            groups[idx].lastSequenceBySender[envelope.senderID] = max(groups[idx].lastSequenceBySender[envelope.senderID] ?? prevLastSeq, envelope.seq)
+            if groups[idx].isOutOfSync && envelope.seq < prevLastSeq && newEventsApplied > 0 {
                 groups[idx].isOutOfSync = false
             }
-            groups[idx].lastSyncedAt = .now
-            saveGroups()
-            return groups[idx]
         }
-        return nil
+
+        if hasSnapshot || (!envelope.digest.isEmpty && envelope.digest == groups[idx].stateDigest) {
+            groups[idx].isOutOfSync = false
+        }
+        groups[idx].lastSyncedAt = .now
+        if !deferSave {
+            saveGroups()
+        }
+        return groups[idx]
     }
 
     private func compactOutbox(_ outbox: [GroupPlaylistEventPayload], group: GroupPlaylist) -> [GroupPlaylistEventPayload] {
@@ -1247,14 +1567,16 @@ final class GroupPlaylistService {
 
     // MARK: - CRDT Event Application
 
+    @discardableResult
     private func applyEvent(
         _ event: GroupPlaylistEventPayload,
         toGroupID groupID: UUID,
-        queueInOutbox: Bool
-    ) {
-        guard let idx = groups.firstIndex(where: { $0.id == groupID }) else { return }
+        queueInOutbox: Bool,
+        deferSave: Bool = false
+    ) -> Bool {
+        guard let idx = groups.firstIndex(where: { $0.id == groupID }) else { return false }
         if groups[idx].appliedEventIDs.contains(event.id) {
-            return
+            return false
         }
 
         groups[idx].appliedEventIDs.append(event.id)
@@ -1262,10 +1584,23 @@ final class GroupPlaylistService {
             groups[idx].appliedEventIDs.removeFirst(groups[idx].appliedEventIDs.count - 600)
         }
 
+        let isRemoteEvent = event.senderID != deviceSenderID
+        let shouldMarkUnseen = isRemoteEvent && liveConnectedGroupID != groupID
+
         let cleanMember = event.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !event.senderID.isEmpty, !cleanMember.isEmpty {
-            groups[idx].memberNamesBySenderID[event.senderID] = cleanMember
-            rebuildKnownMembers(at: idx, extraNames: [])
+            let currentTS = groups[idx].memberNameUpdatedAt[event.senderID] ?? 0
+            if event.senderID != deviceSenderID {
+                if event.timestamp >= currentTS || groups[idx].memberNamesBySenderID[event.senderID] == nil {
+                    groups[idx].memberNamesBySenderID[event.senderID] = cleanMember
+                    groups[idx].memberNameUpdatedAt[event.senderID] = max(currentTS, event.timestamp)
+                    rebuildKnownMembers(at: idx, extraNames: [])
+                }
+            } else if event.timestamp >= currentTS {
+                groups[idx].memberNamesBySenderID[event.senderID] = cleanMember
+                groups[idx].memberNameUpdatedAt[event.senderID] = max(currentTS, event.timestamp)
+                rebuildKnownMembers(at: idx, extraNames: [])
+            }
         } else if !cleanMember.isEmpty && !groups[idx].knownMembers.contains(where: { $0.caseInsensitiveCompare(cleanMember) == .orderedSame }) {
             groups[idx].knownMembers.append(cleanMember)
             groups[idx].knownMembers.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
@@ -1287,13 +1622,23 @@ final class GroupPlaylistService {
             break
 
         case .addTrack:
-            guard let track = event.track else { break }
+            guard var track = event.track else { break }
+            if (track.addedBySenderID ?? "").isEmpty && !event.senderID.isEmpty {
+                track.addedBySenderID = event.senderID
+            }
+            if (track.artworkURLString ?? "").isEmpty,
+               let vid = track.youtubeVideoID, !vid.isEmpty {
+                track.artworkURLString = "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+            }
             if let removedAt = groups[idx].removedTrackTimestamps[track.id], removedAt >= track.addedAt {
                 break
             }
             if !groups[idx].tracks.contains(where: { $0.id == track.id }) {
                 groups[idx].tracks.append(track)
                 sortTracks(&groups[idx].tracks)
+                if shouldMarkUnseen && !groups[idx].unseenTrackIDs.contains(track.id) {
+                    groups[idx].unseenTrackIDs.append(track.id)
+                }
             }
             if let msg = event.message, msg.hasContent,
                !groups[idx].messages.contains(where: { $0.id == msg.id }) {
@@ -1306,6 +1651,9 @@ final class GroupPlaylistService {
                let vid = event.youtubeVideoID, !vid.isEmpty,
                let tIdx = groups[idx].tracks.firstIndex(where: { $0.id == trackID }) {
                 groups[idx].tracks[tIdx].youtubeVideoID = vid
+                if (groups[idx].tracks[tIdx].artworkURLString ?? "").isEmpty {
+                    groups[idx].tracks[tIdx].artworkURLString = "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+                }
             }
 
         case .removeTrack:
@@ -1314,6 +1662,7 @@ final class GroupPlaylistService {
                 let existingRemoved = groups[idx].removedTrackTimestamps[trackID] ?? 0
                 groups[idx].removedTrackTimestamps[trackID] = max(existingRemoved, event.timestamp, trackAddedAt + 0.001)
                 groups[idx].tracks.removeAll { $0.id == trackID }
+                groups[idx].unseenTrackIDs.removeAll { $0 == trackID }
             }
 
         case .postMessage:
@@ -1338,16 +1687,27 @@ final class GroupPlaylistService {
             }
             if let remoteMemberMap = event.memberNamesBySenderID {
                 for (sid, name) in remoteMemberMap {
+                    // Never overwrite our own local display name from a remote snapshot.
+                    if sid == deviceSenderID { continue }
                     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !sid.isEmpty && !trimmed.isEmpty {
+                    guard !sid.isEmpty && !trimmed.isEmpty else { continue }
+                    let remoteNameTS = event.memberNameUpdatedAt?[sid] ?? event.timestamp
+                    let localNameTS = groups[idx].memberNameUpdatedAt[sid] ?? 0
+                    if remoteNameTS >= localNameTS || groups[idx].memberNamesBySenderID[sid] == nil {
                         groups[idx].memberNamesBySenderID[sid] = trimmed
+                        groups[idx].memberNameUpdatedAt[sid] = max(localNameTS, remoteNameTS)
                     }
                 }
             }
-            if let remoteMembers = event.members {
-                rebuildKnownMembers(at: idx, extraNames: remoteMembers)
-            } else if event.memberNamesBySenderID != nil {
+            if let remoteMemberMap = event.memberNamesBySenderID, !remoteMemberMap.isEmpty {
                 rebuildKnownMembers(at: idx, extraNames: [])
+            } else if let remoteMembers = event.members {
+                rebuildKnownMembers(at: idx, extraNames: remoteMembers)
+            }
+            if let remoteSeqs = event.lastSequenceBySender {
+                for (sid, seq) in remoteSeqs where sid != deviceSenderID && seq > 0 {
+                    groups[idx].lastSequenceBySender[sid] = max(groups[idx].lastSequenceBySender[sid] ?? 0, seq)
+                }
             }
             if let remoteRemoved = event.removedTrackTimestamps {
                 for (tid, ts) in remoteRemoved {
@@ -1355,12 +1715,16 @@ final class GroupPlaylistService {
                 }
             }
             if let remoteTracks = event.tracks {
-                for t in remoteTracks {
+                for var t in remoteTracks {
+                    if (t.artworkURLString ?? "").isEmpty,
+                       let vid = t.youtubeVideoID, !vid.isEmpty {
+                        t.artworkURLString = "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+                    }
                     if let removedAt = groups[idx].removedTrackTimestamps[t.id], removedAt >= t.addedAt {
                         continue
                     }
                     if let existingIdx = groups[idx].tracks.firstIndex(where: { $0.id == t.id }) {
-                        // Backfill resolved videoID or artwork if we didn't have it locally.
+                        // Backfill resolved videoID, artwork, or senderID if we didn't have it locally.
                         if (groups[idx].tracks[existingIdx].youtubeVideoID ?? "").isEmpty,
                            let remoteVID = t.youtubeVideoID, !remoteVID.isEmpty {
                             groups[idx].tracks[existingIdx].youtubeVideoID = remoteVID
@@ -1369,8 +1733,15 @@ final class GroupPlaylistService {
                            let remoteArt = t.artworkURLString, !remoteArt.isEmpty {
                             groups[idx].tracks[existingIdx].artworkURLString = remoteArt
                         }
+                        if (groups[idx].tracks[existingIdx].addedBySenderID ?? "").isEmpty,
+                           let remoteSID = t.addedBySenderID, !remoteSID.isEmpty {
+                            groups[idx].tracks[existingIdx].addedBySenderID = remoteSID
+                        }
                     } else {
                         groups[idx].tracks.append(t)
+                        if shouldMarkUnseen && !groups[idx].unseenTrackIDs.contains(t.id) {
+                            groups[idx].unseenTrackIDs.append(t.id)
+                        }
                     }
                 }
                 sortTracks(&groups[idx].tracks)
@@ -1393,6 +1764,10 @@ final class GroupPlaylistService {
             }
             return false
         }
+        if !groups[idx].unseenTrackIDs.isEmpty {
+            let remainingTrackIDs = Set(groups[idx].tracks.map(\.id))
+            groups[idx].unseenTrackIDs.removeAll { !remainingTrackIDs.contains($0) }
+        }
 
         if queueInOutbox {
             groups[idx].pendingOutbox.append(event)
@@ -1403,7 +1778,10 @@ final class GroupPlaylistService {
         }
 
         groups[idx].lastSyncedAt = .now
-        saveGroups()
+        if !deferSave {
+            saveGroups()
+        }
+        return true
     }
 
     private func rebuildKnownMembers(at idx: Int, extraNames: [String]) {
@@ -1463,9 +1841,14 @@ final class GroupPlaylistService {
             activeGroupID = groupID
             activeGroupTrackID = track.id
 
-            MediaManager.shared.externalQueueNextHandler = { [weak self] in
+            if let group = groups.first(where: { $0.id == groupID }) {
+                let orderedIDs = orderedTracks(for: group).map(\.id.uuidString)
+                shuffleBag.sync(queue: orderedIDs, current: track.id.uuidString, contextKey: groupID.uuidString)
+            }
+
+            MediaManager.shared.externalQueueNextHandler = { [weak self] isManualSkip in
                 guard let self else { return false }
-                return self.stepGroupPlayback(offset: 1, downloader: downloader, isManualSkip: false)
+                return self.stepGroupPlayback(offset: 1, downloader: downloader, isManualSkip: isManualSkip)
             }
             MediaManager.shared.externalQueuePreviousHandler = { [weak self] in
                 guard let self else { return false }
@@ -1476,7 +1859,11 @@ final class GroupPlaylistService {
         if let localMatch = matchingLocalItem(for: track) {
             if saveOfflineOnly { return true }
             if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
-            return MediaManager.shared.play(localMatch, inPlaylist: nil, keepExternalQueue: true)
+            let started = MediaManager.shared.play(localMatch, inPlaylist: nil, keepExternalQueue: true)
+            if started {
+                prewarmNextGroupTrack(after: track.id, in: groupID)
+            }
+            return started
         }
 
         resolvingTrackID = track.id
@@ -1508,7 +1895,11 @@ final class GroupPlaylistService {
            let localByVID = MediaManager.shared.existingMediaItem(forVideoID: vid) {
             if saveOfflineOnly { return true }
             if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
-            return MediaManager.shared.play(localByVID, inPlaylist: nil, keepExternalQueue: true)
+            let started = MediaManager.shared.play(localByVID, inPlaylist: nil, keepExternalQueue: true)
+            if started {
+                prewarmNextGroupTrack(after: track.id, in: groupID)
+            }
+            return started
         }
         guard let vid = videoID,
               let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)"),
@@ -1572,7 +1963,11 @@ final class GroupPlaylistService {
             if !saveOfflineOnly, let savedItem = localOrSaved {
                 guard groupPlayGeneration == playGen, !Task.isCancelled else { return false }
                 if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
-                return MediaManager.shared.play(savedItem, inPlaylist: nil, keepExternalQueue: true)
+                let started = MediaManager.shared.play(savedItem, inPlaylist: nil, keepExternalQueue: true)
+                if started {
+                    prewarmNextGroupTrack(after: track.id, in: groupID)
+                }
+                return started
             }
             if saveOfflineOnly {
                 return localOrSaved != nil
@@ -1629,30 +2024,156 @@ final class GroupPlaylistService {
                 return self.stepGroupPlayback(offset: 1, downloader: downloader, isManualSkip: false)
             }
         )
+        prewarmNextGroupTrack(after: track.id, in: groupID)
         return true
+    }
+
+    private func peekNextTrack(after trackID: UUID, in group: GroupPlaylist) -> GroupPlaylistTrack? {
+        let tracks = orderedTracks(for: group)
+        guard tracks.count > 1 else { return nil }
+        let media = MediaManager.shared
+        if media.isShuffleEnabled {
+            var bagCopy = shuffleBag
+            let queueIDs = tracks.map(\.id.uuidString)
+            let allowNewCycle = media.repeatMode != .off
+            guard let nextID = bagCopy.next(
+                queue: queueIDs,
+                current: trackID.uuidString,
+                contextKey: group.id.uuidString,
+                consume: false,
+                allowNewCycle: allowNewCycle
+            ) else {
+                return nil
+            }
+            return tracks.first(where: { $0.id.uuidString == nextID })
+        }
+        guard let currentIdx = tracks.firstIndex(where: { $0.id == trackID }) else { return nil }
+        if currentIdx + 1 >= tracks.count && media.repeatMode == .off {
+            return nil
+        }
+        return tracks[(currentIdx + 1) % tracks.count]
+    }
+
+    private func prewarmNextGroupTrack(after currentTrackID: UUID, in groupID: UUID) {
+        nextTrackPrewarmTask?.cancel()
+        guard let group = groups.first(where: { $0.id == groupID }),
+              let nextTrack = peekNextTrack(after: currentTrackID, in: group),
+              matchingLocalItem(for: nextTrack) == nil else {
+            return
+        }
+        let info = ProcessInfo.processInfo
+        guard info.thermalState != .critical else { return }
+
+        nextTrackPrewarmTask = Task { [weak self] in
+            guard let self else { return }
+            let pathGenBefore = NetworkStatus.shared.pathGeneration
+            let safeDur = TrendingArtistsService.trustworthyExpectedTrackDuration(nextTrack.durationSeconds)
+            var videoID = nextTrack.youtubeVideoID
+            if (videoID ?? "").isEmpty {
+                videoID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                    title: nextTrack.title,
+                    artist: nextTrack.artist,
+                    expectedDurationSeconds: safeDur
+                )
+                guard !Task.isCancelled else { return }
+                if let vid = videoID, !vid.isEmpty,
+                   let gIdx = self.groups.firstIndex(where: { $0.id == groupID }),
+                   let tIdx = self.groups[gIdx].tracks.firstIndex(where: { $0.id == nextTrack.id }) {
+                    self.groups[gIdx].tracks[tIdx].youtubeVideoID = vid
+                    if (self.groups[gIdx].tracks[tIdx].artworkURLString ?? "").isEmpty {
+                        self.groups[gIdx].tracks[tIdx].artworkURLString = "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+                    }
+                    self.saveGroups()
+                }
+            }
+            guard !Task.isCancelled,
+                  let vid = videoID, !vid.isEmpty,
+                  MediaManager.shared.existingMediaItem(forVideoID: vid) == nil,
+                  let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)") else {
+                return
+            }
+            guard let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                for: watchURL,
+                videoID: vid,
+                titleHint: nextTrack.title,
+                authorHint: nextTrack.artist,
+                durationHint: safeDur,
+                preferAudio: true
+            ), !resolved.streams.isEmpty else {
+                return
+            }
+            guard !Task.isCancelled,
+                  NetworkStatus.shared.pathGeneration == pathGenBefore,
+                  !NetworkStatus.shared.isConstrained else {
+                return
+            }
+            let audioStreams = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: false)
+            if let nextAudio = audioStreams.first(where: {
+                LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(
+                    url: $0.url,
+                    isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false),
+                    isHLS: $0.isHLS
+                )
+            }) {
+                await LocalMediaCacheProxy.prepareOpening(
+                    of: nextAudio.url,
+                    headers: nextAudio.customHeaders,
+                    bytes: JamSongs.openingBytes,
+                    imminent: true
+                )
+            }
+        }
     }
 
     private func stepGroupPlayback(offset: Int, downloader: WebMediaDownloader, isManualSkip: Bool) -> Bool {
         guard let gid = activeGroupID,
-              let group = groups.first(where: { $0.id == gid }),
-              !group.tracks.isEmpty else {
+              let group = groups.first(where: { $0.id == gid }) else {
             return false
         }
+        let tracks = orderedTracks(for: group)
+        guard !tracks.isEmpty else { return false }
 
-        let currentIdx = activeGroupTrackID.flatMap { tid in group.tracks.firstIndex(where: { $0.id == tid }) } ?? 0
-        let count = group.tracks.count
+        let currentIdx = activeGroupTrackID.flatMap { tid in tracks.firstIndex(where: { $0.id == tid }) } ?? 0
+        let count = tracks.count
         let media = MediaManager.shared
-        let nextIdx: Int
+        let nextTrack: GroupPlaylistTrack
         if media.isShuffleEnabled && count > 1 {
-            let candidates = group.tracks.indices.filter { $0 != currentIdx }
-            nextIdx = candidates.randomElement() ?? ((currentIdx + offset) % count + count) % count
+            let queueIDs = tracks.map(\.id.uuidString)
+            let currentID = activeGroupTrackID?.uuidString
+            let ctx = gid.uuidString
+            if offset < 0 {
+                if let prevID = shuffleBag.previous(queue: queueIDs, current: currentID, contextKey: ctx),
+                   let prev = tracks.first(where: { $0.id.uuidString == prevID }) {
+                    nextTrack = prev
+                } else {
+                    let fallbackIdx = ((currentIdx + offset) % count + count) % count
+                    nextTrack = tracks[fallbackIdx]
+                }
+            } else {
+                let allowNewCycle = isManualSkip || media.repeatMode != .off
+                if let nextID = shuffleBag.next(
+                    queue: queueIDs,
+                    current: currentID,
+                    contextKey: ctx,
+                    consume: true,
+                    allowNewCycle: allowNewCycle
+                ), let picked = tracks.first(where: { $0.id.uuidString == nextID }) {
+                    nextTrack = picked
+                } else if !allowNewCycle {
+                    media.pause()
+                    return true
+                } else {
+                    let fallbackIdx = ((currentIdx + offset) % count + count) % count
+                    nextTrack = tracks[fallbackIdx]
+                }
+            }
         } else if !isManualSkip && offset > 0 && currentIdx + offset >= count && media.repeatMode == .off {
             media.pause()
             return true
         } else {
-            nextIdx = ((currentIdx + offset) % count + count) % count
+            let nextIdx = ((currentIdx + offset) % count + count) % count
+            nextTrack = tracks[nextIdx]
         }
-        let nextTrack = group.tracks[nextIdx]
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1697,7 +2218,12 @@ final class GroupPlaylistService {
                 let added = wasLoaded ? [] : groups.filter { group in !saved.contains { $0.id == group.id } }
                 groups = saved + added
             }
-        case .none, .lost, .unavailable:
+        case .none:
+            if forceReplace {
+                groups = []
+                clearActiveGroupPlaybackState()
+            }
+        case .lost, .unavailable:
             break
         }
     }
@@ -1711,11 +2237,22 @@ final class GroupPlaylistService {
     func addMissing(fromBackup data: Data) {
         guard let backup = try? JSONDecoder().decode([GroupPlaylist].self, from: data) else { return }
         var changed = false
-        for backedUp in backup {
+        for var backedUp in backup {
             if let existingIdx = groups.firstIndex(where: {
                 $0.id == backedUp.id || Self.normalizeCode($0.code) == Self.normalizeCode(backedUp.code)
             }) {
-                // Merge tracks, messages, and tombstones instead of discarding updates from the backup.
+                // Merge tracks, messages, tombstones, and sync sequence numbers instead of discarding updates from the backup.
+                if backedUp.outgoingSequence > groups[existingIdx].outgoingSequence {
+                    groups[existingIdx].outgoingSequence = backedUp.outgoingSequence
+                    changed = true
+                }
+                for (sid, seq) in backedUp.lastSequenceBySender {
+                    let prev = groups[existingIdx].lastSequenceBySender[sid] ?? 0
+                    if seq > prev {
+                        groups[existingIdx].lastSequenceBySender[sid] = seq
+                        changed = true
+                    }
+                }
                 for (tid, ts) in backedUp.removedTrackTimestamps {
                     let prev = groups[existingIdx].removedTrackTimestamps[tid] ?? 0
                     if ts > prev {
@@ -1732,6 +2269,22 @@ final class GroupPlaylistService {
                         changed = true
                     }
                 }
+                // Prune any local tracks that are now tombstoned by merged removedTrackTimestamps.
+                let mergedRemoved = groups[existingIdx].removedTrackTimestamps
+                let beforeCount = groups[existingIdx].tracks.count
+                groups[existingIdx].tracks.removeAll { track in
+                    if let removedAt = mergedRemoved[track.id], removedAt >= track.addedAt {
+                        return true
+                    }
+                    return false
+                }
+                if groups[existingIdx].tracks.count != beforeCount {
+                    changed = true
+                }
+                if !groups[existingIdx].unseenTrackIDs.isEmpty {
+                    let remainingIDs = Set(groups[existingIdx].tracks.map(\.id))
+                    groups[existingIdx].unseenTrackIDs.removeAll { !remainingIDs.contains($0) }
+                }
                 for msg in backedUp.messages where msg.hasContent {
                     if !groups[existingIdx].messages.contains(where: { $0.id == msg.id }) {
                         groups[existingIdx].messages.append(msg)
@@ -1741,6 +2294,13 @@ final class GroupPlaylistService {
                 sortTracks(&groups[existingIdx].tracks)
                 sortMessages(&groups[existingIdx].messages)
             } else {
+                let backedUpRemoved = backedUp.removedTrackTimestamps
+                backedUp.tracks.removeAll { track in
+                    if let removedAt = backedUpRemoved[track.id], removedAt >= track.addedAt {
+                        return true
+                    }
+                    return false
+                }
                 groups.append(backedUp)
                 changed = true
             }

@@ -191,13 +191,27 @@ actor VocalSeparator {
     }
 
     private func handleMemoryWarning() {
-        recentVocals.removeAll()
+        clearCache()
         if activeSeparations == 0 && loadTask == nil && model != nil {
             model = nil
             Self.publish(hasVerifiedReady ? .ready : .downloaded, fraction: 1)
             Self.logger.notice("MJRM vocalModel released on memory warning")
             DebugLogBuffer.shared.append("MJRM vocalModel released on memory warning")
         }
+    }
+
+    /// Drops cached 16 kHz separated vocals from RAM (e.g. after finishing alignment for a song).
+    func clearCache() {
+        recentVocals.removeAll()
+    }
+
+    /// Releases the loaded CoreML vocal separation model when no separation is active.
+    func releaseModelIfIdle() {
+        guard activeSeparations == 0, loadTask == nil, model != nil else { return }
+        model = nil
+        Self.publish(hasVerifiedReady ? .ready : .downloaded, fraction: 1)
+        Self.logger.notice("MJRM vocalModel released while idle")
+        DebugLogBuffer.shared.append("MJRM vocalModel released while idle")
     }
 
     static var modelsFolder: URL {

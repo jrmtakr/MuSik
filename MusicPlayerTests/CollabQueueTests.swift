@@ -688,4 +688,82 @@ final class CollabQueueTests: XCTestCase {
         let _ = groups.ingestSyncText("Liked “\(first.text)”")
         XCTAssertFalse(try group(groupID).isOutOfSync)
     }
+
+    func testGroupPlaylistIdentityUnseenAndSortOrder() throws {
+        groups.updateDisplayName("Alex", broadcast: false)
+        XCTAssertFalse(groups.needsDisplayNameSetup)
+
+        let groupID = makeGroup()
+        addToGroup("Older Song", groupID)
+        let idx = try XCTUnwrap(groups.groups.firstIndex { $0.id == groupID })
+        let localTrack = try XCTUnwrap(groups.groups[idx].tracks.first)
+        XCTAssertTrue(groups.resolvedAdder(for: localTrack, in: groups.groups[idx]).isYou)
+        XCTAssertEqual(groups.resolvedAdder(for: localTrack, in: groups.groups[idx]).label, "Added by You")
+
+        let remoteTrack = GroupPlaylistTrack(
+            title: "Friend Song",
+            artist: "MF DOOM",
+            addedBy: "Sam",
+            addedBySenderID: "remote-sam-id",
+            addedAt: localTrack.addedAt + 120
+        )
+        groups.groups[idx].tracks.append(remoteTrack)
+        groups.groups[idx].unseenTrackIDs.append(remoteTrack.id)
+        XCTAssertEqual(groups.unseenCount(for: groups.groups[idx]), 1)
+        XCTAssertEqual(groups.resolvedAdder(for: remoteTrack, in: groups.groups[idx]).label, "Added by Sam")
+
+        groups.trackSortOrder = .mostRecent
+        XCTAssertEqual(groups.orderedTracks(for: groups.groups[idx]).first?.title, "Friend Song")
+        groups.trackSortOrder = .playlistOrder
+        XCTAssertEqual(groups.orderedTracks(for: groups.groups[idx]).first?.title, "Older Song")
+
+        groups.markGroupViewed(id: groupID)
+        XCTAssertEqual(groups.unseenCount(for: try group(groupID)), 0)
+    }
+
+    func testLocalLyricsCacheKeyIsStableAcrossDurationAndTitleDrift() {
+        let baseURL = URL(fileURLWithPath: "/tmp/ThatsThat.m4a")
+        let coldLaunch = MediaItem(
+            id: UUID(),
+            fileURL: baseURL,
+            relativePath: "MF DOOM/ThatsThat.m4a",
+            fileName: "ThatsThat.m4a",
+            isVideo: false,
+            fileSize: 4_000_000,
+            modifiedAt: Date(),
+            metadataTitle: "That's That",
+            artist: "MF DOOM",
+            durationSeconds: nil
+        )
+        let probed = MediaItem(
+            id: UUID(),
+            fileURL: baseURL,
+            relativePath: "MF DOOM/ThatsThat.m4a",
+            fileName: "ThatsThat.m4a",
+            isVideo: false,
+            fileSize: 4_000_000,
+            modifiedAt: Date(),
+            metadataTitle: "That’s That",
+            artist: "MF DOOM",
+            durationSeconds: 135.4
+        )
+        let jittered = MediaItem(
+            id: UUID(),
+            fileURL: baseURL,
+            relativePath: "MF DOOM/ThatsThat.m4a",
+            fileName: "ThatsThat.m4a",
+            isVideo: false,
+            fileSize: 4_000_000,
+            modifiedAt: Date(),
+            metadataTitle: "That's That",
+            artist: "MF DOOM",
+            durationSeconds: 136.1
+        )
+        let k1 = SyncedLyricsService.shared.cacheKey(for: coldLaunch)
+        let k2 = SyncedLyricsService.shared.cacheKey(for: probed)
+        let k3 = SyncedLyricsService.shared.cacheKey(for: jittered)
+        XCTAssertEqual(k1, k2)
+        XCTAssertEqual(k2, k3)
+        XCTAssertTrue(k1.hasPrefix("local_"))
+    }
 }

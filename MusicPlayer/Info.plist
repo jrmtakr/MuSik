@@ -50,6 +50,7 @@
 		<string>com.personal.musicplayer.playlist.sync</string>
 		<string>com.personal.musicplayer.cache.analysis</string>
 		<string>com.personal.musicplayer.artistdb.daily</string>
+		<string>com.personal.musicplayer.lyrics.preprocess</string>
 	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>

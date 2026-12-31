@@ -812,18 +812,14 @@ struct LibraryView: View {
                         return
                     }
                     if mediaManager.currentItem?.relativePath == item.relativePath {
-                        if item.isVideo {
-                            UIApplication.shared.dismissKeyboard()
-                            showPlayerSheet = true
-                            if !mediaManager.isPlaying {
-                                mediaManager.resume()
-                            }
-                        } else {
-                            mediaManager.togglePlayPause()
+                        UIApplication.shared.dismissKeyboard()
+                        showPlayerSheet = true
+                        if !mediaManager.isPlaying {
+                            mediaManager.resume()
                         }
                     } else {
                         UIApplication.shared.dismissKeyboard()
-                        if mediaManager.play(item, offlineScope: activePlaybackScope) && item.isVideo {
+                        if mediaManager.play(item, offlineScope: activePlaybackScope) {
                             showPlayerSheet = true
                         }
                     }

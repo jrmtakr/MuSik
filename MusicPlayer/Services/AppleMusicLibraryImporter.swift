@@ -20,15 +20,120 @@ enum AppleMusicLibraryImporter {
         let trackCount: Int
     }
 
+    enum PlaylistLoadResult: Sendable {
+        case loaded([DevicePlaylistSummary])
+        case timedOut
+    }
+
+    private final class OneShotContinuationGate<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Never>?
+        private var resolvedValue: T?
+        private var isFinished = false
+
+        var isResolved: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return isFinished
+        }
+
+        func attach(_ continuation: CheckedContinuation<T, Never>) {
+            lock.lock()
+            if isFinished, let value = resolvedValue {
+                lock.unlock()
+                continuation.resume(returning: value)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        @discardableResult
+        func resume(returning value: T) -> Bool {
+            lock.lock()
+            guard !isFinished else {
+                lock.unlock()
+                return false
+            }
+            isFinished = true
+            let cont = continuation
+            continuation = nil
+            if cont == nil {
+                resolvedValue = value
+            }
+            lock.unlock()
+            cont?.resume(returning: value)
+            return true
+        }
+    }
+
     static func authorizationStatus() -> MPMediaLibraryAuthorizationStatus {
         MPMediaLibrary.authorizationStatus()
     }
 
-    static func requestAuthorization() async -> MPMediaLibraryAuthorizationStatus {
-        await withCheckedContinuation { continuation in
-            MPMediaLibrary.requestAuthorization { status in
-                continuation.resume(returning: status)
+    /// Requests Apple Music / Media Library authorization with a thread-safe one-shot gate and timeout.
+    /// Prevents infinite hangs when iOS drops or stalls the TCC permission prompt (e.g. sideloaded builds / iOS 26).
+    static func requestAuthorization(timeoutSeconds: Double = 12.0) async -> MPMediaLibraryAuthorizationStatus {
+        let current = MPMediaLibrary.authorizationStatus()
+        guard current == .notDetermined else { return current }
+
+        let clampedTimeout = max(timeoutSeconds, 0.5)
+        let gate = OneShotContinuationGate<MPMediaLibraryAuthorizationStatus>()
+        let timeoutWorkItem = DispatchWorkItem {
+            gate.resume(returning: MPMediaLibrary.authorizationStatus())
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.attach(continuation)
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                    deadline: .now() + clampedTimeout,
+                    execute: timeoutWorkItem
+                )
+                DispatchQueue.main.async {
+                    guard !gate.isResolved else { return }
+                    MPMediaLibrary.requestAuthorization { status in
+                        timeoutWorkItem.cancel()
+                        gate.resume(returning: status)
+                    }
+                }
             }
+        } onCancel: {
+            timeoutWorkItem.cancel()
+            gate.resume(returning: MPMediaLibrary.authorizationStatus())
+        }
+    }
+
+    /// Async wrapper around `loadDevicePlaylistSummaries()` with a timeout guard so a stalled
+    /// iOS MediaLibrary XPC call can never leave the playlist loader spinning forever.
+    static func loadDevicePlaylistSummaries(timeoutSeconds: Double = 15.0) async -> PlaylistLoadResult {
+        guard MPMediaLibrary.authorizationStatus() == .authorized else {
+            return .loaded([])
+        }
+
+        let clampedTimeout = max(timeoutSeconds, 1.0)
+        let gate = OneShotContinuationGate<PlaylistLoadResult>()
+        let timeoutWorkItem = DispatchWorkItem {
+            gate.resume(returning: .timedOut)
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.attach(continuation)
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                    deadline: .now() + clampedTimeout,
+                    execute: timeoutWorkItem
+                )
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard !gate.isResolved else { return }
+                    let summaries = loadDevicePlaylistSummaries()
+                    timeoutWorkItem.cancel()
+                    gate.resume(returning: .loaded(summaries))
+                }
+            }
+        } onCancel: {
+            timeoutWorkItem.cancel()
+            gate.resume(returning: .loaded([]))
         }
     }
 
@@ -124,6 +229,9 @@ struct AppleMusicLibraryPickerSheet: View {
     @State private var authStatus: MPMediaLibraryAuthorizationStatus = AppleMusicLibraryImporter.authorizationStatus()
     @State private var playlists: [AppleMusicLibraryImporter.DevicePlaylistSummary] = []
     @State private var isLoading = false
+    @State private var loadTimedOut = false
+    @State private var isRequestingPermission = false
+    @State private var hasAttemptedPermissionRequest = false
     @State private var loadingPlaylistID: String?
     @State private var searchText = ""
 
@@ -141,6 +249,19 @@ struct AppleMusicLibraryPickerSheet: View {
                     if isLoading {
                         ProgressView("Loading Apple Music playlists...")
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if loadTimedOut {
+                        ContentUnavailableView {
+                            Label("Couldn't Load Playlists", systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text("Apple Music took too long to respond on this device. Try again, or paste an Apple Music playlist link directly to import.")
+                        } actions: {
+                            Button("Try Again") {
+                                Task {
+                                    await loadPlaylists()
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
                     } else if playlists.isEmpty {
                         ContentUnavailableView(
                             "No Apple Music Playlists Found",
@@ -182,15 +303,33 @@ struct AppleMusicLibraryPickerSheet: View {
                         Text("Allow MuseJRM to read Media & Apple Music in Settings to import playlists of any size directly from your iPhone.")
                     } actions: {
                         Button("Open Settings") {
-                            if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(settingsURL)
-                            }
+                            openAppSettings()
                         }
                         .buttonStyle(.borderedProminent)
                     }
                 case .notDetermined:
-                    ProgressView("Requesting Apple Music permission...")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if isRequestingPermission || !hasAttemptedPermissionRequest {
+                        ProgressView("Requesting Apple Music permission...")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ContentUnavailableView {
+                            Label("Permission Prompt Unavailable", systemImage: "lock.shield")
+                        } description: {
+                            Text("iOS didn't show the Media & Apple Music permission prompt. This can happen on sideloaded apps or if Apple Music isn't enabled. You can also paste an Apple Music playlist link directly to import.")
+                        } actions: {
+                            Button("Try Again") {
+                                Task {
+                                    await loadIfAuthorized(isInitialAppearance: false)
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button("Open Settings") {
+                                openAppSettings()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
                 @unknown default:
                     ContentUnavailableView("Unavailable", systemImage: "music.note.list")
                 }
@@ -203,7 +342,7 @@ struct AppleMusicLibraryPickerSheet: View {
                 }
             }
             .task {
-                await loadIfAuthorized()
+                await loadIfAuthorized(isInitialAppearance: true)
             }
             .onChange(of: scenePhase) { _, newPhase in
                 guard newPhase == .active else { return }
@@ -211,12 +350,21 @@ struct AppleMusicLibraryPickerSheet: View {
                 if latest != authStatus {
                     authStatus = latest
                 }
+                if latest != .notDetermined {
+                    isRequestingPermission = false
+                }
                 if latest == .authorized && playlists.isEmpty && !isLoading {
                     Task {
-                        await loadIfAuthorized()
+                        await loadPlaylists()
                     }
                 }
             }
+        }
+    }
+
+    private func openAppSettings() {
+        if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(settingsURL)
         }
     }
 
@@ -224,10 +372,11 @@ struct AppleMusicLibraryPickerSheet: View {
         guard loadingPlaylistID == nil else { return }
         loadingPlaylistID = summary.id
         Task {
+            defer { loadingPlaylistID = nil }
             let tracks = await Task.detached(priority: .userInitiated) {
                 AppleMusicLibraryImporter.loadTracks(forPlaylistPersistentID: summary.persistentID)
             }.value
-            loadingPlaylistID = nil
+            guard !Task.isCancelled else { return }
             let devicePlaylist = AppleMusicLibraryImporter.DevicePlaylist(
                 id: summary.id,
                 name: summary.name,
@@ -238,17 +387,46 @@ struct AppleMusicLibraryPickerSheet: View {
         }
     }
 
-    private func loadIfAuthorized() async {
+    @MainActor
+    private func loadIfAuthorized(isInitialAppearance: Bool) async {
         authStatus = AppleMusicLibraryImporter.authorizationStatus()
         if authStatus == .notDetermined {
-            authStatus = await AppleMusicLibraryImporter.requestAuthorization()
+            guard !isRequestingPermission else { return }
+            isRequestingPermission = true
+            if isInitialAppearance {
+                // Allow the sheet presentation transition to finish before triggering the system TCC dialog.
+                try? await Task.sleep(nanoseconds: 350_000_000)
+            }
+            if !Task.isCancelled {
+                let refreshed = AppleMusicLibraryImporter.authorizationStatus()
+                if refreshed == .notDetermined {
+                    authStatus = await AppleMusicLibraryImporter.requestAuthorization(timeoutSeconds: 12.0)
+                } else {
+                    authStatus = refreshed
+                }
+            }
+            hasAttemptedPermissionRequest = true
+            isRequestingPermission = false
         }
-        guard authStatus == .authorized else { return }
+        guard !Task.isCancelled, authStatus == .authorized else { return }
+        await loadPlaylists()
+    }
+
+    @MainActor
+    private func loadPlaylists() async {
+        guard !isLoading else { return }
         isLoading = true
-        let loaded = await Task.detached(priority: .userInitiated) {
-            AppleMusicLibraryImporter.loadDevicePlaylistSummaries()
-        }.value
-        playlists = loaded
-        isLoading = false
+        loadTimedOut = false
+        defer { isLoading = false }
+
+        let result = await AppleMusicLibraryImporter.loadDevicePlaylistSummaries(timeoutSeconds: 15.0)
+        guard !Task.isCancelled else { return }
+        switch result {
+        case .loaded(let loaded):
+            playlists = loaded
+            loadTimedOut = false
+        case .timedOut:
+            loadTimedOut = true
+        }
     }
 }

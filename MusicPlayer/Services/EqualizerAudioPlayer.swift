@@ -719,11 +719,11 @@ final class EqualizerAudioPlayer {
     /// The moment of the song coming out of the speaker or headphones right now. Nil while nothing is playing.
     func audibleTime() -> Double? {
         guard isEngineActive, let at = activeNode.lastRenderTime, at.isHostTimeValid, at.isSampleTimeValid,
-              let played = activeNode.playerTime(forNodeTime: at), played.sampleRate > 0, played.sampleTime > 0 else { return nil }
+              let played = activeNode.playerTime(forNodeTime: at), played.sampleRate > 0, played.sampleTime >= 0 else { return nil }
         let sinceRender = AVAudioTime.seconds(forHostTime: mach_absolute_time()) - AVAudioTime.seconds(forHostTime: at.hostTime)
         let onTheWay = timePitchNode.latency + AVAudioSession.sharedInstance().outputLatency
         let rate = Double(playbackRate * pace)
-        return seekOffsetSeconds + Double(played.sampleTime) / played.sampleRate + (sinceRender - onTheWay) * rate
+        return max(0, seekOffsetSeconds + Double(played.sampleTime) / played.sampleRate + (sinceRender - onTheWay) * rate)
     }
 
     /// Reads the live CoreAudio render clock directly (safe to call from Lock Screen / background when

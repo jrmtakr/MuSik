@@ -327,7 +327,7 @@ struct ArtistProfileView: View {
             Button {
                 isSongSearchFocused = false
                 if let localMatch {
-                    if mediaManager.play(localMatch) && localMatch.isVideo {
+                    if mediaManager.play(localMatch) {
                         playerSheetBinding.wrappedValue = true
                     }
                 } else {
@@ -467,19 +467,24 @@ struct ArtistProfileView: View {
 
     private func playMusicVideo(_ video: ArtistMusicVideoItem) async {
         let key = "mv-\(video.trackId)"
-        busyStreamKey = key
-        let played = await trendingService.playArtistTrackAdFree(
+        let artistName = profile?.canonicalName ?? video.artistName
+        mediaManager.preparePendingRemoteTrack(
             title: video.title,
-            artist: profile?.canonicalName ?? video.artistName,
+            artist: artistName,
+            artworkURL: video.artworkURL,
+            durationSeconds: video.durationSeconds
+        )
+        playerSheetBinding.wrappedValue = true
+        busyStreamKey = key
+        _ = await trendingService.playArtistTrackAdFree(
+            title: video.title,
+            artist: artistName,
             isVideo: true,
             artworkURL: video.artworkURL,
             expectedDurationSeconds: video.durationSeconds
         )
         if busyStreamKey == key {
             busyStreamKey = nil
-        }
-        if played {
-            playerSheetBinding.wrappedValue = true
         }
     }
 

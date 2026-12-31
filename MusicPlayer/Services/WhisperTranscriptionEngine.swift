@@ -7,6 +7,17 @@ import UIKit
 import os
 import WhisperKit
 
+/// Scoped opt-in flag allowing CoreML/Whisper/ForcedAligner execution while the app is `.background`
+/// ONLY during an active charging `BGProcessingTask` (never during normal lock-screen/Siri playback).
+enum BGProcessingMLAllowance {
+    private static let lock = NSLock()
+    private static var _active = false
+    static var isActive: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _active }
+        set { lock.lock(); _active = newValue; lock.unlock() }
+    }
+}
+
 /// Observable download / readiness state of the on-device lyrics speech model, shown in Settings.
 @MainActor
 @Observable
@@ -610,9 +621,9 @@ actor WhisperTranscriptionEngine {
                 sliceOptions.language = lockedLanguage
                 sliceOptions.detectLanguage = false
             }
-            // Cap parallel slice workers to 2 so Neural Engine overlaps CPU prep without doubling/tripling
-            // CoreML decoder memory (which caused iOS Jetsam 298 terminations on 8 GB iPhones too).
-            sliceOptions.concurrentWorkerCount = 2
+            // Cap parallel slice workers to 2 in foreground, and 1 during charging BGProcessingTask
+            // to prevent background iOS Jetsam OOM.
+            sliceOptions.concurrentWorkerCount = BGProcessingMLAllowance.isActive ? 1 : 2
             func store(_ results: [TranscriptionResult], slice: TranscriptionSlice, hint: [Int]?) {
                 checkedWindows.append(ModelCheck.Window(
                     start: Double(slice.start) / Double(sampleRate), end: Double(slice.end) / Double(sampleRate),
@@ -920,7 +931,7 @@ actor WhisperTranscriptionEngine {
         // (e.g. Siri or lock-screen Discover Queue playback): iOS enforces strict background
         // Jetsam memory limits and kills background apps that spike RAM or touch GPU.
         let isBackground = await MainActor.run { UIApplication.shared.applicationState == .background }
-        if isBackground {
+        if isBackground && !BGProcessingMLAllowance.isActive {
             return nil
         }
         if let whisperKit { return whisperKit }
@@ -1176,6 +1187,11 @@ actor WhisperTranscriptionEngine {
 
     private static func neuralSetUpKey(_ folder: String) -> String {
         "musejrm.whisper.neuralReady." + URL(fileURLWithPath: folder).lastPathComponent
+    }
+
+    nonisolated static var neuralAlreadySetUp: Bool {
+        let folder = SpeechModelBackgroundDownloader.variantFolder(base: modelsBaseURL, variant: primaryVariantName).path
+        return neuralAlreadySetUp(folder: folder)
     }
 
     static func neuralAlreadySetUp(folder: String) -> Bool {

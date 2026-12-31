@@ -416,7 +416,69 @@ private final class AnimatedImageCache: @unchecked Sendable {
         return cache
     }()
 
+    private let inFlightLock = NSLock()
+    private var inFlightTasks: [String: Task<UIImage?, Never>] = [:]
+
     private init() {}
+
+    func cachedImage(for url: URL) -> UIImage? {
+        memory.object(forKey: url.absoluteString as NSString)
+    }
+
+    func loadImage(for url: URL) async -> UIImage? {
+        let key = url.absoluteString
+        let nsKey = key as NSString
+        if let cached = memory.object(forKey: nsKey) {
+            return cached
+        }
+
+        let task: Task<UIImage?, Never>
+        inFlightLock.lock()
+        if let existing = inFlightTasks[key] {
+            task = existing
+            inFlightLock.unlock()
+        } else {
+            let newTask = Task.detached(priority: .userInitiated) { [weak self] () -> UIImage? in
+                guard let self else { return nil }
+                defer {
+                    self.inFlightLock.lock()
+                    self.inFlightTasks.removeValue(forKey: key)
+                    self.inFlightLock.unlock()
+                }
+
+                let diskURL = self.diskFileURL(for: key)
+                if let diskData = try? Data(contentsOf: diskURL),
+                   let decoded = self.decodeAnimatedImage(from: diskData) {
+                    let cost = self.bitmapCost(of: decoded)
+                    self.memory.setObject(decoded, forKey: nsKey, cost: cost)
+                    return decoded
+                }
+
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 12
+                req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X)", forHTTPHeaderField: "User-Agent")
+                guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                      let http = resp as? HTTPURLResponse,
+                      (200...299).contains(http.statusCode) else {
+                    return nil
+                }
+
+                Task.detached(priority: .utility) { [weak self] in
+                    self?.storeOnDisk(data, at: diskURL)
+                }
+
+                guard let decoded = self.decodeAnimatedImage(from: data) else { return nil }
+                let cost = self.bitmapCost(of: decoded)
+                self.memory.setObject(decoded, forKey: nsKey, cost: cost)
+                return decoded
+            }
+            inFlightTasks[key] = newTask
+            task = newTask
+            inFlightLock.unlock()
+        }
+
+        return await task.value
+    }
 
     private var diskDir: URL {
         let base = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -541,24 +603,36 @@ struct AnimatedTikTokImageView: View {
     @State private var loadFailed = false
 
     var body: some View {
+        let displayImage = animatedImage ?? AnimatedImageCache.shared.cachedImage(for: url)
         Group {
-            if let animatedImage {
-                UIKitAnimatedImageRepresentable(image: animatedImage, contentMode: contentMode)
+            if let displayImage {
+                UIKitAnimatedImageRepresentable(image: displayImage, contentMode: contentMode)
             } else if loadFailed {
-                VStack(spacing: 8) {
-                    Image(systemName: "music.note.tv.fill")
-                        .font(.system(size: 32, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.75))
-                    Text("GIF")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.6))
+                GeometryReader { geo in
+                    Group {
+                        if geo.size.height < 48 {
+                            Image(systemName: "photo")
+                                .font(.system(size: max(10, min(geo.size.height * 0.55, 16)), weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            VStack(spacing: 6) {
+                                Image(systemName: "music.note.tv.fill")
+                                    .font(.system(size: 28, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Text("GIF")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.secondary.opacity(0.12))
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(.white.opacity(0.08))
             } else {
                 ProgressView()
                     .controlSize(.small)
-                    .tint(.white.opacity(0.75))
+                    .tint(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .task(id: url.absoluteString) {
@@ -567,56 +641,23 @@ struct AnimatedTikTokImageView: View {
     }
 
     private func loadIfNeeded() async {
+        if let cached = AnimatedImageCache.shared.cachedImage(for: url) {
+            animatedImage = cached
+            loadFailed = false
+            return
+        }
+
         animatedImage = nil
         loadFailed = false
 
         guard !Task.isCancelled else { return }
-        if let img = await fetchOrDecodeGIF(from: url) {
+        if let img = await AnimatedImageCache.shared.loadImage(for: url) {
             guard !Task.isCancelled else { return }
             animatedImage = img
             return
         }
         guard !Task.isCancelled else { return }
         loadFailed = true
-    }
-
-    private func fetchOrDecodeGIF(from targetURL: URL) async -> UIImage? {
-        let key = targetURL.absoluteString as NSString
-        if let cached = AnimatedImageCache.shared.memory.object(forKey: key) {
-            return cached
-        }
-
-        let diskURL = AnimatedImageCache.shared.diskFileURL(for: targetURL.absoluteString)
-        if let decoded = await Task.detached(priority: .userInitiated, operation: { () -> UIImage? in
-            guard let diskData = try? Data(contentsOf: diskURL) else { return nil }
-            return AnimatedImageCache.shared.decodeAnimatedImage(from: diskData)
-        }).value {
-            guard !Task.isCancelled else { return nil }
-            let cost = AnimatedImageCache.shared.bitmapCost(of: decoded)
-            AnimatedImageCache.shared.memory.setObject(decoded, forKey: key, cost: cost)
-            return decoded
-        }
-
-        guard !Task.isCancelled else { return nil }
-        var req = URLRequest(url: targetURL)
-        req.timeoutInterval = 12
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X)", forHTTPHeaderField: "User-Agent")
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              !Task.isCancelled,
-              let http = resp as? HTTPURLResponse,
-              (200...299).contains(http.statusCode) else {
-            return nil
-        }
-        Task.detached(priority: .utility) {
-            AnimatedImageCache.shared.storeOnDisk(data, at: diskURL)
-        }
-        let decoded = await Task.detached(priority: .userInitiated) {
-            AnimatedImageCache.shared.decodeAnimatedImage(from: data)
-        }.value
-        guard !Task.isCancelled, let decoded else { return nil }
-        let cost = AnimatedImageCache.shared.bitmapCost(of: decoded)
-        AnimatedImageCache.shared.memory.setObject(decoded, forKey: key, cost: cost)
-        return decoded
     }
 }
 

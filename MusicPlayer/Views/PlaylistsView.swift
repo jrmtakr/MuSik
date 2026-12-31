@@ -319,6 +319,7 @@ struct PlaylistsView: View {
                                 .foregroundStyle(.secondary)
                         } else {
                             ForEach(groupService.groups) { group in
+                                let newCount = groupService.unseenCount(for: group)
                                 NavigationLink {
                                     GroupPlaylistDetailView(groupID: group.id, showPlayerSheet: $showPlayerSheet)
                                 } label: {
@@ -344,6 +345,16 @@ struct PlaylistsView: View {
                                             }
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
+                                        }
+
+                                        if newCount > 0 {
+                                            Spacer(minLength: 4)
+                                            Text("\(newCount) new")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 3)
+                                                .background(Color.green, in: Capsule())
                                         }
                                     }
                                     .padding(.vertical, 2)
@@ -438,7 +449,9 @@ struct PlaylistsView: View {
                                 item: item,
                                 onPlay: {
                                     UIApplication.shared.dismissKeyboard()
-                                    if mediaManager.play(item, offlineScope: .allOfflineMedia) && item.isVideo { showPlayerSheet = true }
+                                    mediaManager.playFromRow(item, showPlayerSheet: $showPlayerSheet) {
+                                        mediaManager.play(item, offlineScope: .allOfflineMedia)
+                                    }
                                 },
                                 onQuickLook: {
                                     quickLookTarget = QuickLookTarget(title: item.displayTitle, fileURL: item.fileURL)
@@ -952,6 +965,7 @@ private struct SmartPlaylistDetailView: View {
             localRelativePath: nil,
             relationReason: "Liked"
         )
+        showPlayerSheet = true
         Task {
             await DiscoverQueueService.shared.playItem(
                 item, userTapped: true, autoAdvanceOnFailure: false, reseedDiscoverQueue: true
@@ -1006,17 +1020,8 @@ private struct SmartPlaylistDetailView: View {
                                 MediaRowView(
                                     item: item,
                                     onPlay: {
-                                        if mediaManager.currentItem?.relativePath == item.relativePath {
-                                            if item.isVideo {
-                                                showPlayerSheet = true
-                                                if !mediaManager.isPlaying { mediaManager.resume() }
-                                            } else {
-                                                mediaManager.togglePlayPause()
-                                            }
-                                        } else {
-                                            if mediaManager.playOfflineCollection(kind.offlineScope, startingAt: item, shuffled: nil) && item.isVideo {
-                                                showPlayerSheet = true
-                                            }
+                                        mediaManager.playFromRow(item, showPlayerSheet: $showPlayerSheet) {
+                                            mediaManager.playOfflineCollection(kind.offlineScope, startingAt: item, shuffled: nil)
                                         }
                                     },
                                     onQuickLook: {
@@ -1231,19 +1236,8 @@ struct PlaylistDetailView: View {
                                     MediaRowView(
                                         item: item,
                                         onPlay: {
-                                            if mediaManager.currentItem?.relativePath == item.relativePath {
-                                                if item.isVideo {
-                                                    showPlayerSheet = true
-                                                    if !mediaManager.isPlaying {
-                                                        mediaManager.resume()
-                                                    }
-                                                } else {
-                                                    mediaManager.togglePlayPause()
-                                                }
-                                            } else {
-                                                if mediaManager.play(item, inPlaylist: playlist.id) && item.isVideo {
-                                                    showPlayerSheet = true
-                                                }
+                                            mediaManager.playFromRow(item, showPlayerSheet: $showPlayerSheet) {
+                                                mediaManager.play(item, inPlaylist: playlist.id)
                                             }
                                         },
                                         onQuickLook: {
@@ -1515,6 +1509,8 @@ private struct PlaylistsRoutingModifier: ViewModifier {
             .onAppear {
                 if let pending = groupService.pendingOpenGroupID {
                     groupService.pendingOpenGroupID = nil
+                    createdPlaylistID = nil
+                    selectedPartyID = nil
                     selectedGroupID = pending
                 }
                 if let pendingParty = partyService.pendingOpenPartyID {
@@ -1530,6 +1526,8 @@ private struct PlaylistsRoutingModifier: ViewModifier {
             .onChange(of: groupService.pendingOpenGroupID) { _, pending in
                 if let pending {
                     groupService.pendingOpenGroupID = nil
+                    createdPlaylistID = nil
+                    selectedPartyID = nil
                     selectedGroupID = pending
                 }
             }

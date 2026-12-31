@@ -46,6 +46,7 @@ struct ContentView: View {
                 ContentSystemEventsModifier(
                     selectedTab: $selectedTab,
                     showPlayerSheet: $showPlayerSheet,
+                    showBrowserSheet: $showBrowserSheet,
                     consumePendingSystemActions: consumePendingSystemActions,
                     updateNavigationBarAppearance: updateNavigationBarAppearance
                 )
@@ -159,6 +160,7 @@ private struct ContentSystemEventsModifier: ViewModifier {
 
     @Binding var selectedTab: AppTab
     @Binding var showPlayerSheet: Bool
+    @Binding var showBrowserSheet: Bool
     let consumePendingSystemActions: () -> Void
     let updateNavigationBarAppearance: () -> Void
 
@@ -169,18 +171,32 @@ private struct ContentSystemEventsModifier: ViewModifier {
                 if groupService.pendingOpenGroupID != nil
                     || partyService.pendingOpenPartyID != nil
                     || timeMachine.pendingOpenGlobalSheet {
+                    showPlayerSheet = false
+                    showBrowserSheet = false
                     selectedTab = .playlists
                 }
                 consumePendingSystemActions()
             }
             .onChange(of: groupService.pendingOpenGroupID) { _, newID in
-                if newID != nil { selectedTab = .playlists }
+                if newID != nil {
+                    showPlayerSheet = false
+                    showBrowserSheet = false
+                    selectedTab = .playlists
+                }
             }
             .onChange(of: partyService.pendingOpenPartyID) { _, newID in
-                if newID != nil { selectedTab = .playlists }
+                if newID != nil {
+                    showPlayerSheet = false
+                    showBrowserSheet = false
+                    selectedTab = .playlists
+                }
             }
             .onChange(of: timeMachine.pendingOpenGlobalSheet) { _, openSheet in
-                if openSheet { selectedTab = .playlists }
+                if openSheet {
+                    showPlayerSheet = false
+                    showBrowserSheet = false
+                    selectedTab = .playlists
+                }
             }
             .onChange(of: actionRouter.requestedTab) { _, _ in consumePendingSystemActions() }
             .onChange(of: actionRouter.pendingQuickActionType) { _, _ in consumePendingSystemActions() }

@@ -153,12 +153,10 @@ struct AppleMusicLyricsView: View {
     @State private var tiktokMedia = TikTokMediaService.shared
     @State private var wholeSongAI = WholeSongAIService.shared
     @State private var songIDService = SongIdentificationService.shared
-    @State private var lastSyncWallTime: Date = .now
-    @State private var lastSyncPlaybackTime: Double = 0
     @State private var pinnedSeekIndex: Int?
-    @State private var pinnedSeekRawTarget: Double = 0
     @State private var pinnedSeekEffectiveMin: Double = 0
     @State private var pinnedSeekExpiresAt: Date = .distantPast
+    @State private var activeLineHasWordTimings = false
     @State private var isUserScrolling = false
     @State private var resumeAutoScrollTask: Task<Void, Never>?
     @State private var copiedBannerText: String?
@@ -170,37 +168,25 @@ struct AppleMusicLyricsView: View {
     @State private var pronunciationCacheToken: String = ""
     @State private var translationByLineID: [UUID: String] = [:]
     @State private var isTranslatingLyrics = false
-    @State private var cachedEqualizerLatency: Double = 0.0
 
     var body: some View {
         let expectedKey = lyricsService.cacheKey(for: item)
         let isFinalizing = !item.relativePath.hasPrefix("__remote__/") && lyricsService.finalizingKey == expectedKey
+        let displayedLyrics: ResolvedTrackLyrics? = {
+            guard let lyrics = lyricsService.currentLyrics,
+                  lyrics.cacheKey == expectedKey,
+                  !lyrics.lines.isEmpty else { return nil }
+            return lyrics
+        }()
+        let timelineInterval: Double = (mediaManager.isPlaying && activeLineHasWordTimings) ? (1.0 / 60.0) : (1.0 / 15.0)
 
         return VStack(spacing: 0) {
             aiStatusHeaderBar
 
             ZStack(alignment: .bottom) {
-                if isFinalizing {
-                    // Lyrics are shown only once the models have finished timing them.
-                    VStack(spacing: 14) {
-                        ProgressView()
-                            .tint(.white)
-                            .controlSize(.large)
-                        Text("Syncing Lyrics to This Song...")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.85))
-                        Text("Lyrics appear once every line is timed")
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.55))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let lyrics = lyricsService.currentLyrics,
-                   lyrics.cacheKey == expectedKey,
-                   !lyrics.lines.isEmpty {
-                    // 30 redraws a second is smooth for scrolling lyrics; 60 kept the screen working twice as hard.
-                    TimelineView(.animation(minimumInterval: mediaManager.isPlaying ? (1.0 / 30.0) : 0.25)) { timeline in
-                        let effectiveTime = interpolatedPlaybackTime(
+                if let lyrics = displayedLyrics {
+                    TimelineView(.animation(minimumInterval: timelineInterval)) { timeline in
+                        let effectiveTime = liveEffectivePlaybackTime(
                             at: timeline.date,
                             offset: lyrics.syncedOffsetSeconds,
                             tempoScale: lyrics.tempoScale
@@ -215,6 +201,20 @@ struct AppleMusicLyricsView: View {
                             activeIndex: activeIdx
                         )
                     }
+                } else if isFinalizing {
+                    VStack(spacing: 14) {
+                        ProgressView()
+                            .tint(.white)
+                            .controlSize(.large)
+                        Text("Syncing Lyrics to This Song...")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                        Text("Lyrics appear once every line is timed")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.55))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if lyricsService.currentLoadingKey == expectedKey {
                     VStack(spacing: 14) {
                         ProgressView()
@@ -234,6 +234,22 @@ struct AppleMusicLyricsView: View {
                 }
 
                 VStack(spacing: 8) {
+                    if isFinalizing, displayedLyrics != nil {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.65)
+                            Text("Refining timing...")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.8))
+                        .transition(.opacity)
+                    }
+
                     if let copiedBannerText {
                         Text(copiedBannerText)
                             .font(.caption.weight(.semibold))
@@ -245,7 +261,7 @@ struct AppleMusicLyricsView: View {
                     }
 
                     HStack(spacing: 8) {
-                        if let script = songForeignScript, !isFinalizing {
+                        if let script = songForeignScript, displayedLyrics != nil {
                             Button {
                                 AppHaptics.selection()
                                 withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -272,9 +288,7 @@ struct AppleMusicLyricsView: View {
                         }
 
                         if #available(iOS 18.0, *),
-                           !isFinalizing,
-                           lyricsService.currentLyrics?.cacheKey == expectedKey,
-                           !(lyricsService.currentLyrics?.lines.isEmpty ?? true) {
+                           displayedLyrics != nil {
                             Button {
                                 AppHaptics.selection()
                                 withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -356,8 +370,6 @@ struct AppleMusicLyricsView: View {
             )
         )
         .onAppear {
-            cachedEqualizerLatency = equalizerLatencyCompensation()
-            syncClockSnapshot()
             recordPlaybackDiagnostics()
             tiktokMedia.refreshIfDue()
             pickRandomTikTokGif()
@@ -367,20 +379,14 @@ struct AppleMusicLyricsView: View {
             isUserScrolling = false
             pinnedSeekIndex = nil
             pinnedSeekExpiresAt = .distantPast
-            syncClockSnapshot()
+            activeLineHasWordTimings = false
             lyricsService.loadLyricsIfNeeded(for: item)
-        }
-        .onChange(of: mediaManager.isUsingEqualizerBackend) { _, _ in
-            cachedEqualizerLatency = equalizerLatencyCompensation()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
-            cachedEqualizerLatency = equalizerLatencyCompensation()
         }
         .onChange(of: item.relativePath) { _, _ in
             isUserScrolling = false
             pinnedSeekIndex = nil
             pinnedSeekExpiresAt = .distantPast
-            syncClockSnapshot()
+            activeLineHasWordTimings = false
             recordPlaybackDiagnostics()
             pickRandomTikTokGif()
             lyricsService.loadLyricsIfNeeded(for: item)
@@ -395,12 +401,6 @@ struct AppleMusicLyricsView: View {
                     playbackRate: mediaManager.playbackRate
                 )
             }
-        }
-        .onChange(of: mediaManager.currentTime) { _, newTime in
-            syncClockSnapshot(explicitTime: newTime)
-        }
-        .onChange(of: mediaManager.isPlaying) { _, _ in
-            syncClockSnapshot()
         }
         .onChange(of: songIDService.completedRevision) { _, _ in
             guard songIDService.lastCompletedRelativePath == item.relativePath || lyricsService.currentLyrics == nil else {
@@ -540,10 +540,16 @@ struct AppleMusicLyricsView: View {
                     }
             )
             .onChange(of: activeIndex) { _, newIdx in
+                let hasWords = newIdx.flatMap { idx in
+                    lyrics.lines.indices.contains(idx) ? !lyrics.lines[idx].words.isEmpty : false
+                } ?? false
+                if activeLineHasWordTimings != hasWords {
+                    activeLineHasWordTimings = hasWords
+                }
                 guard lyrics.isTimeSynced, !isUserScrolling, let newIdx,
                       lyrics.lines.indices.contains(newIdx) else { return }
                 let targetID = lyrics.lines[newIdx].id
-                withAnimation(.spring(response: 0.52, dampingFraction: 0.86)) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                     proxy.scrollTo(targetID, anchor: UnitPoint(x: 0.5, y: 0.28))
                 }
             }
@@ -551,11 +557,17 @@ struct AppleMusicLyricsView: View {
                 guard !scrolling, lyrics.isTimeSynced, let activeIndex,
                       lyrics.lines.indices.contains(activeIndex) else { return }
                 let targetID = lyrics.lines[activeIndex].id
-                withAnimation(.spring(response: 0.48, dampingFraction: 0.85)) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
                     proxy.scrollTo(targetID, anchor: UnitPoint(x: 0.5, y: 0.28))
                 }
             }
             .onAppear {
+                let hasWords = activeIndex.flatMap { idx in
+                    lyrics.lines.indices.contains(idx) ? !lyrics.lines[idx].words.isEmpty : false
+                } ?? false
+                if activeLineHasWordTimings != hasWords {
+                    activeLineHasWordTimings = hasWords
+                }
                 if lyrics.isTimeSynced, let activeIndex, lyrics.lines.indices.contains(activeIndex) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                         proxy.scrollTo(lyrics.lines[activeIndex].id, anchor: UnitPoint(x: 0.5, y: 0.28))
@@ -657,7 +669,7 @@ struct AppleMusicLyricsView: View {
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .animation(.spring(response: 0.38, dampingFraction: 0.84), value: isActive)
+            .animation(.spring(response: 0.24, dampingFraction: 0.86), value: isActive)
             .animation(.easeOut(duration: 0.2), value: isUserScrolling)
         }
         .buttonStyle(.plain)
@@ -902,41 +914,10 @@ struct AppleMusicLyricsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Playback Clock Interpolation & Helpers
+    // MARK: - Live Audio Clock & Helpers
 
-    private func syncClockSnapshot(explicitTime: Double? = nil) {
-        let reported = explicitTime ?? mediaManager.currentTime
-        if Date() < pinnedSeekExpiresAt && abs(reported - pinnedSeekRawTarget) > 0.25 {
-            return
-        }
-        let now = Date()
-        if explicitTime != nil, mediaManager.isPlaying, now >= pinnedSeekExpiresAt {
-            // Player time reports arrive a few ms early or late; snapping to each one made the highlight jitter.
-            // Follow the running clock and ease toward the report instead, snapping only on a real jump.
-            let dt = max(0, min(0.25, now.timeIntervalSince(lastSyncWallTime)))
-            let predicted = lastSyncPlaybackTime + dt * Double(mediaManager.playbackRate)
-            // The running clock already shows the right time: re-anchoring on every report (20 a second) redrew
-            // the whole lyrics screen each time on top of its own 30 frames a second.
-            if !LyricsClock.needsReanchor(sinceLast: now.timeIntervalSince(lastSyncWallTime),
-                                          predicted: predicted, reported: reported) {
-                return
-            }
-            lastSyncPlaybackTime = LyricsClock.anchor(predicted: predicted, reported: reported)
-        } else {
-            lastSyncPlaybackTime = reported
-        }
-        lastSyncWallTime = now
-    }
-
-    private func interpolatedPlaybackTime(at now: Date, offset: Double, tempoScale: Double = 1.0) -> Double {
-        let rawTime: Double
-        if mediaManager.isPlaying {
-            let dt = max(0, min(0.25, now.timeIntervalSince(lastSyncWallTime)))
-            let hwLatency = cachedEqualizerLatency
-            rawTime = max(0, lastSyncPlaybackTime + dt * Double(mediaManager.playbackRate) - hwLatency)
-        } else {
-            rawTime = mediaManager.currentTime
-        }
+    private func liveEffectivePlaybackTime(at now: Date, offset: Double, tempoScale: Double = 1.0) -> Double {
+        let rawTime = max(0, mediaManager.liveLyricsTime())
         var effective = rawTime * tempoScale + offset
         if now < pinnedSeekExpiresAt {
             effective = max(effective, pinnedSeekEffectiveMin)
@@ -958,12 +939,26 @@ struct AppleMusicLyricsView: View {
 
     private func activeLineIndex(in lines: [SyncedLyricLine], at effectiveTime: Double, now: Date = .now) -> Int? {
         var bestIdx: Int?
-        var bestStart = -Double.infinity
-        for (idx, line) in lines.enumerated() where line.startTime >= 0 {
-            if effectiveTime >= line.startTime - 0.06 {
-                if line.startTime >= bestStart - 0.001 || bestIdx == nil {
+        if !lines.isEmpty {
+            let threshold = effectiveTime + 0.06
+            var lo = 0
+            var hi = lines.count - 1
+            var candidate: Int?
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2
+                if lines[mid].startTime <= threshold {
+                    candidate = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            if var idx = candidate {
+                while idx >= 0 && lines[idx].startTime < 0 {
+                    idx -= 1
+                }
+                if idx >= 0 {
                     bestIdx = idx
-                    bestStart = max(bestStart, line.startTime)
                 }
             }
         }
@@ -993,10 +988,7 @@ struct AppleMusicLyricsView: View {
         let entryEffective = min(maxInside, line.startTime + 0.06)
         let target = max(0, (entryEffective - offset) / max(0.25, tempoScale))
 
-        lastSyncPlaybackTime = target
-        lastSyncWallTime = .now
         pinnedSeekIndex = lineIndex
-        pinnedSeekRawTarget = target
         pinnedSeekEffectiveMin = line.startTime
         pinnedSeekExpiresAt = Date().addingTimeInterval(0.85)
         isUserScrolling = false
@@ -1045,24 +1037,6 @@ struct AppleMusicLyricsView: View {
     }
 }
 
-
-/// Keeps the lyrics clock moving smoothly between the player's time reports.
-enum LyricsClock {
-    /// Drift larger than this is a seek, stall or real slip and is applied at once.
-    static let snapThresholdSeconds = 0.15
-
-    static func anchor(predicted: Double, reported: Double) -> Double {
-        let drift = reported - predicted
-        if abs(drift) >= snapThresholdSeconds { return reported }
-        return predicted + drift * 0.2
-    }
-
-    /// The clock is re-anchored to the player about five times a second, or at once on a jump. (It runs on its
-    /// own for at most 0.25 s between anchors.)
-    static func needsReanchor(sinceLast: Double, predicted: Double, reported: Double) -> Bool {
-        sinceLast >= 0.2 || abs(reported - predicted) >= snapThresholdSeconds
-    }
-}
 
 /// Bridges Apple's built-in on-device iOS 18 Translation framework safely so older iOS versions stay untouched.
 private struct LyricsTranslationBridgeModifier: ViewModifier {

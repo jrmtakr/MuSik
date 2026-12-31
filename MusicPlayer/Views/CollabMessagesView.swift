@@ -30,6 +30,7 @@ struct CollabMessagesView: View {
     @State private var pendingOutgoingPayload: GroupOutgoingSyncPayload?
     @State private var shareFileItem: GroupOutgoingSyncPayload?
     @State private var copiedSyncFeedback: String?
+    @FocusState private var isComposerFocused: Bool
 
     private var activeGroup: GroupPlaylist? {
         if let selectedGroupID, let match = groupService.groups.first(where: { $0.id == selectedGroupID }) {
@@ -336,6 +337,7 @@ struct CollabMessagesView: View {
                         .padding(.horizontal, 18)
                         .padding(.vertical, 10)
                     }
+                    .scrollDismissesKeyboard(.interactively)
                     .onAppear {
                         if let lastID = msgs.last?.id {
                             proxy.scrollTo(lastID, anchor: .bottom)
@@ -359,10 +361,22 @@ struct CollabMessagesView: View {
         let songArtist = matchedTrack?.artist ?? msg.trackArtist
         let relativeTime = Date(timeIntervalSince1970: msg.timestamp)
             .formatted(.relative(presentation: .named))
+        let isMe = msg.senderID == groupService.localSenderID
+        let resolvedSenderName: String = {
+            if isMe { return "You" }
+            if let mapped = group.memberNamesBySenderID[msg.senderID]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !mapped.isEmpty {
+                return mapped
+            }
+            let raw = msg.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return raw.isEmpty ? "Friend" : raw
+        }()
+        let avatarSource = isMe ? groupService.userDisplayName : resolvedSenderName
+        let avatarInitial = String(avatarSource.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1)).uppercased()
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Text(String(msg.senderName.prefix(1)).uppercased())
+                Text(avatarInitial.isEmpty ? "?" : avatarInitial)
                     .font(.caption.weight(.bold))
                     .foregroundStyle(isEmbeddedDarkGlass ? .black : .white)
                     .frame(width: 24, height: 24)
@@ -370,7 +384,7 @@ struct CollabMessagesView: View {
                         Circle().fill(isEmbeddedDarkGlass ? Color.white.opacity(0.88) : Color.accentColor)
                     )
 
-                Text(msg.senderName)
+                Text(resolvedSenderName)
                     .font(.caption.weight(.bold))
                     .foregroundStyle(isEmbeddedDarkGlass ? .white : .primary)
 
@@ -466,7 +480,9 @@ struct CollabMessagesView: View {
     }
 
     private func quickMessageComposer(for group: GroupPlaylist) -> some View {
-        VStack(spacing: 8) {
+        let collapseMediaStrip = isEmbeddedDarkGlass && isComposerFocused
+        return VStack(spacing: 8) {
+            if !collapseMediaStrip {
             // Stickers / GIFs switcher + live refresh bar
             HStack(spacing: 7) {
                 ForEach(CollabComposerMediaTab.allCases, id: \.rawValue) { tab in
@@ -664,6 +680,7 @@ struct CollabMessagesView: View {
                     }
                 }
             }
+            }
 
             HStack(spacing: 8) {
                 if let current = mediaManager.currentItem {
@@ -702,6 +719,7 @@ struct CollabMessagesView: View {
                 .background(
                     Capsule().fill(isEmbeddedDarkGlass ? Color.white.opacity(0.13) : Color.secondary.opacity(0.12))
                 )
+                .focused($isComposerFocused)
                 .submitLabel(.send)
                 .onSubmit {
                     submitComposerMessage(to: group)
@@ -796,6 +814,7 @@ struct CollabMessagesSheet: View {
                 }
             }
         }
+        .actionFeedbackHUD()
     }
 }
 
@@ -994,6 +1013,7 @@ struct CollabSongNoteComposerSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .actionFeedbackHUD()
     }
 
     private func sendAndDismiss() {

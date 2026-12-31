@@ -1285,6 +1285,7 @@ final class TrendingArtistsService {
         fromDiscoverQueue: Bool = false,
         exactUpload: LookupOtherUpload? = nil,
         otherSavedVersions: Set<String> = [],
+        allowDuringInterruption: Bool = false,
         onTerminalFailure: (@MainActor () -> Bool)? = nil
     ) async -> Bool {
         let requestKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))|\(isVideo)|\(exactUpload?.id ?? "")"
@@ -1336,7 +1337,7 @@ final class TrendingArtistsService {
         guard activePlayRequestGeneration == myGeneration,
               MediaManager.shared.playbackIntentGeneration == initialPlaybackGen,
               !MediaManager.shared.isUserPaused,
-              !MediaManager.shared.isAudioSessionInterrupted else {
+              (allowDuringInterruption || !MediaManager.shared.isAudioSessionInterrupted) else {
             return false
         }
         guard let resolved = found, !resolved.streams.isEmpty else {
@@ -1516,22 +1517,35 @@ final class TrendingArtistsService {
             return
         }
 
-        mm.statusMessage = playNext ? "Playing Next: \(title)" : "Added to Queue: \(title)"
-        Task { @MainActor in
-            if let saved = await downloadArtistTrackOffline(
-                title: title,
-                artist: artist,
-                downloader: downloader,
-                expectedDurationSeconds: safeExpected,
-                exactUpload: exactUpload
-            ) {
-                if playNext {
-                    mm.addToNextPlay(saved)
-                } else {
-                    mm.addToQueue(saved)
+        if let exactUpload, exactUpload.source != .youtube {
+            mm.statusMessage = playNext ? "Playing Next: \(title)" : "Added to Queue: \(title)"
+            Task { @MainActor in
+                if let saved = await downloadArtistTrackOffline(
+                    title: title,
+                    artist: artist,
+                    downloader: downloader,
+                    expectedDurationSeconds: safeExpected,
+                    exactUpload: exactUpload
+                ) {
+                    if playNext {
+                        mm.addToNextPlay(saved)
+                    } else {
+                        mm.addToQueue(saved)
+                    }
                 }
             }
+            return
         }
+
+        mm.addRemoteToQueue(
+            title: title,
+            artist: artist,
+            videoID: exactUpload?.source == .youtube ? exactUpload?.uploadID : nil,
+            artworkURLString: exactUpload?.artworkURL?.absoluteString,
+            durationSeconds: safeExpected,
+            isVideo: false,
+            playNext: playNext
+        )
     }
 
     /// Starts Discover Radio seeded directly from a Lookup / Artist / Album track.

@@ -92,7 +92,8 @@ enum SongAudioListener {
     }
 
     private static func isAppInBackground() async -> Bool {
-        await MainActor.run { UIApplication.shared.applicationState == .background }
+        if BGProcessingMLAllowance.isActive { return false }
+        return await MainActor.run { UIApplication.shared.applicationState == .background }
     }
 
     /// Detects obvious non-English script or catalog metadata hints so we don't run English-only Speech on foreign tracks.

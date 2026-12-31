@@ -196,10 +196,10 @@ actor ForcedAligner {
 
     /// Downloads (once) and loads the model. Nil when it isn't available; lyric timing then works as before.
     func loadedModel(allowDownload: Bool = true, retryNow: Bool = false) async -> MLModel? {
-        // Never compile or load the CoreML aligner while backgrounded (prevents iOS Jetsam kills
-        // during Siri or lock-screen Discover Queue playback).
+        // Never compile or load the CoreML aligner while backgrounded unless explicitly allowed
+        // inside a charging BGProcessingTask (prevents iOS Jetsam kills during Siri/lock-screen playback).
         let isBackground = await MainActor.run { UIApplication.shared.applicationState == .background }
-        if isBackground {
+        if isBackground && !BGProcessingMLAllowance.isActive {
             return nil
         }
         if let model { return model }
@@ -1130,6 +1130,8 @@ actor ForcedAligner {
         for (i, word) in words.enumerated() where word.line >= 0 && word.line < songLines.count {
             wordIndicesByLine[word.line].append(i)
         }
+        let tempo = max(0.25, lyrics.tempoScale)
+        let offset = lyrics.syncedOffsetSeconds
         var lines: [SyncedLyricLine] = []
         lines.reserveCapacity(songLines.count)
         for (lineIndex, line) in songLines.enumerated() {
@@ -1137,11 +1139,14 @@ actor ForcedAligner {
             let hasPoorFit = lineScores?[lineIndex].map { $0 < Self.minimumLineAverageLogProb } ?? false
             if wasSkipped || hasPoorFit {
                 if lyrics.isTimeSynced, line.startTime >= 0 {
-                    // Keep the downloaded line timing instead of a bad word time or dropping the line.
+                    // Convert downloaded lyric-space timing into raw audio time before resetting
+                    // syncedOffsetSeconds/tempoScale to 0/1.0 so fallback lines never shift out of sync.
+                    let adjustedStart = max(0, (line.startTime - offset) / tempo)
+                    let adjustedEnd = max(adjustedStart, (max(line.startTime, line.endTime) - offset) / tempo)
                     lines.append(SyncedLyricLine(
                         id: line.id,
-                        startTime: line.startTime,
-                        endTime: max(line.startTime, line.endTime),
+                        startTime: adjustedStart,
+                        endTime: adjustedEnd,
                         text: line.text,
                         words: [],
                         isInstrumentalBreak: false,
@@ -1201,6 +1206,9 @@ actor ForcedAligner {
             alignerVersion: Self.currentAlignerVersion,
             matchScore: lyrics.matchScore,
             usedWhisperText: lyrics.usedWhisperText,
+            heardByModel: lyrics.heardByModel,
+            audioFileSize: lyrics.audioFileSize,
+            audioFileModTime: lyrics.audioFileModTime,
             lines: lines
         )
     }

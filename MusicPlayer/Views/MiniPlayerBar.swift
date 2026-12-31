@@ -6,13 +6,29 @@ struct MiniPlayerBar: View {
     let onExpand: () -> Void
     var onQueueTap: (() -> Void)? = nil
 
-    @GestureState private var dragTranslationX: CGFloat = 0
+    private enum DragDirection: Equatable {
+        case none
+        case horizontal
+        case verticalUp
+    }
+
+    private struct DragState: Equatable {
+        var direction: DragDirection = .none
+        var offsetX: CGFloat = 0
+        var offsetY: CGFloat = 0
+    }
+
+    @GestureState private var dragState = DragState()
     @State private var swipeOffsetX: CGFloat = 0
     @State private var isDismissing = false
     @State private var dismissWorkItem: DispatchWorkItem?
 
     private var effectiveOffsetX: CGFloat {
-        isDismissing ? swipeOffsetX : dragTranslationX
+        isDismissing ? swipeOffsetX : dragState.offsetX
+    }
+
+    private var effectiveOffsetY: CGFloat {
+        isDismissing ? 0 : dragState.offsetY
     }
 
     private func cancelPendingDismiss() {
@@ -140,32 +156,61 @@ struct MiniPlayerBar: View {
             .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
-            .offset(x: effectiveOffsetX)
+            .offset(x: effectiveOffsetX, y: effectiveOffsetY)
             .opacity(max(0.15, 1.0 - min(abs(effectiveOffsetX) / 220.0, 0.85)))
+            .animation(.interactiveSpring(response: 0.25, dampingFraction: 0.85), value: dragState)
             .contentShape(Rectangle())
             .onTapGesture {
                 guard !isDismissing else { return }
                 onExpand()
             }
             .simultaneousGesture(
-                DragGesture(minimumDistance: 24, coordinateSpace: .local)
-                    .updating($dragTranslationX) { value, state, _ in
+                DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                    .updating($dragState) { value, state, _ in
                         guard !isDismissing else { return }
                         let dx = value.translation.width
                         let dy = value.translation.height
-                        if abs(dx) > abs(dy) * 1.15 {
-                            state = dx
+
+                        if state.direction == .none {
+                            if abs(dx) > abs(dy) * 1.15 {
+                                state.direction = .horizontal
+                            } else if abs(dy) > abs(dx), dy < 0 {
+                                state.direction = .verticalUp
+                            }
+                        }
+
+                        switch state.direction {
+                        case .horizontal:
+                            state.offsetX = dx
+                            state.offsetY = 0
+                        case .verticalUp:
+                            state.offsetX = 0
+                            state.offsetY = max(-28, min(0, dy) * 0.45)
+                        case .none:
+                            state.offsetX = 0
+                            state.offsetY = 0
                         }
                     }
                     .onEnded { value in
                         guard !isDismissing else { return }
                         let dx = value.translation.width
                         let dy = value.translation.height
-                        let predicted = value.predictedEndTranslation.width
+                        let predictedX = value.predictedEndTranslation.width
+                        let predictedY = value.predictedEndTranslation.height
+
                         let isHorizontal = abs(dx) > abs(dy) * 1.15
-                        if isHorizontal && (abs(dx) > 90 || abs(predicted) > 150) {
-                            swipeOffsetX = dx
-                            dismissMiniPlayer(direction: dx != 0 ? dx : predicted, itemPath: item.relativePath)
+                        let isVertical = abs(dy) > abs(dx)
+
+                        if isHorizontal {
+                            if abs(dx) > 90 || abs(predictedX) > 150 {
+                                swipeOffsetX = dx
+                                dismissMiniPlayer(direction: dx != 0 ? dx : predictedX, itemPath: item.relativePath)
+                            }
+                        } else if isVertical {
+                            if dy < -24 || (dy < 0 && predictedY < -40) {
+                                AppHaptics.light()
+                                onExpand()
+                            }
                         }
                     }
             )

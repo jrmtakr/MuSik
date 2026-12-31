@@ -9,21 +9,56 @@ struct CreateGroupPlaylistSheet: View {
     var onCreated: ((UUID) -> Void)? = nil
 
     @State private var groupName = ""
+    @State private var displayNameInput = ""
+    @State private var isEditingDisplayName = false
     @State private var isCreating = false
 
-    var body: some View {
-        @Bindable var groupService = groupService
+    private var needsNameField: Bool {
+        groupService.needsDisplayNameSetup || isEditingDisplayName
+    }
 
+    private var trimmedDisplayName: String {
+        displayNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSubmit: Bool {
+        if isCreating { return false }
+        if needsNameField && trimmedDisplayName.isEmpty { return false }
+        return true
+    }
+
+    var body: some View {
         NavigationStack {
             Form {
                 Section("Playlist Info") {
                     TextField("Playlist name (e.g. Late Night Vibes)", text: $groupName)
-                    TextField("Your name (shown to friends)", text: $groupService.userDisplayName)
+
+                    if needsNameField {
+                        TextField("Your first name (e.g. Alex)", text: $displayNameInput)
+                            .textContentType(.givenName)
+                    } else {
+                        HStack {
+                            Text("Joining as \(groupService.userDisplayName)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Text("·")
+                                .foregroundStyle(.secondary)
+                            Button("Edit") {
+                                displayNameInput = groupService.userDisplayName
+                                isEditingDisplayName = true
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            Spacer()
+                        }
+                    }
                 }
 
                 Section {
                     Button {
                         isCreating = true
+                        if needsNameField && !trimmedDisplayName.isEmpty {
+                            groupService.updateDisplayName(trimmedDisplayName, broadcast: false)
+                        }
                         Task {
                             let created = await groupService.createGroupPlaylist(name: groupName)
                             isCreating = false
@@ -42,7 +77,7 @@ struct CreateGroupPlaylistSheet: View {
                             Spacer()
                         }
                     }
-                    .disabled(isCreating)
+                    .disabled(!canSubmit)
                 } footer: {
                     Text("Syncs with friends directly through Messages — zero servers, zero limits. Set up the 1-time Shortcuts rule inside the playlist so incoming updates apply automatically.")
                 }
@@ -66,15 +101,29 @@ struct JoinGroupPlaylistSheet: View {
     var onJoined: ((UUID) -> Void)? = nil
 
     @State private var inviteInput = ""
+    @State private var displayNameInput = ""
+    @State private var isEditingDisplayName = false
     @State private var isJoining = false
 
     private var parsedPreview: (code: String, name: String?)? {
         GroupPlaylistService.parseInviteInput(inviteInput)
     }
 
-    var body: some View {
-        @Bindable var groupService = groupService
+    private var needsNameField: Bool {
+        groupService.needsDisplayNameSetup || isEditingDisplayName
+    }
 
+    private var trimmedDisplayName: String {
+        displayNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSubmit: Bool {
+        guard parsedPreview != nil, !isJoining else { return false }
+        if needsNameField && trimmedDisplayName.isEmpty { return false }
+        return true
+    }
+
+    var body: some View {
         NavigationStack {
             Form {
                 Section {
@@ -108,7 +157,24 @@ struct JoinGroupPlaylistSheet: View {
                         }
                     }
 
-                    TextField("Your name (shown to friends)", text: $groupService.userDisplayName)
+                    if needsNameField {
+                        TextField("Your first name (e.g. Alex)", text: $displayNameInput)
+                            .textContentType(.givenName)
+                    } else {
+                        HStack {
+                            Text("Joining as \(groupService.userDisplayName)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Text("·")
+                                .foregroundStyle(.secondary)
+                            Button("Edit") {
+                                displayNameInput = groupService.userDisplayName
+                                isEditingDisplayName = true
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            Spacer()
+                        }
+                    }
                 } header: {
                     Text("Group Code, Link, or Sync Message")
                 } footer: {
@@ -126,6 +192,9 @@ struct JoinGroupPlaylistSheet: View {
                 Section {
                     Button {
                         isJoining = true
+                        if needsNameField && !trimmedDisplayName.isEmpty {
+                            groupService.updateDisplayName(trimmedDisplayName, broadcast: false)
+                        }
                         Task {
                             let joined = await groupService.joinGroupPlaylist(input: inviteInput)
                             isJoining = false
@@ -148,7 +217,7 @@ struct JoinGroupPlaylistSheet: View {
                             Spacer()
                         }
                     }
-                    .disabled(parsedPreview == nil || isJoining)
+                    .disabled(!canSubmit)
                 }
             }
             .applyAppTheme()
@@ -163,11 +232,74 @@ struct JoinGroupPlaylistSheet: View {
     }
 }
 
+private struct GroupDisplayNamePromptSheet: View {
+    @Environment(GroupPlaylistService.self) private var groupService
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var nameInput = ""
+    @FocusState private var isFocused: Bool
+
+    private var trimmedName: String {
+        nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Your first name (e.g. Alex)", text: $nameInput)
+                        .textContentType(.givenName)
+                        .focused($isFocused)
+                        .submitLabel(.done)
+                        .onSubmit { saveAndDismiss() }
+                } header: {
+                    Text("What should friends call you?")
+                } footer: {
+                    Text("Shown next to songs and notes you share in Group Playlists.")
+                }
+
+                Section {
+                    Button {
+                        saveAndDismiss()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Text("Continue")
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                    }
+                    .disabled(trimmedName.isEmpty)
+                }
+            }
+            .applyAppTheme()
+            .navigationTitle("Your Name")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Later") { dismiss() }
+                }
+            }
+            .onAppear {
+                isFocused = true
+            }
+        }
+        .presentationDetents([.height(280), .medium])
+    }
+
+    private func saveAndDismiss() {
+        guard !trimmedName.isEmpty else { return }
+        groupService.updateDisplayName(trimmedName, broadcast: true)
+        dismiss()
+    }
+}
+
 struct GroupPlaylistDetailView: View {
     @Environment(MediaManager.self) private var mediaManager
     @Environment(GroupPlaylistService.self) private var groupService
     @Environment(WebMediaDownloader.self) private var downloader
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     let groupID: UUID
     @Binding var showPlayerSheet: Bool
@@ -176,6 +308,7 @@ struct GroupPlaylistDetailView: View {
     @State private var showMessagesSheet = false
     @State private var pendingOpenAddSongs = false
     @State private var showShortcutsSetupSheet = false
+    @State private var showDisplayNameSetupSheet = false
     @State private var pendingOutgoingPayload: GroupOutgoingSyncPayload?
     @State private var shareFileItem: GroupOutgoingSyncPayload?
     @State private var showRenameAlert = false
@@ -183,7 +316,8 @@ struct GroupPlaylistDetailView: View {
     @State private var showEditNicknameAlert = false
     @State private var nicknameInput = ""
     @State private var showLeaveConfirm = false
-    @State private var copiedFeedback: String?
+    @State private var sessionNewTrackIDs: Set<UUID> = []
+    @AppStorage("groupPlaylistAutoSyncSetupDone") private var autoSyncSetupDone = false
 
     private var group: GroupPlaylist? {
         groupService.groups.first(where: { $0.id == groupID })
@@ -202,8 +336,44 @@ struct GroupPlaylistDetailView: View {
                 for: group.id,
                 clearOutOfSync: payload.includesFullSnapshot
             )
-            copiedFeedback = "Copied sync message — paste it in your group chat"
+            mediaManager.statusMessage = "Copied sync message — paste it in your group chat"
         }
+    }
+
+    private func newTracksSummary(for newTracks: [GroupPlaylistTrack], in group: GroupPlaylist) -> String {
+        let count = newTracks.count
+        let noun = count == 1 ? "new song" : "new songs"
+        var uniqueAdders: [String] = []
+        var seen: Set<String> = []
+        for track in newTracks {
+            let resolved = groupService.resolvedAdder(for: track, in: group).label
+            let key = resolved.lowercased()
+            if seen.insert(key).inserted {
+                uniqueAdders.append(resolved)
+            }
+        }
+        if uniqueAdders.isEmpty {
+            return "\(count) \(noun)"
+        } else if uniqueAdders.count == 1 {
+            return "\(count) \(noun) from \(uniqueAdders[0])"
+        } else if uniqueAdders.count == 2 {
+            return "\(count) \(noun) from \(uniqueAdders[0]) & \(uniqueAdders[1])"
+        } else {
+            return "\(count) \(noun) from \(uniqueAdders[0]) & \(uniqueAdders.count - 1) others"
+        }
+    }
+
+    private static func compactRelativeTime(from timestamp: TimeInterval) -> String {
+        guard timestamp > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: timestamp)
+        let now = Date()
+        let delta = max(0, now.timeIntervalSince(date))
+        if delta < 60 { return "Just now" }
+        if delta < 3600 { return "\(Int(delta / 60))m ago" }
+        if Calendar.current.isDateInYesterday(date) { return "Yesterday" }
+        if delta < 86400 { return "\(Int(delta / 3600))h ago" }
+        if delta < 7 * 86400 { return "\(Int(delta / 86400))d ago" }
+        return date.formatted(.dateTime.month(.abbreviated).day())
     }
 
     var body: some View {
@@ -211,6 +381,8 @@ struct GroupPlaylistDetailView: View {
 
         Group {
             if let group {
+                let orderedTracks = groupService.orderedTracks(for: group)
+                let sessionNewTracks = orderedTracks.filter { sessionNewTrackIDs.contains($0.id) }
                 let unsentCount = group.pendingOutbox.count
                 let badgeColor: Color = group.isOutOfSync ? .orange : (unsentCount > 0 ? .blue : .green)
                 let badgeText: String = group.isOutOfSync
@@ -218,6 +390,62 @@ struct GroupPlaylistDetailView: View {
                     : (unsentCount > 0 ? "\(unsentCount) Unsent" : "Messages Sync")
 
                 List {
+                    if !sessionNewTracks.isEmpty {
+                        Section {
+                            HStack(spacing: 10) {
+                                Image(systemName: "sparkles")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.green)
+
+                                Text(newTracksSummary(for: sessionNewTracks, in: group))
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(2)
+
+                                Spacer(minLength: 4)
+
+                                Button {
+                                    if let firstNew = sessionNewTracks.first {
+                                        Task {
+                                            let played = await groupService.playTrack(
+                                                firstNew,
+                                                in: group.id,
+                                                downloader: downloader,
+                                                saveOfflineOnly: false
+                                            )
+                                            if played {
+                                                showPlayerSheet = true
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    Text("Play New")
+                                        .font(.caption.weight(.bold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.green, in: Capsule())
+                                        .foregroundStyle(.white)
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        sessionNewTrackIDs = []
+                                    }
+                                    groupService.markGroupViewed(id: group.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 24, height: 24)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Dismiss new songs banner")
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .listRowBackground(Color.green.opacity(0.12))
+                    }
+
                     Section {
                         VStack(alignment: .leading, spacing: 14) {
                             HStack(spacing: 8) {
@@ -243,7 +471,7 @@ struct GroupPlaylistDetailView: View {
 
                                 Button {
                                     UIPasteboard.general.string = group.formattedCode
-                                    copiedFeedback = "Copied \(group.formattedCode)"
+                                    mediaManager.statusMessage = "Copied \(group.formattedCode)"
                                 } label: {
                                     HStack(spacing: 4) {
                                         Text(group.formattedCode)
@@ -260,8 +488,8 @@ struct GroupPlaylistDetailView: View {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text(
                                         group.isOutOfSync
-                                            ? "A friend's update arrived out of order. Share a Full Sync so everyone matches."
-                                            : "You have \(unsentCount) unsent \(unsentCount == 1 ? "change" : "changes"). Send one text to update everyone."
+                                            ? "A friend's update arrived out of order. Tap Send Full Sync to share this playlist in Messages so everyone matches."
+                                            : "Not shared with friends yet (\(unsentCount) unsent \(unsentCount == 1 ? "update" : "updates")). Tap Send to share this update in Messages."
                                     )
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -271,7 +499,7 @@ struct GroupPlaylistDetailView: View {
                                             sendUpdate(for: group, fullSnapshot: group.isOutOfSync)
                                         } label: {
                                             Label(
-                                                group.isOutOfSync ? "Send Full Sync" : "Send to Group in Messages",
+                                                group.isOutOfSync ? "Send Full Sync in Messages" : "Send to Group in Messages",
                                                 systemImage: "message.fill"
                                             )
                                             .font(.caption.weight(.bold))
@@ -281,6 +509,22 @@ struct GroupPlaylistDetailView: View {
                                         .buttonStyle(.borderedProminent)
                                         .tint(group.isOutOfSync ? .orange : .green)
                                     }
+
+                                    if !autoSyncSetupDone {
+                                        Button {
+                                            showShortcutsSetupSheet = true
+                                        } label: {
+                                            HStack(alignment: .top, spacing: 5) {
+                                                Image(systemName: "bolt.horizontal.circle")
+                                                    .padding(.top, 1)
+                                                Text("Haven't set up Auto-Sync yet? Complete the 1-time Auto-Sync setup so friends' updates appear automatically.")
+                                                    .multilineTextAlignment(.leading)
+                                            }
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
                                 .padding(10)
                                 .background(badgeColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -288,7 +532,7 @@ struct GroupPlaylistDetailView: View {
 
                             HStack(spacing: 10) {
                                 Button {
-                                    if let first = group.tracks.first {
+                                    if let first = orderedTracks.first {
                                         Task {
                                             let played = await groupService.playTrack(
                                                 first,
@@ -308,7 +552,7 @@ struct GroupPlaylistDetailView: View {
                                         .padding(.vertical, 4)
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(group.tracks.isEmpty)
+                                .disabled(orderedTracks.isEmpty)
 
                                 Button {
                                     showAddSongsSheet = true
@@ -361,35 +605,49 @@ struct GroupPlaylistDetailView: View {
                                 }
                                 .buttonStyle(.bordered)
                             }
-
-                            if let copiedFeedback {
-                                Text(copiedFeedback)
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.green)
-                            }
                         }
                         .padding(.vertical, 4)
                     }
 
                     Section {
-                        ForEach(group.tracks) { track in
+                        ForEach(orderedTracks) { track in
                             groupTrackRow(track, in: group)
                         }
                         .onDelete { offsets in
-                            let victims = offsets.compactMap { group.tracks.indices.contains($0) ? group.tracks[$0] : nil }
+                            let victims = offsets.compactMap { orderedTracks.indices.contains($0) ? orderedTracks[$0] : nil }
                             for track in victims {
                                 groupService.removeTrack(track.id, from: group.id)
                             }
                         }
                     } header: {
-                        Text("Shared Queue (\(group.tracks.count))")
+                        HStack {
+                            Text("Songs (\(orderedTracks.count))")
+                            Spacer()
+                            Menu {
+                                Picker("Sort Order", selection: $groupService.trackSortOrder) {
+                                    Label("Most Recent", systemImage: "clock")
+                                        .tag(GroupPlaylistService.GroupTrackSortOrder.mostRecent)
+                                    Label("Playlist Order", systemImage: "list.number")
+                                        .tag(GroupPlaylistService.GroupTrackSortOrder.playlistOrder)
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.up.arrow.down")
+                                        .font(.caption2.weight(.semibold))
+                                    Text(groupService.trackSortOrder == .mostRecent ? "Most Recent" : "Playlist Order")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .textCase(nil)
+                                .foregroundStyle(Color.accentColor)
+                            }
+                        }
                     } footer: {
-                        if group.tracks.isEmpty {
+                        if orderedTracks.isEmpty {
                             VStack(spacing: 6) {
                                 Text("No songs added yet.")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.primary)
-                                Text("Tap \"Add Songs\" above to send a song from your library or search online. Friends with this code/link will see it live!")
+                                Text("Tap \"Add Songs\" above to add a song from your library or search online, then tap Send to share the update in Messages.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
@@ -430,7 +688,7 @@ struct GroupPlaylistDetailView: View {
                             Button {
                                 if let clip = UIPasteboard.general.string {
                                     let res = groupService.ingestSyncText(clip)
-                                    copiedFeedback = res.appliedCount > 0
+                                    mediaManager.statusMessage = res.appliedCount > 0
                                         ? "Applied update from clipboard!"
                                         : "No MuseJRM sync code found in clipboard."
                                 }
@@ -462,14 +720,14 @@ struct GroupPlaylistDetailView: View {
 
                             Button {
                                 UIPasteboard.general.string = group.formattedCode
-                                copiedFeedback = "Copied code \(group.formattedCode)"
+                                mediaManager.statusMessage = "Copied code \(group.formattedCode)"
                             } label: {
                                 Label("Copy Share Code", systemImage: "doc.on.doc")
                             }
 
                             Button {
                                 UIPasteboard.general.string = group.inviteLinkString
-                                copiedFeedback = "Copied invite link"
+                                mediaManager.statusMessage = "Copied invite link"
                             } label: {
                                 Label("Copy Invite Link", systemImage: "link")
                             }
@@ -510,6 +768,9 @@ struct GroupPlaylistDetailView: View {
         .sheet(isPresented: $showShortcutsSetupSheet) {
             GroupShortcutsSetupSheet()
         }
+        .sheet(isPresented: $showDisplayNameSetupSheet) {
+            GroupDisplayNamePromptSheet()
+        }
         .sheet(item: $pendingOutgoingPayload) { payload in
             GroupMessageComposer(text: payload.text) { sent in
                 pendingOutgoingPayload = nil
@@ -519,7 +780,7 @@ struct GroupPlaylistDetailView: View {
                         for: payload.groupID,
                         clearOutOfSync: payload.includesFullSnapshot
                     )
-                    copiedFeedback = "Sent update to group!"
+                    mediaManager.statusMessage = "Sent update to group!"
                 }
             }
             .ignoresSafeArea()
@@ -533,7 +794,7 @@ struct GroupPlaylistDetailView: View {
                         for: payload.groupID,
                         clearOutOfSync: payload.includesFullSnapshot
                     )
-                    copiedFeedback = "Shared full playlist sync!"
+                    mediaManager.statusMessage = "Shared full playlist sync!"
                 }
             }
         }
@@ -545,12 +806,12 @@ struct GroupPlaylistDetailView: View {
             }
         }
         .alert("Your Display Name", isPresented: $showEditNicknameAlert) {
-            TextField("Your name", text: $nicknameInput)
+            TextField("Your first name (e.g. Alex)", text: $nicknameInput)
             Button("Cancel", role: .cancel) {}
             Button("Save") {
                 let cleaned = nicknameInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty {
-                    groupService.userDisplayName = cleaned
+                    groupService.updateDisplayName(cleaned, broadcast: true)
                 }
             }
         }
@@ -569,15 +830,20 @@ struct GroupPlaylistDetailView: View {
         }
         .onAppear {
             groupService.startObservingGroup(id: groupID)
+            if let group {
+                sessionNewTrackIDs = Set(group.unseenTrackIDs)
+            }
+            if groupService.needsDisplayNameSetup {
+                showDisplayNameSetupSheet = true
+            }
         }
         .onDisappear {
+            groupService.markGroupViewed(id: groupID)
             groupService.stopObservingGroup()
         }
-        .task(id: copiedFeedback) {
-            guard copiedFeedback != nil else { return }
-            try? await Task.sleep(for: .seconds(2.5))
-            if !Task.isCancelled {
-                copiedFeedback = nil
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background {
+                groupService.markGroupViewed(id: groupID)
             }
         }
     }
@@ -591,12 +857,20 @@ struct GroupPlaylistDetailView: View {
             }
             return
         }
+        let exactUpload = SongEntryMenuButton.exactYouTubeUpload(
+            videoID: track.youtubeVideoID,
+            title: track.title,
+            artist: track.artist,
+            durationSeconds: track.durationSeconds,
+            artworkURLString: track.artworkURLString
+        )
         TrendingArtistsService.shared.queueCatalogTrack(
             title: track.title,
             artist: track.artist,
             playNext: playNext,
             downloader: downloader,
-            expectedDurationSeconds: track.durationSeconds
+            expectedDurationSeconds: track.durationSeconds,
+            exactUpload: exactUpload
         )
     }
 
@@ -604,6 +878,9 @@ struct GroupPlaylistDetailView: View {
         let localMatch = groupService.matchingLocalItem(for: track)
         let isActive = groupService.activeGroupID == group.id && groupService.activeGroupTrackID == track.id
         let isResolving = groupService.resolvingTrackID == track.id
+        let isNew = sessionNewTrackIDs.contains(track.id)
+        let adder = groupService.resolvedAdder(for: track, in: group)
+        let relativeAdded = Self.compactRelativeTime(from: track.addedAt)
 
         return HStack(spacing: 12) {
             Button {
@@ -614,7 +891,7 @@ struct GroupPlaylistDetailView: View {
                         downloader: downloader,
                         saveOfflineOnly: false
                     )
-                    if ok && mediaManager.currentItem?.isVideo == true {
+                    if ok {
                         showPlayerSheet = true
                     }
                 }
@@ -667,25 +944,55 @@ struct GroupPlaylistDetailView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(track.title)
-                            .font(.subheadline.weight(isActive ? .bold : .semibold))
-                            .foregroundStyle(isActive ? Color.accentColor : .primary)
-                            .lineLimit(1)
-
-                        HStack(spacing: 5) {
-                            if !track.artist.isEmpty {
-                                Text(track.artist)
-                                    .lineLimit(1)
-                                Text("•")
-                            }
-                            Text("Added by \(track.addedBy)")
+                        HStack(spacing: 6) {
+                            Text(track.title)
+                                .font(.subheadline.weight(isActive ? .bold : .semibold))
+                                .foregroundStyle(isActive ? Color.accentColor : .primary)
                                 .lineLimit(1)
-                            if let dur = track.formattedDuration {
-                                Text("• \(dur)")
+
+                            if isNew {
+                                Text("NEW")
+                                    .font(.system(size: 9, weight: .heavy))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green, in: Capsule())
                             }
                         }
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+
+                        if !track.artist.isEmpty || track.formattedDuration != nil {
+                            HStack(spacing: 5) {
+                                if !track.artist.isEmpty {
+                                    Text(track.artist)
+                                        .lineLimit(1)
+                                }
+                                if !track.artist.isEmpty && track.formattedDuration != nil {
+                                    Text("•")
+                                }
+                                if let dur = track.formattedDuration {
+                                    Text(dur)
+                                }
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+
+                        HStack(spacing: 4) {
+                            Text("Added by \(adder.label)")
+                                .lineLimit(1)
+                            if !relativeAdded.isEmpty {
+                                Text("· \(relativeAdded)")
+                                    .lineLimit(1)
+                            }
+                        }
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(adder.isYou ? Color.accentColor : .secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            (adder.isYou ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.10)),
+                            in: Capsule()
+                        )
 
                         if track.hasMessageOrSticker {
                             HStack(spacing: 5) {
@@ -753,10 +1060,13 @@ struct GroupPlaylistDetailView: View {
                 artist: track.artist,
                 durationSeconds: track.durationSeconds,
                 localMatch: localMatch,
+                videoID: track.youtubeVideoID,
+                artworkURLString: track.artworkURLString,
+                excludeGroupID: group.id,
                 onPlay: {
                     Task {
                         let ok = await groupService.playTrack(track, in: group.id, downloader: downloader, saveOfflineOnly: false)
-                        if ok && mediaManager.currentItem?.isVideo == true {
+                        if ok {
                             showPlayerSheet = true
                         }
                     }
@@ -776,7 +1086,7 @@ struct GroupPlaylistDetailView: View {
             Button {
                 Task {
                     let ok = await groupService.playTrack(track, in: group.id, downloader: downloader, saveOfflineOnly: false)
-                    if ok && mediaManager.currentItem?.isVideo == true {
+                    if ok {
                         showPlayerSheet = true
                     }
                 }
@@ -817,7 +1127,7 @@ struct GroupAddSongsSheet: View {
     var body: some View {
         CollaborativeAddSongsSheet(
             navigationTitle: "Add Songs to Group",
-            actionTitle: "Send",
+            actionTitle: "Add",
             onSendLocal: { item in
                 groupService.sendLocalItem(item, to: groupID)
             },
@@ -882,6 +1192,9 @@ struct CollaborativeAddSongsSheet: View {
     @State private var searchQuery = ""
     @State private var searchResults: [SearchSongHitRow] = []
     @State private var isSearching = false
+    @State private var hasSearched = false
+    @State private var lastSearchedQuery = ""
+    @State private var searchTask: Task<Void, Never>?
     @State private var sentKeys: Set<String> = []
     @State private var composerTarget: CollabSongNoteTarget?
     @State private var pendingComposerSentKey: String?
@@ -954,7 +1267,7 @@ struct CollaborativeAddSongsSheet: View {
                             ContentUnavailableView(
                                 "No Offline Media",
                                 systemImage: "music.note",
-                                description: Text("Switch to \"Search Songs\" above to find and send any song directly.")
+                                description: Text("Switch to \"Search Songs\" above to find and add any song directly.")
                             )
                         } else {
                             ForEach(filteredLibraryItems) { item in
@@ -1039,6 +1352,11 @@ struct CollaborativeAddSongsSheet: View {
                                     .onSubmit { performSearch() }
                                 if !searchQuery.isEmpty {
                                     Button {
+                                        searchTask?.cancel()
+                                        searchTask = nil
+                                        isSearching = false
+                                        hasSearched = false
+                                        searchResults = []
                                         searchQuery = ""
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
@@ -1055,7 +1373,7 @@ struct CollaborativeAddSongsSheet: View {
                                 performSearch()
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSearching)
+                            .disabled(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).count < 2)
                         }
                         .padding(.horizontal, 16)
                         .padding(.bottom, 8)
@@ -1081,11 +1399,21 @@ struct CollaborativeAddSongsSheet: View {
                             Spacer()
                             ProgressView("Searching official songs...")
                             Spacer()
+                        } else if searchResults.isEmpty && hasSearched {
+                            ContentUnavailableView(
+                                "No results found",
+                                systemImage: "music.note.list",
+                                description: Text("No songs matched \"\(lastSearchedQuery)\". Try a different title or artist.")
+                            )
                         } else if searchResults.isEmpty {
                             ContentUnavailableView(
                                 "Search Any Song",
                                 systemImage: "magnifyingglass",
-                                description: Text("Find an official song by name or artist and send it live.")
+                                description: Text(
+                                    jamStyle
+                                        ? "Find an official song by name or artist and add it to the Jam."
+                                        : "Find an official song by name or artist to add to this playlist."
+                                )
                             )
                         } else {
                             List(searchResults) { hit in
@@ -1201,6 +1529,17 @@ struct CollaborativeAddSongsSheet: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
                     .background(.bar)
+                } else if !jamStyle && targetGroupID != nil && !sentKeys.isEmpty {
+                    VStack(spacing: 2) {
+                        Text("\(sentKeys.count) \(sentKeys.count == 1 ? "song" : "songs") added to playlist")
+                            .font(.subheadline.weight(.bold))
+                        Text("Tap Done, then tap Send to share this update in Messages.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(.bar)
                 }
             }
             .applyAppTheme()
@@ -1219,7 +1558,21 @@ struct CollaborativeAddSongsSheet: View {
                     pendingComposerSentKey = nil
                 }
             }
+            .onChange(of: searchQuery) { _, newValue in
+                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    searchTask?.cancel()
+                    searchTask = nil
+                    isSearching = false
+                    hasSearched = false
+                    searchResults = []
+                }
+            }
+            .onDisappear {
+                searchTask?.cancel()
+                searchTask = nil
+            }
         }
+        .actionFeedbackHUD()
     }
 
     @ViewBuilder
@@ -1232,7 +1585,7 @@ struct CollaborativeAddSongsSheet: View {
                 .background(Color.green.opacity(alreadySent ? 0.16 : 1), in: Capsule())
                 .foregroundStyle(alreadySent ? Color.green : JamStyle.onGreen)
         } else {
-            Text(alreadySent ? "Sent" : actionTitle)
+            Text(alreadySent ? (targetGroupID != nil ? "Added" : "Sent") : actionTitle)
                 .font(.caption.weight(.bold))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -1243,12 +1596,15 @@ struct CollaborativeAddSongsSheet: View {
 
     private func performSearch(queryOverride: String? = nil) {
         let query = (queryOverride ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return }
+        guard query.count >= 2 else { return }
+        searchTask?.cancel()
         isSearchFieldFocused = false
         searchHistory.record(query)
+        lastSearchedQuery = query
         isSearching = true
-        Task {
+        searchTask = Task {
             let officialHits = await TrendingArtistsService.shared.searchOfficialSongs(query: query, limit: 15)
+            guard !Task.isCancelled else { return }
             var rows: [SearchSongHitRow] = officialHits.map { song in
                 SearchSongHitRow(
                     key: "cat:\(song.id)",
@@ -1264,6 +1620,7 @@ struct CollaborativeAddSongsSheet: View {
             // Fallback to YouTube only when the official catalog has zero matches (e.g. unreleased/SoundCloud-only tracks).
             if rows.isEmpty {
                 let rawHits = await PlaylistURLImporter.searchYouTubeTracks(query: query, limit: 10)
+                guard !Task.isCancelled else { return }
                 var seen = Set<String>()
                 rows = rawHits.compactMap { hit -> SearchSongHitRow? in
                     guard !hit.videoID.isEmpty, seen.insert(hit.videoID).inserted else { return nil }
@@ -1279,8 +1636,10 @@ struct CollaborativeAddSongsSheet: View {
                 }
             }
 
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 searchResults = rows
+                hasSearched = true
                 isSearching = false
             }
         }
@@ -1392,12 +1751,13 @@ struct GroupShareActivitySheet: UIViewControllerRepresentable {
 struct GroupShortcutsSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var copiedTrigger = false
+    @AppStorage("groupPlaylistAutoSyncSetupDone") private var autoSyncSetupDone = false
 
     private let steps: [(number: String, title: String, detail: String)] = [
         ("1", "Open Apple Shortcuts → Automation", "Tap the + button in the top-right corner and choose Message."),
-        ("2", "Set Message Contains to MJRM1.", "Leave Sender blank (or pick your group chat) and select Run Immediately so it runs silently in the background."),
-        ("3", "Add MuseJRM's Action", "Tap New Blank Automation → Add Action → search MuseJRM → choose \"Import Group Playlist Update\"."),
-        ("4", "Pass Shortcut Input", "Tap Message Text → choose Shortcut Input → tap Done. Every future sync text updates your Group Playlist automatically!")
+        ("2", "Set Message Contains to MJRM1.", "Leave Sender blank (iOS only triggers on group chats when Sender is blank). Select Run Immediately and turn Notify When Run OFF so updates run silently."),
+        ("3", "Add MuseJRM's Action", "Tap New Blank Automation (iOS 17) or Create New Shortcut (iOS 18) → Add Action → search MuseJRM → choose \"Import Group Playlist Update\"."),
+        ("4", "Pass Shortcut Input", "Tap the Message Text parameter, then tap the \"Shortcut Input\" pill in the bar right above the keyboard → tap Done. Every future sync text updates your Group Playlist automatically!")
     ]
 
     var body: some View {
@@ -1459,6 +1819,18 @@ struct GroupShortcutsSetupSheet: View {
                             Spacer()
                         }
                     }
+
+                    Button {
+                        autoSyncSetupDone = true
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Label(autoSyncSetupDone ? "Auto-Sync Marked Set Up" : "I've Set It Up", systemImage: "checkmark.seal.fill")
+                                .fontWeight(.semibold)
+                            Spacer()
+                        }
+                    }
+                    .tint(.green)
                 } footer: {
                     Text("Friends who haven't set up the rule yet can still tap Paste Update inside the Group Playlist anytime.")
                 }

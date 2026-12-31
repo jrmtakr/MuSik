@@ -486,6 +486,7 @@ struct SettingsView: View {
                 }
 
                 Section("Storage & About") {
+                    LabeledContent("App Version", value: appVersionLabel)
                     LabeledContent("Stored Media", value: "\(mediaManager.items.count) items")
                     LabeledContent("Documents & Files", value: "\(mediaManager.otherFiles.count) files")
                     LabeledContent("Folders", value: "\(mediaManager.folders.count)")
@@ -583,6 +584,24 @@ struct SettingsView: View {
             } message: {
                 Text(iconErrorMessage ?? "")
             }
+        }
+    }
+
+    private var appVersionLabel: String {
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let build = (info?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (version, build) {
+        case let (v?, b?) where !v.isEmpty && !b.isEmpty:
+            return "v\(v) (Build \(b))"
+        case let (v?, _) where !v.isEmpty:
+            return "v\(v)"
+        case let (_, b?) where !b.isEmpty:
+            return "Build \(b)"
+        default:
+            return "Unknown"
         }
     }
 

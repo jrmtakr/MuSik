@@ -7,6 +7,10 @@ import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
 
+extension Notification.Name {
+    static let dismissPresentedSheetsForDeepLink = Notification.Name("musejrm.dismissPresentedSheetsForDeepLink")
+}
+
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(
         _ application: UIApplication,
@@ -25,6 +29,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         BackgroundWorkCoordinator.shared.registerBackgroundTasks()
         BackgroundWorkCoordinator.shared.startObserving()
         TrendingArtistsService.shared.registerBackgroundRefresh()
+        LyricsBackgroundPreprocessor.shared.register()
         if !isBackgroundLaunch {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
@@ -186,6 +191,7 @@ struct MusicPlayerApp: App {
                     await requestAllStartupPermissionsIfNeeded()
                     await trendingService.refreshIfDue()
                     Task.detached(priority: .utility) {
+                        SyncedLyricsService.sweepOrphanedTempAudioFiles()
                         await WhisperTranscriptionEngine.shared.warmUpInBackground()
                     }
                 }
@@ -211,6 +217,7 @@ struct MusicPlayerApp: App {
                         timeMachine.flushDiskSave()
                         DiscoverQueueService.shared.flushPlayedHistoryToDisk()
                         trendingService.scheduleDailyMidnightRefresh()
+                        LyricsBackgroundPreprocessor.shared.scheduleIfNeeded()
                     } else if phase == .inactive {
                         wrappedService.flushDiskSave()
                         timeMachine.flushDiskSave()
@@ -220,6 +227,9 @@ struct MusicPlayerApp: App {
                 }
                 .onOpenURL { url in
                     if url.isFileURL, url.pathExtension.lowercased() == "musegroup" {
+                        showPlayerSheet = false
+                        quickLookTarget = nil
+                        NotificationCenter.default.post(name: .dismissPresentedSheetsForDeepLink, object: nil)
                         if let imported = groupService.importSyncFile(at: url) {
                             mediaManager.statusMessage = "Updated \"\(imported.name)\""
                             actionRouter.requestedTab = .playlists
@@ -227,6 +237,13 @@ struct MusicPlayerApp: App {
                             mediaManager.errorMessage = err
                         }
                         return
+                    }
+                    let scheme = url.scheme?.lowercased() ?? ""
+                    let host = url.host?.lowercased() ?? ""
+                    if (scheme == "musejrm" || scheme == "musicplayer") && host == "group" {
+                        showPlayerSheet = false
+                        quickLookTarget = nil
+                        NotificationCenter.default.post(name: .dismissPresentedSheetsForDeepLink, object: nil)
                     }
                     if actionRouter.handleDeepLink(
                         url,
