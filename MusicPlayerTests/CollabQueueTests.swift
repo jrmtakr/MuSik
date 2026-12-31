@@ -698,7 +698,7 @@ final class CollabQueueTests: XCTestCase {
         let idx = try XCTUnwrap(groups.groups.firstIndex { $0.id == groupID })
         let localTrack = try XCTUnwrap(groups.groups[idx].tracks.first)
         XCTAssertTrue(groups.resolvedAdder(for: localTrack, in: groups.groups[idx]).isYou)
-        XCTAssertEqual(groups.resolvedAdder(for: localTrack, in: groups.groups[idx]).label, "Added by You")
+        XCTAssertEqual(groups.resolvedAdder(for: localTrack, in: groups.groups[idx]).label, "You")
 
         let remoteTrack = GroupPlaylistTrack(
             id: UUID(),
@@ -713,7 +713,7 @@ final class CollabQueueTests: XCTestCase {
         groups.groups[idx].tracks.append(remoteTrack)
         groups.groups[idx].unseenTrackIDs.append(remoteTrack.id)
         XCTAssertEqual(groups.unseenCount(for: groups.groups[idx]), 1)
-        XCTAssertEqual(groups.resolvedAdder(for: remoteTrack, in: groups.groups[idx]).label, "Added by Sam")
+        XCTAssertEqual(groups.resolvedAdder(for: remoteTrack, in: groups.groups[idx]).label, "Sam")
 
         groups.trackSortOrder = .mostRecent
         XCTAssertEqual(groups.orderedTracks(for: groups.groups[idx]).first?.title, "Friend Song")

@@ -391,7 +391,8 @@ final class LocalMediaCacheProxy {
         if !extra.isEmpty { runtimeState.setHeaders(extra, forKey: key) }
         extra.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         request.setValue("bytes=0-\(bytes - 1)", forHTTPHeaderField: "Range")
-        let session = imminent ? imminentOpeningSession : prefetchSession
+        let isLoopback = remoteURL.host == "127.0.0.1" || remoteURL.host == "localhost"
+        let session = (imminent || isLoopback) ? imminentOpeningSession : prefetchSession
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 206,
               let contentRange = parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
