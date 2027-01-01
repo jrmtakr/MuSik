@@ -685,20 +685,19 @@ actor VocalSeparator {
         let istftState = ISTFTState(spectrogram: spectrogram, invGain: 1 / gain, totalSamples: chunks * generatedPerChunk)
         let stftQueue = DispatchQueue(label: "com.personal.musicplayer.vocal.stft", qos: .userInitiated)
         let istftQueue = DispatchQueue(label: "com.personal.musicplayer.vocal.istft", qos: .userInitiated)
-        let stftDone = DispatchSemaphore(value: 0)
-        let istftDone = DispatchSemaphore(value: 1)
+        let stftGroup = DispatchGroup()
+        let istftGroup = DispatchGroup()
 
         // Kick off STFT for chunk 0 ahead of the loop.
-        var stftInFlight = true
+        stftGroup.enter()
         stftQueue.async {
             stftState.prepareChunk(0)
-            stftDone.signal()
+            stftGroup.leave()
         }
 
         var failed = false
         for c in 0..<chunks {
-            stftDone.wait()
-            stftInFlight = false
+            stftGroup.wait()
             if Task.isCancelled {
                 failed = true
                 break
@@ -711,11 +710,11 @@ actor VocalSeparator {
             }
             // Start STFT for chunk c+1 into the alternate MLMultiArray while ANE runs predict on chunk c.
             if c + 1 < chunks {
-                stftInFlight = true
                 let nextChunk = c + 1
+                stftGroup.enter()
                 stftQueue.async {
                     stftState.prepareChunk(nextChunk)
-                    stftDone.signal()
+                    stftGroup.leave()
                 }
             }
             var chunkValues: [Float]? = nil
@@ -734,17 +733,18 @@ actor VocalSeparator {
                 chunkValues = predicted
             }
             // Wait for previous chunk's iSTFT before handing off chunk c to iSTFT.
-            istftDone.wait()
+            istftGroup.wait()
             let completedChunk = c
             let valuesToFinish = chunkValues
+            istftGroup.enter()
             istftQueue.async {
                 istftState.finishChunk(completedChunk, values: valuesToFinish)
-                istftDone.signal()
+                istftGroup.leave()
             }
         }
 
-        if stftInFlight { stftDone.wait() }
-        istftDone.wait()
+        stftGroup.wait()
+        istftGroup.wait()
         if failed { return nil }
 
         if istftState.totalValues > 0, Double(istftState.badValues) / Double(istftState.totalValues) > maxBadFraction {
