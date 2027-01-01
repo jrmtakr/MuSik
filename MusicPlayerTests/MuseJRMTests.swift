@@ -1817,19 +1817,19 @@ final class MuseJRMTests: XCTestCase {
                 isBackgrounded: false, isRateLimited: blocked
             )
         }
-        XCTAssertEqual(songsAtOnce(limits()), 4)
+        XCTAssertEqual(songsAtOnce(limits()), 8)
         XCTAssertEqual(songsAtOnce(limits(), trouble: true), 2)
         XCTAssertEqual(songsAtOnce(limits(blocked: true)), 1)
         XCTAssertEqual(songsAtOnce(limits(lowPower: true)), 1)
         XCTAssertEqual(songsAtOnce(limits(heat: .serious)), 1)
         XCTAssertEqual(songsAtOnce(limits(heat: .critical)), 1)
         XCTAssertEqual(songsAtOnce(limits(constrained: true)), 1)
-        // Never more than two songs being looked for, and background downloads still count.
+        // Never more than four songs being looked for, and background downloads still count.
         XCTAssertFalse(PlaylistImportManager.mayStartAnotherSong(
-            finding: 2, downloadingInApp: 0, downloadingInBackground: 0, limits: limits(), recentTrouble: false
+            finding: 4, downloadingInApp: 0, downloadingInBackground: 0, limits: limits(), recentTrouble: false
         ))
         XCTAssertFalse(PlaylistImportManager.mayStartAnotherSong(
-            finding: 0, downloadingInApp: 0, downloadingInBackground: 5, limits: limits(), recentTrouble: false
+            finding: 0, downloadingInApp: 0, downloadingInBackground: 8, limits: limits(), recentTrouble: false
         ))
     }
 

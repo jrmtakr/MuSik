@@ -373,14 +373,14 @@ final class UserJourneySimulatorTests: XCTestCase {
     // MARK: - 7. Fast Cellular + Wi-Fi Playlist Import Concurrency, 429 Backoff & pendingVideoUpgrade
 
     func testPlaylistImportFastConcurrency429BackoffAndPendingVideoUpgrade() throws {
-        // Wi-Fi & unconstrained 5G/cellular (both foreground and background) -> (2 resolvers, 4 downloads).
+        // Wi-Fi & unconstrained 5G/cellular (both foreground and background) -> (4 resolvers, 6 downloads).
         let fg = PlaylistImportManager.concurrencyLimits(isConstrained: false, isLowPowerMode: false, thermalState: .nominal, isBackgrounded: false)
-        XCTAssertEqual(fg.maxResolvers, 2)
-        XCTAssertEqual(fg.maxDownloads, 4)
+        XCTAssertEqual(fg.maxResolvers, 4)
+        XCTAssertEqual(fg.maxDownloads, 6)
 
         let bg = PlaylistImportManager.concurrencyLimits(isConstrained: false, isLowPowerMode: false, thermalState: .fair, isBackgrounded: true)
-        XCTAssertEqual(bg.maxResolvers, 2)
-        XCTAssertEqual(bg.maxDownloads, 4)
+        XCTAssertEqual(bg.maxResolvers, 4)
+        XCTAssertEqual(bg.maxDownloads, 6)
 
         // Low Data Mode (isConstrained) or warm thermals (.serious) -> (1, 2).
         let constrained = PlaylistImportManager.concurrencyLimits(isConstrained: true, isLowPowerMode: false, thermalState: .nominal, isBackgrounded: true)
