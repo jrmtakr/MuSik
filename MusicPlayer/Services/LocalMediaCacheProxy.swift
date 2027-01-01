@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import Network
 import Observation
+import UIKit
 
 private final class ProxyRuntimeState: @unchecked Sendable {
     private let lock = NSLock()
@@ -9,10 +10,78 @@ private final class ProxyRuntimeState: @unchecked Sendable {
     var activePlaybackCacheKey: String?
     var storedHeadersByKey: [String: [String: String]] = [:]
     var upstreamFailuresByKey: [String: (statusCode: Int, at: Date)] = [:]
-    var prefetchInFlightKeys: Set<String> = []
     var openingInFlightKeys: Set<String> = []
     /// The first seconds of songs that are likely to play next, in memory only. Oldest first.
     private var openings: [(key: String, opening: LocalMediaCacheProxy.Opening)] = []
+    /// In-memory index of complete `.bin` disk cache entries so range requests skip per-request filesystem metadata I/O.
+    private var diskCacheIndex: [String: (size: Int64, mime: String)] = [:]
+    private var diskCacheIndexLoaded = false
+    private var touchedMtimeKeys: Set<String> = []
+    private var runningCachedBytes: Int64 = 0
+
+    func cachedEntry(forKey key: String) -> (size: Int64, mime: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return diskCacheIndex[key]
+    }
+
+    func setCachedEntry(forKey key: String, size: Int64, mime: String) {
+        lock.lock()
+        let previousSize = diskCacheIndex[key]?.size ?? 0
+        diskCacheIndex[key] = (size, mime)
+        runningCachedBytes = max(0, runningCachedBytes - previousSize + size)
+        lock.unlock()
+    }
+
+    func removeCachedEntry(forKey key: String) {
+        lock.lock()
+        if let removed = diskCacheIndex.removeValue(forKey: key) {
+            runningCachedBytes = max(0, runningCachedBytes - removed.size)
+        }
+        touchedMtimeKeys.remove(key)
+        lock.unlock()
+    }
+
+    func replaceDiskCacheIndex(_ entries: [String: (size: Int64, mime: String)], totalBytes: Int64) {
+        lock.lock()
+        diskCacheIndex = entries
+        diskCacheIndexLoaded = true
+        runningCachedBytes = max(0, totalBytes)
+        lock.unlock()
+    }
+
+    func isDiskCacheIndexLoaded() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return diskCacheIndexLoaded
+    }
+
+    func markMtimeTouchedIfNeeded(forKey key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return touchedMtimeKeys.insert(key).inserted
+    }
+
+    func currentCachedBytes() -> Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return runningCachedBytes
+    }
+
+    func clearDiskCacheIndex(preservingKey activeKey: String?) {
+        lock.lock()
+        if let activeKey, let kept = diskCacheIndex[activeKey] {
+            diskCacheIndex = [activeKey: kept]
+            runningCachedBytes = kept.size
+            touchedMtimeKeys = touchedMtimeKeys.contains(activeKey) ? [activeKey] : []
+        } else {
+            diskCacheIndex.removeAll()
+            runningCachedBytes = 0
+            touchedMtimeKeys.removeAll()
+        }
+        diskCacheIndexLoaded = true
+        lock.unlock()
+    }
 
     func opening(forKey key: String) -> LocalMediaCacheProxy.Opening? {
         lock.lock()
@@ -131,18 +200,6 @@ private final class ProxyRuntimeState: @unchecked Sendable {
         lock.unlock()
     }
 
-    func beginPrefetch(forKey key: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return prefetchInFlightKeys.insert(key).inserted
-    }
-
-    func endPrefetch(forKey key: String) {
-        lock.lock()
-        prefetchInFlightKeys.remove(key)
-        lock.unlock()
-    }
-
     func beginOpeningPrefetch(forKey key: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -168,8 +225,10 @@ final class LocalMediaCacheProxy {
     @ObservationIgnored private var lastBoundPort: UInt16?
     @ObservationIgnored private var consecutiveRestartAttempts = 0
     @ObservationIgnored private var pendingRestartTask: Task<Void, Never>?
+    @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
     private nonisolated static let runtimeState = ProxyRuntimeState()
     private nonisolated static let upstreamRelay = ProxyUpstreamRelay()
+    private nonisolated static let diskCacheCapBytes: Int64 = 180 * 1024 * 1024
     private nonisolated static let upstreamSession: URLSession = {
         let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
             timeoutRequest: 12,
@@ -187,30 +246,6 @@ final class LocalMediaCacheProxy {
     nonisolated static func setActivePlaybackURL(_ url: URL?) {
         runtimeState.setActivePlaybackKey(url.map { cacheKey(for: $0.absoluteString) })
     }
-
-    private nonisolated static let prefetchSession: URLSession = {
-        let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
-            timeoutRequest: 15,
-            timeoutResource: 120,
-            maxConnections: 2,
-            waitsForConnectivity: false,
-            backgroundNetwork: true
-        )
-        return URLSession(configuration: config)
-    }()
-
-    /// Non-`.background` session for imminent next-track openings so iOS does not throttle them on Lock Screen / 5G.
-    private nonisolated static let imminentOpeningSession: URLSession = {
-        let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
-            timeoutRequest: 12,
-            timeoutResource: 60,
-            maxConnections: 2,
-            waitsForConnectivity: false,
-            backgroundNetwork: false
-        )
-        config.networkServiceType = .default
-        return URLSession(configuration: config)
-    }()
 
     nonisolated static func shouldAllowBackgroundPrefetch(
         thermalState: ProcessInfo.ThermalState,
@@ -231,7 +266,7 @@ final class LocalMediaCacheProxy {
         return scheme == "http" || scheme == "https"
     }
 
-    nonisolated static func enforceDiskCacheCap(maxTotalBytes: Int64 = 180 * 1024 * 1024) {
+    nonisolated static func enforceDiskCacheCap(maxTotalBytes: Int64 = diskCacheCapBytes) {
         let fm = FileManager.default
         let dir = proxyCacheDirectory
         guard let urls = try? fm.contentsOfDirectory(
@@ -269,96 +304,8 @@ final class LocalMediaCacheProxy {
             if let pinnedKey, oldest.key == pinnedKey { continue }
             try? fm.removeItem(at: oldest.binURL)
             try? fm.removeItem(at: dir.appendingPathComponent("\(oldest.key).meta"))
+            runtimeState.removeCachedEntry(forKey: oldest.key)
             totalSize -= oldest.size
-        }
-    }
-
-    @discardableResult
-    nonisolated static func prefetchStreamToDisk(
-        for remoteURL: URL,
-        headers: [String: String]? = nil,
-        maxBytes: Int64 = 20 * 1024 * 1024
-    ) async -> Bool {
-        if cachedDataURL(for: remoteURL) != nil { return true }
-        let scheme = remoteURL.scheme?.lowercased() ?? ""
-        guard scheme == "http" || scheme == "https" else { return false }
-
-        let key = cacheKey(for: remoteURL.absoluteString)
-        let extra = sanitizedRequestHeaders(headers)
-        if !extra.isEmpty {
-            runtimeState.setHeaders(extra, forKey: key)
-        }
-        guard runtimeState.beginPrefetch(forKey: key) else { return false }
-        defer { runtimeState.endPrefetch(forKey: key) }
-
-        if cachedDataURL(for: remoteURL) != nil { return true }
-
-        var request = URLRequest(url: remoteURL)
-        request.httpMethod = "GET"
-        for (hKey, hVal) in extra {
-            request.setValue(hVal, forHTTPHeaderField: hKey)
-        }
-
-        do {
-            let (tmpDownloadURL, response) = try await prefetchSession.download(for: request)
-            defer { try? FileManager.default.removeItem(at: tmpDownloadURL) }
-            guard let httpResp = response as? HTTPURLResponse,
-                  httpResp.statusCode == 200 || isCompleteRangeFromZero(
-                      statusCode: httpResp.statusCode,
-                      contentRange: httpResp.value(forHTTPHeaderField: "Content-Range")
-                  ) else {
-                return false
-            }
-            let lowerURL = remoteURL.absoluteString.lowercased()
-            if lowerURL.contains("range=") || lowerURL.contains("bytestart=") || lowerURL.contains("byteend=") {
-                return false
-            }
-            let mime = (httpResp.mimeType ?? inferredMIME(for: remoteURL)).lowercased()
-            if mime.hasPrefix("text/") || mime.contains("html") || mime.contains("json")
-                || mime.contains("xml") || mime.contains("mpegurl") || mime.contains("yt-ump") || mime.contains("sabr") {
-                return false
-            }
-            let attrs = try? FileManager.default.attributesOfItem(atPath: tmpDownloadURL.path)
-            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            guard size >= 2048, size <= maxBytes else {
-                return false
-            }
-            if httpResp.expectedContentLength > 0 && size != httpResp.expectedContentLength {
-                return false
-            }
-            if let clen = WebMediaDownloader.queryContentLength(from: remoteURL), clen > 0, size != clen {
-                return false
-            }
-            if let readFH = try? FileHandle(forReadingFrom: tmpDownloadURL),
-               let head = try? readFH.read(upToCount: 512) {
-                try? readFH.close()
-                if WebMediaDownloader.isInvalidMediaPayloadHeader(head) {
-                    return false
-                }
-            } else {
-                return false
-            }
-            if (mime.contains("mp4") || mime.contains("m4a") || mime.contains("quicktime"))
-                && !FFmpegMediaService.isMP4BoxStructureComplete(at: tmpDownloadURL) {
-                return false
-            }
-
-            try? FileManager.default.createDirectory(at: proxyCacheDirectory, withIntermediateDirectories: true)
-            let binURL = proxyCacheDirectory.appendingPathComponent("\(key).bin")
-            let metaURL = proxyCacheDirectory.appendingPathComponent("\(key).meta")
-            if !FileManager.default.fileExists(atPath: binURL.path) {
-                // Write .meta BEFORE moving .bin into place so concurrent readers never see nil MIME.
-                try? mime.write(to: metaURL, atomically: true, encoding: .utf8)
-                try FileManager.default.moveItem(at: tmpDownloadURL, to: binURL)
-                MediaManager.ensureLockScreenReadableProtection(at: binURL)
-                enforceDiskCacheCap()
-                Task { @MainActor in
-                    LocalMediaCacheProxy.shared.refreshCacheSize()
-                }
-            }
-            return true
-        } catch {
-            return false
         }
     }
 
@@ -378,9 +325,11 @@ final class LocalMediaCacheProxy {
         bytes: Int,
         imminent: Bool = false
     ) async {
+        _ = imminent
         guard bytes > 0 else { return }
         let scheme = remoteURL.scheme?.lowercased() ?? ""
         guard scheme == "http" || scheme == "https" else { return }
+        guard YouTubeStreamResolver.isStreamURLUnexpired(remoteURL) else { return }
         let key = cacheKey(for: remoteURL.absoluteString)
         guard runtimeState.opening(forKey: key) == nil, cachedDataURL(for: remoteURL) == nil else { return }
         guard runtimeState.beginOpeningPrefetch(forKey: key) else { return }
@@ -391,9 +340,9 @@ final class LocalMediaCacheProxy {
         if !extra.isEmpty { runtimeState.setHeaders(extra, forKey: key) }
         extra.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
         request.setValue("bytes=0-\(bytes - 1)", forHTTPHeaderField: "Range")
-        let isLoopback = remoteURL.host == "127.0.0.1" || remoteURL.host == "localhost"
-        let session = (imminent || isLoopback) ? imminentOpeningSession : prefetchSession
-        guard let (data, response) = try? await session.data(for: request),
+        // Always use the fast non-background `upstreamSession` so 160 KB RAM openings share the pooled
+        // TCP/TLS/H2 connection with continuation requests and are never deferred on 5G / Lock Screen.
+        guard let (data, response) = try? await upstreamSession.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 206,
               let contentRange = parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
               contentRange.start == 0 else { return }
@@ -475,6 +424,13 @@ final class LocalMediaCacheProxy {
 
     private init() {
         try? FileManager.default.createDirectory(at: Self.proxyCacheDirectory, withIntermediateDirectories: true)
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Self.dropOpenings()
+        }
         refreshCacheSize()
     }
 
@@ -665,10 +621,28 @@ final class LocalMediaCacheProxy {
 
     nonisolated static func removeCachedEntry(for remoteURL: URL) {
         let key = cacheKey(for: remoteURL.absoluteString)
+        if runtimeState.getActivePlaybackKey() == key {
+            return
+        }
         let bin = proxyCacheDirectory.appendingPathComponent("\(key).bin")
         let meta = proxyCacheDirectory.appendingPathComponent("\(key).meta")
         try? FileManager.default.removeItem(at: bin)
         try? FileManager.default.removeItem(at: meta)
+        runtimeState.removeCachedEntry(forKey: key)
+    }
+
+    nonisolated fileprivate static func recordCommittedCacheEntry(key: String, size: Int64, mime: String) {
+        runtimeState.setCachedEntry(forKey: key, size: size, mime: mime)
+        let currentTotal = runtimeState.currentCachedBytes()
+        if currentTotal > diskCacheCapBytes {
+            DispatchQueue.global(qos: .utility).async {
+                enforceDiskCacheCap()
+                let updatedTotal = runtimeState.currentCachedBytes()
+                Task { @MainActor in LocalMediaCacheProxy.shared.cachedBytes = updatedTotal }
+            }
+        } else {
+            Task { @MainActor in LocalMediaCacheProxy.shared.cachedBytes = currentTotal }
+        }
     }
 
     nonisolated static func cachedMetadata(for remoteURL: URL) -> (dataURL: URL, mimeType: String?)? {
@@ -708,11 +682,23 @@ final class LocalMediaCacheProxy {
         let dir = Self.proxyCacheDirectory
         Task.detached(priority: .utility) {
             var total: Int64 = 0
+            var index: [String: (size: Int64, mime: String)] = [:]
             if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
                 for file in files {
-                    total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                    let sz = Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                    total += sz
+                    if file.pathExtension == "bin", sz >= 2048 {
+                        let key = file.deletingPathExtension().lastPathComponent
+                        let metaURL = dir.appendingPathComponent("\(key).meta")
+                        let savedMime = (try? String(contentsOf: metaURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let mime = (savedMime?.isEmpty == false ? savedMime! : "video/mp4")
+                        if !Self.isBlockedCacheMIME(mime) {
+                            index[key] = (size: sz, mime: mime)
+                        }
+                    }
                 }
             }
+            Self.runtimeState.replaceDiskCacheIndex(index, totalBytes: total)
             let finalTotal = total
             await MainActor.run { [weak self] in
                 self?.cachedBytes = finalTotal
@@ -747,6 +733,7 @@ final class LocalMediaCacheProxy {
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         Self.runtimeState.clearHeaders(preservingKey: activeKey)
         Self.runtimeState.dropOpenings(preservingKey: activeKey)
+        Self.runtimeState.clearDiskCacheIndex(preservingKey: activeKey)
         cachedBytes = preservedBytes
     }
 
@@ -821,18 +808,34 @@ final class LocalMediaCacheProxy {
                 return
             }
 
-            // Serve from complete disk cache (supports both full and byte-range requests offline!)
-            if FileManager.default.fileExists(atPath: cacheBin.path),
-               let attrs = try? FileManager.default.attributesOfItem(atPath: cacheBin.path),
-               let totalSize = (attrs[.size] as? NSNumber)?.int64Value,
-               totalSize >= 2048 {
-                let savedMime = (try? String(contentsOf: cacheMeta, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let lowerSaved = savedMime?.lowercased(), lowerSaved.hasPrefix("text/") || lowerSaved.contains("html") {
+            // Serve from complete disk cache using the in-memory index (avoids per-range filesystem metadata & mtime writes).
+            var indexedCacheEntry = runtimeState.cachedEntry(forKey: key)
+            if indexedCacheEntry == nil && !runtimeState.isDiskCacheIndexLoaded() {
+                if FileManager.default.fileExists(atPath: cacheBin.path),
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: cacheBin.path),
+                   let totalSize = (attrs[.size] as? NSNumber)?.int64Value,
+                   totalSize >= 2048 {
+                    let savedMime = (try? String(contentsOf: cacheMeta, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let lowerSaved = savedMime?.lowercased(), isBlockedCacheMIME(lowerSaved) {
+                        try? FileManager.default.removeItem(at: cacheBin)
+                        try? FileManager.default.removeItem(at: cacheMeta)
+                    } else {
+                        let mime = (savedMime?.isEmpty == false ? savedMime! : inferredMIME(for: targetURL))
+                        runtimeState.setCachedEntry(forKey: key, size: totalSize, mime: mime)
+                        indexedCacheEntry = (totalSize, mime)
+                    }
+                } else if FileManager.default.fileExists(atPath: cacheBin.path) {
                     try? FileManager.default.removeItem(at: cacheBin)
                     try? FileManager.default.removeItem(at: cacheMeta)
-                } else {
-                    let mime = (savedMime?.isEmpty == false ? savedMime! : inferredMIME(for: targetURL))
+                }
+            }
+
+            if let cachedEntry = indexedCacheEntry {
+                let totalSize = cachedEntry.size
+                let mime = cachedEntry.mime.isEmpty ? inferredMIME(for: targetURL) : cachedEntry.mime
+                if runtimeState.markMtimeTouchedIfNeeded(forKey: key) {
                     try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: cacheBin.path)
+                }
 
                 if method == "HEAD" {
                     sendHeaderOnly(
@@ -897,25 +900,23 @@ final class LocalMediaCacheProxy {
                             ]
                         )
                         return
+                    } else {
+                        runtimeState.removeCachedEntry(forKey: key)
                     }
+                } else if let fh = try? FileHandle(forReadingFrom: cacheBin) {
+                    streamFileRange(
+                        handle: fh,
+                        startOffset: 0,
+                        length: totalSize,
+                        connection: connection,
+                        status: "200 OK",
+                        contentType: mime,
+                        extraHeaders: ["Accept-Ranges": "bytes"]
+                    )
+                    return
+                } else {
+                    runtimeState.removeCachedEntry(forKey: key)
                 }
-
-                    if let fh = try? FileHandle(forReadingFrom: cacheBin) {
-                        streamFileRange(
-                            handle: fh,
-                            startOffset: 0,
-                            length: totalSize,
-                            connection: connection,
-                            status: "200 OK",
-                            contentType: mime,
-                            extraHeaders: ["Accept-Ranges": "bytes"]
-                        )
-                        return
-                    }
-                }
-            } else if FileManager.default.fileExists(atPath: cacheBin.path) {
-                try? FileManager.default.removeItem(at: cacheBin)
-                try? FileManager.default.removeItem(at: cacheMeta)
             }
 
             var upstreamRange = rangeHeader
@@ -924,18 +925,22 @@ final class LocalMediaCacheProxy {
             var openingTotalLength: Int64?
             var openingForCache: Opening?
             if method != "HEAD", let opening = runtimeState.opening(forKey: key) {
-                let range = rangeHeader.map { parseByteRange($0, totalLength: opening.totalLength) }
-                    ?? (start: 0, end: opening.totalLength - 1)
-                if let range {
-                    let served = answer(from: opening, range: range, isWholeFile: rangeHeader == nil, on: connection)
-                    if served.handled {
-                        guard let restFrom = served.restFrom else { return }
-                        upstreamRange = "bytes=\(restFrom)-\(range.end)"
-                        startedFromOpening = true
-                        expectedContinuationStart = restFrom
-                        openingTotalLength = opening.totalLength
-                        if range.start == 0 && range.end == opening.totalLength - 1 {
-                            openingForCache = opening
+                if !YouTubeStreamResolver.isStreamURLUnexpired(targetURL) {
+                    runtimeState.removeOpening(forKey: key)
+                } else {
+                    let range = rangeHeader.map { parseByteRange($0, totalLength: opening.totalLength) }
+                        ?? (start: 0, end: opening.totalLength - 1)
+                    if let range {
+                        let served = answer(from: opening, range: range, isWholeFile: rangeHeader == nil, on: connection)
+                        if served.handled {
+                            guard let restFrom = served.restFrom else { return }
+                            upstreamRange = "bytes=\(restFrom)-\(range.end)"
+                            startedFromOpening = true
+                            expectedContinuationStart = restFrom
+                            openingTotalLength = opening.totalLength
+                            if range.start == 0 && range.end == opening.totalLength - 1 {
+                                openingForCache = opening
+                            }
                         }
                     }
                 }
@@ -957,9 +962,7 @@ final class LocalMediaCacheProxy {
                         sendSimpleResponse(connection: connection, status: "502 Bad Gateway", body: Data())
                         return
                     }
-                    if httpResp.statusCode >= 400 {
-                        recordUpstreamFailure(statusCode: httpResp.statusCode, forKey: key)
-                    } else {
+                    if httpResp.statusCode < 400 {
                         runtimeState.clearUpstreamFailure(forKey: key)
                     }
                     let mime = httpResp.mimeType ?? inferredMIME(for: targetURL)
@@ -986,6 +989,9 @@ final class LocalMediaCacheProxy {
             context.didSendHeader = startedFromOpening
             context.expectedContinuationStart = expectedContinuationStart
             context.openingTotalLength = openingTotalLength
+            if !startedFromOpening, let rangeHeader {
+                context.requestedRangeStart = parseRequestedRangeStart(rangeHeader)
+            }
             if let openingForCache {
                 context.seedOpeningCacheIfEligible(openingForCache)
             }
@@ -1008,12 +1014,24 @@ final class LocalMediaCacheProxy {
     nonisolated private static func noticeWhenPlayerLeaves(_ connection: NWConnection, context: ProxyStreamContext) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4_096) { [weak context] _, _, isComplete, error in
             guard let context else { return }
-            if isComplete || error != nil {
+            if error != nil {
                 context.playerDidLeave()
+            } else if isComplete {
+                // Clean client half-close (FIN after HTTP request): do not cancel upstream transfer.
+                return
             } else {
                 noticeWhenPlayerLeaves(connection, context: context)
             }
         }
+    }
+
+    nonisolated static func parseRequestedRangeStart(_ header: String) -> Int64? {
+        let lower = header.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard lower.hasPrefix("bytes=") else { return nil }
+        let spec = String(lower.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""
+        let parts = spec.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 2, !parts[0].isEmpty, let start = Int64(parts[0]), start >= 0 else { return nil }
+        return start
     }
 
     nonisolated static func isCompleteRangeFromZero(statusCode: Int, contentRange: String?) -> Bool {
@@ -1218,16 +1236,21 @@ private final class ProxyStreamContext: @unchecked Sendable {
     var didSendHeader = false
     var expectedContinuationStart: Int64?
     var openingTotalLength: Int64?
+    var requestedRangeStart: Int64?
     var mime = "video/mp4"
     var canCache = false
     var expectedLength: Int64 = -1
+    var upstreamExpectedLength: Int64 = -1
+    var upstreamReceivedBytes: Int64 = 0
     var tempCacheURL: URL?
     var tempHandle: FileHandle?
     var writtenBytes: Int64 = 0
+    private var lastReportedProgressBytes: Int64 = 0
     private let transferID = UUID()
     private var playerLeft = false
     private var aborted = false
     private static let maxCacheBytes: Int64 = 250 * 1024 * 1024
+    private static let progressThrottleBytes: Int64 = 262_144
 
     init(
         connection: NWConnection,
@@ -1323,7 +1346,18 @@ private final class ProxyStreamContext: @unchecked Sendable {
                     return .cancel
                 }
                 LocalMediaCacheProxy.clearUpstreamFailure(for: self.targetURL)
+                self.upstreamExpectedLength = httpResp.expectedContentLength >= 0
+                    ? httpResp.expectedContentLength
+                    : (cr.map { $0.end - $0.start + 1 } ?? -1)
                 return .allow
+            }
+            // If the client requested `Range: bytes=N-` (N > 0) and upstream ignored Range by returning 200 OK from byte 0,
+            // reject cleanly with 502 instead of splicing byte 0 into offset N and corrupting AVPlayer's buffer.
+            if let reqStart = self.requestedRangeStart, reqStart > 0, httpResp.statusCode == 200 {
+                self.aborted = true
+                self.didSendHeader = true
+                LocalMediaCacheProxy.sendSimpleResponse(connection: self.connection, status: "502 Bad Gateway", body: Data())
+                return .cancel
             }
             self.didSendHeader = true
             let resolvedMime = httpResp.mimeType ?? LocalMediaCacheProxy.inferredMIME(for: self.targetURL)
@@ -1332,6 +1366,9 @@ private final class ProxyStreamContext: @unchecked Sendable {
             let isCompleteZero = LocalMediaCacheProxy.isCompleteRangeFromZero(statusCode: httpResp.statusCode, contentRange: contentRange)
             let expected = httpResp.expectedContentLength
             self.expectedLength = expected
+            self.upstreamExpectedLength = expected >= 0
+                ? expected
+                : (LocalMediaCacheProxy.parseContentRange(contentRange).map { $0.end - $0.start + 1 } ?? -1)
 
             if httpResp.statusCode >= 400 {
                 LocalMediaCacheProxy.recordUpstreamFailure(statusCode: httpResp.statusCode, forKey: self.cacheKey)
@@ -1376,12 +1413,25 @@ private final class ProxyStreamContext: @unchecked Sendable {
     func handleData(_ data: Data) {
         queue.async {
             guard !self.aborted else { return }
+            self.upstreamReceivedBytes += Int64(data.count)
+            // Send chunk to AVPlayer BEFORE writing to temp disk file so playback is never stalled behind disk I/O.
+            if !self.playerLeft {
+                self.connection.send(content: data, completion: .contentProcessed { [weak self] sendError in
+                    guard let self, sendError != nil else { return }
+                    self.playerDidLeave()
+                    self.connection.cancel()
+                })
+            }
             if self.canCache, let handle = self.tempHandle {
                 if self.writtenBytes + Int64(data.count) <= Self.maxCacheBytes {
                     do {
                         try handle.write(contentsOf: data)
                         self.writtenBytes += Int64(data.count)
-                        StreamedCopyTracker.shared.progressed(self.transferID, key: self.cacheKey, written: self.writtenBytes)
+                        if self.writtenBytes - self.lastReportedProgressBytes >= Self.progressThrottleBytes
+                            || (self.expectedLength > 0 && self.writtenBytes >= self.expectedLength) {
+                            self.lastReportedProgressBytes = self.writtenBytes
+                            StreamedCopyTracker.shared.progressed(self.transferID, key: self.cacheKey, written: self.writtenBytes)
+                        }
                     } catch {
                         self.discardTempCache()
                     }
@@ -1391,13 +1441,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
             }
             if self.playerLeft {
                 self.stopUnlessSaving()
-                return
             }
-            self.connection.send(content: data, completion: .contentProcessed { [weak self] sendError in
-                guard let self, sendError != nil else { return }
-                self.playerDidLeave()
-                self.connection.cancel()
-            })
         }
     }
 
@@ -1405,6 +1449,9 @@ private final class ProxyStreamContext: @unchecked Sendable {
         queue.async {
             defer { StreamedCopyTracker.shared.ended(self.transferID, key: self.cacheKey) }
             let tmp = self.tempCacheURL
+            let wasCaching = self.canCache
+            let endedShort = (self.upstreamExpectedLength > 0 && self.upstreamReceivedBytes < self.upstreamExpectedLength)
+                || (wasCaching && self.expectedLength > 0 && self.writtenBytes < self.expectedLength)
             let expectedFromQuery = WebMediaDownloader.queryContentLength(from: self.targetURL)
             let lengthMatches: Bool = {
                 if let clen = expectedFromQuery, clen > 0, self.writtenBytes != clen {
@@ -1416,7 +1463,7 @@ private final class ProxyStreamContext: @unchecked Sendable {
                 // Unknown/chunked upstream Content-Length: only allow commit if container validates cleanly below.
                 return self.writtenBytes >= 2048
             }()
-            var canCommit = self.canCache && !self.aborted && error == nil && self.writtenBytes >= 2048 && lengthMatches
+            var canCommit = wasCaching && !self.aborted && error == nil && self.writtenBytes >= 2048 && lengthMatches
             try? self.tempHandle?.close()
             self.tempHandle = nil
             self.tempCacheURL = nil
@@ -1455,10 +1502,11 @@ private final class ProxyStreamContext: @unchecked Sendable {
                         try? self.mime.write(to: self.cacheMeta, atomically: true, encoding: .utf8)
                         try FileManager.default.moveItem(at: tmp, to: self.cacheBin)
                         MediaManager.ensureLockScreenReadableProtection(at: self.cacheBin)
-                        DispatchQueue.global(qos: .utility).async {
-                            LocalMediaCacheProxy.enforceDiskCacheCap()
-                        }
-                        Task { @MainActor in LocalMediaCacheProxy.shared.refreshCacheSize() }
+                        LocalMediaCacheProxy.recordCommittedCacheEntry(
+                            key: self.cacheKey,
+                            size: self.writtenBytes,
+                            mime: self.mime
+                        )
                     } catch {
                         try? FileManager.default.removeItem(at: tmp)
                     }
@@ -1475,7 +1523,8 @@ private final class ProxyStreamContext: @unchecked Sendable {
                     LocalMediaCacheProxy.recordUpstreamFailure(statusCode: 502, forKey: self.cacheKey)
                 }
                 LocalMediaCacheProxy.sendSimpleResponse(connection: self.connection, status: "502 Bad Gateway", body: Data())
-            } else if self.aborted {
+            } else if self.aborted || error != nil || endedShort {
+                // Do not send `.finalMessage, isComplete: true` on upstream error or short body so AVPlayer retries instead of seeing fake EOF.
                 self.connection.cancel()
             } else {
                 self.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in

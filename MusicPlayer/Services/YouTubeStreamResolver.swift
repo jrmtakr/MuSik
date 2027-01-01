@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import UIKit
 
 struct YouTubeResolvedResult: Sendable {
     let videoID: String
@@ -153,8 +154,7 @@ enum YouTubeStreamResolver {
         return comps.url ?? url
     }
 
-    static func isStreamURLUnexpired(_ url: URL, minRemainingSeconds: TimeInterval = 120, now: Date = .now) -> Bool {
-        var expEpoch: TimeInterval?
+    static func streamExpiryEpoch(_ url: URL) -> TimeInterval? {
         if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
            let expStr = comps.queryItems?.first(where: {
                let k = $0.name.lowercased()
@@ -162,25 +162,33 @@ enum YouTubeStreamResolver {
            })?.value,
            let val = TimeInterval(expStr),
            val > 1_000_000_000 {
-            expEpoch = val
+            return val
         }
         // YouTube HLS manifests (e.g. VISIONOS) encode expiry in the path: `/expire/<epoch>/`
-        if expEpoch == nil {
-            let parts = url.pathComponents
-            if let idx = parts.firstIndex(where: { $0.lowercased() == "expire" }),
-               idx + 1 < parts.count,
-               let val = TimeInterval(parts[idx + 1]),
-               val > 1_000_000_000 {
-                expEpoch = val
-            }
+        let parts = url.pathComponents
+        if let idx = parts.firstIndex(where: { $0.lowercased() == "expire" }),
+           idx + 1 < parts.count,
+           let val = TimeInterval(parts[idx + 1]),
+           val > 1_000_000_000 {
+            return val
         }
-        guard let expEpoch else { return true }
+        return nil
+    }
+
+    static func requiredRemainingSeconds(forDuration duration: Double?) -> TimeInterval {
+        let safeDuration = (duration?.isFinite == true) ? max(0, duration ?? 0) : 0
+        return max(300, safeDuration + 60)
+    }
+
+    static func isStreamURLUnexpired(_ url: URL, minRemainingSeconds: TimeInterval = 120, now: Date = .now) -> Bool {
+        guard let expEpoch = streamExpiryEpoch(url) else { return true }
         return expEpoch - now.timeIntervalSince1970 >= minRemainingSeconds
     }
 
     private actor VisitorDataCache {
         private static let defaultsValueKey = "musicplayer.yt.visitorData.value"
         private static let defaultsDateKey = "musicplayer.yt.visitorData.date"
+        private static let ttlSeconds: TimeInterval = 6 * 3600 // 6 hours
         private var cached: (value: String, date: Date)?
 
         init() {
@@ -189,14 +197,14 @@ enum YouTubeStreamResolver {
                !val.isEmpty,
                let ts = defaults.object(forKey: Self.defaultsDateKey) as? Double {
                 let dt = Date(timeIntervalSince1970: ts)
-                if Date().timeIntervalSince(dt) < 900 {
+                if Date().timeIntervalSince(dt) < Self.ttlSeconds {
                     cached = (val, dt)
                 }
             }
         }
 
         func current() -> String? {
-            guard let cached, Date().timeIntervalSince(cached.date) < 900 else { return nil }
+            guard let cached, Date().timeIntervalSince(cached.date) < Self.ttlSeconds else { return nil }
             return cached.value
         }
 
@@ -222,22 +230,26 @@ enum YouTubeStreamResolver {
         private struct Entry {
             let result: YouTubeResolvedResult
             let cachedAt: Date
+            let expiresAt: Date
             let pathGen: UInt64
         }
         private var entries: [String: Entry] = [:]
 
-        func get(videoID: String, hasCookies: Bool, pathGen: UInt64) -> YouTubeResolvedResult? {
-            let key = "\(videoID)|\(hasCookies)"
+        private func lookupValidEntry(forKey key: String, pathGen: UInt64) -> YouTubeResolvedResult? {
             guard let entry = entries[key] else { return nil }
-            guard entry.pathGen == pathGen,
-                  Date().timeIntervalSince(entry.cachedAt) < 900 else {
+            let now = Date()
+            guard entry.pathGen == pathGen, now < entry.expiresAt else {
                 entries.removeValue(forKey: key)
                 return nil
             }
+            let minRemaining = YouTubeStreamResolver.requiredRemainingSeconds(forDuration: entry.result.durationSeconds)
             let validStreams = entry.result.streams.filter { stream in
                 !WebMediaDownloader.isSABROrUMPURL(stream.url)
-                    && YouTubeStreamResolver.isStreamURLUnexpired(stream.url)
-                    && (stream.pairedAudioURL.map { !WebMediaDownloader.isSABROrUMPURL($0) && YouTubeStreamResolver.isStreamURLUnexpired($0) } ?? true)
+                    && YouTubeStreamResolver.isStreamURLUnexpired(stream.url, minRemainingSeconds: minRemaining, now: now)
+                    && (stream.pairedAudioURL.map {
+                        !WebMediaDownloader.isSABROrUMPURL($0)
+                            && YouTubeStreamResolver.isStreamURLUnexpired($0, minRemainingSeconds: minRemaining, now: now)
+                    } ?? true)
             }
             guard !validStreams.isEmpty else {
                 entries.removeValue(forKey: key)
@@ -258,12 +270,60 @@ enum YouTubeStreamResolver {
             )
         }
 
-        func store(_ result: YouTubeResolvedResult, hasCookies: Bool, pathGen: UInt64) {
+        func get(
+            videoID: String,
+            hasCookies: Bool,
+            pathGen: UInt64,
+            interactiveFast: Bool = false,
+            preferAudio: Bool = false
+        ) -> YouTubeResolvedResult? {
+            let probedKey = "\(videoID)|\(hasCookies)"
+            if let probed = lookupValidEntry(forKey: probedKey, pathGen: pathGen) {
+                return probed
+            }
+            if interactiveFast {
+                let fastKey = "\(videoID)|\(preferAudio ? "audio" : "media")|fast"
+                if let fast = lookupValidEntry(forKey: fastKey, pathGen: pathGen) {
+                    return fast
+                }
+            }
+            return nil
+        }
+
+        func store(
+            _ result: YouTubeResolvedResult,
+            hasCookies: Bool,
+            pathGen: UInt64,
+            interactiveFast: Bool = false,
+            preferAudio: Bool = false
+        ) {
             guard !result.streams.isEmpty else { return }
-            let key = "\(result.videoID)|\(hasCookies)"
-            entries[key] = Entry(result: result, cachedAt: Date(), pathGen: pathGen)
-            if entries.count > 48 {
-                let oldest = entries.sorted { $0.value.cachedAt < $1.value.cachedAt }.prefix(entries.count - 48)
+            let now = Date()
+            let key = interactiveFast
+                ? "\(result.videoID)|\(preferAudio ? "audio" : "media")|fast"
+                : "\(result.videoID)|\(hasCookies)"
+            let earliestExpire = result.streams.compactMap { stream -> TimeInterval? in
+                let mainExp = YouTubeStreamResolver.streamExpiryEpoch(stream.url)
+                let pairedExp = stream.pairedAudioURL.flatMap { YouTubeStreamResolver.streamExpiryEpoch($0) }
+                switch (mainExp, pairedExp) {
+                case let (a?, b?): return min(a, b)
+                case let (a?, nil): return a
+                case let (nil, b?): return b
+                case (nil, nil): return nil
+                }
+            }.min()
+            let urlBoundExpiry = earliestExpire.map { Date(timeIntervalSince1970: $0 - 300) }
+            let expiresAt: Date
+            if interactiveFast {
+                expiresAt = urlBoundExpiry ?? now.addingTimeInterval(1800)
+            } else {
+                let defaultExpiry = now.addingTimeInterval(900)
+                expiresAt = urlBoundExpiry.map { min($0, defaultExpiry) } ?? defaultExpiry
+            }
+            guard expiresAt > now else { return }
+            entries[key] = Entry(result: result, cachedAt: now, expiresAt: expiresAt, pathGen: pathGen)
+            if entries.count > 64 {
+                let oldest = entries.sorted { $0.value.cachedAt < $1.value.cachedAt }.prefix(entries.count - 64)
                 for (k, _) in oldest {
                     entries.removeValue(forKey: k)
                 }
@@ -273,6 +333,8 @@ enum YouTubeStreamResolver {
         func invalidate(videoID: String) {
             entries.removeValue(forKey: "\(videoID)|true")
             entries.removeValue(forKey: "\(videoID)|false")
+            entries.removeValue(forKey: "\(videoID)|audio|fast")
+            entries.removeValue(forKey: "\(videoID)|media|fast")
         }
     }
 
@@ -303,14 +365,13 @@ enum YouTubeStreamResolver {
             ]
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
-        var req = URLRequest(url: apiURL)
+        var req = makeYouTubeAPIRequest(url: apiURL, timeout: 3.5)
         req.httpMethod = "POST"
         req.httpBody = bodyData
-        req.timeoutInterval = 3.5
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(visionOSUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
-        guard let (data, resp) = try? await ephemeralAPISession.data(for: req),
+        guard let (data, resp) = try? await youtubeAPISession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -334,13 +395,20 @@ enum YouTubeStreamResolver {
         preferAudio: Bool = false,
         preferAlternateClients: Bool = false
     ) async -> YouTubeResolvedResult? {
+        apiWarmupController.ensureStarted()
         guard let videoID = extractVideoID(from: url) else { return nil }
         let hasCookies = hasSignedInCookies(cookiesHeader)
         let pathGen = NetworkStatus.shared.pathGeneration
         if bypassCache || preferAlternateClients {
             await resolvedStreamCache.invalidate(videoID: videoID)
         } else if !skipReachabilityProbe,
-           let cached = await resolvedStreamCache.get(videoID: videoID, hasCookies: hasCookies, pathGen: pathGen) {
+                  let cached = await resolvedStreamCache.get(
+                      videoID: videoID,
+                      hasCookies: hasCookies,
+                      pathGen: pathGen,
+                      interactiveFast: interactiveFast,
+                      preferAudio: preferAudio
+                  ) {
             return cached
         }
 
@@ -349,7 +417,7 @@ enum YouTubeStreamResolver {
             case timedOut
         }
 
-        let raceTimeoutNs: UInt64 = interactiveFast ? 8_500_000_000 : 14_000_000_000
+        let raceTimeoutNs: UInt64 = interactiveFast ? 5_500_000_000 : 14_000_000_000
         return await withTaskGroup(of: ResolveRaceOutcome.self) { group in
             group.addTask {
                 let result = await performResolveStreams(
@@ -373,10 +441,16 @@ enum YouTubeStreamResolver {
                 switch outcome {
                 case .resolved(let res):
                     group.cancelAll()
-                    // Never cache unprobed `interactiveFast` results into the shared download cache,
-                    // so non-interactive downloads never inherit unprobed 1MB-throttled/403 streams.
-                    if let res, !res.streams.isEmpty, !skipReachabilityProbe, !interactiveFast {
-                        await resolvedStreamCache.store(res, hasCookies: hasCookies, pathGen: pathGen)
+                    // Cache interactiveFast results under their dedicated `videoID|audio|fast` key (never polluting
+                    // the probed download cache) with TTL tied to URL `expire - 300s`.
+                    if let res, !res.streams.isEmpty, !skipReachabilityProbe {
+                        await resolvedStreamCache.store(
+                            res,
+                            hasCookies: hasCookies,
+                            pathGen: pathGen,
+                            interactiveFast: interactiveFast,
+                            preferAudio: preferAudio
+                        )
                     }
                     return res
                 case .timedOut:
@@ -413,10 +487,12 @@ enum YouTubeStreamResolver {
         } else if let cached = await visitorCache.current() {
             resolvedVisitorData = cached
         } else {
-            resolvedVisitorData = await fetchFreshVisitorData()
+            // Do not block ANDROID/IOS Stage-1 requests on a cold visitorData round-trip; refresh in background.
+            Task(priority: .utility) { _ = await fetchFreshVisitorData() }
         }
 
         let visitorDataForRequests = resolvedVisitorData
+        let clientTimeout: TimeInterval = interactiveFast ? 4.0 : 8.0
         var workingResults: [YouTubeResolvedResult] = []
         var fallbackResults: [YouTubeResolvedResult] = []
         var lastErrorReason: String?
@@ -487,7 +563,8 @@ enum YouTubeStreamResolver {
                         extraClientFields: [:],
                         visitorData: visitorDataForRequests,
                         cookiesHeader: nil,
-                        signatureTimestamp: cachedSTS
+                        signatureTimestamp: cachedSTS,
+                        requestTimeout: clientTimeout
                     ))
                 }
                 stage1.addTask {
@@ -504,7 +581,8 @@ enum YouTubeStreamResolver {
                             "androidSdkVersion": 34
                         ],
                         visitorData: nil,
-                        cookiesHeader: nil
+                        cookiesHeader: nil,
+                        requestTimeout: clientTimeout
                     ))
                 }
                 stage1.addTask {
@@ -522,7 +600,8 @@ enum YouTubeStreamResolver {
                             "osVersion": "18.3.2"
                         ],
                         visitorData: nil,
-                        cookiesHeader: nil
+                        cookiesHeader: nil,
+                        requestTimeout: clientTimeout
                     ))
                 }
                 var resultsByIndex: [(Int, YouTubeResolvedResult)] = []
@@ -573,31 +652,6 @@ enum YouTubeStreamResolver {
                     }
                 }
             }
-
-            // If cached visitorData went stale for VISIONOS, refresh visitorData + STS once cleanly.
-            if workingResults.isEmpty, !Task.isCancelled,
-               let refreshedVD = await fetchFreshVisitorData(),
-               refreshedVD != visitorDataForRequests {
-                let sts: Int?
-                if let cachedSTS {
-                    sts = cachedSTS
-                } else {
-                    sts = await currentSignatureTimestamp()
-                }
-                let freshVision = await fetchInnerTube(
-                    videoID: videoID,
-                    sourcePageURL: url,
-                    clientName: "VISIONOS",
-                    clientHeaderID: "101",
-                    clientVersion: visionOSClientVersion,
-                    userAgent: visionOSUserAgent,
-                    extraClientFields: [:],
-                    visitorData: refreshedVD,
-                    cookiesHeader: nil,
-                    signatureTimestamp: sts
-                )
-                _ = await evaluateCandidate(freshVision)
-            }
         } else {
             let freshVD = await fetchFreshVisitorData() ?? visitorDataForRequests
             let sts: Int?
@@ -616,20 +670,14 @@ enum YouTubeStreamResolver {
                 extraClientFields: [:],
                 visitorData: freshVD,
                 cookiesHeader: nil,
-                signatureTimestamp: sts
+                signatureTimestamp: sts,
+                requestTimeout: clientTimeout
             )
             _ = await evaluateCandidate(retryVision)
         }
 
-        // 2A. Clean native mobile/VR clients first so ANDROID / ANDROID_VR are never starved by embed/web clients.
+        // 2A. Clean native mobile/VR clients + refreshed-visitorData VISIONOS retry in parallel (no WKWebView cookie IPC here).
         if workingResults.isEmpty, !Task.isCancelled {
-            let resolvedCookies: String?
-            if let cookiesHeader, !cookiesHeader.isEmpty {
-                resolvedCookies = cookiesHeader
-            } else {
-                resolvedCookies = await BrowserYouTubeResolver.youtubeCookieHeader(timeoutSeconds: 0.7)
-            }
-            let signedIn = hasSignedInCookies(resolvedCookies)
             let phase2AGraceNs: UInt64 = interactiveFast ? 500_000_000 : 1_100_000_000
 
             func collectPhaseCandidates(
@@ -673,10 +721,38 @@ enum YouTubeStreamResolver {
 
             await withTaskGroup(of: (Int, YouTubeResolvedResult?).self) { group in
                 var expectedTasks = 3
+                if !preferAlternateClients {
+                    expectedTasks += 1
+                    group.addTask {
+                        guard let refreshedVD = await fetchFreshVisitorData(),
+                              refreshedVD != visitorDataForRequests else {
+                            return (0, nil)
+                        }
+                        let sts: Int?
+                        if let cachedSTS {
+                            sts = cachedSTS
+                        } else {
+                            sts = await currentSignatureTimestamp()
+                        }
+                        return (0, await fetchInnerTube(
+                            videoID: videoID,
+                            sourcePageURL: url,
+                            clientName: "VISIONOS",
+                            clientHeaderID: "101",
+                            clientVersion: visionOSClientVersion,
+                            userAgent: visionOSUserAgent,
+                            extraClientFields: [:],
+                            visitorData: refreshedVD,
+                            cookiesHeader: nil,
+                            signatureTimestamp: sts,
+                            requestTimeout: clientTimeout
+                        ))
+                    }
+                }
                 if !preferAlternateClients, interactiveFast, visitorDataForRequests != nil {
                     expectedTasks += 1
                     group.addTask {
-                        (0, await fetchInnerTube(
+                        (1, await fetchInnerTube(
                             videoID: videoID,
                             sourcePageURL: url,
                             clientName: "ANDROID",
@@ -689,12 +765,13 @@ enum YouTubeStreamResolver {
                                 "androidSdkVersion": 34
                             ],
                             visitorData: nil,
-                            cookiesHeader: nil
+                            cookiesHeader: nil,
+                            requestTimeout: clientTimeout
                         ))
                     }
                 }
                 group.addTask {
-                    (1, await fetchInnerTube(
+                    (2, await fetchInnerTube(
                         videoID: videoID,
                         sourcePageURL: url,
                         clientName: "ANDROID_VR",
@@ -709,13 +786,14 @@ enum YouTubeStreamResolver {
                             "androidSdkVersion": 32
                         ],
                         visitorData: nil,
-                        cookiesHeader: nil
+                        cookiesHeader: nil,
+                        requestTimeout: clientTimeout
                     ))
                 }
                 if !preferAlternateClients, visitorDataForRequests != nil {
                     expectedTasks += 1
                     group.addTask {
-                        (2, await fetchInnerTube(
+                        (3, await fetchInnerTube(
                             videoID: videoID,
                             sourcePageURL: url,
                             clientName: "IOS",
@@ -729,12 +807,13 @@ enum YouTubeStreamResolver {
                                 "osVersion": "18.3.2"
                             ],
                             visitorData: nil,
-                            cookiesHeader: nil
+                            cookiesHeader: nil,
+                            requestTimeout: clientTimeout
                         ))
                     }
                 }
                 group.addTask {
-                    (3, await fetchInnerTube(
+                    (4, await fetchInnerTube(
                         videoID: videoID,
                         sourcePageURL: url,
                         clientName: "IOS",
@@ -748,11 +827,12 @@ enum YouTubeStreamResolver {
                             "osVersion": "18.3.2"
                         ],
                         visitorData: preferAlternateClients ? nil : visitorDataForRequests,
-                        cookiesHeader: nil
+                        cookiesHeader: nil,
+                        requestTimeout: clientTimeout
                     ))
                 }
                 group.addTask {
-                    (4, await fetchInnerTube(
+                    (5, await fetchInnerTube(
                         videoID: videoID,
                         sourcePageURL: url,
                         clientName: "IOS_MUSIC",
@@ -766,7 +846,8 @@ enum YouTubeStreamResolver {
                             "osVersion": "18.3.2"
                         ],
                         visitorData: nil,
-                        cookiesHeader: nil
+                        cookiesHeader: nil,
+                        requestTimeout: clientTimeout
                     ))
                 }
 
@@ -774,7 +855,16 @@ enum YouTubeStreamResolver {
             }
 
             // 2B. Embed / TV / authenticated web clients only if native mobile/VR clients yielded no reachable streams.
+            //     Read WKWebView cookies here (not before 2A) so native clients never wait on WebKit IPC.
+            var resolvedCookies: String?
             if workingResults.isEmpty, !Task.isCancelled {
+                if let cookiesHeader, !cookiesHeader.isEmpty {
+                    resolvedCookies = cookiesHeader
+                } else {
+                    resolvedCookies = await BrowserYouTubeResolver.youtubeCookieHeader(timeoutSeconds: 0.7)
+                }
+                let signedIn = hasSignedInCookies(resolvedCookies)
+                let cookiesFor2B = resolvedCookies
                 let sts = await currentSignatureTimestamp()
                 let embedPageURL = URL(string: "https://www.youtube.com/embed/\(videoID)") ?? url
                 let tvPageURL = URL(string: "https://www.youtube.com/") ?? url
@@ -792,8 +882,9 @@ enum YouTubeStreamResolver {
                             extraClientFields: [:],
                             extraContextFields: ["thirdParty": ["embedUrl": "https://www.youtube.com/"]],
                             visitorData: nil,
-                            cookiesHeader: signedIn ? resolvedCookies : nil,
-                            signatureTimestamp: sts
+                            cookiesHeader: signedIn ? cookiesFor2B : nil,
+                            signatureTimestamp: sts,
+                            requestTimeout: clientTimeout
                         ))
                     }
                     group.addTask {
@@ -806,8 +897,9 @@ enum YouTubeStreamResolver {
                             userAgent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
                             extraClientFields: [:],
                             visitorData: nil,
-                            cookiesHeader: signedIn ? resolvedCookies : nil,
-                            signatureTimestamp: sts
+                            cookiesHeader: signedIn ? cookiesFor2B : nil,
+                            signatureTimestamp: sts,
+                            requestTimeout: clientTimeout
                         ))
                     }
                     group.addTask {
@@ -820,8 +912,9 @@ enum YouTubeStreamResolver {
                             userAgent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
                             extraClientFields: [:],
                             visitorData: nil,
-                            cookiesHeader: signedIn ? resolvedCookies : nil,
-                            signatureTimestamp: sts
+                            cookiesHeader: signedIn ? cookiesFor2B : nil,
+                            signatureTimestamp: sts,
+                            requestTimeout: clientTimeout
                         ))
                     }
                     if signedIn {
@@ -836,8 +929,9 @@ enum YouTubeStreamResolver {
                                 userAgent: WebMediaDownloader.browserUserAgent,
                                 extraClientFields: ["platform": "MOBILE"],
                                 visitorData: visitorDataForRequests,
-                                cookiesHeader: resolvedCookies,
-                                signatureTimestamp: sts
+                                cookiesHeader: cookiesFor2B,
+                                signatureTimestamp: sts,
+                                requestTimeout: clientTimeout
                             ))
                         }
                         group.addTask {
@@ -850,8 +944,9 @@ enum YouTubeStreamResolver {
                                 userAgent: desktopBrowserUserAgent,
                                 extraClientFields: [:],
                                 visitorData: visitorDataForRequests,
-                                cookiesHeader: resolvedCookies,
-                                signatureTimestamp: sts
+                                cookiesHeader: cookiesFor2B,
+                                signatureTimestamp: sts,
+                                requestTimeout: clientTimeout
                             ))
                         }
                         group.addTask {
@@ -864,8 +959,9 @@ enum YouTubeStreamResolver {
                                 userAgent: desktopBrowserUserAgent,
                                 extraClientFields: [:],
                                 visitorData: visitorDataForRequests,
-                                cookiesHeader: resolvedCookies,
-                                signatureTimestamp: sts
+                                cookiesHeader: cookiesFor2B,
+                                signatureTimestamp: sts,
+                                requestTimeout: clientTimeout
                             ))
                         }
                     }
@@ -1088,7 +1184,9 @@ enum YouTubeStreamResolver {
         return decoded.contains("mime=video/webm") || decoded.contains("mime=audio/webm")
     }
 
-    private static let ephemeralAPISession: URLSession = {
+    /// Shared YouTube InnerTube API session (used by both `/player` and `/search`) with HTTP/3 enabled
+    /// and automatic lightweight warm-up on launch, foreground, and network path changes.
+    static let youtubeAPISession: URLSession = {
         let config = WebMediaDownloader.makeCookieIsolatedSessionConfiguration(
             timeoutRequest: 8,
             timeoutResource: 15,
@@ -1097,6 +1195,83 @@ enum YouTubeStreamResolver {
         )
         return URLSession(configuration: config)
     }()
+
+    static func makeYouTubeAPIRequest(url: URL, timeout: TimeInterval = 8) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.assumesHTTP3Capable = true
+        return req
+    }
+
+    private final class APIWarmupController: @unchecked Sendable {
+        private let lock = NSLock()
+        private var started = false
+        private var lastWarmAt: Date = .distantPast
+        private var lastWarmPathGen: UInt64 = .max
+        private var observers: [NSObjectProtocol] = []
+
+        func ensureStarted() {
+            lock.lock()
+            let needsStart = !started
+            if needsStart { started = true }
+            lock.unlock()
+            guard needsStart else { return }
+
+            let fgObs = NotificationCenter.default.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.triggerWarmup(force: false)
+            }
+            let netObs = NotificationCenter.default.addObserver(
+                forName: NetworkStatus.pathDidChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.triggerWarmup(force: true)
+            }
+            lock.lock()
+            observers = [fgObs, netObs]
+            lock.unlock()
+            triggerWarmup(force: true)
+        }
+
+        func triggerWarmup(force: Bool) {
+            let now = Date()
+            let pathGen = NetworkStatus.shared.pathGeneration
+            lock.lock()
+            let shouldRun = force
+                || pathGen != lastWarmPathGen
+                || now.timeIntervalSince(lastWarmAt) >= 15
+            if shouldRun {
+                lastWarmAt = now
+                lastWarmPathGen = pathGen
+            }
+            lock.unlock()
+            guard shouldRun else { return }
+
+            Task(priority: .utility) {
+                if let url = URL(string: "https://www.youtube.com/generate_204") {
+                    var req = YouTubeStreamResolver.makeYouTubeAPIRequest(url: url, timeout: 3.0)
+                    req.httpMethod = "HEAD"
+                    _ = try? await YouTubeStreamResolver.youtubeAPISession.data(for: req)
+                }
+                if await YouTubeStreamResolver.visitorCache.current() == nil {
+                    _ = await YouTubeStreamResolver.fetchFreshVisitorData()
+                }
+                if await YouTubeStreamResolver.stsCache.current() == nil {
+                    _ = await YouTubeStreamResolver.currentSignatureTimestamp()
+                }
+            }
+        }
+    }
+
+    private static let apiWarmupController = APIWarmupController()
+
+    static func warmYouTubeAPIIfNeeded() {
+        apiWarmupController.ensureStarted()
+    }
 
     /// Probes share the downloader's session, so the connection a probe opens is reused by the download that follows.
     private static var ephemeralProbeSession: URLSession { WebMediaDownloader.streamingProbeSession }
@@ -1108,9 +1283,9 @@ enum YouTubeStreamResolver {
     }
 
     private static func isURLReachable(_ url: URL, headers: [String: String]?) async -> Bool {
-        // Probe byte 0 and a past-1MiB mid-stream offset (`>= 1,150,000` when `clen` allows) with bounded requests:
-        // YouTube CDN lets un-PO-tokened ANDROID/IOS adaptive streams read up to 1,048,575 bytes (206) then
-        // hard-blocks bytes >= 1,048,576 (403), while HLS manifests (.m3u8) and unlocked streams succeed through EOF.
+        // Probe byte 0 and a past-1MiB offset (`>= 1,150,000` when `clen` allows, or `1200000-1200100` when `clen` is absent)
+        // with bounded requests: YouTube CDN lets un-PO-tokened ANDROID/IOS adaptive streams read up to 1,048,575 bytes (206)
+        // then hard-blocks bytes >= 1,048,576 (403), while HLS manifests (.m3u8) and unlocked streams succeed through EOF.
         if WebMediaDownloader.isSABROrUMPURL(url) {
             return false
         }
@@ -1118,7 +1293,7 @@ enum YouTubeStreamResolver {
         let isPlaylist = url.pathExtension.lowercased() == "m3u8" || lower.contains(".m3u8") || lower.contains("/manifest/hls")
 
         @Sendable
-        func probeRange(_ rangeHeader: String?) async -> Bool {
+        func probeRange(_ rangeHeader: String?, allow416: Bool = false) async -> Bool {
             var req = URLRequest(url: url)
             req.httpMethod = "GET"
             req.timeoutInterval = 4.5
@@ -1128,7 +1303,11 @@ enum YouTubeStreamResolver {
             }
             do {
                 let (data, resp) = try await ephemeralProbeSession.data(for: req)
-                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else {
+                guard let http = resp as? HTTPURLResponse else { return false }
+                if allow416 && http.statusCode == 416 {
+                    return true
+                }
+                guard (200...299).contains(http.statusCode), !data.isEmpty else {
                     return false
                 }
                 if WebMediaDownloader.isInvalidMediaPayloadHeader(data) {
@@ -1145,17 +1324,26 @@ enum YouTubeStreamResolver {
         }
 
         let initialRange: String? = isPlaylist ? nil : "bytes=0-1023"
-        if !isPlaylist,
-           url.host?.lowercased().contains("googlevideo.com") == true,
-           let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-           let clenStr = comps.queryItems?.first(where: { $0.name.lowercased() == "clen" })?.value,
-           let clen = Int64(clenStr),
-           let midOffset = reachabilityProbeMidOffset(forContentLength: clen) {
-            async let firstOK = probeRange(initialRange)
-            async let midOK = probeRange("bytes=\(midOffset)-\(midOffset + 1023)")
-            let head = await firstOK
-            let mid = await midOK
-            return head && mid
+        if !isPlaylist, url.host?.lowercased().contains("googlevideo.com") == true {
+            let clen = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name.lowercased() == "clen" })?.value
+                .flatMap(Int64.init)
+            if let clen {
+                if let midOffset = reachabilityProbeMidOffset(forContentLength: clen) {
+                    async let firstOK = probeRange(initialRange)
+                    async let midOK = probeRange("bytes=\(midOffset)-\(midOffset + 1023)")
+                    let head = await firstOK
+                    let mid = await midOK
+                    return head && mid
+                }
+            } else {
+                // No `clen` query parameter: probe past 1 MiB to catch 1 MiB 403 cutoffs (416 is OK for <1.2 MB clips).
+                async let firstOK = probeRange(initialRange)
+                async let past1MiBOK = probeRange("bytes=1200000-1200100", allow416: true)
+                let head = await firstOK
+                let past = await past1MiBOK
+                return head && past
+            }
         }
 
         return await probeRange(initialRange)
@@ -1275,6 +1463,7 @@ enum YouTubeStreamResolver {
     private actor SignatureTimestampCache {
         private static let defaultsValueKey = "musicplayer.yt.sts.value"
         private static let defaultsDateKey = "musicplayer.yt.sts.date"
+        private static let ttlSeconds: TimeInterval = 48 * 3600 // 48 hours
         private var cached: (sts: Int, fetchedAt: Date)?
 
         init() {
@@ -1282,14 +1471,14 @@ enum YouTubeStreamResolver {
             let val = defaults.integer(forKey: Self.defaultsValueKey)
             if val > 10000, let ts = defaults.object(forKey: Self.defaultsDateKey) as? Double {
                 let dt = Date(timeIntervalSince1970: ts)
-                if Date().timeIntervalSince(dt) < 21_600 {
+                if Date().timeIntervalSince(dt) < Self.ttlSeconds {
                     cached = (val, dt)
                 }
             }
         }
 
         func current() -> Int? {
-            guard let cached, Date().timeIntervalSince(cached.fetchedAt) < 21_600 else { return nil }
+            guard let cached, Date().timeIntervalSince(cached.fetchedAt) < Self.ttlSeconds else { return nil }
             return cached.sts
         }
 
@@ -1316,10 +1505,9 @@ enum YouTubeStreamResolver {
             return existing
         }
         guard let embedURL = URL(string: "https://www.youtube.com/embed/dQw4w9WgXcQ") else { return nil }
-        var req = URLRequest(url: embedURL)
-        req.timeoutInterval = 4.0
+        var req = makeYouTubeAPIRequest(url: embedURL, timeout: 4.0)
         req.setValue(desktopBrowserUserAgent, forHTTPHeaderField: "User-Agent")
-        guard let (htmlData, _) = try? await ephemeralAPISession.data(for: req),
+        guard let (htmlData, _) = try? await youtubeAPISession.data(for: req),
               let html = String(data: htmlData, encoding: .utf8),
               let jsMatch = html.range(of: #""jsUrl"\s*:\s*"([^"]+)""#, options: .regularExpression) else {
             return nil
@@ -1330,10 +1518,9 @@ enum YouTubeStreamResolver {
             .replacingOccurrences(of: "\\/", with: "/")
         let jsURLString = rawPath.hasPrefix("http") ? rawPath : "https://www.youtube.com\(rawPath)"
         guard let jsURL = URL(string: jsURLString) else { return nil }
-        var jsReq = URLRequest(url: jsURL)
-        jsReq.timeoutInterval = 5.0
+        var jsReq = makeYouTubeAPIRequest(url: jsURL, timeout: 5.0)
         jsReq.setValue(desktopBrowserUserAgent, forHTTPHeaderField: "User-Agent")
-        guard let (jsData, _) = try? await ephemeralAPISession.data(for: jsReq),
+        guard let (jsData, _) = try? await youtubeAPISession.data(for: jsReq),
               let jsText = String(data: jsData, encoding: .utf8),
               let stsRange = jsText.range(of: #"signatureTimestamp\s*:\s*(\d+)"#, options: .regularExpression) else {
             return nil
@@ -1385,7 +1572,8 @@ enum YouTubeStreamResolver {
         extraContextFields: [String: Any] = [:],
         visitorData: String?,
         cookiesHeader: String?,
-        signatureTimestamp: Int? = nil
+        signatureTimestamp: Int? = nil,
+        requestTimeout: TimeInterval = 8
     ) async -> YouTubeResolvedResult? {
         guard let dict = await fetchInnerTubePlayerDict(
             videoID: videoID,
@@ -1397,7 +1585,8 @@ enum YouTubeStreamResolver {
             extraContextFields: extraContextFields,
             visitorData: visitorData,
             cookiesHeader: cookiesHeader,
-            signatureTimestamp: signatureTimestamp
+            signatureTimestamp: signatureTimestamp,
+            requestTimeout: requestTimeout
         ) else {
             return nil
         }
@@ -1431,7 +1620,8 @@ enum YouTubeStreamResolver {
         extraContextFields: [String: Any] = [:],
         visitorData: String?,
         cookiesHeader: String?,
-        signatureTimestamp: Int? = nil
+        signatureTimestamp: Int? = nil,
+        requestTimeout: TimeInterval = 8
     ) async -> [String: Any]? {
         let baseHost = clientName == "MWEB" ? "https://m.youtube.com" : ((clientName == "WEB_REMIX" || clientName == "IOS_MUSIC") ? "https://music.youtube.com" : "https://www.youtube.com")
         guard let apiURL = URL(string: "\(baseHost)/youtubei/v1/player?prettyPrint=false") else {
@@ -1470,10 +1660,9 @@ enum YouTubeStreamResolver {
             return nil
         }
 
-        var req = URLRequest(url: apiURL)
+        var req = makeYouTubeAPIRequest(url: apiURL, timeout: requestTimeout)
         req.httpMethod = "POST"
         req.httpBody = bodyData
-        req.timeoutInterval = 8
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue(baseHost, forHTTPHeaderField: "Origin")
@@ -1489,7 +1678,7 @@ enum YouTubeStreamResolver {
             authHeaders.forEach { req.setValue($0.value, forHTTPHeaderField: $0.key) }
         }
 
-        guard let (data, resp) = try? await ephemeralAPISession.data(for: req),
+        guard let (data, resp) = try? await youtubeAPISession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -1575,8 +1764,7 @@ enum YouTubeStreamResolver {
         guard let watchURL = URL(string: "https://m.youtube.com/watch?v=\(videoID)") else {
             return (nil, nil)
         }
-        var req = URLRequest(url: watchURL)
-        req.timeoutInterval = 8
+        var req = makeYouTubeAPIRequest(url: watchURL, timeout: 8)
         req.setValue(WebMediaDownloader.browserUserAgent, forHTTPHeaderField: "User-Agent")
         let effectiveCookies: String
         if let cookiesHeader, !cookiesHeader.isEmpty {
@@ -1589,7 +1777,7 @@ enum YouTubeStreamResolver {
             req.setValue(referer, forHTTPHeaderField: "Referer")
         }
 
-        guard let (data, resp) = try? await ephemeralAPISession.data(for: req),
+        guard let (data, resp) = try? await youtubeAPISession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
@@ -1623,8 +1811,7 @@ enum YouTubeStreamResolver {
         guard let embedURL = URL(string: "https://www.youtube.com/embed/\(videoID)") else {
             return nil
         }
-        var req = URLRequest(url: embedURL)
-        req.timeoutInterval = 7
+        var req = makeYouTubeAPIRequest(url: embedURL, timeout: 7)
         req.setValue(desktopBrowserUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("https://www.youtube.com/", forHTTPHeaderField: "Referer")
         if let cookiesHeader, !cookiesHeader.isEmpty {
@@ -1632,7 +1819,7 @@ enum YouTubeStreamResolver {
         } else {
             req.setValue("CONSENT=YES+cb.20210328-17-p0.en+FX+299; SOCS=CAESEwgDEgk0ODE3Nzk3MjQaAmVuIAEaBgiA_LyaBg", forHTTPHeaderField: "Cookie")
         }
-        guard let (data, resp) = try? await ephemeralAPISession.data(for: req),
+        guard let (data, resp) = try? await youtubeAPISession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),

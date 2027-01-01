@@ -120,11 +120,15 @@ final class NowPlayingManager {
         queueIndex: Int? = nil,
         queueCount: Int? = nil
     ) {
+        let safeElapsed = elapsed.isFinite ? max(0, elapsed) : 0
+        let hasValidDuration = duration.isFinite && duration > 0
+        let clampedElapsed = hasValidDuration ? min(safeElapsed, duration) : safeElapsed
+
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: artist,
             MPMediaItemPropertyMediaType: mediaType.rawValue,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: clampedElapsed,
             MPNowPlayingInfoPropertyPlaybackRate: playbackRate,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
         ]
@@ -133,7 +137,7 @@ final class NowPlayingManager {
             info[MPMediaItemPropertyAlbumTitle] = album
         }
 
-        if duration > 0 {
+        if hasValidDuration {
             info[MPMediaItemPropertyPlaybackDuration] = duration
         }
 

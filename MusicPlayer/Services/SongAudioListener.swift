@@ -3,6 +3,7 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import UIKit
+import os
 @preconcurrency import Speech
 
 /// One word heard in the file by Whisper / on-device speech, with raw display text and timing span.
@@ -176,11 +177,125 @@ enum SongAudioListener {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private struct CachedReadableAudio: Sendable {
+        let url: URL
+        let isTemporary: Bool
+        var lastUsed: Date
+    }
+
+    private static let readableAudioCacheLock = OSAllocatedUnfairLock(initialState: [String: CachedReadableAudio]())
+    private static let readableAudioCacheCap = 4
+    private static let readableAudioCacheTTL: TimeInterval = 15 * 60
+
+    private static func readableAudioCacheKey(for url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let modified = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(url.path)|\(size)|\(Int(modified))"
+    }
+
+    private static func cachedReadableAudioURL(forKey key: String) -> URL? {
+        let now = Date()
+        let (hit, toRemove): (URL?, [URL]) = readableAudioCacheLock.withLock { cache in
+            var expired: [URL] = []
+            for (k, entry) in cache where now.timeIntervalSince(entry.lastUsed) > readableAudioCacheTTL {
+                cache.removeValue(forKey: k)
+                if entry.isTemporary { expired.append(entry.url) }
+            }
+            guard var entry = cache[key] else { return (nil, expired) }
+            if FileManager.default.fileExists(atPath: entry.url.path) {
+                entry.lastUsed = now
+                cache[key] = entry
+                return (entry.url, expired)
+            }
+            cache.removeValue(forKey: key)
+            return (nil, expired)
+        }
+        for url in toRemove { try? FileManager.default.removeItem(at: url) }
+        return hit
+    }
+
+    private static func storeReadableAudioURL(_ preparedURL: URL, isTemporary: Bool, forKey key: String) {
+        let now = Date()
+        let toRemove: [URL] = readableAudioCacheLock.withLock { cache in
+            var evicted: [URL] = []
+            if let existing = cache[key], existing.isTemporary, existing.url != preparedURL {
+                evicted.append(existing.url)
+            }
+            cache[key] = CachedReadableAudio(url: preparedURL, isTemporary: isTemporary, lastUsed: now)
+            while cache.count > readableAudioCacheCap,
+                  let oldest = cache.min(by: { $0.value.lastUsed < $1.value.lastUsed }) {
+                cache.removeValue(forKey: oldest.key)
+                if oldest.value.isTemporary, oldest.value.url != preparedURL {
+                    evicted.append(oldest.value.url)
+                }
+            }
+            return evicted
+        }
+        for url in toRemove { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// Async version of `prepareReadableAudioFile(for:)`: uses non-deprecated `loadTracks(withMediaType: .audio)`
+    /// and caches remuxed/decoded temporary files keyed by source file (size + mtime) so Whisper + ForcedAligner
+    /// don't remux webm/opus/flac files twice.
+    static func prepareReadableAudioFile(for fileURL: URL) async -> (url: URL, cleanupURL: URL?)? {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        let cacheKey = readableAudioCacheKey(for: fileURL)
+        if let cacheKey, let cached = cachedReadableAudioURL(forKey: cacheKey) {
+            return (cached, nil)
+        }
+        let directAsset = AVURLAsset(url: fileURL)
+        if let tracks = try? await directAsset.loadTracks(withMediaType: .audio), !tracks.isEmpty {
+            if let cacheKey { storeReadableAudioURL(fileURL, isTemporary: false, forKey: cacheKey) }
+            return (fileURL, nil)
+        }
+        let remuxURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("audio_remux_\(UUID().uuidString).m4a")
+        let remuxed = await Task.detached(priority: .utility) {
+            FFmpegMediaService.remuxAudioTrackToM4A(inputURL: fileURL, outputURL: remuxURL)
+        }.value
+        if remuxed,
+           FileManager.default.fileExists(atPath: remuxURL.path),
+           let tracks = try? await AVURLAsset(url: remuxURL).loadTracks(withMediaType: .audio),
+           !tracks.isEmpty {
+            if let cacheKey {
+                storeReadableAudioURL(remuxURL, isTemporary: true, forKey: cacheKey)
+                return (remuxURL, nil)
+            }
+            return (remuxURL, remuxURL)
+        }
+        try? FileManager.default.removeItem(at: remuxURL)
+
+        let wavURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("audio_dec_\(UUID().uuidString).wav")
+        let decoded = await Task.detached(priority: .utility) {
+            FFmpegMediaService.decodeAudioToWAV(inputURL: fileURL, outputURL: wavURL)
+        }.value
+        if decoded,
+           FileManager.default.fileExists(atPath: wavURL.path),
+           let tracks = try? await AVURLAsset(url: wavURL).loadTracks(withMediaType: .audio),
+           !tracks.isEmpty {
+            if let cacheKey {
+                storeReadableAudioURL(wavURL, isTemporary: true, forKey: cacheKey)
+                return (wavURL, nil)
+            }
+            return (wavURL, wavURL)
+        }
+        try? FileManager.default.removeItem(at: wavURL)
+        return nil
+    }
+
     /// Prepares an AVFoundation-readable audio file URL, remuxing FFmpeg containers (e.g. MKV/TS/WebM) to M4A or decoding Opus/FLAC/OGG to WAV.
+    /// Shares the prepared-file cache with the async overload.
     static func prepareReadableAudioFile(for fileURL: URL) -> (url: URL, cleanupURL: URL?)? {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        let cacheKey = readableAudioCacheKey(for: fileURL)
+        if let cacheKey, let cached = cachedReadableAudioURL(forKey: cacheKey) {
+            return (cached, nil)
+        }
         let directAsset = AVURLAsset(url: fileURL)
         if !directAsset.tracks(withMediaType: .audio).isEmpty {
+            if let cacheKey { storeReadableAudioURL(fileURL, isTemporary: false, forKey: cacheKey) }
             return (fileURL, nil)
         }
         let remuxURL = FileManager.default.temporaryDirectory
@@ -188,6 +303,10 @@ enum SongAudioListener {
         if FFmpegMediaService.remuxAudioTrackToM4A(inputURL: fileURL, outputURL: remuxURL),
            FileManager.default.fileExists(atPath: remuxURL.path),
            !AVURLAsset(url: remuxURL).tracks(withMediaType: .audio).isEmpty {
+            if let cacheKey {
+                storeReadableAudioURL(remuxURL, isTemporary: true, forKey: cacheKey)
+                return (remuxURL, nil)
+            }
             return (remuxURL, remuxURL)
         }
         try? FileManager.default.removeItem(at: remuxURL)
@@ -197,6 +316,10 @@ enum SongAudioListener {
         if FFmpegMediaService.decodeAudioToWAV(inputURL: fileURL, outputURL: wavURL),
            FileManager.default.fileExists(atPath: wavURL.path),
            !AVURLAsset(url: wavURL).tracks(withMediaType: .audio).isEmpty {
+            if let cacheKey {
+                storeReadableAudioURL(wavURL, isTemporary: true, forKey: cacheKey)
+                return (wavURL, nil)
+            }
             return (wavURL, wavURL)
         }
         try? FileManager.default.removeItem(at: wavURL)
@@ -294,7 +417,7 @@ enum SongAudioListener {
             return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental, listenedBy: listenedBy)
         }
 
-        guard let prepared = prepareReadableAudioFile(for: fileURL) else {
+        guard let prepared = await prepareReadableAudioFile(for: fileURL) else {
             return ListenSummary(words: [], detectedLanguage: langCtx.speechLocaleID, isMostlyInstrumental: titleIsInstrumental, listenedBy: listenedBy)
         }
         defer {
@@ -321,7 +444,7 @@ enum SongAudioListener {
             cursor += chunkStepSeconds
         }
         let totalChunks = max(1, windows.count)
-        let hasVideoTrack = !asset.tracks(withMediaType: .video).isEmpty
+        let hasVideoTrack = !((try? await asset.loadTracks(withMediaType: .video))?.isEmpty ?? true)
         let preparedAudioURL = prepared.url
         var chunkWords = Array<[HeardWord]>(repeating: [], count: windows.count)
         var completedChunks = 0

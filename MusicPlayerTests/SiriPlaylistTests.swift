@@ -219,7 +219,7 @@ final class SiriStartTests: XCTestCase {
         await fulfillment(of: [started], timeout: 5)
     }
 
-    func testASavedSongPlaysWhenTheRequestedOneCannotBeReached() async throws {
+    func testUnreachableSongDoesNotHijackWithRandomSavedSong() async throws {
         let manager = MediaManager.shared
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("siri_backup.wav")
         try ImportKeepAlive.silentWAV(seconds: 20).write(to: file)
@@ -236,11 +236,8 @@ final class SiriStartTests: XCTestCase {
             playFromAnywhere: { _, _ in nil }
         )
         XCTAssertFalse(answer.contains("Couldn't"), answer)
-        let deadline = Date().addingTimeInterval(12)
-        while !manager.isPlaying, Date() < deadline {
-            try await Task.sleep(nanoseconds: 200_000_000)
-        }
-        XCTAssertTrue(manager.isPlaying, "There must be music, even without the song asked for")
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertFalse(manager.isPlaying, "Unreachable Siri song should not hijack playback with a random saved track")
     }
 
     func testSiriNeverStartsAnOldSongOrOneTheUserPaused() {

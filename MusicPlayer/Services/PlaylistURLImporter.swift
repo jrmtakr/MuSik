@@ -698,10 +698,9 @@ enum PlaylistURLImporter {
 
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
 
-        var req = URLRequest(url: apiURL)
+        var req = YouTubeStreamResolver.makeYouTubeAPIRequest(url: apiURL, timeout: 20)
         req.httpMethod = "POST"
         req.httpBody = bodyData
-        req.timeoutInterval = 20
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(desktopYouTubeUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue(origin, forHTTPHeaderField: "Origin")
@@ -715,7 +714,7 @@ enum PlaylistURLImporter {
             req.setValue(cookiesHeader, forHTTPHeaderField: "Cookie")
         }
 
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await YouTubeStreamResolver.youtubeAPISession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -760,10 +759,9 @@ enum PlaylistURLImporter {
 
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
 
-        var req = URLRequest(url: apiURL)
+        var req = YouTubeStreamResolver.makeYouTubeAPIRequest(url: apiURL, timeout: 20)
         req.httpMethod = "POST"
         req.httpBody = bodyData
-        req.timeoutInterval = 20
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(desktopYouTubeUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
@@ -777,7 +775,7 @@ enum PlaylistURLImporter {
             req.setValue(cookiesHeader, forHTTPHeaderField: "Cookie")
         }
 
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await YouTubeStreamResolver.youtubeAPISession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -2250,10 +2248,9 @@ enum PlaylistURLImporter {
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
 
-        var req = URLRequest(url: searchURL)
+        var req = YouTubeStreamResolver.makeYouTubeAPIRequest(url: searchURL, timeout: 15)
         req.httpMethod = "POST"
         req.httpBody = bodyData
-        req.timeoutInterval = 15
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
         req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
@@ -2261,7 +2258,7 @@ enum PlaylistURLImporter {
         req.setValue("1", forHTTPHeaderField: "X-YouTube-Client-Name")
         req.setValue(webClientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
 
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await YouTubeStreamResolver.youtubeAPISession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -2382,6 +2379,7 @@ enum PlaylistURLImporter {
         query: String,
         limit: Int = 12
     ) async -> [(videoID: String, title: String, artist: String, durationSeconds: Double?)] {
+        YouTubeStreamResolver.warmYouTubeAPIIfNeeded()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let searchURL = URL(string: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false") else {
@@ -2401,10 +2399,9 @@ enum PlaylistURLImporter {
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return [] }
 
-        var req = URLRequest(url: searchURL)
+        var req = YouTubeStreamResolver.makeYouTubeAPIRequest(url: searchURL, timeout: 3.5)
         req.httpMethod = "POST"
         req.httpBody = bodyData
-        req.timeoutInterval = 7
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
         req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
@@ -2412,13 +2409,61 @@ enum PlaylistURLImporter {
         req.setValue("1", forHTTPHeaderField: "X-YouTube-Client-Name")
         req.setValue(webClientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
 
+        let remixReq: URLRequest? = {
+            guard let remixURL = URL(string: "https://music.youtube.com/youtubei/v1/search?prettyPrint=false") else {
+                return nil
+            }
+            let remixBody: [String: Any] = [
+                "context": [
+                    "client": [
+                        "clientName": "WEB_REMIX",
+                        "clientVersion": remixClientVersion,
+                        "hl": "en",
+                        "gl": "US"
+                    ]
+                ],
+                "query": trimmed
+            ]
+            guard let remixData = try? JSONSerialization.data(withJSONObject: remixBody) else { return nil }
+            var r = YouTubeStreamResolver.makeYouTubeAPIRequest(url: remixURL, timeout: 3.5)
+            r.httpMethod = "POST"
+            r.httpBody = remixData
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
+            r.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
+            r.setValue("67", forHTTPHeaderField: "X-YouTube-Client-Name")
+            r.setValue(remixClientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
+            return r
+        }()
+
+        // Run WEB and WEB_REMIX searches concurrently via `async let` on the shared YouTube API session.
+        let webRequest = req
+        async let webDataTask: Data? = {
+            guard let (data, resp) = try? await YouTubeStreamResolver.youtubeAPISession.data(for: webRequest),
+                  let http = resp as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            return data
+        }()
+        async let remixDataTask: Data? = {
+            guard let remixReq,
+                  let (rData, rResp) = try? await YouTubeStreamResolver.youtubeAPISession.data(for: remixReq),
+                  let rHTTP = rResp as? HTTPURLResponse,
+                  (200...299).contains(rHTTP.statusCode) else {
+                return nil
+            }
+            return rData
+        }()
+
+        let webData = await webDataTask
+        let remixData = await remixDataTask
+
         var results: [(videoID: String, title: String, artist: String, durationSeconds: Double?)] = []
         var seen = Set<String>()
 
-        if let (data, resp) = try? await URLSession.shared.data(for: req),
-           let http = resp as? HTTPURLResponse,
-           (200...299).contains(http.statusCode),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if let webData,
+           let root = try? JSONSerialization.jsonObject(with: webData) as? [String: Any] {
             func walk(_ node: Any, depth: Int) {
                 guard depth < 22, results.count < limit else { return }
                 if let arr = node as? [Any] {
@@ -2464,44 +2509,11 @@ enum PlaylistURLImporter {
             walk(root, depth: 0)
         }
 
-        if results.count >= min(limit, 5) {
-            return results
+        if results.count < limit,
+           let remixData,
+           let rRoot = try? JSONSerialization.jsonObject(with: remixData) as? [String: Any] {
+            results.append(contentsOf: remixListItems(in: rRoot, limit: limit - results.count, skipping: &seen))
         }
-
-        // Also query YouTube Music WEB_REMIX when WEB returns few or zero results (explicit/restricted queries).
-        guard let remixURL = URL(string: "https://music.youtube.com/youtubei/v1/search?prettyPrint=false") else {
-            return results
-        }
-        let remixBody: [String: Any] = [
-            "context": [
-                "client": [
-                    "clientName": "WEB_REMIX",
-                    "clientVersion": remixClientVersion,
-                    "hl": "en",
-                    "gl": "US"
-                ]
-            ],
-            "query": trimmed
-        ]
-        guard let remixData = try? JSONSerialization.data(withJSONObject: remixBody) else { return results }
-        var remixReq = URLRequest(url: remixURL)
-        remixReq.httpMethod = "POST"
-        remixReq.httpBody = remixData
-        remixReq.timeoutInterval = 7
-        remixReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        remixReq.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
-        remixReq.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
-        remixReq.setValue("67", forHTTPHeaderField: "X-YouTube-Client-Name")
-        remixReq.setValue(remixClientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
-
-        guard let (rData, rResp) = try? await URLSession.shared.data(for: remixReq),
-              let rHTTP = rResp as? HTTPURLResponse,
-              (200...299).contains(rHTTP.statusCode),
-              let rRoot = try? JSONSerialization.jsonObject(with: rData) as? [String: Any] else {
-            return results
-        }
-
-        results.append(contentsOf: remixListItems(in: rRoot, limit: limit - results.count, skipping: &seen))
         return results
     }
 
@@ -2616,6 +2628,7 @@ enum PlaylistURLImporter {
             )
         }
 
+        YouTubeStreamResolver.warmYouTubeAPIIfNeeded()
         guard let url = URL(string: "https://music.youtube.com/youtubei/v1/search?prettyPrint=false") else { return nil }
         let body: [String: Any] = [
             "context": [
@@ -2630,17 +2643,16 @@ enum PlaylistURLImporter {
             "params": songsOnlySearchParams
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return nil }
-        var req = URLRequest(url: url)
+        var req = YouTubeStreamResolver.makeYouTubeAPIRequest(url: url, timeout: 3.5)
         req.httpMethod = "POST"
         req.httpBody = bodyData
-        req.timeoutInterval = 7
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
         req.setValue("https://music.youtube.com", forHTTPHeaderField: "Origin")
         req.setValue("67", forHTTPHeaderField: "X-YouTube-Client-Name")
         req.setValue(remixClientVersion, forHTTPHeaderField: "X-YouTube-Client-Version")
 
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await YouTubeStreamResolver.youtubeAPISession.data(for: req),
               let http = resp as? HTTPURLResponse,
               (200...299).contains(http.statusCode),
               let root = try? JSONSerialization.jsonObject(with: data) else {

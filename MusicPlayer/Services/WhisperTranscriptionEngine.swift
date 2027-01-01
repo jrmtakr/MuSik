@@ -130,6 +130,7 @@ actor WhisperTranscriptionEngine {
     private var hasVerifiedReady = false
     private var idleUnloadTask: Task<Void, Never>?
     private var memoryWarningObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
 
     var isModelReadyInMemory: Bool {
         whisperKit != nil || (hasVerifiedReady && isModelCachedLocally)
@@ -155,6 +156,14 @@ actor WhisperTranscriptionEngine {
             queue: nil
         ) { _ in
             Task { await WhisperTranscriptionEngine.shared.handleMemoryWarning() }
+        }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            guard !BGProcessingMLAllowance.isActive else { return }
+            Task { await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus() }
         }
     }
 
@@ -185,7 +194,13 @@ actor WhisperTranscriptionEngine {
     private func scheduleIdleUnload() {
         idleUnloadTask?.cancel()
         idleUnloadTask = Task {
-            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            let isBackground = await MainActor.run { UIApplication.shared.applicationState == .background }
+            if isBackground && !BGProcessingMLAllowance.isActive {
+                releaseModelIfIdleKeepingStatus()
+                return
+            }
+            let delaySeconds: UInt64 = BGProcessingMLAllowance.isActive ? 45 : 180
+            try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
             releaseModelIfIdleKeepingStatus()
         }
@@ -518,9 +533,12 @@ actor WhisperTranscriptionEngine {
             }
             Task { await AnalysisGate.shared.release() }
         }
-        // Free idle aligner weights before Whisper + Neural Engine slice buffers allocate memory.
-        await ForcedAligner.shared.releaseModelKeepingReadyStatus()
-        guard let prepared = SongAudioListener.prepareReadableAudioFile(for: fileURL) else {
+        // Free idle aligner weights on <6 GB devices or during background tasks; 6 GB+ foreground devices can keep both resident.
+        let keepAlignerInRAM = ProcessInfo.processInfo.physicalMemory >= UInt64(6) * 1024 * 1024 * 1024 && !BGProcessingMLAllowance.isActive
+        if !keepAlignerInRAM {
+            await ForcedAligner.shared.releaseModelKeepingReadyStatus()
+        }
+        guard let prepared = await SongAudioListener.prepareReadableAudioFile(for: fileURL) else {
             return nil
         }
         defer {
@@ -621,9 +639,17 @@ actor WhisperTranscriptionEngine {
                 sliceOptions.language = lockedLanguage
                 sliceOptions.detectLanguage = false
             }
-            // Cap parallel slice workers to 2 in foreground, and 1 during charging BGProcessingTask
-            // to prevent background iOS Jetsam OOM.
-            sliceOptions.concurrentWorkerCount = BGProcessingMLAllowance.isActive ? 1 : 2
+            // Scale parallel slice workers: 1 in BG task / background (prevent Jetsam OOM),
+            // 3 on 8 GB+ foreground devices with nominal thermals, 2 otherwise.
+            let isBackground = await MainActor.run { UIApplication.shared.applicationState == .background }
+            if BGProcessingMLAllowance.isActive || isBackground {
+                sliceOptions.concurrentWorkerCount = 1
+            } else if ProcessInfo.processInfo.thermalState == .nominal,
+                      ProcessInfo.processInfo.physicalMemory >= UInt64(8) * 1024 * 1024 * 1024 {
+                sliceOptions.concurrentWorkerCount = 3
+            } else {
+                sliceOptions.concurrentWorkerCount = 2
+            }
             func store(_ results: [TranscriptionResult], slice: TranscriptionSlice, hint: [Int]?) {
                 checkedWindows.append(ModelCheck.Window(
                     start: Double(slice.start) / Double(sampleRate), end: Double(slice.end) / Double(sampleRate),

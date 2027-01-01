@@ -1363,6 +1363,7 @@ private struct TrackProgressSliderView: View {
     @State private var isEditingScrubber = false
 
     var body: some View {
+        let hasValidDuration = mediaManager.duration > 0
         let total = max(mediaManager.duration, 1)
         let displayedTime = isEditingScrubber ? scrubPosition : mediaManager.currentTime
         let remaining = max(mediaManager.duration - displayedTime, 0)
@@ -1372,6 +1373,13 @@ private struct TrackProgressSliderView: View {
                 value: $scrubPosition,
                 in: 0...total
             ) { editing in
+                guard hasValidDuration else {
+                    if isEditingScrubber {
+                        isEditingScrubber = false
+                        mediaManager.cancelScrubbing()
+                    }
+                    return
+                }
                 if editing {
                     isEditingScrubber = true
                     mediaManager.beginScrubbing()
@@ -1381,6 +1389,7 @@ private struct TrackProgressSliderView: View {
                 }
             }
             .tint(tintColor)
+            .disabled(!hasValidDuration)
 
             HStack {
                 Text(MediaTimeFormatter.format(displayedTime))

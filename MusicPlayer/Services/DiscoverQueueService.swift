@@ -369,12 +369,16 @@ final class DiscoverQueueService {
             return startedLocal
         }
 
+        playRequestGeneration &+= 1
+        let generation = playRequestGeneration
         mm.preparePendingRemoteTrack(
             title: first.title,
             artist: first.artistName,
             artworkURL: first.artworkURL,
             durationSeconds: first.durationSeconds
         )
+        let startIntentGen = mm.playbackIntentGeneration
+        var startedStreamGen: UInt64?
         let started = await TrendingArtistsService.shared.playArtistTrackAdFree(
             title: first.title,
             artist: first.artistName,
@@ -383,20 +387,44 @@ final class DiscoverQueueService {
             expectedDurationSeconds: first.durationSeconds,
             fromDiscoverQueue: true,
             onTerminalFailure: { [weak self] in
-                guard let self, !MediaManager.shared.isUserPaused else { return true }
+                guard let self else { return false }
+                let mm = MediaManager.shared
+                guard !mm.isUserPaused else { return true }
+                guard self.playRequestGeneration == generation,
+                      self.isPlayingFromDiscoverQueue,
+                      (startedStreamGen == nil || mm.playbackIntentGeneration == startedStreamGen) else {
+                    return false
+                }
+                let failureGen = mm.playbackIntentGeneration
                 Task { @MainActor [weak self] in
-                    _ = await self?.playNextAutoDiscover(after: nil, forceAdvance: true)
+                    guard !Task.isCancelled,
+                          let self,
+                          self.playRequestGeneration == generation,
+                          self.isPlayingFromDiscoverQueue,
+                          MediaManager.shared.playbackIntentGeneration == failureGen,
+                          !MediaManager.shared.isUserPaused else { return }
+                    _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true)
                 }
                 return true
             }
         )
-        if !started && !Task.isCancelled && !mm.isUserPaused && !items.isEmpty {
+        if started {
+            startedStreamGen = mm.playbackIntentGeneration
+            if generation == playRequestGeneration && !Task.isCancelled {
+                scheduleDeferredPrefetch()
+            }
+            return true
+        }
+        guard generation == playRequestGeneration,
+              mm.playbackIntentGeneration == startIntentGen,
+              isPlayingFromDiscoverQueue,
+              !Task.isCancelled else {
+            return false
+        }
+        if !mm.isUserPaused && !items.isEmpty {
             return await playNextAutoDiscover(after: nil, forceAdvance: true)
         }
-        if started {
-            scheduleDeferredPrefetch()
-        }
-        return started
+        return false
     }
 
     // MARK: - Playback Tracking & Auto-Refresh
@@ -606,6 +634,11 @@ final class DiscoverQueueService {
             excludedIDs: baseExcludedIDs.union(shownIDs),
             excludedNorms: baseExcludedNorms.union(shownNorms)
         )
+        if Task.isCancelled {
+            isLoading = false
+            statusMessage = nil
+            return
+        }
 
         // New songs only, from online and from the library.
         let newOffline = buildLocalRelatedItems(
@@ -628,6 +661,11 @@ final class DiscoverQueueService {
                 excludedIDs: baseExcludedIDs,
                 excludedNorms: baseExcludedNorms
             )
+            if Task.isCancelled {
+                isLoading = false
+                statusMessage = nil
+                return
+            }
             let offline = buildLocalRelatedItems(for: anchorItem, cleanArtist: clean.artist, cleanTitle: clean.song)
             merged = mergeOnline(
                 merged + widened.items + previousItems,
@@ -635,6 +673,11 @@ final class DiscoverQueueService {
                 seedItem: anchorItem
             )
             forgetShownSongs()
+        }
+        if Task.isCancelled {
+            isLoading = false
+            statusMessage = nil
+            return
         }
         items = merged
         isLoading = false
@@ -724,6 +767,8 @@ final class DiscoverQueueService {
             if let removedIndex, removedIndex < items.count, items[removedIndex].id == discoverItem.id {
                 items.remove(at: removedIndex)
             }
+            var startedStreamGen: UInt64?
+            let isSiriTrack = discoverItem.id.hasPrefix("siri_")
             let started = await TrendingArtistsService.shared.playArtistTrackAdFree(
                 title: discoverItem.title,
                 artist: discoverItem.artist,
@@ -733,29 +778,49 @@ final class DiscoverQueueService {
                 fromDiscoverQueue: !shouldReseed,
                 allowDuringInterruption: allowDuringInterruption,
                 onTerminalFailure: { [weak self] in
-                    guard let self, !MediaManager.shared.isUserPaused else { return true }
-                    if self.isPlayingFromDiscoverQueue || (!userTapped && self.isAutoPlayEnabled) {
-                        Task { @MainActor [weak self] in
-                            _ = await self?.playNextAutoDiscover(after: nil, forceAdvance: true)
-                        }
-                        return true
+                    guard let self else { return false }
+                    let mm = MediaManager.shared
+                    guard !mm.isUserPaused else { return true }
+                    guard autoAdvanceOnFailure,
+                          !isSiriTrack,
+                          self.playRequestGeneration == generation,
+                          self.isPlayingFromDiscoverQueue,
+                          (startedStreamGen == nil || mm.playbackIntentGeneration == startedStreamGen) else {
+                        return false
                     }
-                    return false
+                    let failureGen = mm.playbackIntentGeneration
+                    Task { @MainActor [weak self] in
+                        guard !Task.isCancelled,
+                              let self,
+                              self.playRequestGeneration == generation,
+                              self.isPlayingFromDiscoverQueue,
+                              MediaManager.shared.playbackIntentGeneration == failureGen,
+                              !MediaManager.shared.isUserPaused else { return }
+                        _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true)
+                    }
+                    return true
                 }
             )
-            guard generation == playRequestGeneration, !Task.isCancelled else { return false }
-            lastPlayAttemptStartedPlayback = started
             if started {
-                scheduleDeferredPrefetch(afterSeconds: 0.4)
+                startedStreamGen = mm.playbackIntentGeneration
+                guard generation == playRequestGeneration, !Task.isCancelled else { return false }
+                lastPlayAttemptStartedPlayback = true
+                scheduleDeferredPrefetch()
+                return true
             }
-            if !started && autoAdvanceOnFailure && !items.isEmpty && !Task.isCancelled && (userTapped || !mm.isUserPaused) {
+            guard generation == playRequestGeneration,
+                  mm.playbackIntentGeneration == startIntentGen,
+                  !Task.isCancelled else { return false }
+            lastPlayAttemptStartedPlayback = false
+            if autoAdvanceOnFailure && !isSiriTrack && isPlayingFromDiscoverQueue && !items.isEmpty && (userTapped || !mm.isUserPaused) {
                 return await playNextAutoDiscover(after: mm.currentItem, forceAdvance: true)
             }
-            return started
+            return false
         }
 
         let preferVideo = discoverItem.kind == .video || (mm.currentItem?.isVideo == true)
         var resolved: YouTubeResolvedResult?
+        var triedBrowserFallback = false
         if let ready = takePrefetched(videoID) {
             DebugLogBuffer.shared.append("MJRM discover next: stream was ready for \(discoverItem.title)")
             resolved = ready
@@ -766,12 +831,10 @@ final class DiscoverQueueService {
                 titleHint: discoverItem.title,
                 authorHint: discoverItem.artist,
                 durationHint: discoverItem.durationSeconds,
+                allowBrowserResolver: false,
                 interactiveFast: true,
                 preferAudio: !preferVideo
             )
-            if (resolved?.streams.isEmpty ?? true), generation == playRequestGeneration {
-                resolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(videoID: videoID)?.result
-            }
         }
         // A newer tap took over, or the user paused / got interrupted while resolving.
         guard generation == playRequestGeneration,
@@ -783,7 +846,8 @@ final class DiscoverQueueService {
             from: resolved?.streams ?? [],
             preferVideo: preferVideo
         )
-        if orderedCandidates.isEmpty {
+        if orderedCandidates.isEmpty && !triedBrowserFallback {
+            triedBrowserFallback = true
             if let browserResolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(videoID: videoID)?.result,
                generation == playRequestGeneration {
                 resolved = browserResolved
@@ -802,10 +866,17 @@ final class DiscoverQueueService {
             recordPlayedDiscoverItem(discoverItem)
             items.removeAll { $0.id == discoverItem.id }
             lastPlayAttemptStartedPlayback = false
-            if userTapped && autoAdvanceOnFailure {
+            if userTapped && autoAdvanceOnFailure && !discoverItem.id.hasPrefix("siri_") && isPlayingFromDiscoverQueue {
+                let failGen = mm.playbackIntentGeneration
                 mm.statusMessage = "\"\(discoverItem.title)\" unavailable — finding next..."
-                Task { @MainActor in
-                    await self.playNextAutoDiscover(after: nil, forceAdvance: true)
+                Task { @MainActor [weak self] in
+                    guard !Task.isCancelled,
+                          let self,
+                          self.playRequestGeneration == generation,
+                          self.isPlayingFromDiscoverQueue,
+                          MediaManager.shared.playbackIntentGeneration == failGen,
+                          !MediaManager.shared.isUserPaused else { return }
+                    _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true)
                 }
             }
             return false
@@ -830,10 +901,12 @@ final class DiscoverQueueService {
         let capturedPreferVideo = preferVideo
         let capturedItem = discoverItem
         let capturedIndex = removedIndex
+        let isSiriTrack = discoverItem.id.hasPrefix("siri_")
         let resolvedDur = (resolved?.durationSeconds ?? 0) > 10 ? resolved?.durationSeconds : nil
         let safeItemDur = TrendingArtistsService.trustworthyExpectedTrackDuration(discoverItem.durationSeconds)
         let effectiveDuration = resolvedDur ?? safeItemDur
         lastPlayAttemptStartedPlayback = true
+        var startedStreamGen: UInt64?
         mm.playRemoteStream(
             url: stream.url,
             title: discoverItem.title,
@@ -852,6 +925,7 @@ final class DiscoverQueueService {
                     titleHint: capturedItem.title,
                     authorHint: capturedItem.artist,
                     durationHint: effectiveDuration,
+                    allowBrowserResolver: false,
                     bypassCache: true,
                     interactiveFast: true,
                     preferAudio: !capturedPreferVideo,
@@ -885,13 +959,27 @@ final class DiscoverQueueService {
                 if self.activePlayingID == capturedItem.id {
                     self.activePlayingID = nil
                 }
-                if MediaManager.shared.isUserPaused {
+                let mm = MediaManager.shared
+                if mm.isUserPaused {
                     return true
                 }
-                if self.isPlayingFromDiscoverQueue || (!userTapped && self.isAutoPlayEnabled) {
-                    MediaManager.shared.statusMessage = "\"\(capturedItem.title)\" couldn't play — playing next"
+                guard self.playRequestGeneration == generation,
+                      (startedStreamGen == nil || mm.playbackIntentGeneration == startedStreamGen) else {
+                    return false
+                }
+                if autoAdvanceOnFailure,
+                   !isSiriTrack,
+                   self.isPlayingFromDiscoverQueue {
+                    let failureGen = mm.playbackIntentGeneration
+                    mm.statusMessage = "\"\(capturedItem.title)\" couldn't play — playing next"
                     Task { @MainActor [weak self] in
-                        _ = await self?.playNextAutoDiscover(after: nil, forceAdvance: true)
+                        guard !Task.isCancelled,
+                              let self,
+                              self.playRequestGeneration == generation,
+                              self.isPlayingFromDiscoverQueue,
+                              MediaManager.shared.playbackIntentGeneration == failureGen,
+                              !MediaManager.shared.isUserPaused else { return }
+                        _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true)
                     }
                     return true
                 }
@@ -902,6 +990,7 @@ final class DiscoverQueueService {
                 return false
             }
         )
+        startedStreamGen = mm.playbackIntentGeneration
         // Save a copy in the background without stopping the stream: the song then shows up in Last Played, and its
         // lyrics and timing are analysed from the saved file (a stream can't be analysed).
         let remotePath = "__remote__/\(stream.url.absoluteString)"
@@ -1189,12 +1278,14 @@ final class DiscoverQueueService {
         )
     }
 
-    private func scheduleDeferredPrefetch(afterSeconds delay: Double = 0.5) {
+    private func scheduleDeferredPrefetch(afterSeconds delay: Double = 0) {
         prefetchTask?.cancel()
         guard !visibleItems.isEmpty else { return }
-        prefetchTask = Task { [weak self] in
-            let ns = UInt64(max(0.2, delay) * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: ns)
+        prefetchTask = Task { @MainActor [weak self] in
+            if delay > 0 {
+                let ns = UInt64(delay * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: ns)
+            }
             guard !Task.isCancelled else { return }
             self?.prefetchUpcoming()
         }
@@ -1210,12 +1301,12 @@ final class DiscoverQueueService {
             Self.prefetchIsUsable(cachedAt: $0.value.at, cachedPathGeneration: $0.value.pathGen, currentPathGeneration: currentGen)
         }
         if isResolvingPlayback {
-            scheduleDeferredPrefetch(afterSeconds: 1.5)
             return
         }
         let info = ProcessInfo.processInfo
         guard info.thermalState != .critical else { return }
-        let importingOnCellular = PlaylistImportManager.shared.hasActiveBackgroundWork && NetworkStatus.shared.isOnCellular
+        let isOnWiFi = !NetworkStatus.shared.isOnCellular
+        let importingOnCellular = PlaylistImportManager.shared.hasActiveBackgroundWork && !isOnWiFi
         let fullPrefetchAllowed = LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
             thermalState: info.thermalState,
             lowPowerModeEnabled: info.isLowPowerModeEnabled,
@@ -1224,7 +1315,8 @@ final class DiscoverQueueService {
         // Always allow at least 1 next-track pre-warm even in Low Power Mode / .serious thermal state
         // (skipping only 160 KB opening bytes when Low Data Mode `isConstrained` is active).
         let maxPrefetchCount = fullPrefetchAllowed ? 4 : 1
-        let maxOpeningCount = fullPrefetchAllowed ? 2 : 1
+        let maxOpeningCount = fullPrefetchAllowed ? (isOnWiFi ? 3 : 2) : 1
+        let maxConcurrent = fullPrefetchAllowed ? (isOnWiFi ? 3 : 2) : 1
         let library = MediaManager.shared.items
         let upcoming = Array(visibleItems.prefix(maxPrefetchCount)).filter { item in
             if findCachedLocalMatch(for: item, in: library) != nil { return false }
@@ -1235,69 +1327,101 @@ final class DiscoverQueueService {
         }
         guard !upcoming.isEmpty else { return }
         let allowOpeningBuffer = !NetworkStatus.shared.isConstrained
-        prefetchTask?.cancel()
-        prefetchTask = Task { [weak self] in
-            for (offset, item) in upcoming.enumerated() {
-                guard !Task.isCancelled else { break }
-                let proc = ProcessInfo.processInfo
-                guard proc.thermalState != .critical else { break }
-                let cellularImport = PlaylistImportManager.shared.hasActiveBackgroundWork && NetworkStatus.shared.isOnCellular
-                let loopFullAllowed = LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
-                    thermalState: proc.thermalState,
-                    lowPowerModeEnabled: proc.isLowPowerModeEnabled,
-                    isImportingOnCellular: cellularImport
+        let indexedUpcoming = Array(upcoming.enumerated())
+        let workItem: @Sendable (Int, DiscoverQueueItem) async -> Void = { [weak self] offset, item in
+            guard !Task.isCancelled else { return }
+            let proc = ProcessInfo.processInfo
+            guard proc.thermalState != .critical else { return }
+            let cellularImport = await MainActor.run {
+                PlaylistImportManager.shared.hasActiveBackgroundWork && NetworkStatus.shared.isOnCellular
+            }
+            let loopFullAllowed = LocalMediaCacheProxy.shouldAllowBackgroundPrefetch(
+                thermalState: proc.thermalState,
+                lowPowerModeEnabled: proc.isLowPowerModeEnabled,
+                isImportingOnCellular: cellularImport
+            )
+            if !loopFullAllowed && offset >= 1 {
+                return
+            }
+            let pathGenBefore = NetworkStatus.shared.pathGeneration
+            var resolvedVID = item.videoID
+            if (resolvedVID ?? "").isEmpty {
+                resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                    title: item.title,
+                    artist: item.artist,
+                    expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(item.durationSeconds)
                 )
-                if !loopFullAllowed && offset >= 1 {
-                    break
+                guard !Task.isCancelled, let foundVID = resolvedVID, !foundVID.isEmpty else { return }
+                await MainActor.run {
+                    guard let self,
+                          let idx = self.items.firstIndex(where: { $0.id == item.id }) else { return }
+                    self.items[idx].videoID = foundVID
+                    self.visibleCache = nil
                 }
-                let pathGenBefore = NetworkStatus.shared.pathGeneration
-                var resolvedVID = item.videoID
-                if (resolvedVID ?? "").isEmpty {
-                    resolvedVID = await PlaylistURLImporter.findBestYouTubeVideoID(
-                        title: item.title,
-                        artist: item.artist,
-                        expectedDurationSeconds: TrendingArtistsService.trustworthyExpectedTrackDuration(item.durationSeconds)
+            }
+            guard let vid = resolvedVID, !vid.isEmpty,
+                  let url = URL(string: "https://www.youtube.com/watch?v=\(vid)") else { return }
+            let result = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                for: url,
+                videoID: vid,
+                titleHint: item.title,
+                authorHint: item.artist,
+                durationHint: item.durationSeconds,
+                allowBrowserResolver: false,
+                preferAudio: item.kind != .video
+            )
+            guard !Task.isCancelled,
+                  let result,
+                  !result.streams.isEmpty,
+                  NetworkStatus.shared.pathGeneration == pathGenBefore else { return }
+            await MainActor.run {
+                guard let self, !Task.isCancelled else { return }
+                self.prefetchedStreams[vid] = (result, Date(), pathGenBefore)
+            }
+            DebugLogBuffer.shared.append("MJRM discover ready: \(item.title)")
+
+            // Warm only the opening ~160 KB (~6-8s of audio) in RAM — zero disk writes, zero saved songs.
+            if allowOpeningBuffer, !NetworkStatus.shared.isConstrained, offset < maxOpeningCount, item.kind != .video {
+                let audioStreams = Self.prioritizedPlayableStreams(from: result.streams, preferVideo: false)
+                if let nextAudio = audioStreams.first(where: {
+                    LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(
+                        url: $0.url,
+                        isVideo: Self.candidateIsVideo($0, preferVideo: false),
+                        isHLS: $0.isHLS
                     )
-                    guard !Task.isCancelled, let self, let foundVID = resolvedVID, !foundVID.isEmpty else { continue }
-                    if let idx = self.items.firstIndex(where: { $0.id == item.id }) {
-                        self.items[idx].videoID = foundVID
-                        self.visibleCache = nil
+                }) {
+                    await LocalMediaCacheProxy.prepareOpening(
+                        of: nextAudio.url,
+                        headers: nextAudio.customHeaders,
+                        bytes: JamSongs.openingBytes,
+                        imminent: offset == 0
+                    )
+                }
+            }
+        }
+        prefetchTask?.cancel()
+        prefetchTask = Task {
+            await withTaskGroup(of: Void.self) { group in
+                var nextIndex = 0
+                let initialBatch = min(maxConcurrent, indexedUpcoming.count)
+                while nextIndex < initialBatch {
+                    let (offset, item) = indexedUpcoming[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        await workItem(offset, item)
                     }
                 }
-                guard let vid = resolvedVID, !vid.isEmpty,
-                      let url = URL(string: "https://www.youtube.com/watch?v=\(vid)") else { continue }
-                let result = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
-                    for: url,
-                    videoID: vid,
-                    titleHint: item.title,
-                    authorHint: item.artist,
-                    durationHint: item.durationSeconds,
-                    preferAudio: item.kind != .video
-                )
-                guard !Task.isCancelled,
-                      let self,
-                      let result,
-                      !result.streams.isEmpty,
-                      NetworkStatus.shared.pathGeneration == pathGenBefore else { continue }
-                self.prefetchedStreams[vid] = (result, Date(), pathGenBefore)
-                DebugLogBuffer.shared.append("MJRM discover ready: \(item.title)")
-
-                // Warm only the opening ~160 KB (~6-8s of audio) in RAM — zero disk writes, zero saved songs.
-                if allowOpeningBuffer, !NetworkStatus.shared.isConstrained, offset < maxOpeningCount, item.kind != .video {
-                    let audioStreams = Self.prioritizedPlayableStreams(from: result.streams, preferVideo: false)
-                    if let nextAudio = audioStreams.first(where: {
-                        LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(
-                            url: $0.url,
-                            isVideo: Self.candidateIsVideo($0, preferVideo: false),
-                            isHLS: $0.isHLS
-                        )
-                    }) {
-                        await LocalMediaCacheProxy.prepareOpening(
-                            of: nextAudio.url,
-                            headers: nextAudio.customHeaders,
-                            bytes: JamSongs.openingBytes,
-                            imminent: offset == 0
-                        )
+                while await group.next() != nil {
+                    guard !Task.isCancelled else {
+                        group.cancelAll()
+                        break
+                    }
+                    if nextIndex < indexedUpcoming.count {
+                        let (offset, item) = indexedUpcoming[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            await workItem(offset, item)
+                        }
                     }
                 }
             }
@@ -1354,7 +1478,7 @@ final class DiscoverQueueService {
                     try? await Task.sleep(nanoseconds: 150_000_000)
                 }
             }
-            if visibleItems.isEmpty {
+            if visibleItems.isEmpty && !Task.isCancelled && (forceAdvance || !MediaManager.shared.isUserPaused) {
                 await discoverMore()
             }
         }
@@ -1367,7 +1491,6 @@ final class DiscoverQueueService {
                 // Pass `autoAdvanceOnFailure: false` so `tryWave` owns sequential advancement cleanly
                 // without spawning competing recursive `playNextAutoDiscover` tasks that cancel each other!
                 if await self.playItem(candidate, userTapped: forceAdvance, autoAdvanceOnFailure: false) {
-                    guard !Task.isCancelled else { return false }
                     DebugLogBuffer.shared.append("MJRM discover next: playing \(candidate.title)")
                     return true
                 }
@@ -1380,8 +1503,9 @@ final class DiscoverQueueService {
             return true
         }
 
-        if isPlayingFromDiscoverQueue {
+        if isPlayingFromDiscoverQueue && !Task.isCancelled && (forceAdvance || !MediaManager.shared.isUserPaused) {
             await discoverMore()
+            guard !Task.isCancelled && (forceAdvance || !MediaManager.shared.isUserPaused) else { return false }
             if await tryWave(visibleItems) {
                 return true
             }
@@ -1390,6 +1514,8 @@ final class DiscoverQueueService {
         // Offline/rate-limit safety net so Discover Queue keeps playing uninterrupted music until paused.
         let mm = MediaManager.shared
         if isPlayingFromDiscoverQueue,
+           !Task.isCancelled,
+           (forceAdvance || !mm.isUserPaused),
            let backup = Self.selectBackupLibraryTrack(
                excludingPath: mm.currentItem?.relativePath ?? item?.relativePath,
                excludedKeys: playedNormKeys,
@@ -1494,7 +1620,8 @@ final class DiscoverQueueService {
                 videoID: videoID,
                 titleHint: discoverItem.title,
                 authorHint: discoverItem.artist,
-                durationHint: safeExpected
+                durationHint: safeExpected,
+                allowBrowserResolver: false
             )
             if resolved == nil || (resolved?.streams.isEmpty ?? true) {
                 resolved = await BrowserYouTubeResolver.shared.resolveStreamsInBrowser(videoID: videoID)?.result

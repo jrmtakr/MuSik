@@ -96,6 +96,7 @@ actor ForcedAligner {
     private var hasVerifiedReady = false
     private var idleUnloadTask: Task<Void, Never>?
     private var memoryWarningObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
 
     private init() {
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -104,6 +105,14 @@ actor ForcedAligner {
             queue: nil
         ) { _ in
             Task { await ForcedAligner.shared.handleMemoryWarning() }
+        }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            guard !BGProcessingMLAllowance.isActive else { return }
+            Task { await ForcedAligner.shared.releaseModelKeepingReadyStatus() }
         }
     }
 
@@ -133,7 +142,13 @@ actor ForcedAligner {
     private func scheduleIdleUnload() {
         idleUnloadTask?.cancel()
         idleUnloadTask = Task {
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            let isBackground = await MainActor.run { UIApplication.shared.applicationState == .background }
+            if isBackground && !BGProcessingMLAllowance.isActive {
+                releaseModelKeepingReadyStatus()
+                return
+            }
+            let delaySeconds: UInt64 = BGProcessingMLAllowance.isActive ? 20 : 60
+            try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
             guard !Task.isCancelled else { return }
             releaseModelKeepingReadyStatus()
         }
@@ -356,14 +371,17 @@ actor ForcedAligner {
                 scheduleIdleUnload()
             }
         }
-        await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
+        let keepWhisperInRAM = ProcessInfo.processInfo.physicalMemory >= UInt64(6) * 1024 * 1024 * 1024 && !BGProcessingMLAllowance.isActive
+        if !keepWhisperInRAM {
+            await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
+        }
         guard let model = await loadedModel(allowDownload: false) else {
             Self.log("MJRM align skipped: model not ready file=\(fileURL.lastPathComponent)")
             return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: "aligner model not ready")
         }
         // .webm and other files iOS can't open are turned into a readable copy first, the same way the speech
         // model hears them (they used to be skipped as "length 0s").
-        guard let readable = SongAudioListener.prepareReadableAudioFile(for: fileURL) else {
+        guard let readable = await SongAudioListener.prepareReadableAudioFile(for: fileURL) else {
             Self.log("MJRM align skipped: unreadable file=\(fileURL.lastPathComponent)")
             return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: "unreadable audio file")
         }
@@ -817,11 +835,13 @@ actor ForcedAligner {
     /// Runs the model over the vocals window by window and stitches the middles together: one row of `classes`
     /// log-probabilities per 20 ms frame. Nil when the model's output is unusable.
     nonisolated static func emissions(for samples: [Float], model: MLModel) -> (values: [Float], frames: Int)? {
-        stitchEmissions(sampleCount: samples.count) { start in
+        guard let input = try? MLMultiArray(shape: [1, NSNumber(value: windowSamples)], dataType: .float32),
+              let provider = try? MLDictionaryFeatureProvider(dictionary: ["waveform": input]) else {
+            return nil
+        }
+        let pointer = input.dataPointer.bindMemory(to: Float.self, capacity: windowSamples)
+        return stitchEmissions(sampleCount: samples.count) { start in
             autoreleasepool {
-                guard let input = try? MLMultiArray(shape: [1, NSNumber(value: windowSamples)], dataType: .float32) else { return nil }
-                let pointer = input.dataPointer.bindMemory(to: Float.self, capacity: windowSamples)
-                pointer.initialize(repeating: 0, count: windowSamples)
                 let count = max(0, min(windowSamples, samples.count - start))
                 if count > 0 {
                     samples.withUnsafeBufferPointer { src in pointer.update(from: src.baseAddress! + start, count: count) }
@@ -829,8 +849,11 @@ actor ForcedAligner {
                     // much quieter than that, which weakens every letter's score.
                     normalize(pointer, count: count)
                 }
-                guard let provider = try? MLDictionaryFeatureProvider(dictionary: ["waveform": input]),
-                      let output = try? model.prediction(from: provider),
+                if count < windowSamples {
+                    var zero: Float = 0
+                    vDSP_vfill(&zero, pointer + count, 1, vDSP_Length(windowSamples - count))
+                }
+                guard let output = try? model.prediction(from: provider),
                       let name = output.featureNames.first,
                       let array = output.featureValue(for: name)?.multiArrayValue else { return nil }
                 return VocalSeparator.readFloats(array, count: framesPerWindow * classes)
@@ -977,62 +1000,89 @@ actor ForcedAligner {
         var moved = [Bool](repeating: false, count: frames * (n + 1))
         // skipped[t * lines + k]: at frame t, reaching the end of line k came from leaving line k out.
         var skipped = [Bool](repeating: false, count: frames * max(1, rangeCount))
+        var finalScore = negInf
         var maxReachable = 0
+        var highWater = 0
         let strideN = n + 1
         tokens.withUnsafeBufferPointer { tokBuf in
             emissions.withUnsafeBufferPointer { emBuf in
-                let tokPtr = tokBuf.baseAddress!
-                let emPtr = emBuf.baseAddress!
-                for t in 0..<frames {
-                    let row = t * classes
-                    let blankScore = emPtr[row + blank]
-                    let movedRow = t * strideN
-                    let nextUpper = min(n, maxReachable + 1)
-                    var newMax = 0
-                    for j in 0...nextUpper { current[j] = negInf }
-                    for j in 0...nextUpper {
-                        var best = negInf
-                        var advanced = false
-                        let prevJ = previous[j]
-                        if prevJ > negInf {
-                            let hold = j > 0 ? max(blankScore, emPtr[row + tokPtr[j - 1]]) : blankScore
-                            best = prevJ + hold
-                        }
-                        if j > 0 {
-                            let prevPrev = previous[j - 1]
-                            if prevPrev > negInf {
-                                let move = prevPrev + emPtr[row + tokPtr[j - 1]]
-                                if move > best {
-                                    best = move
-                                    advanced = true
+                previous.withUnsafeMutableBufferPointer { prevBuf in
+                    current.withUnsafeMutableBufferPointer { currBuf in
+                        moved.withUnsafeMutableBufferPointer { movedBuf in
+                            skipped.withUnsafeMutableBufferPointer { skippedBuf in
+                                let tokPtr = tokBuf.baseAddress!
+                                let emPtr = emBuf.baseAddress!
+                                var prevPtr = prevBuf.baseAddress!
+                                var currPtr = currBuf.baseAddress!
+                                let movedPtr = movedBuf.baseAddress!
+                                let skippedPtr = skippedBuf.baseAddress!
+                                for t in 0..<frames {
+                                    let row = t * classes
+                                    let blankScore = emPtr[row + blank]
+                                    let movedRow = t * strideN
+                                    let lowest = frames >= n ? max(0, n - (frames - t)) : 0
+                                    let nextUpper = min(n, maxReachable + 1)
+                                    var newMax = 0
+                                    if lowest > 0 {
+                                        currPtr[lowest - 1] = negInf
+                                    }
+                                    if highWater > nextUpper {
+                                        for j in (nextUpper + 1)...highWater {
+                                            currPtr[j] = negInf
+                                        }
+                                    }
+                                    if lowest <= nextUpper {
+                                        for j in lowest...nextUpper {
+                                            var best = negInf
+                                            var advanced = false
+                                            let prevJ = prevPtr[j]
+                                            if prevJ > negInf {
+                                                let hold = j > 0 ? max(blankScore, emPtr[row + tokPtr[j - 1]]) : blankScore
+                                                best = prevJ + hold
+                                            }
+                                            if j > 0 {
+                                                let prevPrev = prevPtr[j - 1]
+                                                if prevPrev > negInf {
+                                                    let move = prevPrev + emPtr[row + tokPtr[j - 1]]
+                                                    if move > best {
+                                                        best = move
+                                                        advanced = true
+                                                    }
+                                                }
+                                            }
+                                            currPtr[j] = best
+                                            movedPtr[movedRow + j] = advanced
+                                            if best > negInf { newMax = j }
+                                        }
+                                    }
+                                    if rangeCount > 0 {
+                                        let skipRow = t * rangeCount
+                                        for k in 0..<rangeCount {
+                                            let range = ranges[k]
+                                            if range.lowerBound > newMax { break }
+                                            if range.lowerBound < lowest { continue }
+                                            let start = currPtr[range.lowerBound]
+                                            guard start > negInf else { continue }
+                                            let viaSkip = start - skipCostPerLetter * Float(range.count)
+                                            if viaSkip > currPtr[range.upperBound] {
+                                                currPtr[range.upperBound] = viaSkip
+                                                skippedPtr[skipRow + k] = true
+                                                if range.upperBound > newMax { newMax = range.upperBound }
+                                            }
+                                        }
+                                    }
+                                    if newMax > highWater { highWater = newMax }
+                                    maxReachable = newMax
+                                    swap(&prevPtr, &currPtr)
                                 }
-                            }
-                        }
-                        current[j] = best
-                        moved[movedRow + j] = advanced
-                        if best > negInf { newMax = j }
-                    }
-                    if rangeCount > 0 {
-                        let skipRow = t * rangeCount
-                        for k in 0..<rangeCount {
-                            let range = ranges[k]
-                            if range.lowerBound > newMax { break }
-                            let start = current[range.lowerBound]
-                            guard start > negInf else { continue }
-                            let viaSkip = start - skipCostPerLetter * Float(range.count)
-                            if viaSkip > current[range.upperBound] {
-                                current[range.upperBound] = viaSkip
-                                skipped[skipRow + k] = true
-                                if range.upperBound > newMax { newMax = range.upperBound }
+                                finalScore = prevPtr[n]
                             }
                         }
                     }
-                    maxReachable = newMax
-                    swap(&previous, &current)
                 }
             }
         }
-        guard previous[n] > negInf else { return nil }
+        guard finalScore > negInf else { return nil }
         var tokenFrames = [Int](repeating: -1, count: n)
         var skippedLines: [Int] = []
         var j = n

@@ -1090,15 +1090,63 @@ final class TrendingArtistsService {
 
     /// Short-lived in-memory cache of pre-resolved streams for top Lookup/Artist/Album/Genre songs
     /// so tapping a song starts streaming in ~200ms without waiting for YouTube search + InnerTube resolution.
+    private static let prewarmTTLSeconds: TimeInterval = 3 * 3600
     @ObservationIgnored private var prewarmedStreamsByTrackKey: [String: (result: YouTubeResolvedResult, at: Date, pathGen: UInt64)] = [:]
     @ObservationIgnored private var prewarmTask: Task<Void, Never>?
+
+    private struct TrackUploadLRUEntry: Codable, Sendable {
+        let videoID: String
+        let durationSeconds: Double?
+        var lastUsedAt: TimeInterval
+    }
+
+    private static let trackUploadLRUDefaultsKey = "musicplayer.trending.trackUploadLRU.v1"
+    private static let trackUploadLRUCapacity = 500
+    @ObservationIgnored private var trackUploadLRU: [String: TrackUploadLRUEntry] = {
+        guard let data = UserDefaults.standard.data(forKey: "musicplayer.trending.trackUploadLRU.v1"),
+              let decoded = try? JSONDecoder().decode([String: TrackUploadLRUEntry].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }()
+
+    @MainActor
+    private func cachedUploadFromLRU(key: String, expectedDurationSeconds: Double?) -> (videoID: String, durationSeconds: Double?)? {
+        guard var entry = trackUploadLRU[key] else { return nil }
+        if Self.isWrongLength(entry.durationSeconds, expected: expectedDurationSeconds) {
+            return nil
+        }
+        entry.lastUsedAt = Date().timeIntervalSince1970
+        trackUploadLRU[key] = entry
+        return (entry.videoID, entry.durationSeconds)
+    }
+
+    @MainActor
+    private func storeUploadInLRU(key: String, videoID: String, durationSeconds: Double?) {
+        guard !key.isEmpty, !videoID.isEmpty else { return }
+        trackUploadLRU[key] = TrackUploadLRUEntry(
+            videoID: videoID,
+            durationSeconds: durationSeconds,
+            lastUsedAt: Date().timeIntervalSince1970
+        )
+        if trackUploadLRU.count > Self.trackUploadLRUCapacity {
+            let overflow = trackUploadLRU.count - Self.trackUploadLRUCapacity
+            let oldestKeys = trackUploadLRU.sorted { $0.value.lastUsedAt < $1.value.lastUsedAt }.prefix(overflow).map(\.key)
+            for k in oldestKeys {
+                trackUploadLRU.removeValue(forKey: k)
+            }
+        }
+        if let encoded = try? JSONEncoder().encode(trackUploadLRU) {
+            UserDefaults.standard.set(encoded, forKey: Self.trackUploadLRUDefaultsKey)
+        }
+    }
 
     private static func prewarmKey(title: String, artist: String) -> String {
         "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))"
     }
 
-    /// Speculatively pre-resolves metadata + signed stream URLs (~2 KB JSON each, zero audio bytes downloaded)
-    /// for the top 2 visible tracks so tapping them feels instant on 5G & Wi-Fi.
+    /// Speculatively pre-resolves metadata + signed stream URLs (~2 KB JSON each, zero audio bytes downloaded to disk)
+    /// for the top visible tracks concurrently (max 2 in flight) so tapping them feels instant on 5G & Wi-Fi.
     /// Automatically skipped on Low Data Mode or Low Power Mode.
     @MainActor
     func prewarmTopTracks(_ tracks: [(title: String, artist: String, durationSeconds: Double?)]) {
@@ -1114,13 +1162,17 @@ final class TrendingArtistsService {
             // Tiny debounce so rapid typing doesn't launch wasted lookups.
             try? await Task.sleep(nanoseconds: 250_000_000)
             guard !Task.isCancelled, let self else { return }
+
+            var workItems: [(index: Int, key: String, title: String, artist: String, durationSeconds: Double?)] = []
             for (index, track) in candidates.enumerated() {
-                guard !Task.isCancelled else { return }
                 let key = Self.prewarmKey(title: track.title, artist: track.artist)
                 if let existing = self.prewarmedStreamsByTrackKey[key],
                    existing.pathGen == currentGen,
-                   Date().timeIntervalSince(existing.at) < 15 * 60 {
-                    continue
+                   Date().timeIntervalSince(existing.at) < Self.prewarmTTLSeconds {
+                    let minRemaining = YouTubeStreamResolver.requiredRemainingSeconds(forDuration: existing.result.durationSeconds)
+                    if existing.result.streams.contains(where: { YouTubeStreamResolver.isStreamURLUnexpired($0.url, minRemainingSeconds: minRemaining) }) {
+                        continue
+                    }
                 }
                 // Skip if already downloaded offline (already 0ms).
                 let alreadyLocal = MediaManager.shared.findVerifiedLocalMatch(
@@ -1129,26 +1181,59 @@ final class TrendingArtistsService {
                     expectedDuration: Self.trustworthyExpectedTrackDuration(track.durationSeconds)
                 ) != nil
                 if alreadyLocal { continue }
+                workItems.append((index, key, track.title, track.artist, track.durationSeconds))
+            }
+            guard !workItems.isEmpty else { return }
 
-                if let resolved = await self.resolveFastTrackStream(
-                    title: track.title,
-                    artist: track.artist,
-                    isVideo: false,
-                    expectedDurationSeconds: track.durationSeconds
-                ), !Task.isCancelled {
-                    self.prewarmedStreamsByTrackKey[key] = (resolved, Date(), NetworkStatus.shared.pathGeneration)
-                    if index == 0,
-                       let first = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: false).first,
-                       !first.isHLS {
-                        await LocalMediaCacheProxy.prepareOpening(
-                            of: first.url,
-                            headers: first.customHeaders,
-                            bytes: JamSongs.openingBytes
+            let maxConcurrent = 2
+            await withTaskGroup(of: (Int, String, YouTubeResolvedResult?).self) { group in
+                var nextItem = 0
+                let initialCount = min(maxConcurrent, workItems.count)
+                while nextItem < initialCount {
+                    let item = workItems[nextItem]
+                    nextItem += 1
+                    group.addTask { @MainActor [weak self] in
+                        guard let self, !Task.isCancelled else { return (item.index, item.key, nil) }
+                        let resolved = await self.resolveFastTrackStream(
+                            title: item.title,
+                            artist: item.artist,
+                            isVideo: false,
+                            expectedDurationSeconds: item.durationSeconds
                         )
+                        return (item.index, item.key, resolved)
                     }
-                    if self.prewarmedStreamsByTrackKey.count > 24 {
-                        let oldest = self.prewarmedStreamsByTrackKey.min(by: { $0.value.at < $1.value.at })?.key
-                        if let oldest { self.prewarmedStreamsByTrackKey.removeValue(forKey: oldest) }
+                }
+
+                for await (index, key, resolved) in group {
+                    if !Task.isCancelled, let resolved {
+                        self.prewarmedStreamsByTrackKey[key] = (resolved, Date(), NetworkStatus.shared.pathGeneration)
+                        if index == 0,
+                           let first = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: false).first,
+                           !first.isHLS {
+                            await LocalMediaCacheProxy.prepareOpening(
+                                of: first.url,
+                                headers: first.customHeaders,
+                                bytes: JamSongs.openingBytes
+                            )
+                        }
+                        if self.prewarmedStreamsByTrackKey.count > 24 {
+                            let oldest = self.prewarmedStreamsByTrackKey.min(by: { $0.value.at < $1.value.at })?.key
+                            if let oldest { self.prewarmedStreamsByTrackKey.removeValue(forKey: oldest) }
+                        }
+                    }
+                    if nextItem < workItems.count, !Task.isCancelled {
+                        let item = workItems[nextItem]
+                        nextItem += 1
+                        group.addTask { @MainActor [weak self] in
+                            guard let self, !Task.isCancelled else { return (item.index, item.key, nil) }
+                            let resolved = await self.resolveFastTrackStream(
+                                title: item.title,
+                                artist: item.artist,
+                                isVideo: false,
+                                expectedDurationSeconds: item.durationSeconds
+                            )
+                            return (item.index, item.key, resolved)
+                        }
                     }
                 }
             }
@@ -1158,11 +1243,15 @@ final class TrendingArtistsService {
     /// A prewarmed stream address that is still good on this network, left in place for a later tap.
     @MainActor
     private func freshPrewarmedStream(title: String, artist: String) -> YouTubeResolvedResult? {
-        guard let cached = prewarmedStreamsByTrackKey[Self.prewarmKey(title: title, artist: artist)],
+        let key = Self.prewarmKey(title: title, artist: artist)
+        guard let cached = prewarmedStreamsByTrackKey[key],
               cached.pathGen == NetworkStatus.shared.pathGeneration,
-              Date().timeIntervalSince(cached.at) < 15 * 60,
-              !cached.result.streams.isEmpty,
-              cached.result.streams.allSatisfy({ YouTubeStreamResolver.isStreamURLUnexpired($0.url) }) else {
+              Date().timeIntervalSince(cached.at) < Self.prewarmTTLSeconds,
+              !cached.result.streams.isEmpty else {
+            return nil
+        }
+        let minRemaining = YouTubeStreamResolver.requiredRemainingSeconds(forDuration: cached.result.durationSeconds)
+        guard cached.result.streams.allSatisfy({ YouTubeStreamResolver.isStreamURLUnexpired($0.url, minRemainingSeconds: minRemaining) }) else {
             return nil
         }
         return cached.result
@@ -1186,7 +1275,7 @@ final class TrendingArtistsService {
         return found > expected * 1.45 || found > expected + 120 || found < expected * 0.65
     }
 
-    /// The YouTube upload that a tap on a song plays, found with Official Audio lookup and YouTube search in parallel.
+    /// The YouTube upload that a tap on a song plays, found via persistent LRU or Official Audio lookup + YouTube search in parallel.
     @MainActor
     func findAudioUpload(
         title: String,
@@ -1194,6 +1283,10 @@ final class TrendingArtistsService {
         expectedDurationSeconds: Double?
     ) async -> (videoID: String, durationSeconds: Double?)? {
         let safeExpectedDuration = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
+        let lruKey = Self.prewarmKey(title: title, artist: artist)
+        if let cached = cachedUploadFromLRU(key: lruKey, expectedDurationSeconds: safeExpectedDuration) {
+            return cached
+        }
         let (official, ytHits) = await Self.officialFirst(
             official: { () -> (videoID: String, durationSeconds: Double?)? in
                 guard AppSettings.prefersOfficialAudio,
@@ -1224,7 +1317,11 @@ final class TrendingArtistsService {
                 chosenDuration = best.durationSeconds
             }
         }
-        return chosenVideoID.map { ($0, chosenDuration) }
+        if let chosenVideoID {
+            storeUploadInLRU(key: lruKey, videoID: chosenVideoID, durationSeconds: chosenDuration)
+            return (chosenVideoID, chosenDuration)
+        }
+        return nil
     }
 
     /// Resolves a track as fast as possible by running Official Audio lookup and YouTube search in parallel.
@@ -1307,22 +1404,31 @@ final class TrendingArtistsService {
         let cacheKey = Self.prewarmKey(title: title, artist: artist)
         if let exactUpload {
             found = await LookupOtherResultsService.resolveStreams(for: exactUpload)
-        } else if !isVideo,
-           let cached = prewarmedStreamsByTrackKey.removeValue(forKey: cacheKey),
-           cached.pathGen == NetworkStatus.shared.pathGeneration,
-           Date().timeIntervalSince(cached.at) < 15 * 60 {
-            let liveStreams = cached.result.streams.filter { YouTubeStreamResolver.isStreamURLUnexpired($0.url) }
-            if !liveStreams.isEmpty {
-                found = YouTubeResolvedResult(
-                    videoID: cached.result.videoID,
-                    title: cached.result.title,
-                    author: cached.result.author,
-                    durationSeconds: cached.result.durationSeconds,
-                    streams: liveStreams,
-                    errorReason: cached.result.errorReason,
-                    shortDescription: cached.result.shortDescription,
-                    channelID: cached.result.channelID
-                )
+        } else if !isVideo, let cached = prewarmedStreamsByTrackKey[cacheKey] {
+            let minRemaining = YouTubeStreamResolver.requiredRemainingSeconds(
+                forDuration: cached.result.durationSeconds ?? expectedDurationSeconds
+            )
+            if cached.pathGen == NetworkStatus.shared.pathGeneration,
+               Date().timeIntervalSince(cached.at) < Self.prewarmTTLSeconds {
+                let liveStreams = cached.result.streams.filter {
+                    YouTubeStreamResolver.isStreamURLUnexpired($0.url, minRemainingSeconds: minRemaining)
+                }
+                if !liveStreams.isEmpty {
+                    found = YouTubeResolvedResult(
+                        videoID: cached.result.videoID,
+                        title: cached.result.title,
+                        author: cached.result.author,
+                        durationSeconds: cached.result.durationSeconds,
+                        streams: liveStreams,
+                        errorReason: cached.result.errorReason,
+                        shortDescription: cached.result.shortDescription,
+                        channelID: cached.result.channelID
+                    )
+                } else {
+                    prewarmedStreamsByTrackKey.removeValue(forKey: cacheKey)
+                }
+            } else {
+                prewarmedStreamsByTrackKey.removeValue(forKey: cacheKey)
             }
         }
         if found == nil, exactUpload == nil {

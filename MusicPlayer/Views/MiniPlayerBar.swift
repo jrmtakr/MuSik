@@ -19,9 +19,17 @@ struct MiniPlayerBar: View {
     }
 
     @GestureState private var dragState = DragState()
+    @State private var lockedDragDirection: DragDirection = .none
+    @State private var barWidth: CGFloat = 0
     @State private var swipeOffsetX: CGFloat = 0
     @State private var isDismissing = false
     @State private var dismissWorkItem: DispatchWorkItem?
+
+    private func isInTrailingControlsArea(_ startLocation: CGPoint) -> Bool {
+        guard barWidth > 0 else { return false }
+        let trailingControlsWidth: CGFloat = onQueueTap != nil ? 144 : 100
+        return startLocation.x >= (barWidth - trailingControlsWidth)
+    }
 
     private var effectiveOffsetX: CGFloat {
         isDismissing ? swipeOffsetX : dragState.offsetX
@@ -34,6 +42,7 @@ struct MiniPlayerBar: View {
     private func cancelPendingDismiss() {
         dismissWorkItem?.cancel()
         dismissWorkItem = nil
+        lockedDragDirection = .none
         swipeOffsetX = 0
         isDismissing = false
     }
@@ -148,6 +157,15 @@ struct MiniPlayerBar: View {
                 .padding(.vertical, 10)
             }
             .background(.ultraThinMaterial)
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { barWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { _, newWidth in
+                            barWidth = newWidth
+                        }
+                }
+            )
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -167,7 +185,7 @@ struct MiniPlayerBar: View {
             .simultaneousGesture(
                 DragGesture(minimumDistance: 16, coordinateSpace: .local)
                     .updating($dragState) { value, state, _ in
-                        guard !isDismissing else { return }
+                        guard !isDismissing, !isInTrailingControlsArea(value.startLocation) else { return }
                         let dx = value.translation.width
                         let dy = value.translation.height
 
@@ -191,26 +209,44 @@ struct MiniPlayerBar: View {
                             state.offsetY = 0
                         }
                     }
-                    .onEnded { value in
+                    .onChanged { value in
                         guard !isDismissing else { return }
+                        if isInTrailingControlsArea(value.startLocation) {
+                            lockedDragDirection = .none
+                            return
+                        }
+                        if lockedDragDirection == .none {
+                            let dx = value.translation.width
+                            let dy = value.translation.height
+                            if abs(dx) > abs(dy) * 1.15 {
+                                lockedDragDirection = .horizontal
+                            } else if abs(dy) > abs(dx), dy < 0 {
+                                lockedDragDirection = .verticalUp
+                            }
+                        }
+                    }
+                    .onEnded { value in
+                        let direction = lockedDragDirection
+                        lockedDragDirection = .none
+                        guard !isDismissing, !isInTrailingControlsArea(value.startLocation) else { return }
                         let dx = value.translation.width
                         let dy = value.translation.height
                         let predictedX = value.predictedEndTranslation.width
                         let predictedY = value.predictedEndTranslation.height
 
-                        let isHorizontal = abs(dx) > abs(dy) * 1.15
-                        let isVertical = abs(dy) > abs(dx)
-
-                        if isHorizontal {
-                            if abs(dx) > 90 || abs(predictedX) > 150 {
+                        switch direction {
+                        case .horizontal:
+                            if abs(dx) > 90 || (abs(dx) > 40 && abs(predictedX) > 250) {
                                 swipeOffsetX = dx
                                 dismissMiniPlayer(direction: dx != 0 ? dx : predictedX, itemPath: item.relativePath)
                             }
-                        } else if isVertical {
+                        case .verticalUp:
                             if dy < -24 || (dy < 0 && predictedY < -40) {
                                 AppHaptics.light()
                                 onExpand()
                             }
+                        case .none:
+                            break
                         }
                     }
             )

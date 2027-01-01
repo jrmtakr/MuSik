@@ -501,6 +501,7 @@ final class GroupPlaylistService {
     @ObservationIgnored private let deviceSenderID: String
     @ObservationIgnored private var groupPlayGeneration: UInt64 = 0
     @ObservationIgnored private var shuffleBag = ShuffleBag()
+    @ObservationIgnored private var stepPlaybackTask: Task<Void, Never>?
     @ObservationIgnored private var nextTrackPrewarmTask: Task<Void, Never>?
     @ObservationIgnored private var networkObserver: NSObjectProtocol?
     @ObservationIgnored private var leftGroupCodes: Set<String> = []
@@ -824,9 +825,12 @@ final class GroupPlaylistService {
     }
 
     func clearActiveGroupPlaybackState() {
+        groupPlayGeneration &+= 1
         activeGroupID = nil
         activeGroupTrackID = nil
         shuffleBag.reset()
+        stepPlaybackTask?.cancel()
+        stepPlaybackTask = nil
         nextTrackPrewarmTask?.cancel()
         nextTrackPrewarmTask = nil
     }
@@ -1835,6 +1839,7 @@ final class GroupPlaylistService {
         isAutoAdvance: Bool = false
     ) async -> Bool {
         var playGen: UInt64 = 0
+        let startIntentGen = MediaManager.shared.playbackIntentGeneration
         if !saveOfflineOnly {
             groupPlayGeneration &+= 1
             playGen = groupPlayGeneration
@@ -1854,6 +1859,15 @@ final class GroupPlaylistService {
                 guard let self else { return false }
                 return self.stepGroupPlayback(offset: -1, downloader: downloader, isManualSkip: true)
             }
+        }
+
+        func isStillValidPlayback() -> Bool {
+            saveOfflineOnly || (
+                groupPlayGeneration == playGen &&
+                activeGroupID == groupID &&
+                MediaManager.shared.playbackIntentGeneration == startIntentGen &&
+                !Task.isCancelled
+            )
         }
 
         if let localMatch = matchingLocalItem(for: track) {
@@ -1881,7 +1895,7 @@ final class GroupPlaylistService {
                 artist: track.artist,
                 expectedDurationSeconds: safeExpectedDur
             )
-            if !saveOfflineOnly && (groupPlayGeneration != playGen || Task.isCancelled) { return false }
+            guard isStillValidPlayback() else { return false }
             if let videoID,
                let idx = groups.firstIndex(where: { $0.id == groupID }),
                let tIdx = groups[idx].tracks.firstIndex(where: { $0.id == track.id }) {
@@ -1890,7 +1904,7 @@ final class GroupPlaylistService {
             }
         }
 
-        if !saveOfflineOnly && (groupPlayGeneration != playGen || Task.isCancelled) { return false }
+        guard isStillValidPlayback() else { return false }
         if let vid = videoID, !vid.isEmpty,
            let localByVID = MediaManager.shared.existingMediaItem(forVideoID: vid) {
             if saveOfflineOnly { return true }
@@ -1902,22 +1916,25 @@ final class GroupPlaylistService {
             return started
         }
         guard let vid = videoID,
-              let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)"),
-              let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
-                  for: watchURL,
-                  videoID: vid,
-                  titleHint: track.title,
-                  authorHint: track.artist,
-                  durationHint: safeExpectedDur
-              ),
-              !resolved.streams.isEmpty else {
+              let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)") else {
+            MediaManager.shared.errorMessage = "Could not load stream for \"\(track.title)\"."
+            return false
+        }
+        let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+            for: watchURL,
+            videoID: vid,
+            titleHint: track.title,
+            authorHint: track.artist,
+            durationHint: safeExpectedDur
+        )
+        guard isStillValidPlayback() else { return false }
+        guard let resolved, !resolved.streams.isEmpty else {
             MediaManager.shared.errorMessage = "Could not load stream for \"\(track.title)\"."
             return false
         }
 
-        if !saveOfflineOnly {
-            guard groupPlayGeneration == playGen, !Task.isCancelled else { return false }
-            if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
+        if !saveOfflineOnly && isAutoAdvance && MediaManager.shared.isUserPaused {
+            return false
         }
 
         let orderedRemote = DiscoverQueueService.prioritizedPlayableStreams(
@@ -1960,19 +1977,24 @@ final class GroupPlaylistService {
                     isVerifiedCatalogMetadata: !track.artist.isEmpty
                 )
             }
-            if !saveOfflineOnly, let savedItem = localOrSaved {
-                guard groupPlayGeneration == playGen, !Task.isCancelled else { return false }
-                if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
-                let started = MediaManager.shared.play(savedItem, inPlaylist: nil, keepExternalQueue: true)
-                if started {
-                    prewarmNextGroupTrack(after: track.id, in: groupID)
+            if !saveOfflineOnly {
+                guard isStillValidPlayback() else { return false }
+                if let savedItem = localOrSaved {
+                    if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
+                    let started = MediaManager.shared.play(savedItem, inPlaylist: nil, keepExternalQueue: true)
+                    if started {
+                        prewarmNextGroupTrack(after: track.id, in: groupID)
+                    }
+                    return started
                 }
-                return started
             }
             if saveOfflineOnly {
                 return localOrSaved != nil
             }
         }
+
+        guard isStillValidPlayback() else { return false }
+        if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
 
         let primaryRemote = orderedRemote.first ?? taggedPrimary
         let remoteFallbacks = orderedRemote.dropFirst().map {
@@ -2028,37 +2050,57 @@ final class GroupPlaylistService {
         return true
     }
 
-    private func peekNextTrack(after trackID: UUID, in group: GroupPlaylist) -> GroupPlaylistTrack? {
+    private func peekUpcomingTracks(after trackID: UUID, in group: GroupPlaylist, limit: Int) -> [GroupPlaylistTrack] {
         let tracks = orderedTracks(for: group)
-        guard tracks.count > 1 else { return nil }
+        guard tracks.count > 1, limit > 0 else { return [] }
         let media = MediaManager.shared
+        var results: [GroupPlaylistTrack] = []
+        var seenIDs: Set<UUID> = [trackID]
+
         if media.isShuffleEnabled {
             var bagCopy = shuffleBag
             let queueIDs = tracks.map(\.id.uuidString)
             let allowNewCycle = media.repeatMode != .off
-            guard let nextID = bagCopy.next(
-                queue: queueIDs,
-                current: trackID.uuidString,
-                contextKey: group.id.uuidString,
-                consume: false,
-                allowNewCycle: allowNewCycle
-            ) else {
-                return nil
+            var cursorID = trackID.uuidString
+            for _ in 0..<limit {
+                guard let nextID = bagCopy.next(
+                    queue: queueIDs,
+                    current: cursorID,
+                    contextKey: group.id.uuidString,
+                    consume: true,
+                    allowNewCycle: allowNewCycle
+                ), let matched = tracks.first(where: { $0.id.uuidString == nextID }) else {
+                    break
+                }
+                if seenIDs.insert(matched.id).inserted {
+                    results.append(matched)
+                }
+                cursorID = nextID
             }
-            return tracks.first(where: { $0.id.uuidString == nextID })
+            return results
         }
-        guard let currentIdx = tracks.firstIndex(where: { $0.id == trackID }) else { return nil }
-        if currentIdx + 1 >= tracks.count && media.repeatMode == .off {
-            return nil
+
+        guard let currentIdx = tracks.firstIndex(where: { $0.id == trackID }) else { return [] }
+        for step in 1...limit {
+            if currentIdx + step >= tracks.count && media.repeatMode == .off {
+                break
+            }
+            let candidate = tracks[(currentIdx + step) % tracks.count]
+            if seenIDs.insert(candidate.id).inserted {
+                results.append(candidate)
+            }
         }
-        return tracks[(currentIdx + 1) % tracks.count]
+        return results
     }
 
     private func prewarmNextGroupTrack(after currentTrackID: UUID, in groupID: UUID) {
         nextTrackPrewarmTask?.cancel()
-        guard let group = groups.first(where: { $0.id == groupID }),
-              let nextTrack = peekNextTrack(after: currentTrackID, in: group),
-              matchingLocalItem(for: nextTrack) == nil else {
+        guard let group = groups.first(where: { $0.id == groupID }) else {
+            return
+        }
+        let upcoming = peekUpcomingTracks(after: currentTrackID, in: group, limit: 2)
+            .filter { matchingLocalItem(for: $0) == nil }
+        guard !upcoming.isEmpty else {
             return
         }
         let info = ProcessInfo.processInfo
@@ -2067,60 +2109,67 @@ final class GroupPlaylistService {
         nextTrackPrewarmTask = Task { [weak self] in
             guard let self else { return }
             let pathGenBefore = NetworkStatus.shared.pathGeneration
-            let safeDur = TrendingArtistsService.trustworthyExpectedTrackDuration(nextTrack.durationSeconds)
-            var videoID = nextTrack.youtubeVideoID
-            if (videoID ?? "").isEmpty {
-                videoID = await PlaylistURLImporter.findBestYouTubeVideoID(
-                    title: nextTrack.title,
-                    artist: nextTrack.artist,
-                    expectedDurationSeconds: safeDur
-                )
-                guard !Task.isCancelled else { return }
-                if let vid = videoID, !vid.isEmpty,
-                   let gIdx = self.groups.firstIndex(where: { $0.id == groupID }),
-                   let tIdx = self.groups[gIdx].tracks.firstIndex(where: { $0.id == nextTrack.id }) {
-                    self.groups[gIdx].tracks[tIdx].youtubeVideoID = vid
-                    if (self.groups[gIdx].tracks[tIdx].artworkURLString ?? "").isEmpty {
-                        self.groups[gIdx].tracks[tIdx].artworkURLString = "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+            await withTaskGroup(of: Void.self) { taskGroup in
+                for (offset, nextTrack) in upcoming.enumerated() {
+                    taskGroup.addTask { @MainActor [weak self] in
+                        guard let self, !Task.isCancelled else { return }
+                        let safeDur = TrendingArtistsService.trustworthyExpectedTrackDuration(nextTrack.durationSeconds)
+                        var videoID = nextTrack.youtubeVideoID
+                        if (videoID ?? "").isEmpty {
+                            videoID = await PlaylistURLImporter.findBestYouTubeVideoID(
+                                title: nextTrack.title,
+                                artist: nextTrack.artist,
+                                expectedDurationSeconds: safeDur
+                            )
+                            guard !Task.isCancelled else { return }
+                            if let vid = videoID, !vid.isEmpty,
+                               let gIdx = self.groups.firstIndex(where: { $0.id == groupID }),
+                               let tIdx = self.groups[gIdx].tracks.firstIndex(where: { $0.id == nextTrack.id }) {
+                                self.groups[gIdx].tracks[tIdx].youtubeVideoID = vid
+                                if (self.groups[gIdx].tracks[tIdx].artworkURLString ?? "").isEmpty {
+                                    self.groups[gIdx].tracks[tIdx].artworkURLString = "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+                                }
+                                self.saveGroups()
+                            }
+                        }
+                        guard !Task.isCancelled,
+                              let vid = videoID, !vid.isEmpty,
+                              MediaManager.shared.existingMediaItem(forVideoID: vid) == nil,
+                              let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)") else {
+                            return
+                        }
+                        guard let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                            for: watchURL,
+                            videoID: vid,
+                            titleHint: nextTrack.title,
+                            authorHint: nextTrack.artist,
+                            durationHint: safeDur,
+                            preferAudio: true
+                        ), !resolved.streams.isEmpty else {
+                            return
+                        }
+                        guard !Task.isCancelled,
+                              NetworkStatus.shared.pathGeneration == pathGenBefore,
+                              !NetworkStatus.shared.isConstrained else {
+                            return
+                        }
+                        let audioStreams = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: false)
+                        if let nextAudio = audioStreams.first(where: {
+                            LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(
+                                url: $0.url,
+                                isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false),
+                                isHLS: $0.isHLS
+                            )
+                        }) {
+                            await LocalMediaCacheProxy.prepareOpening(
+                                of: nextAudio.url,
+                                headers: nextAudio.customHeaders,
+                                bytes: JamSongs.openingBytes,
+                                imminent: offset == 0
+                            )
+                        }
                     }
-                    self.saveGroups()
                 }
-            }
-            guard !Task.isCancelled,
-                  let vid = videoID, !vid.isEmpty,
-                  MediaManager.shared.existingMediaItem(forVideoID: vid) == nil,
-                  let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)") else {
-                return
-            }
-            guard let resolved = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
-                for: watchURL,
-                videoID: vid,
-                titleHint: nextTrack.title,
-                authorHint: nextTrack.artist,
-                durationHint: safeDur,
-                preferAudio: true
-            ), !resolved.streams.isEmpty else {
-                return
-            }
-            guard !Task.isCancelled,
-                  NetworkStatus.shared.pathGeneration == pathGenBefore,
-                  !NetworkStatus.shared.isConstrained else {
-                return
-            }
-            let audioStreams = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: false)
-            if let nextAudio = audioStreams.first(where: {
-                LocalMediaCacheProxy.isCacheableAudioPrefetchCandidate(
-                    url: $0.url,
-                    isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false),
-                    isHLS: $0.isHLS
-                )
-            }) {
-                await LocalMediaCacheProxy.prepareOpening(
-                    of: nextAudio.url,
-                    headers: nextAudio.customHeaders,
-                    bytes: JamSongs.openingBytes,
-                    imminent: true
-                )
             }
         }
     }
@@ -2175,8 +2224,17 @@ final class GroupPlaylistService {
             nextTrack = tracks[nextIdx]
         }
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
+        activeGroupTrackID = nextTrack.id
+        stepPlaybackTask?.cancel()
+        let genBeforeStep = groupPlayGeneration
+        let expectedGen = genBeforeStep &+ 1
+        let startIntentGen = media.playbackIntentGeneration
+
+        stepPlaybackTask = Task { @MainActor [weak self] in
+            guard let self,
+                  !Task.isCancelled,
+                  self.groupPlayGeneration == genBeforeStep,
+                  self.activeGroupID == gid else { return }
             let ok = await self.playTrack(
                 nextTrack,
                 in: gid,
@@ -2184,7 +2242,11 @@ final class GroupPlaylistService {
                 saveOfflineOnly: false,
                 isAutoAdvance: !isManualSkip && !media.isUserPaused
             )
-            if !ok && !MediaManager.shared.isUserPaused {
+            if !ok,
+               !Task.isCancelled,
+               self.groupPlayGeneration == expectedGen,
+               MediaManager.shared.playbackIntentGeneration == startIntentGen,
+               !MediaManager.shared.isUserPaused {
                 MediaManager.shared.pause()
             }
         }

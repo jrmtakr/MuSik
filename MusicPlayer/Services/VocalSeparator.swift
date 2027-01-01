@@ -340,11 +340,19 @@ actor VocalSeparator {
     /// which made a 5-minute song look too long to separate or time. Only a length over the limit is checked, by
     /// reading the file through.
     nonisolated static func songSeconds(of url: URL) async -> Double {
-        let asset = AVURLAsset(url: url)
-        guard let claimed = try? await asset.load(.duration).seconds, claimed.isFinite, claimed > 0 else { return 0 }
-        guard claimed > maxSeparatedSeconds, claimed <= maxSeparatedSeconds * 2.1 else { return claimed }
         let key = cacheKey(for: url)
         if let key, let known = measured.withLock({ $0[key] }) { return known }
+        let asset = AVURLAsset(url: url)
+        guard let claimed = try? await asset.load(.duration).seconds, claimed.isFinite, claimed > 0 else { return 0 }
+        guard claimed > maxSeparatedSeconds, claimed <= maxSeparatedSeconds * 2.1 else {
+            if let key {
+                measured.withLock { dict in
+                    if dict.count >= 256 { dict.removeAll(keepingCapacity: true) }
+                    dict[key] = claimed
+                }
+            }
+            return claimed
+        }
         guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
               let reader = try? AVAssetReader(asset: asset) else { return claimed }
         let rate = 8_000.0
@@ -361,21 +369,32 @@ actor VocalSeparator {
         while let buffer = output.copyNextSampleBuffer() { frames += CMSampleBufferGetNumSamples(buffer) }
         guard reader.status == .completed, frames > 0 else { return claimed }
         let real = min(claimed, Double(frames) / rate)
-        if let key { measured.withLock { $0[key] = real } }
+        if let key {
+            measured.withLock { dict in
+                if dict.count >= 256 { dict.removeAll(keepingCapacity: true) }
+                dict[key] = real
+            }
+        }
         return real
     }
 
     /// Returns already-cached 16 kHz mono vocals for `fileURL` without starting a new separation.
     func cachedVocals16k(for fileURL: URL) -> [Float]? {
-        guard let key = Self.cacheKey(for: fileURL), let cached = recentVocals[key] else { return nil }
+        guard let key = Self.cacheKey(for: fileURL), let cached = recentVocals[key], cached.isWholeSong else { return nil }
         recentVocals[key]?.usedAt = Date()
         return cached.vocals
     }
 
     /// The vocals of `fileURL` (first `maxSeconds`), mono at 16 kHz for the speech model, or nil if separation
     /// isn't available. Pass `cacheKeyURL` when `fileURL` is a temporary transcoded copy (e.g. `.webm` → `.m4a`)
-    /// so Whisper and ForcedAligner share the same cached separation.
-    func vocals16k(from fileURL: URL, maxSeconds: Double, cacheKeyURL: URL? = nil) async -> [Float]? {
+    /// so Whisper and ForcedAligner share the same cached separation. Pass `capToMaxSeconds: true` for short
+    /// ID-only callers so they don't separate the whole song.
+    func vocals16k(
+        from fileURL: URL,
+        maxSeconds: Double,
+        cacheKeyURL: URL? = nil,
+        capToMaxSeconds: Bool = false
+    ) async -> [Float]? {
         guard AppSettings.isLyricAnalysisEnabled else { return nil }
         guard !Task.isCancelled else { return nil }
         guard let model = await loadedModel() else { return nil }
@@ -384,11 +403,24 @@ actor VocalSeparator {
         guard duration > 0 else { return nil }
         let wanted = max(0, Int(maxSeconds * 16_000))
         // A song is listened to several times (identifying it, checking lyrics, timing words), often at once. Separate
-        // the whole song a single time and hand every caller the part it asked for.
+        // the whole song a single time and hand every caller the part it asked for, unless a short caller explicitly
+        // opts into `capToMaxSeconds`.
         if duration <= Self.maxSeparatedSeconds, let key = Self.cacheKey(for: cacheKeyURL ?? fileURL) {
-            if let cached = recentVocals[key] {
+            if let cached = recentVocals[key], cached.isWholeSong || cached.vocals.count >= wanted {
                 recentVocals[key]?.usedAt = Date()
-                return Array(cached.vocals.prefix(wanted))
+                return wanted >= cached.vocals.count ? cached.vocals : Array(cached.vocals.prefix(wanted))
+            }
+            if capToMaxSeconds, maxSeconds < duration, inFlight[key] == nil {
+                guard let partial = await separateNow(fileURL: fileURL, maxSeconds: maxSeconds, model: model) else {
+                    return nil
+                }
+                if recentVocals[key] == nil {
+                    if recentVocals.count >= 2, let oldest = recentVocals.min(by: { $0.value.usedAt < $1.value.usedAt })?.key {
+                        recentVocals[oldest] = nil
+                    }
+                    recentVocals[key] = (partial, false, Date())
+                }
+                return wanted >= partial.count ? partial : Array(partial.prefix(wanted))
             }
             let entry: (task: Task<[Float]?, Never>, refCount: Int)
             if var running = inFlight[key] {
@@ -409,13 +441,14 @@ actor VocalSeparator {
                 decrementInFlight(key: key, cancelIfZero: false)
             }
             guard !Task.isCancelled, let vocals else { return nil }
-            if recentVocals[key] == nil {
-                if recentVocals.count >= 2, let oldest = recentVocals.min(by: { $0.value.usedAt < $1.value.usedAt })?.key {
+            if recentVocals[key]?.isWholeSong != true {
+                if recentVocals[key] == nil, recentVocals.count >= 2,
+                   let oldest = recentVocals.min(by: { $0.value.usedAt < $1.value.usedAt })?.key {
                     recentVocals[oldest] = nil
                 }
-                recentVocals[key] = (vocals, Date())
+                recentVocals[key] = (vocals, true, Date())
             }
-            return Array(vocals.prefix(wanted))
+            return wanted >= vocals.count ? vocals : Array(vocals.prefix(wanted))
         }
         guard min(duration, maxSeconds) <= Self.maxSeparatedSeconds else { return nil }
         return await separateNow(fileURL: fileURL, maxSeconds: maxSeconds, model: model)
@@ -433,7 +466,7 @@ actor VocalSeparator {
     }
 
     /// Separated vocals of the most recent songs (16 kHz mono, ~15 MB each), kept in memory only.
-    private var recentVocals: [String: (vocals: [Float], usedAt: Date)] = [:]
+    private var recentVocals: [String: (vocals: [Float], isWholeSong: Bool, usedAt: Date)] = [:]
     private var inFlight: [String: (task: Task<[Float]?, Never>, refCount: Int)] = [:]
 
     static func cacheKey(for url: URL) -> String? {
@@ -489,6 +522,8 @@ actor VocalSeparator {
     }
 
     /// The chunking and packing, with the model passed in so it can be tested with a stand-in.
+    /// Pipelines CPU STFT (chunk c+1) and CPU iSTFT (chunk c-1) concurrently with ANE `predict` (chunk c),
+    /// and skips silent/near-silent chunks via an RMS gate before CoreML inference.
     static func separate(
         left: [Float],
         right: [Float],
@@ -505,96 +540,218 @@ actor VocalSeparator {
         let gain: Float = peak > 1e-6 ? 1 / peak : 1
 
         let chunks = chunkCount(forLength: length)
-        var segL = [Float](repeating: 0, count: chunkSize)
-        var segR = [Float](repeating: 0, count: chunkSize)
-        // Chunk c covers song samples [c·generated − trim, c·generated − trim + chunkSize); outside the song is silence.
-        func fillSegment(_ source: [Float], start: Int, into seg: inout [Float]) {
-            var zero: Float = 0
-            vDSP_vfill(&zero, &seg, 1, vDSP_Length(chunkSize))
-            let from = max(0, start)
-            let to = min(length, start + chunkSize)
-            let count = to - from
-            guard count > 0 else { return }
-            var g = gain
-            source.withUnsafeBufferPointer { src in
-                seg.withUnsafeMutableBufferPointer { dst in
-                    vDSP_vsmul(src.baseAddress! + from, 1, &g, dst.baseAddress! + (from - start), 1, vDSP_Length(count))
+        let planeCount = dimF * dimT
+        guard let input0 = try? MLMultiArray(shape: [1, 4, NSNumber(value: dimF), NSNumber(value: dimT)], dataType: .float16),
+              let input1 = try? MLMultiArray(shape: [1, 4, NSNumber(value: dimF), NSNumber(value: dimT)], dataType: .float16) else {
+            return nil
+        }
+
+        enum ChunkPrep {
+            case failed
+            case silent
+            case ready
+        }
+
+        final class STFTState: @unchecked Sendable {
+            let left: [Float]
+            let right: [Float]
+            let length: Int
+            let gain: Float
+            let spectrogram: MDXSpectrogram
+            let inputs: [MLMultiArray]
+            var segL: [Float]
+            var segR: [Float]
+            var planes: [Float]
+            var results: [ChunkPrep] = [.failed, .failed]
+
+            init(left: [Float], right: [Float], length: Int, gain: Float, spectrogram: MDXSpectrogram, inputs: [MLMultiArray]) {
+                self.left = left
+                self.right = right
+                self.length = length
+                self.gain = gain
+                self.spectrogram = spectrogram
+                self.inputs = inputs
+                self.segL = [Float](repeating: 0, count: VocalSeparator.chunkSize)
+                self.segR = [Float](repeating: 0, count: VocalSeparator.chunkSize)
+                self.planes = [Float](repeating: 0, count: 4 * VocalSeparator.dimF * VocalSeparator.dimT)
+            }
+
+            func fillSegment(_ source: [Float], start: Int, into seg: inout [Float]) {
+                var zero: Float = 0
+                vDSP_vfill(&zero, &seg, 1, vDSP_Length(VocalSeparator.chunkSize))
+                let from = max(0, start)
+                let to = min(length, start + VocalSeparator.chunkSize)
+                let count = to - from
+                guard count > 0 else { return }
+                var g = gain
+                source.withUnsafeBufferPointer { src in
+                    seg.withUnsafeMutableBufferPointer { dst in
+                        vDSP_vsmul(src.baseAddress! + from, 1, &g, dst.baseAddress! + (from - start), 1, vDSP_Length(count))
+                    }
+                }
+            }
+
+            func prepareChunk(_ c: Int) {
+                let slot = c & 1
+                let planeCount = VocalSeparator.dimF * VocalSeparator.dimT
+                results[slot] = autoreleasepool { () -> ChunkPrep in
+                    let start = c * VocalSeparator.generatedPerChunk - VocalSeparator.trim
+                    fillSegment(left, start: start, into: &segL)
+                    fillSegment(right, start: start, into: &segR)
+                    // Cheap RMS silence gate (-60 dB relative to track peak) skips silent intros/outros before STFT + CoreML.
+                    var msL: Float = 0
+                    var msR: Float = 0
+                    vDSP_measqv(segL, 1, &msL, vDSP_Length(VocalSeparator.chunkSize))
+                    vDSP_measqv(segR, 1, &msR, vDSP_Length(VocalSeparator.chunkSize))
+                    if max(msL, msR) < 1e-6 {
+                        return .silent
+                    }
+                    let specL = spectrogram.stft(segL)
+                    let specR = spectrogram.stft(segR)
+                    guard specL.frames == VocalSeparator.dimT, specR.frames == VocalSeparator.dimT else {
+                        return .failed
+                    }
+                    // Planes [L_re, L_im, R_re, R_im], each [bin][frame]; the Nyquist bin is dropped.
+                    for (plane, source) in [specL.re, specL.im, specR.re, specR.im].enumerated() {
+                        source.withUnsafeBufferPointer { sp in
+                            planes.withUnsafeMutableBufferPointer { pp in
+                                (pp.baseAddress! + plane * planeCount).update(from: sp.baseAddress!, count: planeCount)
+                            }
+                        }
+                    }
+                    return VocalSeparator.writeFloat16(planes, into: inputs[slot]) ? .ready : .failed
                 }
             }
         }
 
-        var vocals: [Float] = []
-        vocals.reserveCapacity(chunks * generatedPerChunk)
-        let planeCount = dimF * dimT
-        guard let input = try? MLMultiArray(shape: [1, 4, NSNumber(value: dimF), NSNumber(value: dimT)], dataType: .float16) else {
-            return nil
-        }
-        var planes = [Float](repeating: 0, count: 4 * planeCount)
-        let bins = spectrogram.bins
-        var monoRe = [Float](repeating: 0, count: bins * dimT)
-        var monoIm = [Float](repeating: 0, count: bins * dimT)
-        var badValues = 0
-        var totalValues = 0
-        var invGain = 1 / gain
-        var halfScale: Float = 0.5
-        for c in 0..<chunks {
-            if Task.isCancelled { return nil }
-            let chunkOK = autoreleasepool { () -> Bool in
-                let start = c * generatedPerChunk - trim
-                fillSegment(left, start: start, into: &segL)
-                fillSegment(right, start: start, into: &segR)
-                let specL = spectrogram.stft(segL)
-                let specR = spectrogram.stft(segR)
-                guard specL.frames == dimT, specR.frames == dimT else { return false }
-                // Planes [L_re, L_im, R_re, R_im], each [bin][frame]; the Nyquist bin is dropped.
-                for (plane, source) in [specL.re, specL.im, specR.re, specR.im].enumerated() {
-                    source.withUnsafeBufferPointer { sp in
-                        planes.withUnsafeMutableBufferPointer { pp in
-                            (pp.baseAddress! + plane * planeCount).update(from: sp.baseAddress!, count: planeCount)
+        final class ISTFTState: @unchecked Sendable {
+            let spectrogram: MDXSpectrogram
+            let bins: Int
+            var invGain: Float
+            var monoRe: [Float]
+            var monoIm: [Float]
+            var vocals: [Float]
+            var badValues = 0
+            var totalValues = 0
+
+            init(spectrogram: MDXSpectrogram, invGain: Float, totalSamples: Int) {
+                self.spectrogram = spectrogram
+                self.bins = spectrogram.bins
+                self.invGain = invGain
+                self.monoRe = [Float](repeating: 0, count: spectrogram.bins * VocalSeparator.dimT)
+                self.monoIm = [Float](repeating: 0, count: spectrogram.bins * VocalSeparator.dimT)
+                self.vocals = [Float](repeating: 0, count: totalSamples)
+            }
+
+            func finishChunk(_ c: Int, values rawValues: [Float]?) {
+                guard var values = rawValues else { return } // Silent chunk: output region is already zero-filled.
+                let planeCount = VocalSeparator.dimF * VocalSeparator.dimT
+                let keepCount = VocalSeparator.generatedPerChunk
+                var halfScale: Float = 0.5
+                autoreleasepool {
+                    // Half-precision math can overflow on some chips; such values are dropped (treated as silence), and if
+                    // too many are bad the song is listened to unseparated instead of as garbage.
+                    badValues += VocalSeparator.sanitize(&values)
+                    totalValues += values.count
+                    // iSTFT is linear: averaging L and R spectrograms first halves inverse-FFT work with identical output!
+                    var zero: Float = 0
+                    vDSP_vfill(&zero, &monoRe, 1, vDSP_Length(bins * VocalSeparator.dimT))
+                    vDSP_vfill(&zero, &monoIm, 1, vDSP_Length(bins * VocalSeparator.dimT))
+                    values.withUnsafeBufferPointer { vp in
+                        let base = vp.baseAddress!
+                        monoRe.withUnsafeMutableBufferPointer { reBuf in
+                            let rp = reBuf.baseAddress!
+                            vDSP_vadd(base, 1, base + 2 * planeCount, 1, rp, 1, vDSP_Length(planeCount))
+                            vDSP_vsmul(rp, 1, &halfScale, rp, 1, vDSP_Length(planeCount))
+                        }
+                        monoIm.withUnsafeMutableBufferPointer { imBuf in
+                            let ip = imBuf.baseAddress!
+                            vDSP_vadd(base + planeCount, 1, base + 3 * planeCount, 1, ip, 1, vDSP_Length(planeCount))
+                            vDSP_vsmul(ip, 1, &halfScale, ip, 1, vDSP_Length(planeCount))
+                        }
+                    }
+                    let outMono = spectrogram.istft(re: monoRe, im: monoIm, frames: VocalSeparator.dimT, length: VocalSeparator.chunkSize)
+                    let dstOffset = c * keepCount
+                    outMono.withUnsafeBufferPointer { mp in
+                        vocals.withUnsafeMutableBufferPointer { vp in
+                            vDSP_vsmul(mp.baseAddress! + VocalSeparator.trim, 1, &invGain, vp.baseAddress! + dstOffset, 1, vDSP_Length(keepCount))
                         }
                     }
                 }
-                guard writeFloat16(planes, into: input),
-                      let output = predict(input),
-                      var values = readFloats(output, count: 4 * planeCount) else {
-                    return false
-                }
-                // Half-precision math can overflow on some chips; such values are dropped (treated as silence), and if
-                // too many are bad the song is listened to unseparated instead of as garbage.
-                badValues += sanitize(&values)
-                totalValues += values.count
-                // iSTFT is linear: averaging L and R spectrograms first halves inverse-FFT work with identical output!
-                var zero: Float = 0
-                vDSP_vfill(&zero, &monoRe, 1, vDSP_Length(bins * dimT))
-                vDSP_vfill(&zero, &monoIm, 1, vDSP_Length(bins * dimT))
-                values.withUnsafeBufferPointer { vp in
-                    let base = vp.baseAddress!
-                    monoRe.withUnsafeMutableBufferPointer { reBuf in
-                        let rp = reBuf.baseAddress!
-                        vDSP_vadd(base, 1, base + 2 * planeCount, 1, rp, 1, vDSP_Length(planeCount))
-                        vDSP_vsmul(rp, 1, &halfScale, rp, 1, vDSP_Length(planeCount))
-                    }
-                    monoIm.withUnsafeMutableBufferPointer { imBuf in
-                        let ip = imBuf.baseAddress!
-                        vDSP_vadd(base + planeCount, 1, base + 3 * planeCount, 1, ip, 1, vDSP_Length(planeCount))
-                        vDSP_vsmul(ip, 1, &halfScale, ip, 1, vDSP_Length(planeCount))
-                    }
-                }
-                var outMono = spectrogram.istft(re: monoRe, im: monoIm, frames: dimT, length: chunkSize)
-                let keepCount = chunkSize - 2 * trim
-                outMono.withUnsafeMutableBufferPointer { mp in
-                    vDSP_vsmul(mp.baseAddress! + trim, 1, &invGain, mp.baseAddress! + trim, 1, vDSP_Length(keepCount))
-                }
-                vocals.append(contentsOf: outMono[trim..<(chunkSize - trim)])
-                return true
             }
-            if !chunkOK { return nil }
         }
-        if totalValues > 0, Double(badValues) / Double(totalValues) > maxBadFraction {
-            DebugLogBuffer.shared.append(String(format: "MJRM separate unusable bad=%.1f%%", 100 * Double(badValues) / Double(totalValues)))
+
+        let stftState = STFTState(left: left, right: right, length: length, gain: gain, spectrogram: spectrogram, inputs: [input0, input1])
+        let istftState = ISTFTState(spectrogram: spectrogram, invGain: 1 / gain, totalSamples: chunks * generatedPerChunk)
+        let stftQueue = DispatchQueue(label: "com.personal.musicplayer.vocal.stft", qos: .userInitiated)
+        let istftQueue = DispatchQueue(label: "com.personal.musicplayer.vocal.istft", qos: .userInitiated)
+        let stftDone = DispatchSemaphore(value: 0)
+        let istftDone = DispatchSemaphore(value: 1)
+
+        // Kick off STFT for chunk 0 ahead of the loop.
+        var stftInFlight = true
+        stftQueue.async {
+            stftState.prepareChunk(0)
+            stftDone.signal()
+        }
+
+        var failed = false
+        for c in 0..<chunks {
+            stftDone.wait()
+            stftInFlight = false
+            if Task.isCancelled {
+                failed = true
+                break
+            }
+            let slot = c & 1
+            let prep = stftState.results[slot]
+            if prep == .failed {
+                failed = true
+                break
+            }
+            // Start STFT for chunk c+1 into the alternate MLMultiArray while ANE runs predict on chunk c.
+            if c + 1 < chunks {
+                stftInFlight = true
+                let nextChunk = c + 1
+                stftQueue.async {
+                    stftState.prepareChunk(nextChunk)
+                    stftDone.signal()
+                }
+            }
+            var chunkValues: [Float]? = nil
+            if prep == .ready {
+                let predicted = autoreleasepool { () -> [Float]? in
+                    guard let output = predict(stftState.inputs[slot]),
+                          let values = readFloats(output, count: 4 * planeCount) else {
+                        return nil
+                    }
+                    return values
+                }
+                guard let predicted else {
+                    failed = true
+                    break
+                }
+                chunkValues = predicted
+            }
+            // Wait for previous chunk's iSTFT before handing off chunk c to iSTFT.
+            istftDone.wait()
+            let completedChunk = c
+            let valuesToFinish = chunkValues
+            istftQueue.async {
+                istftState.finishChunk(completedChunk, values: valuesToFinish)
+                istftDone.signal()
+            }
+        }
+
+        if stftInFlight { stftDone.wait() }
+        istftDone.wait()
+        if failed { return nil }
+
+        if istftState.totalValues > 0, Double(istftState.badValues) / Double(istftState.totalValues) > maxBadFraction {
+            DebugLogBuffer.shared.append(String(format: "MJRM separate unusable bad=%.1f%%", 100 * Double(istftState.badValues) / Double(istftState.totalValues)))
             return nil
         }
-        return Array(vocals.prefix(length))
+        return istftState.vocals.count == length ? istftState.vocals : Array(istftState.vocals.prefix(length))
     }
 
     /// More than this share of unusable model output means separation didn't work for this song.
@@ -719,35 +876,88 @@ actor VocalSeparator {
         return Array(out.prefix(count))
     }
 
-    /// Linear-interpolation resampling; plenty for speech recognition at 16 kHz.
+    /// Resamples mono audio using `AVAudioConverter` (high-quality SIMD polyphase resampler) with a vectorized `vDSP` fallback.
     static func resample(_ x: [Float], from: Double, to: Double) -> [Float] {
         guard !x.isEmpty, from > 0, to > 0, from != to else { return x }
         let outCount = Int(Double(x.count) * to / from)
         guard outCount > 0 else { return [] }
-        // Low-pass first when downsampling so high frequencies don't fold back as noise.
+
+        let chunkFrames = 65_536
+        let dstChunkCap = AVAudioFrameCount(ceil(Double(chunkFrames) * to / from)) + 64
+        if let srcFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: from, channels: 1, interleaved: false),
+           let dstFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: to, channels: 1, interleaved: false),
+           let converter = AVAudioConverter(from: srcFormat, to: dstFormat),
+           let srcBuf = AVAudioPCMBuffer(pcmFormat: srcFormat, frameCapacity: AVAudioFrameCount(chunkFrames)),
+           let dstBuf = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: dstChunkCap),
+           let srcData = srcBuf.floatChannelData?[0],
+           let dstData = dstBuf.floatChannelData?[0] {
+            var out: [Float] = []
+            out.reserveCapacity(outCount)
+            var readOffset = 0
+            var error: NSError?
+            var status: AVAudioConverterOutputStatus = .haveData
+            x.withUnsafeBufferPointer { xBuf in
+                let xBase = xBuf.baseAddress!
+                while status != .endOfStream && status != .error && error == nil {
+                    dstBuf.frameLength = 0
+                    status = converter.convert(to: dstBuf, error: &error) { inNumPackets, outStatus in
+                        let remaining = x.count - readOffset
+                        guard remaining > 0 else {
+                            outStatus.pointee = .endOfStream
+                            return nil
+                        }
+                        let n = min(remaining, min(Int(inNumPackets), chunkFrames))
+                        srcData.update(from: xBase + readOffset, count: n)
+                        srcBuf.frameLength = AVAudioFrameCount(n)
+                        readOffset += n
+                        outStatus.pointee = .haveData
+                        return srcBuf
+                    }
+                    let produced = Int(dstBuf.frameLength)
+                    if produced > 0 {
+                        out.append(contentsOf: UnsafeBufferPointer(start: dstData, count: produced))
+                    }
+                }
+            }
+            if error == nil, !out.isEmpty {
+                return out.count > outCount ? Array(out.prefix(outCount)) : out
+            }
+        }
+
+        // Vectorized vDSP fallback (low-pass filter when downsampling + vDSP_vlint linear interpolation).
         var filtered = x
         if to < from {
             let taps = 9
             let kernel = [Float](repeating: 1 / Float(taps), count: taps)
             var smoothed = [Float](repeating: 0, count: x.count)
-            let padded = [Float](repeating: 0, count: taps / 2) + x + [Float](repeating: 0, count: taps / 2)
+            let pad = taps / 2
+            var padded = [Float](repeating: 0, count: x.count + 2 * pad)
+            x.withUnsafeBufferPointer { src in
+                padded.withUnsafeMutableBufferPointer { dst in
+                    (dst.baseAddress! + pad).update(from: src.baseAddress!, count: x.count)
+                }
+            }
             vDSP_conv(padded, 1, kernel, 1, &smoothed, 1, vDSP_Length(x.count), vDSP_Length(taps))
             filtered = smoothed
         }
-        var out = [Float](repeating: 0, count: outCount)
-        let step = from / to
-        for i in 0..<outCount {
-            let pos = Double(i) * step
-            let j = Int(pos)
-            let frac = Float(pos - Double(j))
-            let a = filtered[min(j, filtered.count - 1)]
-            let b = filtered[min(j + 1, filtered.count - 1)]
-            out[i] = a + (b - a) * frac
+        guard filtered.count >= 2 else {
+            return [Float](repeating: filtered[0], count: outCount)
         }
+        var indices = [Float](repeating: 0, count: outCount)
+        var start: Float = 0
+        var step = Float(from / to)
+        vDSP_vramp(&start, &step, &indices, 1, vDSP_Length(outCount))
+        var low: Float = 0
+        var high = Float(filtered.count - 1).nextDown
+        indices.withUnsafeMutableBufferPointer { buf in
+            vDSP_vclip(buf.baseAddress!, 1, &low, &high, buf.baseAddress!, 1, vDSP_Length(outCount))
+        }
+        var out = [Float](repeating: 0, count: outCount)
+        vDSP_vlint(filtered, indices, 1, &out, 1, vDSP_Length(outCount), vDSP_Length(filtered.count))
         return out
     }
 
-    /// Decodes the file to stereo floats at 44.1 kHz.
+    /// Decodes the file to stereo floats at 44.1 kHz using preallocated buffers and vectorized `vDSP_ctoz` deinterleaving.
     static func readStereo44k(from url: URL, maxSeconds: Double) async -> (left: [Float], right: [Float])? {
         let asset = AVURLAsset(url: url)
         guard let tracks = try? await asset.loadTracks(withMediaType: .audio), let track = tracks.first else {
@@ -769,13 +979,13 @@ actor VocalSeparator {
             guard reader.canAdd(output) else { return nil }
             reader.add(output)
             guard reader.startReading() else { return nil }
-            let maxFrames = Int(Self.sampleRate * maxSeconds)
+            let maxFrames = max(0, Int(Self.sampleRate * maxSeconds))
+            guard maxFrames > 0 else { return nil }
             let initialCap = min(maxFrames, Int(Self.sampleRate * 300))
-            var left: [Float] = []
-            var right: [Float] = []
-            left.reserveCapacity(initialCap)
-            right.reserveCapacity(initialCap)
-            while reader.status == .reading, left.count < maxFrames {
+            var left = [Float](repeating: 0, count: initialCap)
+            var right = [Float](repeating: 0, count: initialCap)
+            var written = 0
+            while reader.status == .reading, written < maxFrames {
                 if Task.isCancelled {
                     reader.cancelReading()
                     return nil
@@ -786,12 +996,25 @@ actor VocalSeparator {
                     var pointer: UnsafeMutablePointer<Int8>?
                     if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen,
                                                    dataPointerOut: &pointer) == noErr, let ptr = pointer {
-                        let frameCount = min(totalLen / (2 * MemoryLayout<Float>.size), maxFrames - left.count)
-                        ptr.withMemoryRebound(to: Float.self, capacity: frameCount * 2) { fp in
-                            for i in 0..<frameCount {
-                                left.append(fp[i * 2])
-                                right.append(fp[i * 2 + 1])
+                        let frameCount = min(totalLen / (2 * MemoryLayout<Float>.size), maxFrames - written)
+                        if frameCount > 0 {
+                            if written + frameCount > left.count {
+                                let newCap = min(maxFrames, max(left.count * 2, written + frameCount))
+                                let grow = newCap - left.count
+                                if grow > 0 {
+                                    left.append(contentsOf: repeatElement(0, count: grow))
+                                    right.append(contentsOf: repeatElement(0, count: grow))
+                                }
                             }
+                            ptr.withMemoryRebound(to: DSPComplex.self, capacity: frameCount) { cp in
+                                left.withUnsafeMutableBufferPointer { lb in
+                                    right.withUnsafeMutableBufferPointer { rb in
+                                        var split = DSPSplitComplex(realp: lb.baseAddress! + written, imagp: rb.baseAddress! + written)
+                                        vDSP_ctoz(cp, 2, &split, 1, vDSP_Length(frameCount))
+                                    }
+                                }
+                            }
+                            written += frameCount
                         }
                     }
                     CMSampleBufferInvalidate(sb)
@@ -800,7 +1023,12 @@ actor VocalSeparator {
                 if !gotMore { break }
             }
             reader.cancelReading()
-            return left.isEmpty ? nil : (left, right)
+            guard written > 0 else { return nil }
+            if written < left.count {
+                left.removeLast(left.count - written)
+                right.removeLast(right.count - written)
+            }
+            return (left, right)
         }.value
     }
 }

@@ -156,7 +156,7 @@ struct AppleMusicLyricsView: View {
     @State private var pinnedSeekIndex: Int?
     @State private var pinnedSeekEffectiveMin: Double = 0
     @State private var pinnedSeekExpiresAt: Date = .distantPast
-    @State private var activeLineHasWordTimings = false
+    @State private var currentActiveIndex: Int?
     @State private var isUserScrolling = false
     @State private var resumeAutoScrollTask: Task<Void, Never>?
     @State private var copiedBannerText: String?
@@ -165,6 +165,8 @@ struct AppleMusicLyricsView: View {
     @AppStorage("showLyricsTranslation") private var showTranslation = false
     @State private var songForeignScript: LyricsPronunciationHelper.ScriptKind?
     @State private var pronunciationByLineID: [UUID: String] = [:]
+    @State private var adLibPiecesByLineID: [UUID: [PrecomputedLyricPiece]] = [:]
+    @State private var adLibWordFlagsByLineID: [UUID: [Bool]] = [:]
     @State private var pronunciationCacheToken: String = ""
     @State private var translationByLineID: [UUID: String] = [:]
     @State private var isTranslatingLyrics = false
@@ -178,29 +180,18 @@ struct AppleMusicLyricsView: View {
                   !lyrics.lines.isEmpty else { return nil }
             return lyrics
         }()
-        let timelineInterval: Double = (mediaManager.isPlaying && activeLineHasWordTimings) ? (1.0 / 60.0) : (1.0 / 15.0)
+        let activeTrackingKey = "\(displayedLyrics?.cacheKey ?? "")|\(displayedLyrics?.lines.count ?? 0)|\(displayedLyrics?.isTimeSynced == true)|\(displayedLyrics?.syncedOffsetSeconds ?? 0)|\(displayedLyrics?.tempoScale ?? 1)|\(mediaManager.isPlaying)"
+        let pausedTimeTick: Double = mediaManager.isPlaying ? 0 : mediaManager.currentTime
 
         return VStack(spacing: 0) {
             aiStatusHeaderBar
 
             ZStack(alignment: .bottom) {
                 if let lyrics = displayedLyrics {
-                    TimelineView(.animation(minimumInterval: timelineInterval)) { timeline in
-                        let effectiveTime = liveEffectivePlaybackTime(
-                            at: timeline.date,
-                            offset: lyrics.syncedOffsetSeconds,
-                            tempoScale: lyrics.tempoScale
-                        )
-                        let activeIdx = lyrics.isTimeSynced
-                            ? activeLineIndex(in: lyrics.lines, at: effectiveTime, now: timeline.date)
-                            : nil
-
-                        lyricsScrollContent(
-                            lyrics: lyrics,
-                            effectiveTime: effectiveTime,
-                            activeIndex: activeIdx
-                        )
-                    }
+                    lyricsScrollContent(
+                        lyrics: lyrics,
+                        activeIndex: lyrics.isTimeSynced ? currentActiveIndex : nil
+                    )
                 } else if isFinalizing {
                     VStack(spacing: 14) {
                         ProgressView()
@@ -342,21 +333,78 @@ struct AppleMusicLyricsView: View {
                 .padding(.bottom, 12)
             }
         }
+        .task(id: activeTrackingKey) {
+            guard let lyrics = displayedLyrics, lyrics.isTimeSynced else {
+                if currentActiveIndex != nil { currentActiveIndex = nil }
+                return
+            }
+            func syncActiveLine() {
+                let now = Date()
+                let eff = liveEffectivePlaybackTime(
+                    at: now,
+                    offset: lyrics.syncedOffsetSeconds,
+                    tempoScale: lyrics.tempoScale
+                )
+                let newIdx = activeLineIndex(in: lyrics.lines, at: eff, now: now)
+                if currentActiveIndex != newIdx {
+                    currentActiveIndex = newIdx
+                }
+            }
+            syncActiveLine()
+            guard mediaManager.isPlaying else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                guard !Task.isCancelled else { break }
+                syncActiveLine()
+            }
+        }
         .task(id: "\(lyricsService.currentLyrics?.cacheKey ?? "")|\(lyricsService.currentLyrics?.lines.count ?? 0)|\(lyricsService.currentLyrics?.lines.first?.id.uuidString ?? "")|\(lyricsService.currentLyrics?.lines.last?.id.uuidString ?? "")") {
             guard let lyrics = lyricsService.currentLyrics, lyrics.cacheKey == expectedKey else {
                 songForeignScript = nil
                 pronunciationByLineID = [:]
+                adLibPiecesByLineID = [:]
+                adLibWordFlagsByLineID = [:]
                 pronunciationCacheToken = ""
                 return
             }
             let token = "\(lyrics.cacheKey)|\(lyrics.lines.count)|\(lyrics.lines.first?.id.uuidString ?? "")|\(lyrics.lines.last?.id.uuidString ?? "")"
             guard token != pronunciationCacheToken else { return }
-            let computed = await Task.detached(priority: .userInitiated) {
-                LyricsPronunciationHelper.buildPronunciationMap(for: lyrics)
+            if let cached = LyricsPrecomputeLRUCache.shared.get(cacheKey: lyrics.cacheKey, token: token) {
+                songForeignScript = cached.script
+                pronunciationByLineID = cached.pronunciationByLineID
+                adLibPiecesByLineID = cached.adLibPiecesByLineID
+                adLibWordFlagsByLineID = cached.adLibWordFlagsByLineID
+                pronunciationCacheToken = token
+                translationByLineID = [:]
+                return
+            }
+            let computed = await Task.detached(priority: .userInitiated) { () -> PrecomputedLyricsData in
+                let pron = LyricsPronunciationHelper.buildPronunciationMap(for: lyrics)
+                var piecesMap: [UUID: [PrecomputedLyricPiece]] = [:]
+                var flagsMap: [UUID: [Bool]] = [:]
+                piecesMap.reserveCapacity(lyrics.lines.count)
+                for line in lyrics.lines where !line.isInstrumentalBreak {
+                    piecesMap[line.id] = AdLibs.pieces(line.text).map {
+                        PrecomputedLyricPiece(text: $0.text, isAdLib: $0.isAdLib)
+                    }
+                    if !line.words.isEmpty {
+                        flagsMap[line.id] = AdLibs.flags(line.words)
+                    }
+                }
+                return PrecomputedLyricsData(
+                    token: token,
+                    script: pron.script,
+                    pronunciationByLineID: pron.byLineID,
+                    adLibPiecesByLineID: piecesMap,
+                    adLibWordFlagsByLineID: flagsMap
+                )
             }.value
             if !Task.isCancelled {
+                LyricsPrecomputeLRUCache.shared.set(computed, for: lyrics.cacheKey)
                 songForeignScript = computed.script
-                pronunciationByLineID = computed.byLineID
+                pronunciationByLineID = computed.pronunciationByLineID
+                adLibPiecesByLineID = computed.adLibPiecesByLineID
+                adLibWordFlagsByLineID = computed.adLibWordFlagsByLineID
                 pronunciationCacheToken = token
                 translationByLineID = [:]
             }
@@ -375,18 +423,31 @@ struct AppleMusicLyricsView: View {
             pickRandomTikTokGif()
             lyricsService.loadLyricsIfNeeded(for: item)
         }
+        .onChange(of: pausedTimeTick) { _, _ in
+            guard !mediaManager.isPlaying, let lyrics = displayedLyrics, lyrics.isTimeSynced else { return }
+            let now = Date()
+            let eff = liveEffectivePlaybackTime(
+                at: now,
+                offset: lyrics.syncedOffsetSeconds,
+                tempoScale: lyrics.tempoScale
+            )
+            let newIdx = activeLineIndex(in: lyrics.lines, at: eff, now: now)
+            if currentActiveIndex != newIdx {
+                currentActiveIndex = newIdx
+            }
+        }
         .onChange(of: expectedKey) { _, _ in
             isUserScrolling = false
             pinnedSeekIndex = nil
             pinnedSeekExpiresAt = .distantPast
-            activeLineHasWordTimings = false
+            currentActiveIndex = nil
             lyricsService.loadLyricsIfNeeded(for: item)
         }
         .onChange(of: item.relativePath) { _, _ in
             isUserScrolling = false
             pinnedSeekIndex = nil
             pinnedSeekExpiresAt = .distantPast
-            activeLineHasWordTimings = false
+            currentActiveIndex = nil
             recordPlaybackDiagnostics()
             pickRandomTikTokGif()
             lyricsService.loadLyricsIfNeeded(for: item)
@@ -470,7 +531,6 @@ struct AppleMusicLyricsView: View {
 
     private func lyricsScrollContent(
         lyrics: ResolvedTrackLyrics,
-        effectiveTime: Double,
         activeIndex: Int?
     ) -> some View {
         ScrollViewReader { proxy in
@@ -489,9 +549,9 @@ struct AppleMusicLyricsView: View {
                             if line.isInstrumentalBreak {
                                 instrumentalDotsRow(
                                     line: line,
+                                    lyrics: lyrics,
                                     isActive: isActive,
-                                    isPast: isPast,
-                                    effectiveTime: effectiveTime
+                                    isPast: isPast
                                 )
                                 .contentShape(Rectangle())
                                 .onTapGesture {
@@ -510,8 +570,7 @@ struct AppleMusicLyricsView: View {
                                     lyrics: lyrics,
                                     isActive: isActive,
                                     isPast: isPast,
-                                    distance: distance,
-                                    effectiveTime: effectiveTime
+                                    distance: distance
                                 )
                             }
                         }
@@ -540,12 +599,6 @@ struct AppleMusicLyricsView: View {
                     }
             )
             .onChange(of: activeIndex) { _, newIdx in
-                let hasWords = newIdx.flatMap { idx in
-                    lyrics.lines.indices.contains(idx) ? !lyrics.lines[idx].words.isEmpty : false
-                } ?? false
-                if activeLineHasWordTimings != hasWords {
-                    activeLineHasWordTimings = hasWords
-                }
                 guard lyrics.isTimeSynced, !isUserScrolling, let newIdx,
                       lyrics.lines.indices.contains(newIdx) else { return }
                 let targetID = lyrics.lines[newIdx].id
@@ -562,12 +615,6 @@ struct AppleMusicLyricsView: View {
                 }
             }
             .onAppear {
-                let hasWords = activeIndex.flatMap { idx in
-                    lyrics.lines.indices.contains(idx) ? !lyrics.lines[idx].words.isEmpty : false
-                } ?? false
-                if activeLineHasWordTimings != hasWords {
-                    activeLineHasWordTimings = hasWords
-                }
                 if lyrics.isTimeSynced, let activeIndex, lyrics.lines.indices.contains(activeIndex) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                         proxy.scrollTo(lyrics.lines[activeIndex].id, anchor: UnitPoint(x: 0.5, y: 0.28))
@@ -584,8 +631,7 @@ struct AppleMusicLyricsView: View {
         lyrics: ResolvedTrackLyrics,
         isActive: Bool,
         isPast: Bool,
-        distance: Int,
-        effectiveTime: Double
+        distance: Int
     ) -> some View {
         let baseOpacity: Double = {
             if !lyrics.isTimeSynced { return 0.90 }
@@ -603,6 +649,7 @@ struct AppleMusicLyricsView: View {
         let scale: CGFloat = (!lyrics.isTimeSynced || isActive) ? 1.0 : 0.94
         let fontSize: CGFloat = line.isSpokenDialogue ? (lyrics.isTimeSynced ? 22 : 19) : (lyrics.isTimeSynced ? 29 : 23)
         let adLibFont = Font.system(size: fontSize * AdLibs.sizeScale, weight: .semibold)
+        let cachedPieces = adLibPiecesByLineID[line.id] ?? [PrecomputedLyricPiece(text: line.text, isAdLib: false)]
 
         Button {
             if lyrics.isTimeSynced {
@@ -618,9 +665,22 @@ struct AppleMusicLyricsView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Group {
                     if lyrics.isTimeSynced && isActive && !line.words.isEmpty {
-                        wordHighlightedText(words: line.words, effectiveTime: effectiveTime, adLibFont: adLibFont)
+                        ActiveWordHighlightLineView(
+                            words: line.words,
+                            adLibFlags: adLibWordFlagsByLineID[line.id] ?? Array(repeating: false, count: line.words.count),
+                            adLibFont: adLibFont,
+                            isPlaying: mediaManager.isPlaying,
+                            pausedTimeTick: mediaManager.isPlaying ? 0 : mediaManager.currentTime,
+                            liveEffectiveTime: { date in
+                                liveEffectivePlaybackTime(
+                                    at: date,
+                                    offset: lyrics.syncedOffsetSeconds,
+                                    tempoScale: lyrics.tempoScale
+                                )
+                            }
+                        )
                     } else {
-                        AdLibs.pieces(line.text).reduce(Text("")) { partial, piece in
+                        cachedPieces.reduce(Text("")) { partial, piece in
                             let text = Text(piece.text)
                                 .foregroundColor(.white.opacity(piece.isAdLib ? baseOpacity * AdLibs.opacityScale : baseOpacity))
                             return partial + (piece.isAdLib ? text.font(adLibFont) : text)
@@ -714,54 +774,39 @@ struct AppleMusicLyricsView: View {
         }
     }
 
-    private func wordHighlightedText(words: [LyricWordTiming], effectiveTime: Double, adLibFont: Font) -> Text {
-        let adLib = AdLibs.flags(words)
-        let visualTime = mediaManager.isPlaying ? (effectiveTime + 0.04) : effectiveTime
-        return words.enumerated().reduce(Text("")) { partial, pair in
-            let (idx, word) = pair
-            let prefixSpace = (idx > 0 && words[idx - 1].hasTrailingSpace) ? " " : ""
-            let progress: Double
-            if visualTime >= word.endTime {
-                progress = 1.0
-            } else if visualTime <= word.startTime {
-                progress = 0.0
-            } else {
-                let span = max(0.04, word.endTime - word.startTime)
-                let norm = min(1.0, max(0.0, (visualTime - word.startTime) / span))
-                progress = 1.0 - pow(1.0 - norm, 2.5)
-            }
-            let wordOpacity = 0.36 + 0.64 * progress
-            let text = Text(prefixSpace + word.text)
-                .foregroundColor(.white.opacity(adLib[idx] ? wordOpacity * AdLibs.opacityScale : wordOpacity))
-            return partial + (adLib[idx] ? text.font(adLibFont) : text)
-        }
-    }
-
+    @ViewBuilder
     private func instrumentalDotsRow(
         line: SyncedLyricLine,
+        lyrics: ResolvedTrackLyrics,
         isActive: Bool,
-        isPast: Bool,
-        effectiveTime: Double
+        isPast: Bool
     ) -> some View {
-        let span = max(0.5, line.endTime - line.startTime)
-        let frac = isActive ? min(1.0, max(0.0, (effectiveTime - line.startTime) / span)) : (isPast ? 1.0 : 0.0)
-        return HStack(spacing: 10) {
-            ForEach(0..<3, id: \.self) { dotIdx in
-                let threshold = Double(dotIdx) / 3.0
-                let dotLevel = isActive
-                    ? min(1.0, max(0.28, (frac - threshold) * 3.0 + 0.35))
-                    : (isPast ? 0.22 : 0.35)
-                let dotScale = (isActive && frac >= threshold && frac < threshold + 0.40) ? 1.25 : 1.0
-                Circle()
-                    .fill(.white.opacity(dotLevel))
-                    .frame(width: 10, height: 10)
-                    .scaleEffect(dotScale)
+        if isActive {
+            ActiveInstrumentalDotsView(
+                line: line,
+                isPlaying: mediaManager.isPlaying,
+                isUserScrolling: isUserScrolling,
+                liveEffectiveTime: { date in
+                    liveEffectivePlaybackTime(
+                        at: date,
+                        offset: lyrics.syncedOffsetSeconds,
+                        tempoScale: lyrics.tempoScale
+                    )
+                }
+            )
+        } else {
+            HStack(spacing: 10) {
+                ForEach(0..<3, id: \.self) { _ in
+                    Circle()
+                        .fill(.white.opacity(isPast ? 0.22 : 0.35))
+                        .frame(width: 10, height: 10)
+                }
+                Spacer()
             }
-            Spacer()
+            .padding(.vertical, 4)
+            .opacity(isPast && !isUserScrolling ? 0.35 : 1.0)
+            .animation(.easeInOut(duration: 0.25), value: isActive)
         }
-        .padding(.vertical, isActive ? 10 : 4)
-        .opacity(isPast && !isUserScrolling ? 0.35 : 1.0)
-        .animation(.easeInOut(duration: 0.25), value: isActive)
     }
 
     private func lyricsFooterView(lyrics: ResolvedTrackLyrics) -> some View {
@@ -991,6 +1036,7 @@ struct AppleMusicLyricsView: View {
         pinnedSeekIndex = lineIndex
         pinnedSeekEffectiveMin = line.startTime
         pinnedSeekExpiresAt = Date().addingTimeInterval(0.85)
+        currentActiveIndex = lineIndex
         isUserScrolling = false
         resumeAutoScrollTask?.cancel()
 
@@ -1037,6 +1083,116 @@ struct AppleMusicLyricsView: View {
     }
 }
 
+
+private struct PrecomputedLyricPiece: Sendable {
+    let text: String
+    let isAdLib: Bool
+}
+
+private struct PrecomputedLyricsData: Sendable {
+    let token: String
+    let script: LyricsPronunciationHelper.ScriptKind?
+    let pronunciationByLineID: [UUID: String]
+    let adLibPiecesByLineID: [UUID: [PrecomputedLyricPiece]]
+    let adLibWordFlagsByLineID: [UUID: [Bool]]
+}
+
+@MainActor
+private final class LyricsPrecomputeLRUCache {
+    static let shared = LyricsPrecomputeLRUCache()
+    private let capacity = 8
+    private var entries: [String: PrecomputedLyricsData] = [:]
+    private var accessOrder: [String] = []
+
+    func get(cacheKey: String, token: String) -> PrecomputedLyricsData? {
+        guard let cached = entries[cacheKey], cached.token == token else { return nil }
+        if let idx = accessOrder.firstIndex(of: cacheKey) {
+            accessOrder.remove(at: idx)
+        }
+        accessOrder.append(cacheKey)
+        return cached
+    }
+
+    func set(_ data: PrecomputedLyricsData, for cacheKey: String) {
+        entries[cacheKey] = data
+        if let idx = accessOrder.firstIndex(of: cacheKey) {
+            accessOrder.remove(at: idx)
+        }
+        accessOrder.append(cacheKey)
+        while accessOrder.count > capacity {
+            let evicted = accessOrder.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+    }
+}
+
+private struct ActiveWordHighlightLineView: View {
+    let words: [LyricWordTiming]
+    let adLibFlags: [Bool]
+    let adLibFont: Font
+    let isPlaying: Bool
+    let pausedTimeTick: Double
+    let liveEffectiveTime: (Date) -> Double
+
+    var body: some View {
+        let _ = pausedTimeTick
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isPlaying)) { timeline in
+            wordHighlightedText(effectiveTime: liveEffectiveTime(timeline.date))
+        }
+    }
+
+    private func wordHighlightedText(effectiveTime: Double) -> Text {
+        let visualTime = isPlaying ? (effectiveTime + 0.04) : effectiveTime
+        return words.enumerated().reduce(Text("")) { partial, pair in
+            let (idx, word) = pair
+            let prefixSpace = (idx > 0 && words[idx - 1].hasTrailingSpace) ? " " : ""
+            let progress: Double
+            if visualTime >= word.endTime {
+                progress = 1.0
+            } else if visualTime <= word.startTime {
+                progress = 0.0
+            } else {
+                let span = max(0.04, word.endTime - word.startTime)
+                let norm = min(1.0, max(0.0, (visualTime - word.startTime) / span))
+                progress = 1.0 - pow(1.0 - norm, 2.5)
+            }
+            let isAdLib = idx < adLibFlags.count && adLibFlags[idx]
+            let wordOpacity = 0.36 + 0.64 * progress
+            let text = Text(prefixSpace + word.text)
+                .foregroundColor(.white.opacity(isAdLib ? wordOpacity * AdLibs.opacityScale : wordOpacity))
+            return partial + (isAdLib ? text.font(adLibFont) : text)
+        }
+    }
+}
+
+private struct ActiveInstrumentalDotsView: View {
+    let line: SyncedLyricLine
+    let isPlaying: Bool
+    let isUserScrolling: Bool
+    let liveEffectiveTime: (Date) -> Double
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying)) { timeline in
+            let effectiveTime = liveEffectiveTime(timeline.date)
+            let span = max(0.5, line.endTime - line.startTime)
+            let frac = min(1.0, max(0.0, (effectiveTime - line.startTime) / span))
+            HStack(spacing: 10) {
+                ForEach(0..<3, id: \.self) { dotIdx in
+                    let threshold = Double(dotIdx) / 3.0
+                    let dotLevel = min(1.0, max(0.28, (frac - threshold) * 3.0 + 0.35))
+                    let dotScale = (frac >= threshold && frac < threshold + 0.40) ? 1.25 : 1.0
+                    Circle()
+                        .fill(.white.opacity(dotLevel))
+                        .frame(width: 10, height: 10)
+                        .scaleEffect(dotScale)
+                }
+                Spacer()
+            }
+            .padding(.vertical, 10)
+            .opacity(1.0)
+        }
+    }
+}
 
 enum LyricsClock {
     /// Drift larger than this is a seek, stall or real slip and is applied at once.

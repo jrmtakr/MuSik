@@ -117,7 +117,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         hostContainerView = nil
     }
 
-    private func scheduleIdleWebViewCleanup(afterSeconds seconds: Double = 20.0) {
+    private func scheduleIdleWebViewCleanup(afterSeconds seconds: Double = 120.0) {
         idleCleanupTask?.cancel()
         idleCleanupTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
@@ -217,7 +217,8 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         idleCleanupTask = nil
 
         guard let wv = ensureWebView() else { return nil }
-        let cookiesHeader = await Self.youtubeCookieHeader(forceRefresh: true, timeoutSeconds: 0.8)
+        // Start loading immediately without blocking on WKHTTPCookieStore IPC; cookies are refreshed after resolution.
+        let cookiesHeader = Self.cachedYouTubeCookieHeader()
 
         activeVideoID = cleanID
         activeWatchURL = watchURL
@@ -248,7 +249,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                     if self?.activeResolveContinuation == nil { return }
                     // If /watch hits a bot-check or login gate while signed out, pivot once to /embed/ which often deciphers cleanly.
                     if let self,
-                       stepIdx >= 7,
+                       stepIdx >= 3,
                        self.domAuthGateConfirmCount >= 2,
                        self.fallbackStreamURLs.isEmpty,
                        (self.pendingJSONResult?.streams.isEmpty ?? true) {
@@ -315,8 +316,8 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             return nil
         }
 
-        // Keep live watch/embed page warm briefly so immediate `downloadMediaInBrowser` fallback doesn't lose player session.
-        scheduleIdleWebViewCleanup(afterSeconds: 20.0)
+        // Keep live watch/embed page warm for 120s so follow-up resolves/downloads skip cold WebView boot (torn down on memory warning).
+        scheduleIdleWebViewCleanup(afterSeconds: 120.0)
 
         let updatedCookies = await Self.youtubeCookieHeader(forceRefresh: true, timeoutSeconds: 0.6) ?? cookiesHeader
         let patchedStreams = result.streams.compactMap { stream -> DetectedBrowserMedia? in
@@ -731,7 +732,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         handleCapturedPlayerJSON(raw, visitorData: nil)
     }
 
-    private func handleCapturedPlayerJSON(_ rawJSON: String, visitorData: String?) {
+    private func handleCapturedPlayerJSON(_ rawJSON: String, visitorData: String?, completeImmediately: Bool = false) {
         guard let videoID = activeVideoID,
               let watchURL = activeWatchURL,
               let data = rawJSON.data(using: .utf8) else {
@@ -757,9 +758,11 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             Task { await YouTubeStreamResolver.cacheVisitorData(respVD) }
         }
 
-        // Store immediately as fallback, but verify reachability before resolving early so un-PO-tokened
-        // `m.youtube.com` 403 URLs don't pre-empt real <video> / .m3u8 / &pot= streams captured a moment later.
         self.pendingJSONResult = parsed
+        if completeImmediately {
+            self.resumeActiveResolve(with: parsed)
+            return
+        }
         let gen = self.activeResolveGeneration
         Task { @MainActor [weak self] in
             let reachable = await YouTubeStreamResolver.filterReachableStreams(parsed.streams)
@@ -1001,10 +1004,13 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         var offset: Int64 = 0
         let chunkSize: Int64 = 262_144
         var expectedTotal: Int64? = nil
+        var clenTotal: Int64? = nil
+        var contentRangeTotal: Int64? = nil
         if let comps = URLComponents(url: activeURL, resolvingAgainstBaseURL: false),
            let clenStr = comps.queryItems?.first(where: { $0.name.lowercased() == "clen" })?.value,
            let clen = Int64(clenStr), clen > 0 {
             expectedTotal = clen
+            clenTotal = clen
         }
 
         if contextURL.flatMap({ YouTubeStreamResolver.extractVideoID(from: $0) }) != nil {
@@ -1099,9 +1105,12 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                                 ?? self.fallbackStreamURLs.first(where: { !$0.isHLS && !WebMediaDownloader.isSABROrUMPURL($0.url) }))
                         if let liveStream = matchedLiveStream {
                             activeURL = liveStream.url
-                            expectedTotal = URLComponents(url: activeURL, resolvingAgainstBaseURL: false)?
+                            let parsedClen = URLComponents(url: activeURL, resolvingAgainstBaseURL: false)?
                                 .queryItems?.first(where: { $0.name.lowercased() == "clen" })?.value
                                 .flatMap(Int64.init)
+                            expectedTotal = parsedClen
+                            clenTotal = parsedClen
+                            contentRangeTotal = nil
                             useCred = true
                             useQueryRange = false
                             break
@@ -1127,10 +1136,13 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
                 return nil
             }
 
-            if expectedTotal == nil, let cr = dict["contentRange"] as? String, let slash = cr.lastIndex(of: "/") {
+            if let cr = dict["contentRange"] as? String, let slash = cr.lastIndex(of: "/") {
                 let tail = cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespacesAndNewlines)
                 if let totalParsed = Int64(tail), totalParsed > 0 {
-                    expectedTotal = totalParsed
+                    contentRangeTotal = totalParsed
+                    if expectedTotal == nil {
+                        expectedTotal = totalParsed
+                    }
                 }
             }
             if status == 200 && !useQueryRange {
@@ -1178,10 +1190,18 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
         }
 
         guard offset > 0 else { return nil }
-        if let expectedTotal, expectedTotal > 0, offset < expectedTotal {
+        try? handle.synchronize()
+        let actualSize = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value ?? offset
+        guard actualSize > 0, actualSize == offset else { return nil }
+        if let expectedTotal, expectedTotal > 0, actualSize != expectedTotal {
             return nil
         }
-        try? handle.synchronize()
+        if let clenTotal, clenTotal > 0, actualSize != clenTotal {
+            return nil
+        }
+        if let contentRangeTotal, contentRangeTotal > 0, actualSize != contentRangeTotal {
+            return nil
+        }
         onProgress?(1.0)
         succeeded = true
         return dest
@@ -1330,7 +1350,7 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             let raw = body["json"] as? String ?? ""
             let vd = body["visitorData"] as? String
             if !raw.isEmpty {
-                self.handleCapturedPlayerJSON(raw, visitorData: vd)
+                self.handleCapturedPlayerJSON(raw, visitorData: vd, completeImmediately: true)
             }
         } else if message.name == "ytResolverMediaURL" {
             guard let urlStr = body["url"] as? String,
