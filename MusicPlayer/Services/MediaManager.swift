@@ -359,7 +359,12 @@ final class MediaManager {
         guard tryActivatePlaybackAudioSession() else { return false }
         isAudioInterrupted = false
         shouldResumeAfterInterruption = false
-        let started = performSingleResumeAttempt(triggerRecoveryIfInactive: false, fromInterruption: true)
+        let allowRemoteRecovery = !AVAudioSession.sharedInstance().isOtherAudioPlaying
+        let started = performSingleResumeAttempt(
+            triggerRecoveryIfInactive: false,
+            fromInterruption: true,
+            allowRemoteRecovery: allowRemoteRecovery
+        )
         if started && isMixingForSiriFallback {
             scheduleSiriMixAudioSessionUpgrade()
         }
@@ -2457,7 +2462,8 @@ final class MediaManager {
             resetExhaustedShuffle: false,
             keepExternalQueue: true,
             fromDiscoverQueue: effectiveDiscover,
-            forceReload: true
+            forceReload: true,
+            keepIntentGeneration: true
         )
         if started && clampedSeconds > 0.5 {
             seek(to: clampedSeconds, resumeAfterSeek: true)
@@ -2473,7 +2479,8 @@ final class MediaManager {
         resetExhaustedShuffle: Bool = true,
         keepExternalQueue: Bool = false,
         fromDiscoverQueue: Bool = false,
-        forceReload: Bool = false
+        forceReload: Bool = false,
+        keepIntentGeneration: Bool = false
     ) -> Bool {
         // Absorb accidental rapid double-taps (< 0.6s) on the exact same already-starting local track.
         if !forceReload,
@@ -2623,7 +2630,7 @@ final class MediaManager {
         }
 
         if item.prefersFFmpegEngine {
-            playbackIntentGeneration &+= 1
+            if !keepIntentGeneration { playbackIntentGeneration &+= 1 }
             userDidPause = false
             restoredPausedOnLaunch = false
             hasObservedPlaybackAdvance = false
@@ -2647,7 +2654,7 @@ final class MediaManager {
                 // If Siri currently owns the audio session (`!sessionActivated`), stage the file in EQ without
                 // starting `AVAudioEngine` yet so we don't catch a priority error and downgrade to AVPlayer!
                 try equalizerPlayer.play(url: item.fileURL, startImmediately: sessionActivated)
-                playbackIntentGeneration &+= 1
+                if !keepIntentGeneration { playbackIntentGeneration &+= 1 }
                 userDidPause = false
                 restoredPausedOnLaunch = false
                 hasObservedPlaybackAdvance = false
@@ -2680,7 +2687,7 @@ final class MediaManager {
                 // For transient background HAL / `engine.start()` errors, stage the file in EQ and recover cleanly.
                 if !isEQFormatValidationError,
                    (try? equalizerPlayer.play(url: item.fileURL, startImmediately: false)) != nil {
-                    playbackIntentGeneration &+= 1
+                    if !keepIntentGeneration { playbackIntentGeneration &+= 1 }
                     userDidPause = false
                     restoredPausedOnLaunch = false
                     hasObservedPlaybackAdvance = false
@@ -2730,7 +2737,7 @@ final class MediaManager {
         attachEndObserver(to: playerItem)
         attachFailureFallbackObserver(to: playerItem, item: item)
 
-        playbackIntentGeneration &+= 1
+        if !keepIntentGeneration { playbackIntentGeneration &+= 1 }
         userDidPause = false
         restoredPausedOnLaunch = false
         hasObservedPlaybackAdvance = false
@@ -2981,7 +2988,8 @@ final class MediaManager {
         onRetryResolve: (@MainActor () async -> [RemoteStreamCandidate]?)? = nil,
         onTerminalFailure: (@MainActor () -> Bool)? = nil,
         initialSeekTime: Double = 0,
-        preservePlaylistContext: Bool = false
+        preservePlaylistContext: Bool = false,
+        keepIntentGeneration: Bool = false
     ) {
         holdLockScreenTransitionAssertion()
         if !keepExternalQueue {
@@ -3108,7 +3116,13 @@ final class MediaManager {
         }
         Task { @MainActor in WholeSongAIService.shared.handlePlaybackStarted(for: virtualItem) }
 
-        startRemoteCandidate(primary, virtualItem: virtualItem, token: token, resumeAt: initialSeekTime)
+        startRemoteCandidate(
+            primary,
+            virtualItem: virtualItem,
+            token: token,
+            resumeAt: initialSeekTime,
+            keepIntentGeneration: keepIntentGeneration
+        )
         if !sessionActivated && !wasInterruptedBeforeStart {
             resumeAfterInterruptionWithRetries()
         }
@@ -3120,7 +3134,8 @@ final class MediaManager {
         _ candidate: RemoteStreamCandidate,
         virtualItem: MediaItem,
         token: UUID,
-        resumeAt: Double = 0
+        resumeAt: Double = 0,
+        keepIntentGeneration: Bool = false
     ) {
         let initialAnchor = max(0, resumeAt)
         lastCleanProgressAdvanceAnchor = initialAnchor
@@ -3187,6 +3202,35 @@ final class MediaManager {
             let isFriendStream = candidate.url.scheme == JamSongServer.scheme
             remoteLoadWatchdogTask?.cancel()
             remoteLoadWatchdogTask = Task { @MainActor [weak self, weak playerItem] in
+                defer {
+                    if self?.remoteAttemptToken == token {
+                        self?.remoteLoadWatchdogTask = nil
+                    }
+                }
+                // Wait up to ~15s while Siri / another audio interruption holds the session before starting
+                // the 3.2s/6.5s load timeout, so Siri speaking does not permanently kill the watchdog.
+                let interruptionWaitDeadline = Date().addingTimeInterval(15.0)
+                while Date() < interruptionWaitDeadline {
+                    guard !Task.isCancelled,
+                          let self,
+                          let playerItem,
+                          self.isPlaying,
+                          !self.userDidPause,
+                          self.remoteAttemptToken == token,
+                          self.player?.currentItem === playerItem,
+                          abs(self.livePlaybackTimeNow() - initialSnap) <= 0.15 else {
+                        return
+                    }
+                    let blockedByInterruption = self.isAudioInterrupted
+                        || AVAudioSession.sharedInstance().isOtherAudioPlaying
+                        || self.lastSessionActivationFailed
+                        || self.shouldResumeAfterInterruption
+                    if !blockedByInterruption {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+
                 // Fast zero-byte failover: if 0 bytes arrived after 3.2s and we have backup stream candidates,
                 // immediately jump to the next candidate (e.g. VISIONOS HLS) instead of stalling 6.5s on a throttled stream.
                 // Friend-to-friend Jam streams over Bluetooth need extra patience before timing out.
@@ -3250,7 +3294,7 @@ final class MediaManager {
                 }
             }
 
-            playbackIntentGeneration &+= 1
+            if !keepIntentGeneration { playbackIntentGeneration &+= 1 }
             userDidPause = false
             hasObservedPlaybackAdvance = false
             lastPlaybackStartAt = Date()
@@ -3263,7 +3307,7 @@ final class MediaManager {
             updateNowPlayingInfo(for: virtualItem)
             syncWrappedSessionStart(for: virtualItem)
         } else {
-            playbackIntentGeneration &+= 1
+            if !keepIntentGeneration { playbackIntentGeneration &+= 1 }
             userDidPause = false
             hasObservedPlaybackAdvance = false
             lastPlaybackStartAt = Date()
@@ -3512,7 +3556,13 @@ final class MediaManager {
                 durationSeconds: remoteTrackDurationSeconds ?? currentItem?.durationSeconds,
                 previousArtworkPath: previousPath
             )
-            startRemoteCandidate(next, virtualItem: nextVirtualItem, token: nextToken, resumeAt: resumeAt)
+            startRemoteCandidate(
+                next,
+                virtualItem: nextVirtualItem,
+                token: nextToken,
+                resumeAt: resumeAt,
+                keepIntentGeneration: true
+            )
             return
         }
 
@@ -3610,7 +3660,13 @@ final class MediaManager {
                             durationSeconds: self.remoteTrackDurationSeconds ?? self.currentItem?.durationSeconds,
                             previousArtworkPath: previousPath
                         )
-                        self.startRemoteCandidate(firstFresh, virtualItem: nextVirtualItem, token: nextToken, resumeAt: savedResumeAt)
+                        self.startRemoteCandidate(
+                            firstFresh,
+                            virtualItem: nextVirtualItem,
+                            token: nextToken,
+                            resumeAt: savedResumeAt,
+                            keepIntentGeneration: true
+                        )
                         return
                     }
                 }
@@ -4357,7 +4413,8 @@ final class MediaManager {
     @discardableResult
     private func performSingleResumeAttempt(
         triggerRecoveryIfInactive: Bool,
-        fromInterruption: Bool = false
+        fromInterruption: Bool = false,
+        allowRemoteRecovery: Bool = false
     ) -> Bool {
         guard let currentItem else { return false }
         // If Lookup / Artist Profile is actively resolving a pending remote track, don't spawn a duplicate PlaySongIntent.
@@ -4412,7 +4469,7 @@ final class MediaManager {
                     if !currentItem.relativePath.hasPrefix("__remote__/"),
                        FileManager.default.fileExists(atPath: currentItem.fileURL.path) {
                         return reloadLocalTrackPreservingContext(currentItem, at: resumeAt)
-                    } else if triggerRecoveryIfInactive {
+                    } else if triggerRecoveryIfInactive || allowRemoteRecovery {
                         recoverFailedRemoteTrackPlayback(for: currentItem, seekTo: resumeAt)
                         return false
                     }
@@ -4432,7 +4489,7 @@ final class MediaManager {
                    FileManager.default.fileExists(atPath: currentItem.fileURL.path) {
                     return reloadLocalTrackPreservingContext(currentItem, at: livePlaybackTimeNow())
                 }
-                if triggerRecoveryIfInactive {
+                if triggerRecoveryIfInactive || allowRemoteRecovery {
                     recoverFailedRemoteTrackPlayback(for: currentItem, seekTo: livePlaybackTimeNow())
                 }
                 return false
@@ -4449,10 +4506,13 @@ final class MediaManager {
         let rate = Self.effectivePlaybackRate(playbackRate)
         player.defaultRate = rate
         player.playImmediately(atRate: rate)
-        // During an interruption handoff (e.g. Siri releasing Bluetooth HFP -> A2DP), `.waitingToPlayAtSpecifiedRate`
-        // is NOT confirmed audio yet — require `.playing` when resuming from an interruption so retries stay active.
+        // Treat `.waitingToPlayAtSpecifiedRate` with an active audio session and non-failed item as in-progress
+        // so buffering remote streams aren't prematurely torn down into `recoverFailedRemoteTrackPlayback`.
+        let itemNotFailed = player.currentItem?.status != .failed
+        let statusInProgress = player.timeControlStatus == .playing
+            || (player.timeControlStatus == .waitingToPlayAtSpecifiedRate && itemNotFailed)
         let running = fromInterruption
-            ? (sessionActive && player.timeControlStatus == .playing)
+            ? (sessionActive && statusInProgress)
             : (sessionActive && player.timeControlStatus != .paused)
         isPlaying = sessionActive && (player.timeControlStatus != .paused)
         updateNowPlayingInfo(for: currentItem)
@@ -4494,7 +4554,7 @@ final class MediaManager {
     }
 
     private func recoverFailedRemoteTrackPlayback(for item: MediaItem, seekTo: Double? = nil) {
-        guard !userDidPause, !isAudioInterrupted else { return }
+        guard !userDidPause, !isAudioInterrupted, remoteRetryTask == nil else { return }
         let resumeAt = clampedResumeTime(seekTo ?? livePlaybackTimeNow(), for: item)
         // If the track already finished caching locally via adoptSavedCopy, play the local file directly!
         if !item.relativePath.hasPrefix("__remote__/"),
@@ -4506,11 +4566,19 @@ final class MediaManager {
         // Prefer the existing remoteFallbackRetryHandler so Discover/Group/Jam queue flags & onTerminalFailure stay intact!
         if remoteFallbackRetryHandler != nil {
             let token = remoteAttemptToken
-            Task { @MainActor [weak self] in
+            remoteRetryTask = Task { @MainActor [weak self] in
+                defer {
+                    if self?.remoteAttemptToken == token {
+                        self?.remoteRetryTask = nil
+                    }
+                }
+                guard let self else { return }
                 if let vid, !vid.isEmpty {
                     await YouTubeStreamResolver.invalidateCachedStreams(for: vid)
                 }
-                self?.handleRemotePlaybackFailure(
+                guard !Task.isCancelled, self.remoteAttemptToken == token else { return }
+                self.remoteRetryTask = nil
+                self.handleRemotePlaybackFailure(
                     forToken: token,
                     errorDescription: "Stream connection lost",
                     resumeAt: resumeAt,
@@ -4525,7 +4593,13 @@ final class MediaManager {
         let dur = item.durationSeconds ?? (duration > 0 ? duration : nil)
         let gen = playbackIntentGeneration
         let wasDiscover = DiscoverQueueService.isPlayingFromDiscoverQueueSync
-        Task { @MainActor [weak self] in
+        let recoveryToken = remoteAttemptToken
+        remoteRetryTask = Task { @MainActor [weak self] in
+            defer {
+                if self?.remoteAttemptToken == recoveryToken {
+                    self?.remoteRetryTask = nil
+                }
+            }
             guard let self, !self.userDidPause, !self.isAudioInterrupted, self.playbackIntentGeneration == gen else { return }
             if let vid, !vid.isEmpty, let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)") {
                 await YouTubeStreamResolver.invalidateCachedStreams(for: vid)
@@ -4562,7 +4636,8 @@ final class MediaManager {
                             durationSeconds: dur,
                             fromDiscoverQueue: wasDiscover,
                             fallbackCandidates: fallbacks,
-                            initialSeekTime: resumeAt
+                            initialSeekTime: resumeAt,
+                            keepIntentGeneration: true
                         )
                         return
                     }
@@ -4576,6 +4651,11 @@ final class MediaManager {
 
     private func resumeAfterInterruptionWithRetries() {
         guard let item = currentItem, !userDidPause, !isAudioInterrupted else { return }
+        // While SiriPlaybackStarter.keepTrying is actively managing the Siri handoff (including `.mixWithOthers`
+        // fallback), avoid launching a competing `interruptionResumeTask` that blocks `retrySiriStart(mayMix:)`.
+        if Thread.isMainThread, MainActor.assumeIsolated({ SiriPlaybackStarter.shared.isWatching }) {
+            return
+        }
         shouldResumeAfterInterruption = true
         if Thread.isMainThread {
             MainActor.assumeIsolated { beginLockScreenTransitionTask() }
@@ -4588,6 +4668,11 @@ final class MediaManager {
         let immediateStarted = performSingleResumeAttempt(triggerRecoveryIfInactive: false, fromInterruption: true)
 
         interruptionResumeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if SiriPlaybackStarter.shared.isWatching {
+                self.interruptionResumeTask = nil
+                return
+            }
             var started = immediateStarted
             if !started {
                 let backoffNs: [UInt64] = [
@@ -4603,11 +4688,14 @@ final class MediaManager {
                 for waitNs in backoffNs {
                     try? await Task.sleep(nanoseconds: waitNs)
                     guard !Task.isCancelled,
-                          let self,
                           !self.userDidPause,
                           !self.isAudioInterrupted,
                           self.shouldResumeAfterInterruption,
                           self.currentItem?.relativePath == targetPath else {
+                        return
+                    }
+                    if SiriPlaybackStarter.shared.isWatching {
+                        self.interruptionResumeTask = nil
                         return
                     }
                     if self.performSingleResumeAttempt(triggerRecoveryIfInactive: false, fromInterruption: true) {
@@ -4618,10 +4706,13 @@ final class MediaManager {
             }
 
             guard !Task.isCancelled,
-                  let self,
                   !self.userDidPause,
                   !self.isAudioInterrupted,
                   self.currentItem?.relativePath == targetPath else {
+                return
+            }
+            if SiriPlaybackStarter.shared.isWatching {
+                self.interruptionResumeTask = nil
                 return
             }
 
@@ -4635,6 +4726,10 @@ final class MediaManager {
                   !self.isAudioInterrupted,
                   let activeItem = self.currentItem,
                   activeItem.relativePath == targetPath else {
+                return
+            }
+            if SiriPlaybackStarter.shared.isWatching {
+                self.interruptionResumeTask = nil
                 return
             }
 
@@ -4663,7 +4758,12 @@ final class MediaManager {
                     self.shouldResumeAfterInterruption = false
                     self.isRecoveringFromConfigChange = false
                     self.interruptionResumeTask = nil
-                    self.recoverFailedRemoteTrackPlayback(for: activeItem, seekTo: resumeAt)
+                    let isActivelyBuffering = self.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                        && self.player?.currentItem?.status != .failed
+                        && self.remoteLoadWatchdogTask != nil
+                    if !isActivelyBuffering {
+                        self.recoverFailedRemoteTrackPlayback(for: activeItem, seekTo: resumeAt)
+                    }
                     return
                 } else if let player = self.player {
                     let rate = Self.effectivePlaybackRate(self.playbackRate)
@@ -8351,8 +8451,7 @@ final class MediaManager {
                 ($0.artist?.localizedCaseInsensitiveContains(trimmed) ?? false)
         }
         guard let matched else { return false }
-        play(matched)
-        return true
+        return play(matched)
     }
 
     @discardableResult

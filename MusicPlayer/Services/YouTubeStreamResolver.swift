@@ -417,7 +417,8 @@ enum YouTubeStreamResolver {
             case timedOut
         }
 
-        let raceTimeoutNs: UInt64 = interactiveFast ? 5_500_000_000 : 14_000_000_000
+        let isBackground = await MainActor.run { UIApplication.shared.applicationState == .background }
+        let raceTimeoutNs: UInt64 = interactiveFast ? (isBackground ? 9_500_000_000 : 5_500_000_000) : 14_000_000_000
         return await withTaskGroup(of: ResolveRaceOutcome.self) { group in
             group.addTask {
                 let result = await performResolveStreams(
@@ -429,7 +430,8 @@ enum YouTubeStreamResolver {
                     skipReachabilityProbe: skipReachabilityProbe,
                     interactiveFast: interactiveFast,
                     preferAudio: preferAudio,
-                    preferAlternateClients: preferAlternateClients
+                    preferAlternateClients: preferAlternateClients,
+                    isBackground: isBackground
                 )
                 return .resolved(result)
             }
@@ -479,7 +481,8 @@ enum YouTubeStreamResolver {
         skipReachabilityProbe: Bool,
         interactiveFast: Bool,
         preferAudio: Bool,
-        preferAlternateClients: Bool = false
+        preferAlternateClients: Bool = false,
+        isBackground: Bool = false
     ) async -> YouTubeResolvedResult? {
         var resolvedVisitorData: String?
         if let visitorData, !visitorData.isEmpty {
@@ -493,7 +496,7 @@ enum YouTubeStreamResolver {
         }
 
         let visitorDataForRequests = resolvedVisitorData
-        let clientTimeout: TimeInterval = interactiveFast ? 4.0 : 8.0
+        let clientTimeout: TimeInterval = interactiveFast ? (isBackground ? 6.0 : 4.0) : 8.0
         var workingResults: [YouTubeResolvedResult] = []
         var fallbackResults: [YouTubeResolvedResult] = []
         var lastErrorReason: String?

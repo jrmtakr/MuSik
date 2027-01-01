@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 enum ExternalPlaylistPlatform: String, Identifiable, Sendable {
     case spotify = "Spotify"
@@ -2197,20 +2198,41 @@ enum PlaylistURLImporter {
 
     // MARK: - YouTube InnerTube Track Search (Zero API Key)
 
+    private static func hasUnplayableBadge(_ badges: [[String: Any]]?) -> Bool {
+        guard let badges else { return false }
+        for b in badges {
+            if let meta = b["metadataBadgeRenderer"] as? [String: Any] {
+                let style = (meta["style"] as? String ?? "").uppercased()
+                let label = (meta["label"] as? String ?? "").uppercased()
+                if style.contains("LIVE") || label == "LIVE"
+                    || style.contains("BADGE_STYLE_TYPE_MEMBERS_ONLY")
+                    || style.contains("MEMBERS_ONLY")
+                    || label == "MEMBERS ONLY" {
+                    return true
+                }
+            }
+            if let inline = b["musicInlineBadgeRenderer"] as? [String: Any] {
+                let style = (inline["style"] as? String ?? "").uppercased()
+                let iconType = ((inline["icon"] as? [String: Any])?["iconType"] as? String ?? "").uppercased()
+                if style.contains("BADGE_STYLE_TYPE_MEMBERS_ONLY")
+                    || style.contains("MEMBERS_ONLY")
+                    || iconType.contains("MEMBERS_ONLY") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private static func isLiveVideoRenderer(_ vr: [String: Any], durationText: String) -> Bool {
+        if let upcoming = vr["upcomingEventData"], !(upcoming is NSNull) {
+            return true
+        }
         if durationText.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "LIVE" {
             return true
         }
-        if let badges = vr["badges"] as? [[String: Any]] {
-            for b in badges {
-                if let meta = b["metadataBadgeRenderer"] as? [String: Any] {
-                    let style = (meta["style"] as? String ?? "").uppercased()
-                    let label = (meta["label"] as? String ?? "").uppercased()
-                    if style.contains("LIVE") || label == "LIVE" {
-                        return true
-                    }
-                }
-            }
+        if hasUnplayableBadge(vr["badges"] as? [[String: Any]]) {
+            return true
         }
         return false
     }
@@ -2399,7 +2421,10 @@ enum PlaylistURLImporter {
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else { return [] }
 
-        var req = YouTubeStreamResolver.makeYouTubeAPIRequest(url: searchURL, timeout: 3.5)
+        let isBackground = await MainActor.run { UIApplication.shared.applicationState == .background }
+        let searchTimeout: TimeInterval = isBackground ? 6.0 : 3.5
+
+        var req = YouTubeStreamResolver.makeYouTubeAPIRequest(url: searchURL, timeout: searchTimeout)
         req.httpMethod = "POST"
         req.httpBody = bodyData
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -2425,7 +2450,7 @@ enum PlaylistURLImporter {
                 "query": trimmed
             ]
             guard let remixData = try? JSONSerialization.data(withJSONObject: remixBody) else { return nil }
-            var r = YouTubeStreamResolver.makeYouTubeAPIRequest(url: remixURL, timeout: 3.5)
+            var r = YouTubeStreamResolver.makeYouTubeAPIRequest(url: remixURL, timeout: searchTimeout)
             r.httpMethod = "POST"
             r.httpBody = remixData
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -2533,6 +2558,12 @@ enum PlaylistURLImporter {
             }
             guard let dict = node as? [String: Any] else { return }
             if let mr = dict["musicResponsiveListItemRenderer"] as? [String: Any] {
+                if let upcoming = mr["upcomingEventData"], !(upcoming is NSNull) {
+                    return
+                }
+                if hasUnplayableBadge(mr["badges"] as? [[String: Any]]) {
+                    return
+                }
                 var vid = (((mr["overlay"] as? [String: Any])?["musicItemThumbnailOverlayRenderer"] as? [String: Any])?["content"] as? [String: Any])
                     .flatMap { ($0["musicPlayButtonRenderer"] as? [String: Any])?["playNavigationEndpoint"] as? [String: Any] }
                     .flatMap { ($0["watchEndpoint"] as? [String: Any])?["videoId"] as? String }

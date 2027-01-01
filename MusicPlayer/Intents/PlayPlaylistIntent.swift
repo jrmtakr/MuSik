@@ -118,9 +118,29 @@ struct PlaylistEntityQuery: EntityStringQuery {
     }
 
     static func normalized(_ text: String) -> String {
-        let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        let withoutApostrophes = text
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "\u{2019}", with: "")
+        let folded = withoutApostrophes.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
         let kept = folded.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
         return String(kept).split(separator: " ").joined(separator: " ")
+    }
+
+    /// Normalizes a song title while stripping featured-artist annotations (`feat.`, `ft.`, `featuring`)
+    /// so `"Flashing Lights (feat. Dwele)"` matches `"Flashing Lights"`.
+    static func normalizedTitle(_ text: String) -> String {
+        var stripped = text.replacingOccurrences(
+            of: #"[\(\[]\s*(?:feat\.?|ft\.?|featuring)\b[^\)\]]*[\)\]]"#,
+            with: " ",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        stripped = stripped.replacingOccurrences(
+            of: #"\s+(?:feat\.?|ft\.?|featuring)\s+.*$"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        let result = normalized(stripped)
+        return result.isEmpty ? normalized(text) : result
     }
 }
 
@@ -259,13 +279,52 @@ struct SongEntityQuery: EntityStringQuery {
     }
 
     /// Splits spoken queries like "Flashing Lights by Kanye West" into (title, artist),
-    /// while refusing to split song title prepositions ("Stand by Me", "Step by Step", "Down by the River").
+    /// strips common voice filler ("put on ", "stream ", "listen to ", "find ", trailing "in MuseJRM" / "please"),
+    /// and refuses to split song title prepositions ("Stand by Me", "Step by Step", "Down by the River").
     static func parseSpokenQuery(_ spoken: String) -> (title: String, artist: String) {
-        let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return ("", "") }
-        if let range = trimmed.range(of: " by ", options: [.caseInsensitive, .backwards]) {
-            let left = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let right = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return ("", "") }
+
+        // Strip trailing app/politeness suffixes (e.g. "in MuseJRM", "please").
+        let trailingFillers = [" in musejrm", " in muse jrm", " on musejrm", " please"]
+        var strippedTrailing = true
+        while strippedTrailing {
+            strippedTrailing = false
+            let lower = cleaned.lowercased()
+            for suffix in trailingFillers {
+                if lower.hasSuffix(suffix) {
+                    let candidate = String(cleaned.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !candidate.isEmpty {
+                        cleaned = candidate
+                        strippedTrailing = true
+                        break
+                    }
+                }
+            }
+        }
+
+        // Strip leading voice filler. Only strip "play " when followed by " by " so titles like "Play Date" aren't mangled.
+        let leadingFillers = ["put on ", "stream ", "listen to ", "find "]
+        let lowerLeading = cleaned.lowercased()
+        for prefix in leadingFillers {
+            if lowerLeading.hasPrefix(prefix) {
+                let candidate = String(cleaned.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    cleaned = candidate
+                    break
+                }
+            }
+        }
+        if cleaned.lowercased().hasPrefix("play ") {
+            let candidate = String(cleaned.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty && candidate.range(of: " by ", options: .caseInsensitive) != nil {
+                cleaned = candidate
+            }
+        }
+
+        if let range = cleaned.range(of: " by ", options: [.caseInsensitive, .backwards]) {
+            let left = String(cleaned[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(cleaned[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !left.isEmpty && !right.isEmpty {
                 let lowRight = right.lowercased()
                 let lowLeft = left.lowercased()
@@ -283,7 +342,16 @@ struct SongEntityQuery: EntityStringQuery {
                 }
             }
         }
-        return (trimmed, "")
+
+        if let range = cleaned.range(of: " from ", options: [.caseInsensitive, .backwards]) {
+            let left = String(cleaned[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let right = String(cleaned[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !left.isEmpty && !right.isEmpty && ArtistDatabase.lookup(right) != nil {
+                return (left, right)
+            }
+        }
+
+        return (cleaned, "")
     }
 
     static func onlineFallbackEntity(for spoken: String) -> SongEntity? {
@@ -297,16 +365,39 @@ struct SongEntityQuery: EntityStringQuery {
         )
     }
 
+    /// Word-boundary and length-ratio guard so short offline titles ("Run", "Star", "One")
+    /// never hijack longer queries ("Runaway Train", "Starboy", "One Dance").
+    private static func looseTitleMatches(candidate: String, query: String) -> Bool {
+        guard !candidate.isEmpty, !query.isEmpty else { return false }
+        if candidate == query { return true }
+        let paddedCandidate = " \(candidate) "
+        let paddedQuery = " \(query) "
+        // Forward: candidate contains query (e.g. "warmth c418" contains "c418", "showtime" contains "show").
+        if query.count >= 3 && paddedCandidate.contains(paddedQuery) {
+            return true
+        }
+        if query.count >= 4 && candidate.contains(query) && Double(query.count) / Double(candidate.count) >= 0.5 {
+            return true
+        }
+        // Reverse: query contains candidate — require word boundary, >= 4 chars, and high length ratio.
+        if candidate.count >= 4
+            && paddedQuery.contains(paddedCandidate)
+            && Double(candidate.count) / Double(query.count) >= 0.6 {
+            return true
+        }
+        return false
+    }
+
     static func bestMatches(for spoken: String, in songs: [SongEntity]) -> [SongEntity] {
         let parsed = parseSpokenQuery(spoken)
-        let titleQuery = PlaylistEntityQuery.normalized(parsed.title)
+        let titleQuery = PlaylistEntityQuery.normalizedTitle(parsed.title)
         let artistQuery = PlaylistEntityQuery.normalized(parsed.artist)
         guard !titleQuery.isEmpty else { return [] }
 
         if !artistQuery.isEmpty {
             // When user says "<song> by <artist>", match BOTH title and artist to avoid wrong covers/homonyms.
             let bothExact = songs.filter {
-                let t = PlaylistEntityQuery.normalized($0.title)
+                let t = PlaylistEntityQuery.normalizedTitle($0.title)
                 let a = PlaylistEntityQuery.normalized($0.artist)
                 let artistOK = !a.isEmpty && (
                     ArtistDatabase.areArtistsCompatible($0.artist, parsed.artist)
@@ -319,9 +410,9 @@ struct SongEntityQuery: EntityStringQuery {
             if !bothExact.isEmpty { return bothExact }
 
             let bothLoose = songs.filter {
-                let t = PlaylistEntityQuery.normalized($0.title)
+                let t = PlaylistEntityQuery.normalizedTitle($0.title)
                 let a = PlaylistEntityQuery.normalized($0.artist)
-                let titleOK = !t.isEmpty && (t.contains(titleQuery) || (t.count >= 3 && titleQuery.count >= 3 && titleQuery.contains(t)))
+                let titleOK = looseTitleMatches(candidate: t, query: titleQuery)
                 let artistOK = !a.isEmpty && (
                     ArtistDatabase.areArtistsCompatible($0.artist, parsed.artist)
                         || a == artistQuery
@@ -333,18 +424,23 @@ struct SongEntityQuery: EntityStringQuery {
             return bothLoose
         }
 
-        let exact = songs.filter { PlaylistEntityQuery.normalized($0.title) == titleQuery }
+        let exact = songs.filter { PlaylistEntityQuery.normalizedTitle($0.title) == titleQuery }
         if !exact.isEmpty { return exact }
-        let prefix = songs.filter { PlaylistEntityQuery.normalized($0.title).hasPrefix(titleQuery) }
+        let prefix = songs.filter {
+            let t = PlaylistEntityQuery.normalizedTitle($0.title)
+            guard !t.isEmpty, t.hasPrefix(titleQuery) else { return false }
+            return t.hasPrefix(titleQuery + " ")
+                || (titleQuery.count >= 4 && Double(titleQuery.count) / Double(t.count) >= 0.45)
+        }
         if !prefix.isEmpty { return prefix }
         let titleContains = songs.filter {
-            let t = PlaylistEntityQuery.normalized($0.title)
-            return !t.isEmpty && (t.contains(titleQuery) || (t.count >= 3 && titleQuery.count >= 3 && titleQuery.contains(t)))
+            let t = PlaylistEntityQuery.normalizedTitle($0.title)
+            return looseTitleMatches(candidate: t, query: titleQuery)
         }
         if !titleContains.isEmpty { return titleContains }
         return songs.filter {
-            let combined = PlaylistEntityQuery.normalized("\($0.title) \($0.artist)")
-            return !combined.isEmpty && (combined.contains(titleQuery) || (combined.count >= 3 && titleQuery.count >= 3 && titleQuery.contains(combined)))
+            let combined = PlaylistEntityQuery.normalized("\(PlaylistEntityQuery.normalizedTitle($0.title)) \($0.artist)")
+            return looseTitleMatches(candidate: combined, query: titleQuery)
         }
     }
 }
@@ -373,9 +469,8 @@ struct StartCachedSongIntent: AudioPlaybackIntent {
         }
         let playedTitle: String? = await MainActor.run {
             MediaManager.shared.loadLocalFiles()
-            if let exact = MediaManager.shared.items.first(where: { $0.relativePath == song.id }),
-               MediaManager.shared.play(exact) {
-                return exact.displayTitle
+            if let exact = MediaManager.shared.items.first(where: { $0.relativePath == song.id }) {
+                return MediaManager.shared.play(exact) ? exact.displayTitle : nil
             }
             if MediaManager.shared.playSong(named: song.title) {
                 return MediaManager.shared.currentItem?.displayTitle ?? song.title
@@ -425,8 +520,14 @@ struct PlaySongIntent: AudioPlaybackIntent {
     /// appending "official audio" hurts YouTube search results.
     static func isLyricOrSoundtrackQuery(_ rawQuery: String, parsedArtist: String) -> Bool {
         let lower = rawQuery.lowercased()
-        if lower.contains(" from ") || lower.contains(" ost") || lower.contains(" soundtrack") || lower.contains(" theme") {
+        if lower.contains(" ost") || lower.contains(" soundtrack") || lower.contains(" theme") {
             return true
+        }
+        if let fromRange = rawQuery.range(of: " from ", options: [.caseInsensitive, .backwards]) {
+            let rhs = String(rawQuery[fromRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if parsedArtist.isEmpty && (rhs.isEmpty || ArtistDatabase.lookup(rhs) == nil) {
+                return true
+            }
         }
         let wordCount = lower.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).count
         return parsedArtist.isEmpty && wordCount >= 5
@@ -466,6 +567,7 @@ struct PlaySongIntent: AudioPlaybackIntent {
     ) async -> String {
         // NOTE: Do NOT eagerly call AVAudioSession.setActive(true) before search/playback starts.
         // Calling setActive(true) while Siri + Apple Maps navigation are active causes iOS to abort the Siri session.
+        YouTubeStreamResolver.warmYouTubeAPIIfNeeded()
         let startedAt = Date()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -480,9 +582,8 @@ struct PlaySongIntent: AudioPlaybackIntent {
                 SongEntity(id: $0.relativePath, title: $0.displayTitle, artist: $0.artist ?? "")
             }
             if let best = SongEntityQuery.bestMatches(for: trimmed, in: allEntities).first,
-               let item = MediaManager.shared.items.first(where: { $0.relativePath == best.id }),
-               MediaManager.shared.play(item) {
-                return item.displayTitle
+               let item = MediaManager.shared.items.first(where: { $0.relativePath == best.id }) {
+                return MediaManager.shared.play(item) ? item.displayTitle : nil
             }
             if parsed.artist.isEmpty, MediaManager.shared.playSong(named: parsed.title) {
                 return MediaManager.shared.currentItem?.displayTitle ?? parsed.title
@@ -599,12 +700,12 @@ struct PlaySongIntent: AudioPlaybackIntent {
             if !hits.isEmpty { break }
         }
         let rankedHits = Self.rankSearchHits(hits, parsedTitle: parsed.title, parsedArtist: parsed.artist)
-        let normParsedTitle = PlaylistEntityQuery.normalized(parsed.title)
+        let normParsedTitle = PlaylistEntityQuery.normalizedTitle(parsed.title)
 
-        let candidateItems: [(item: DiscoverQueueItem, spokenLabel: String)] = rankedHits.prefix(3).map { hit in
+        let candidateItems: [(item: DiscoverQueueItem, spokenLabel: String)] = rankedHits.prefix(5).map { hit in
             let artworkURL = URL(string: "https://i.ytimg.com/vi/\(hit.videoID)/hqdefault.jpg")
             let cleanHitTitle = hit.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normHitTitle = PlaylistEntityQuery.normalized(cleanHitTitle)
+            let normHitTitle = PlaylistEntityQuery.normalizedTitle(cleanHitTitle)
             let hitMatchesRequestedTitle = !normHitTitle.isEmpty && !normParsedTitle.isEmpty
                 && (normHitTitle == normParsedTitle || normHitTitle.contains(normParsedTitle) || normParsedTitle.contains(normHitTitle))
             // Keep the matched YouTube title when it matches or when the user searched by a lyric/OST phrase.
@@ -665,7 +766,12 @@ struct PlaySongIntent: AudioPlaybackIntent {
         let initialGen = MediaManager.shared.playbackIntentGeneration
         let label = artist.isEmpty ? title : "\(title) by \(artist)"
         if !artist.isEmpty {
-            let started = await player.playArtistTrackAdFree(title: title, artist: artist, allowDuringInterruption: true)
+            let started = await player.playArtistTrackAdFree(
+                title: title,
+                artist: artist,
+                allowDuringInterruption: true,
+                stagePendingPlaceholder: false
+            )
             if started { return !Task.isCancelled ? label : nil }
             guard !Task.isCancelled, MediaManager.shared.playbackIntentGeneration == initialGen else { return nil }
         }
@@ -681,14 +787,25 @@ struct PlaySongIntent: AudioPlaybackIntent {
         )
         guard !Task.isCancelled, MediaManager.shared.playbackIntentGeneration == initialGen else { return nil }
         if let song = official.first {
-            let started = await player.playArtistTrackAdFree(title: song.title, artist: song.artistName, allowDuringInterruption: true)
+            let started = await player.playArtistTrackAdFree(
+                title: song.title,
+                artist: song.artistName,
+                allowDuringInterruption: true,
+                stagePendingPlaceholder: false
+            )
             if started { return !Task.isCancelled ? "\(song.title) by \(song.artistName)" : nil }
             guard !Task.isCancelled, MediaManager.shared.playbackIntentGeneration == initialGen else { return nil }
         }
         for upload in sections.flatMap(\.uploads).prefix(4) {
             guard !Task.isCancelled, MediaManager.shared.playbackIntentGeneration == initialGen else { return nil }
             let (title, artist) = upload.trackLabels
-            let started = await player.playArtistTrackAdFree(title: title, artist: artist, exactUpload: upload, allowDuringInterruption: true)
+            let started = await player.playArtistTrackAdFree(
+                title: title,
+                artist: artist,
+                exactUpload: upload,
+                allowDuringInterruption: true,
+                stagePendingPlaceholder: false
+            )
             if started {
                 return !Task.isCancelled ? (artist.isEmpty ? title : "\(title) by \(artist)") : nil
             }
@@ -722,20 +839,23 @@ struct PlaySongIntent: AudioPlaybackIntent {
         parsedArtist: String,
         hasFullLengthCandidate: Bool
     ) -> Int {
-        let normQueryTitle = PlaylistEntityQuery.normalized(parsedTitle)
+        let normQueryTitleRaw = PlaylistEntityQuery.normalized(parsedTitle)
+        let normQueryTitle = PlaylistEntityQuery.normalizedTitle(parsedTitle)
         let normQueryArtist = PlaylistEntityQuery.normalized(parsedArtist)
-        let queryWantsLong = containsTagWord(normQueryTitle, tag: "extended")
-            || containsTagWord(normQueryTitle, tag: "hour")
-            || containsTagWord(normQueryTitle, tag: "mix")
-            || containsTagWord(normQueryTitle, tag: "album")
+        let queryWantsLong = containsTagWord(normQueryTitleRaw, tag: "extended")
+            || containsTagWord(normQueryTitleRaw, tag: "hour")
+            || containsTagWord(normQueryTitleRaw, tag: "mix")
+            || containsTagWord(normQueryTitleRaw, tag: "album")
 
-        let normHitTitle = PlaylistEntityQuery.normalized(hit.title)
+        let normHitTitleRaw = PlaylistEntityQuery.normalized(hit.title)
+        let normHitTitle = PlaylistEntityQuery.normalizedTitle(hit.title)
         let normHitArtist = PlaylistEntityQuery.normalized(hit.artist)
         var score = 0
 
+        let reverseTitleMatches = normHitTitle.count >= 3 && containsTagWord(normQueryTitle, tag: normHitTitle)
         if normHitTitle == normQueryTitle {
             score += 60
-        } else if !normHitTitle.isEmpty && (normHitTitle.contains(normQueryTitle) || normQueryTitle.contains(normHitTitle)) {
+        } else if !normHitTitle.isEmpty && (normHitTitle.contains(normQueryTitle) || reverseTitleMatches) {
             score += 25
             // Penalize sequels like "moog city 2" when the user asked for "moog city".
             if normHitTitle.hasPrefix(normQueryTitle + " ") {
@@ -758,16 +878,18 @@ struct PlaySongIntent: AudioPlaybackIntent {
                 score += 25
             } else if !normHitArtist.isEmpty {
                 score -= 75
+            } else {
+                score -= 25
             }
         }
 
         for tag in unwantedSearchTags {
-            if containsTagWord(normHitTitle, tag: tag) && !containsTagWord(normQueryTitle, tag: tag) {
+            if containsTagWord(normHitTitleRaw, tag: tag) && !containsTagWord(normQueryTitleRaw, tag: tag) {
                 score -= 45
             }
         }
         for tag in clipSearchTags {
-            if containsTagWord(normHitTitle, tag: tag) && !containsTagWord(normQueryTitle, tag: tag) {
+            if containsTagWord(normHitTitleRaw, tag: tag) && !containsTagWord(normQueryTitleRaw, tag: tag) {
                 score -= 95
             }
         }
@@ -793,6 +915,8 @@ struct PlaySongIntent: AudioPlaybackIntent {
                     score += 25
                 }
             }
+        } else {
+            score -= 80
         }
 
         return score
@@ -805,20 +929,24 @@ struct PlaySongIntent: AudioPlaybackIntent {
         parsedTitle: String,
         parsedArtist: String
     ) -> [YouTubeSearchHit] {
-        let normQueryTitle = PlaylistEntityQuery.normalized(parsedTitle)
+        let normQueryTitleRaw = PlaylistEntityQuery.normalized(parsedTitle)
+        let normQueryTitle = PlaylistEntityQuery.normalizedTitle(parsedTitle)
         guard !normQueryTitle.isEmpty, hits.count > 1 else { return hits }
 
         // Only count a hit as a full-length studio candidate if it matches the requested title and isn't a
         // reaction/clip/remix/hour-loop, so genuine 45s-90s tracks (e.g. "Fertilizer", "I Love Kanye") stay protected.
         let hasFullLengthCandidate = hits.contains { hit in
             guard let dur = hit.durationSeconds, dur >= 105, dur <= 1800 else { return false }
-            let normT = PlaylistEntityQuery.normalized(hit.title)
-            let titleMatches = normT == normQueryTitle || normT.contains(normQueryTitle) || normQueryTitle.contains(normT)
+            let normTRaw = PlaylistEntityQuery.normalized(hit.title)
+            let normT = PlaylistEntityQuery.normalizedTitle(hit.title)
+            let titleMatches = normT == normQueryTitle
+                || normT.contains(normQueryTitle)
+                || (normT.count >= 3 && containsTagWord(normQueryTitle, tag: normT))
             guard titleMatches else { return false }
-            if clipSearchTags.contains(where: { containsTagWord(normT, tag: $0) && !containsTagWord(normQueryTitle, tag: $0) }) {
+            if clipSearchTags.contains(where: { containsTagWord(normTRaw, tag: $0) && !containsTagWord(normQueryTitleRaw, tag: $0) }) {
                 return false
             }
-            if unwantedSearchTags.contains(where: { containsTagWord(normT, tag: $0) && !containsTagWord(normQueryTitle, tag: $0) }) {
+            if unwantedSearchTags.contains(where: { containsTagWord(normTRaw, tag: $0) && !containsTagWord(normQueryTitleRaw, tag: $0) }) {
                 return false
             }
             return true
@@ -1444,8 +1572,8 @@ struct QueueNextSongIntent: AudioPlaybackIntent {
         }
 
         let cleanTitle = top.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normParsed = PlaylistEntityQuery.normalized(parsed.title)
-        let normHit = PlaylistEntityQuery.normalized(cleanTitle)
+        let normParsed = PlaylistEntityQuery.normalizedTitle(parsed.title)
+        let normHit = PlaylistEntityQuery.normalizedTitle(cleanTitle)
         let titleMatches = !normHit.isEmpty && !normParsed.isEmpty && (normHit == normParsed || normHit.contains(normParsed) || normParsed.contains(normHit))
         let displayTitle = (!cleanTitle.isEmpty && (isLyricOST || normParsed.isEmpty || titleMatches)) ? cleanTitle : parsed.title
         let cleanArtist = top.artist.trimmingCharacters(in: .whitespacesAndNewlines)

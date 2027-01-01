@@ -1388,6 +1388,7 @@ final class TrendingArtistsService {
         exactUpload: LookupOtherUpload? = nil,
         otherSavedVersions: Set<String> = [],
         allowDuringInterruption: Bool = false,
+        stagePendingPlaceholder: Bool = true,
         onTerminalFailure: (@MainActor () -> Bool)? = nil
     ) async -> Bool {
         let requestKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))|\(isVideo)|\(exactUpload?.id ?? "")"
@@ -1398,7 +1399,7 @@ final class TrendingArtistsService {
         activePlayRequestGeneration &+= 1
         let myGeneration = activePlayRequestGeneration
         activePlayRequestKey = requestKey
-        if !fromDiscoverQueue {
+        if !fromDiscoverQueue && stagePendingPlaceholder {
             MediaManager.shared.preparePendingRemoteTrack(
                 title: title,
                 artist: artist,
@@ -1462,7 +1463,7 @@ final class TrendingArtistsService {
             return false
         }
         guard let resolved = found, !resolved.streams.isEmpty else {
-            if MediaManager.shared.currentItem?.relativePath.contains("/pending/") == true {
+            if stagePendingPlaceholder && MediaManager.shared.currentItem?.relativePath.contains("/pending/") == true {
                 MediaManager.shared.clearPendingRemotePlaceholder()
             }
             MediaManager.shared.errorMessage = exactUpload.map {
@@ -1473,7 +1474,7 @@ final class TrendingArtistsService {
 
         let ordered = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: isVideo)
         guard let stream = ordered.first else {
-            if MediaManager.shared.currentItem?.relativePath.contains("/pending/") == true {
+            if stagePendingPlaceholder && MediaManager.shared.currentItem?.relativePath.contains("/pending/") == true {
                 MediaManager.shared.clearPendingRemotePlaceholder()
             }
             return false

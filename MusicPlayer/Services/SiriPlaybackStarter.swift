@@ -28,11 +28,15 @@ final class SiriPlaybackStarter {
     private var request = 0
     private var isAwaitingSiriDialog = false
 
+    /// True while a background Siri playback watch loop is actively monitoring/retrying playback.
+    var isWatching: Bool { watchTask != nil }
+
     private init() {}
 
     /// Runs a Siri command that plays something. Returns once the sound is heard, or shortly after the command ends;
     /// if it isn't heard by then, trying goes on in the background.
     func run<T>(_ command: @MainActor () async -> T) async -> T {
+        YouTubeStreamResolver.warmYouTubeAPIIfNeeded()
         request += 1
         let current = request
         watchTask?.cancel()
