@@ -559,7 +559,17 @@ final class DiscoverQueueService {
             }
 
             let merged = self.mergeOnline(fetched.items, withOffline: offlineMatches, seedItem: capturedItem)
-            self.items = merged
+            let pinnedQueued = self.items.filter { $0.id.hasPrefix("siri_queue_") }
+            if pinnedQueued.isEmpty {
+                self.items = merged
+            } else {
+                let pinnedIDs = Set(pinnedQueued.map(\.id))
+                let pinnedVideoIDs = Set(pinnedQueued.compactMap(\.videoID))
+                let filtered = merged.filter { item in
+                    !pinnedIDs.contains(item.id) && (item.videoID == nil || !pinnedVideoIDs.contains(item.videoID!))
+                }
+                self.items = pinnedQueued + filtered
+            }
             self.isLoading = false
             self.prefetchUpcoming()
         }
@@ -679,7 +689,17 @@ final class DiscoverQueueService {
             statusMessage = nil
             return
         }
-        items = merged
+        let pinnedQueued = items.filter { $0.id.hasPrefix("siri_queue_") }
+        if pinnedQueued.isEmpty {
+            items = merged
+        } else {
+            let pinnedIDs = Set(pinnedQueued.map(\.id))
+            let pinnedVideoIDs = Set(pinnedQueued.compactMap(\.videoID))
+            let filtered = merged.filter { item in
+                !pinnedIDs.contains(item.id) && (item.videoID == nil || !pinnedVideoIDs.contains(item.videoID!))
+            }
+            items = pinnedQueued + filtered
+        }
         isLoading = false
         statusMessage = nil
         prefetchUpcoming()

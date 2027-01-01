@@ -454,6 +454,7 @@ final class MediaManager {
     @ObservationIgnored private var consecutiveQuickLocalFailures: Int = 0
     @ObservationIgnored private var lastSkipActionUptime: TimeInterval = 0
     @ObservationIgnored private var lastSkipActionItemID: UUID?
+    @ObservationIgnored private var lastSkipActionIntentGen: UInt64 = 0
     @ObservationIgnored private var didTriggerNearEndPrewarmForItemID: UUID?
 
     private var existingIDsByPath: [String: UUID] = [:]
@@ -5760,11 +5761,13 @@ final class MediaManager {
     private func shouldDebounceSkipAction() -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
         let itemID = currentItem?.id
-        if itemID == lastSkipActionItemID && (now - lastSkipActionUptime) < 0.35 {
+        let gen = playbackIntentGeneration
+        if itemID == lastSkipActionItemID && gen == lastSkipActionIntentGen && (now - lastSkipActionUptime) < 0.35 {
             return true
         }
         lastSkipActionUptime = now
         lastSkipActionItemID = itemID
+        lastSkipActionIntentGen = gen
         return false
     }
 

@@ -1014,11 +1014,8 @@ final class LocalMediaCacheProxy {
     nonisolated private static func noticeWhenPlayerLeaves(_ connection: NWConnection, context: ProxyStreamContext) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4_096) { [weak context] _, _, isComplete, error in
             guard let context else { return }
-            if error != nil {
+            if error != nil || isComplete {
                 context.playerDidLeave()
-            } else if isComplete {
-                // Clean client half-close (FIN after HTTP request): do not cancel upstream transfer.
-                return
             } else {
                 noticeWhenPlayerLeaves(connection, context: context)
             }
