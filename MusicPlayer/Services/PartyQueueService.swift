@@ -108,6 +108,8 @@ struct PartyQueueSession: Identifiable, Hashable, Codable {
     var linkKey: Data?
     /// Last invite/peer endpoints known for this Jam so rejoining after an app restart reconnects automatically.
     var lastKnownInvite: String? = nil
+    /// True after a manual reorder/interleave so new `.enqueueTrack` events append to the end instead of re-sorting by timestamp.
+    var hasCustomUpNextOrder: Bool? = nil
 
     var allowsGuestControls: Bool {
         guestsCanControlPlayback ?? true
@@ -564,6 +566,7 @@ final class PartyQueueService {
         party.nowPlayingEntry = nil
         party.livePlayback = nil
         party.upNext = []
+        party.hasCustomUpNextOrder = nil
         party.appliedEventIDs = []
         party.removedTimestamps = [:]
         party.consumedEntryIDs = [:]
@@ -2581,7 +2584,9 @@ final class PartyQueueService {
             }
             if !parties[idx].upNext.contains(where: { $0.id == entry.id }) {
                 parties[idx].upNext.append(entry)
-                sortUpNextFIFO(&parties[idx].upNext)
+                if parties[idx].hasCustomUpNextOrder != true {
+                    sortUpNextFIFO(&parties[idx].upNext)
+                }
             }
 
         case .updateEntryVideoID:
@@ -2703,6 +2708,7 @@ final class PartyQueueService {
                     if li != ri { return li < ri }
                     return fifoPrecedes(lhs, rhs)
                 }
+                parties[idx].hasCustomUpNextOrder = true
             }
 
         case .snapshot:
@@ -2779,7 +2785,9 @@ final class PartyQueueService {
                         parties[idx].upNext.append(e)
                     }
                 }
-                sortUpNextFIFO(&parties[idx].upNext)
+                if parties[idx].hasCustomUpNextOrder != true {
+                    sortUpNextFIFO(&parties[idx].upNext)
+                }
             }
             if let remoteHistory = event.playedHistory {
                 for h in remoteHistory where !parties[idx].playedHistory.contains(where: { $0.id == h.id }) {
@@ -2794,6 +2802,9 @@ final class PartyQueueService {
         let consumedIDs = parties[idx].consumedEntryIDs
         parties[idx].upNext.removeAll { entry in
             removedIDs[entry.id] != nil || consumedIDs[entry.id] != nil
+        }
+        if parties[idx].upNext.isEmpty {
+            parties[idx].hasCustomUpNextOrder = nil
         }
 
         parties[idx].lastSyncedAt = .now

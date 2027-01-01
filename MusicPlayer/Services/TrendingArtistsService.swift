@@ -94,7 +94,7 @@ private struct TrendingArtistsPersistedState: Codable {
     var lastSongsRefreshedAt: Date? = nil
 }
 
-struct ArtistReleaseItem: Identifiable, Hashable {
+struct ArtistReleaseItem: Identifiable, Hashable, Sendable {
     var id: Int { collectionId }
     let collectionId: Int
     let title: String
@@ -901,7 +901,9 @@ final class TrendingArtistsService {
         seedDeezerID: Int? = nil,
         seedImageURL: URL? = nil
     ) async -> ArtistProfileBundle {
-        let cachedRec = record(forArtistName: artistName)
+        let cachedRec: DiscoveredArtistRecord? = await MainActor.run {
+            self.record(forArtistName: artistName)
+        }
         let queryName = cachedRec?.canonicalName ?? ArtistDatabase.canonicalizeSingle(artistName)
 
         async let iTunesArtTask = Self.fetchITunesArtistInfo(name: queryName, knownID: seedITunesID ?? cachedRec?.iTunesArtistID)
@@ -941,9 +943,12 @@ final class TrendingArtistsService {
             if rec.deezerArtistID == nil { rec.deezerArtistID = resolvedDeezerID }
             if rec.imageURLString == nil, let heroURL { rec.imageURLString = heroURL.absoluteString }
             if let g = genre, !g.isEmpty { rec.genre = g }
-            if let idx = state.artists.firstIndex(where: { $0.normalizedKey == rec.normalizedKey }) {
-                state.artists[idx] = rec
-                saveToDisk()
+            let updatedRec = rec
+            await MainActor.run {
+                if let idx = self.state.artists.firstIndex(where: { $0.normalizedKey == updatedRec.normalizedKey }) {
+                    self.state.artists[idx] = updatedRec
+                    self.saveToDisk()
+                }
             }
         }
 
@@ -976,7 +981,7 @@ final class TrendingArtistsService {
     }
 
     private func fetchAppleReleaseTracks(collectionId: Int) async -> [ArtistReleaseTrackItem] {
-        guard let url = URL(string: "https://itunes.apple.com/lookup?id=\(collectionId)&entity=song&limit=100"),
+        guard let url = URL(string: "https://itunes.apple.com/lookup?id=\(collectionId)&entity=song&limit=200"),
               let dict = await Self.getJSON(url: url) as? [String: Any],
               let results = dict["results"] as? [[String: Any]] else {
             return []
@@ -1393,6 +1398,15 @@ final class TrendingArtistsService {
         activePlayRequestGeneration &+= 1
         let myGeneration = activePlayRequestGeneration
         activePlayRequestKey = requestKey
+        if !fromDiscoverQueue {
+            MediaManager.shared.preparePendingRemoteTrack(
+                title: title,
+                artist: artist,
+                artworkURL: artworkURL,
+                durationSeconds: expectedDurationSeconds,
+                userInitiated: true
+            )
+        }
         let initialPlaybackGen = MediaManager.shared.playbackIntentGeneration
         defer {
             if activePlayRequestGeneration == myGeneration {
@@ -1473,8 +1487,8 @@ final class TrendingArtistsService {
         let resolvedVID = resolved.videoID
         // SoundCloud and Internet Archive uploads have no YouTube ID, so none may be attached to them.
         let sourceVideoID: String? = resolvedVID.isEmpty ? nil : resolvedVID
-        let watchURL = URL(string: "https://www.youtube.com/watch?v=\(resolvedVID)")
-        let resolvedArtwork = artworkURL ?? URL(string: "https://i.ytimg.com/vi/\(resolvedVID)/hqdefault.jpg")
+        let watchURL = resolvedVID.isEmpty ? nil : URL(string: "https://www.youtube.com/watch?v=\(resolvedVID)")
+        let resolvedArtwork = artworkURL ?? (resolvedVID.isEmpty ? nil : URL(string: "https://i.ytimg.com/vi/\(resolvedVID)/hqdefault.jpg"))
         let safeExpectedDuration = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
         let playbackDuration = resolved.durationSeconds ?? safeExpectedDuration
         MediaManager.shared.playRemoteStream(
@@ -1602,7 +1616,8 @@ final class TrendingArtistsService {
         downloader: WebMediaDownloader,
         expectedDurationSeconds: Double? = nil,
         exactUpload: LookupOtherUpload? = nil,
-        otherSavedVersions: Set<String> = []
+        otherSavedVersions: Set<String> = [],
+        artworkURL: URL? = nil
     ) {
         let mm = MediaManager.shared
         let safeExpected = Self.trustworthyExpectedTrackDuration(expectedDurationSeconds)
@@ -1647,9 +1662,10 @@ final class TrendingArtistsService {
             title: title,
             artist: artist,
             videoID: exactUpload?.source == .youtube ? exactUpload?.uploadID : nil,
-            artworkURLString: exactUpload?.artworkURL?.absoluteString,
+            artworkURLString: (artworkURL ?? exactUpload?.artworkURL)?.absoluteString,
             durationSeconds: safeExpected,
             isVideo: false,
+            otherSavedVersions: otherSavedVersions,
             playNext: playNext
         )
     }
@@ -1664,12 +1680,16 @@ final class TrendingArtistsService {
         exactUpload: LookupOtherUpload? = nil
     ) async -> Bool {
         let mm = MediaManager.shared
-        mm.preparePendingRemoteTrack(
-            title: title,
-            artist: artist,
-            artworkURL: artworkURL,
-            durationSeconds: durationSeconds
-        )
+        let requestKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))|false|\(exactUpload?.id ?? "")"
+        if activePlayRequestKey != requestKey {
+            mm.preparePendingRemoteTrack(
+                title: title,
+                artist: artist,
+                artworkURL: artworkURL,
+                durationSeconds: durationSeconds,
+                userInitiated: true
+            )
+        }
         let started = await playArtistTrackAdFree(
             title: title,
             artist: artist,
@@ -1794,7 +1814,7 @@ final class TrendingArtistsService {
     }
 
     private func fetchDeezerViralPlaylistArtists(query: String, tag: TrendSourceTag) async -> [RawDiscoveredCandidate] {
-        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+        guard let encoded = LookupOtherResultsService.queryEncoded(query),
               let searchURL = URL(string: "https://api.deezer.com/search/playlist?q=\(encoded)&limit=8"),
               let json = await Self.getJSON(url: searchURL) as? [String: Any],
               let playlists = json["data"] as? [[String: Any]] else {
@@ -1955,7 +1975,7 @@ final class TrendingArtistsService {
             )
         }
 
-        guard let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+        guard let encoded = LookupOtherResultsService.queryEncoded(name),
               let url = URL(string: "https://itunes.apple.com/search?media=music&entity=musicArtist&limit=5&term=\(encoded)"),
               let dict = await getJSON(url: url) as? [String: Any],
               let rows = dict["results"] as? [[String: Any]],
@@ -1995,7 +2015,7 @@ final class TrendingArtistsService {
             return (knownID, artName, imgStr.flatMap { URL(string: $0) }, dict["nb_fan"] as? Int)
         }
 
-        guard let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+        guard let encoded = LookupOtherResultsService.queryEncoded(name),
               let url = URL(string: "https://api.deezer.com/search/artist?limit=5&q=\(encoded)"),
               let dict = await getJSON(url: url) as? [String: Any],
               let rows = dict["data"] as? [[String: Any]],
@@ -2030,7 +2050,8 @@ final class TrendingArtistsService {
         artist: String,
         album: String? = nil,
         expectedArtist: String? = nil,
-        queryAllowsCover: Bool = false
+        queryAllowsCover: Bool = false,
+        isVerifiedArtistLookup: Bool = false
     ) -> Bool {
         let lowerTitle = title.lowercased()
         let lowerArtist = artist.lowercased()
@@ -2039,32 +2060,41 @@ final class TrendingArtistsService {
         let lowerSuffix = suffix.lowercased()
 
         if !queryAllowsCover {
-            let phraseMarkers = [
-                "karaoke", "in the style of", "made famous by",
-                "originally performed by", "piano cover", "acoustic cover",
-                "guitar cover", "vocal cover", "drum cover", "cover version",
-                "lullaby rendition", "8-bit tribute", "instrumental tribute",
-                "tribute to", "tribute band", "tribute album",
-                "(cover)", "[cover]", "- cover"
-            ]
-            for marker in phraseMarkers {
-                if lowerTitle.contains(marker) || lowerArtist.contains(marker) || lowerAlbum.contains(marker) {
+            if isVerifiedArtistLookup {
+                let allWords = (lowerTitle + " " + lowerArtist + " " + lowerAlbum)
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                    .map(String.init)
+                if lowerTitle.contains("karaoke") || lowerArtist.contains("karaoke") || lowerAlbum.contains("karaoke") || allWords.contains("karaoke") {
                     return true
                 }
-            }
-            // Check standalone cover/tribute/karaoke words in artist, album, and version suffix so real studio
-            // song titles like "Tribute" (Tenacious D) or "Cover Me Up" (Jason Isbell) are never rejected.
-            let titleWords = lowerTitle
-                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                .map(String.init)
-            if titleWords.contains("karaoke") {
-                return true
-            }
-            let nonCoreWords = (lowerSuffix + " " + lowerArtist + " " + lowerAlbum)
-                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                .map(String.init)
-            if nonCoreWords.contains("cover") || nonCoreWords.contains("covers") || nonCoreWords.contains("karaoke") || nonCoreWords.contains("tribute") {
-                return true
+            } else {
+                let phraseMarkers = [
+                    "karaoke", "in the style of", "made famous by",
+                    "originally performed by", "piano cover", "acoustic cover",
+                    "guitar cover", "vocal cover", "drum cover", "cover version",
+                    "lullaby rendition", "8-bit tribute", "instrumental tribute",
+                    "tribute to", "tribute band", "tribute album",
+                    "(cover)", "[cover]", "- cover"
+                ]
+                for marker in phraseMarkers {
+                    if lowerTitle.contains(marker) || lowerArtist.contains(marker) || lowerAlbum.contains(marker) {
+                        return true
+                    }
+                }
+                // Check standalone cover/tribute/karaoke words in artist, album, and version suffix so real studio
+                // song titles like "Tribute" (Tenacious D) or "Cover Me Up" (Jason Isbell) are never rejected.
+                let titleWords = lowerTitle
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                    .map(String.init)
+                if titleWords.contains("karaoke") {
+                    return true
+                }
+                let nonCoreWords = (lowerSuffix + " " + lowerArtist + " " + lowerAlbum)
+                    .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                    .map(String.init)
+                if nonCoreWords.contains("cover") || nonCoreWords.contains("covers") || nonCoreWords.contains("karaoke") || nonCoreWords.contains("tribute") {
+                    return true
+                }
             }
         }
 
@@ -2085,12 +2115,14 @@ final class TrendingArtistsService {
 
     private static func fetchITunesArtistReleases(artistId: Int?, fallbackName: String) async -> [ArtistReleaseItem] {
         var rows: [[String: Any]] = []
+        var isVerifiedArtistID = false
         if let artistId,
-           let url = URL(string: "https://itunes.apple.com/lookup?id=\(artistId)&entity=album&limit=80"),
+           let url = URL(string: "https://itunes.apple.com/lookup?id=\(artistId)&entity=album&limit=200"),
            let dict = await getJSON(url: url) as? [String: Any],
            let results = dict["results"] as? [[String: Any]] {
+            isVerifiedArtistID = true
             rows = results.filter { ($0["wrapperType"] as? String) == "collection" }
-        } else if let encoded = fallbackName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+        } else if let encoded = LookupOtherResultsService.queryEncoded(fallbackName),
                   let url = URL(string: "https://itunes.apple.com/search?media=music&entity=album&attribute=artistTerm&limit=40&term=\(encoded)"),
                   let dict = await getJSON(url: url) as? [String: Any],
                   let results = dict["results"] as? [[String: Any]] {
@@ -2109,7 +2141,12 @@ final class TrendingArtistsService {
                 continue
             }
             let art = (row["artistName"] as? String) ?? fallbackName
-            if isUnofficialCoverOrTribute(title: title, artist: art, expectedArtist: fallbackName) {
+            if isUnofficialCoverOrTribute(
+                title: title,
+                artist: art,
+                expectedArtist: fallbackName,
+                isVerifiedArtistLookup: isVerifiedArtistID
+            ) {
                 continue
             }
             let relStr = (row["releaseDate"] as? String) ?? ""
@@ -2149,12 +2186,14 @@ final class TrendingArtistsService {
 
     private static func fetchITunesArtistTopSongs(artistId: Int?, fallbackName: String) async -> [ArtistTopSongItem] {
         var rows: [[String: Any]] = []
+        var isVerifiedArtistID = false
         if let artistId,
            let url = URL(string: "https://itunes.apple.com/lookup?id=\(artistId)&entity=song&limit=25"),
            let dict = await getJSON(url: url) as? [String: Any],
            let results = dict["results"] as? [[String: Any]] {
+            isVerifiedArtistID = true
             rows = results.filter { ($0["wrapperType"] as? String) == "track" }
-        } else if let encoded = fallbackName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+        } else if let encoded = LookupOtherResultsService.queryEncoded(fallbackName),
                   let url = URL(string: "https://itunes.apple.com/search?media=music&entity=song&limit=15&term=\(encoded)"),
                   let dict = await getJSON(url: url) as? [String: Any],
                   let results = dict["results"] as? [[String: Any]] {
@@ -2165,7 +2204,13 @@ final class TrendingArtistsService {
             guard let title = row["trackName"] as? String else { return nil }
             let art = (row["artistName"] as? String) ?? fallbackName
             let album = row["collectionName"] as? String
-            if isUnofficialCoverOrTribute(title: title, artist: art, album: album, expectedArtist: fallbackName) {
+            if isUnofficialCoverOrTribute(
+                title: title,
+                artist: art,
+                album: album,
+                expectedArtist: fallbackName,
+                isVerifiedArtistLookup: isVerifiedArtistID
+            ) {
                 return nil
             }
             let dur = validITunesMillisDuration(from: row["trackTimeMillis"])
@@ -2229,7 +2274,7 @@ final class TrendingArtistsService {
             let artist = (row["artist"] as? [String: Any])?["name"] as? String ?? ""
             let albumDict = row["album"] as? [String: Any]
             let albumTitle = albumDict?["title"] as? String
-            if isUnofficialCoverOrTribute(title: title, artist: artist, album: albumTitle) {
+            if isUnofficialCoverOrTribute(title: title, artist: artist, album: albumTitle, isVerifiedArtistLookup: true) {
                 return nil
             }
             let artURL = ((albumDict?["cover_big"] as? String) ?? (albumDict?["cover_medium"] as? String))
@@ -2402,6 +2447,13 @@ final class TrendingArtistsService {
         activePlayRequestGeneration &+= 1
         let myGeneration = activePlayRequestGeneration
         activePlayRequestKey = requestKey
+        mm.preparePendingRemoteTrack(
+            title: song.title,
+            artist: song.artist,
+            artworkURL: song.artworkURL,
+            durationSeconds: safeSongDuration,
+            userInitiated: true
+        )
         let initialPlaybackGen = mm.playbackIntentGeneration
         resolvingSongID = song.id
         defer {
@@ -2415,6 +2467,9 @@ final class TrendingArtistsService {
 
         guard let resolved = await resolvePlayableTrendingStream(for: song) else {
             if activePlayRequestGeneration == myGeneration && mm.playbackIntentGeneration == initialPlaybackGen {
+                if mm.currentItem?.relativePath.contains("/pending/") == true {
+                    mm.clearPendingRemotePlaceholder()
+                }
                 MediaManager.shared.errorMessage = "Could not load stream for \"\(song.title)\"."
             }
             return false
@@ -2440,7 +2495,12 @@ final class TrendingArtistsService {
         } else {
             chosenStream = audioStreams.first ?? videoProgressive.first ?? hlsStreams.first ?? directAny.first ?? candidateStreams.first
         }
-        guard let stream = chosenStream else { return false }
+        guard let stream = chosenStream else {
+            if mm.currentItem?.relativePath.contains("/pending/") == true {
+                mm.clearPendingRemotePlaceholder()
+            }
+            return false
+        }
 
         let ordered = DiscoverQueueService.prioritizedPlayableStreams(
             from: candidateStreams,
@@ -2867,7 +2927,7 @@ final class TrendingArtistsService {
         var collected: [TrendingSongItem] = []
         var seenKeys = Set<String>()
         for query in ["TikTok Viral Hits \(year)", "TikTok Trending Songs"] {
-            guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+            guard let encoded = LookupOtherResultsService.queryEncoded(query),
                   let searchURL = URL(string: "https://api.deezer.com/search/playlist?q=\(encoded)&limit=5"),
                   let json = await getJSON(url: searchURL) as? [String: Any],
                   let playlists = json["data"] as? [[String: Any]] else {
@@ -3108,7 +3168,7 @@ final class TrendingArtistsService {
     func searchCatalog(query: String) async -> LookupCatalogResults {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2,
-              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+              let encoded = LookupOtherResultsService.queryEncoded(trimmed) else {
             return LookupCatalogResults(artists: [], albums: [], songs: [])
         }
 
@@ -3155,12 +3215,16 @@ final class TrendingArtistsService {
             }
         }
 
+        let (cachedArtistsSnapshot, cachedImageURLByKey) = await MainActor.run {
+            (self.state.artists, self.state.artistImageURLByKey ?? [:])
+        }
+
         var mergedArtists: [LookupArtistMatch] = []
         var seenArtistKeys = Set<String>()
         for a in remoteArtists {
             let k = ArtistDatabase.normalizeLookupKey(a.name)
             guard !k.isEmpty, seenArtistKeys.insert(k).inserted else { continue }
-            let cachedArt = state.artistImageURLByKey?[k].flatMap(URL.init(string:))
+            let cachedArt = cachedImageURLByKey[k].flatMap(URL.init(string:))
             mergedArtists.append(LookupArtistMatch(
                 name: a.name,
                 genre: a.genre ?? ArtistDatabase.genre(forArtist: a.name),
@@ -3170,14 +3234,14 @@ final class TrendingArtistsService {
         }
         // Also surface matching local trending artists if remote search missed them.
         let lowerQuery = trimmed.lowercased()
-        for rec in state.artists where rec.canonicalName.lowercased().contains(lowerQuery) {
+        for rec in cachedArtistsSnapshot where rec.canonicalName.lowercased().contains(lowerQuery) {
             let k = rec.normalizedKey
             guard seenArtistKeys.insert(k).inserted else { continue }
             mergedArtists.append(LookupArtistMatch(
                 name: rec.canonicalName,
                 genre: rec.genre,
                 iTunesArtistID: rec.iTunesArtistID,
-                artworkURL: rec.imageURL ?? state.artistImageURLByKey?[k].flatMap(URL.init(string:))
+                artworkURL: rec.imageURL ?? cachedImageURLByKey[k].flatMap(URL.init(string:))
             ))
             if mergedArtists.count >= 10 { break }
         }
@@ -3205,7 +3269,18 @@ final class TrendingArtistsService {
             genreMatch: matchedGenre,
             genreTracks: genreTracks
         )
-        let order = Self.preferredLookupSectionOrder(query: trimmed, results: draft)
+        var deezerArtistFanCounts: [String: Int] = [:]
+        for dzArtist in deezerArtists {
+            let key = ArtistDatabase.normalizeLookupKey(dzArtist.match.name)
+            if !key.isEmpty {
+                deezerArtistFanCounts[key] = max(deezerArtistFanCounts[key] ?? 0, dzArtist.fanCount)
+            }
+        }
+        let order = Self.preferredLookupSectionOrder(
+            query: trimmed,
+            results: draft,
+            deezerArtistFanCounts: deezerArtistFanCounts
+        )
 
         return LookupCatalogResults(
             artists: finalArtists,
@@ -3221,7 +3296,8 @@ final class TrendingArtistsService {
     /// most relevant section automatically appears at the top of Lookup results.
     nonisolated static func preferredLookupSectionOrder(
         query: String,
-        results: LookupCatalogResults
+        results: LookupCatalogResults,
+        deezerArtistFanCounts: [String: Int] = [:]
     ) -> [LookupResultSection] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let normQuery = ArtistDatabase.normalizeLookupKey(trimmed)
@@ -3255,10 +3331,11 @@ final class TrendingArtistsService {
             guard !normA.isEmpty else { continue }
             let aWords = Set(normA.split(separator: " ").map(String.init))
             let isKnown = ArtistDatabase.lookup(artist.name) != nil
+            let fanCount = deezerArtistFanCounts[normA] ?? 0
             var candidateScore = 0
 
             if normA == normQuery {
-                candidateScore = isKnown ? 200 : 180
+                candidateScore = isKnown ? 200 : (fanCount >= 10_000 ? 190 : 175)
             } else if let directKnownArtistKey, normA == directKnownArtistKey {
                 candidateScore = 190
             } else if normA.hasPrefix(normQuery + " ") {
@@ -3301,7 +3378,7 @@ final class TrendingArtistsService {
 
             var candidateScore = 0
             if normTitle == normQuery || normFullTitle == normQuery {
-                candidateScore = isKnownArtist ? 180 : 170
+                candidateScore = isKnownArtist ? 185 : 170
             } else if nonArtistTitleHits >= 1 && artistHits >= 1 {
                 // Combined "<song> <artist>" or "<artist> <song>" query (e.g. "Get Em High Kanye", "Roundabout Yes").
                 let coversWholeTitle = !significantTitleWords.isEmpty && significantTitleWords.isSubset(of: qWordSet)
@@ -3383,7 +3460,7 @@ final class TrendingArtistsService {
     func searchOfficialSongs(query: String, limit: Int = 15) async -> [LookupSongMatch] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2,
-              let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+              let encoded = LookupOtherResultsService.queryEncoded(trimmed) else {
             return []
         }
         async let rawTask = Self.searchITunesSongs(encoded: encoded, limit: max(25, limit * 2))
@@ -3540,7 +3617,7 @@ final class TrendingArtistsService {
             }
             if userRequested { continue }
 
-            if rule.marker.contains(" ") {
+            if rule.marker.contains(" ") || rule.marker.contains("-") {
                 if suffixLower.contains(rule.marker) { return true }
                 if rule.checkAlbum && albumLower.contains(rule.marker) { return true }
             } else {
@@ -3666,11 +3743,10 @@ final class TrendingArtistsService {
 
             let rank = bestPopularityRank(normCore: item.normCore, normArtist: item.normArtist, rawArtist: item.song.artistName)
 
-            // Always keep if a non-stopword token of this artist was explicitly typed in the query.
+            // Always keep if a non-stopword token of this artist (or its known aliases) was explicitly typed in the query.
             let artistTokens = Set(
-                ArtistDatabase.normalizeLookupKey(item.song.artistName)
-                    .split(separator: " ")
-                    .map(String.init)
+                artistNameVariants(for: item.song.artistName)
+                    .flatMap { $0.split(separator: " ").map(String.init) }
             ).subtracting(artistStopWords)
             let significantQWords = qWords.subtracting(artistStopWords)
             if !artistTokens.isEmpty && !artistTokens.intersection(significantQWords).isEmpty {
@@ -3697,6 +3773,31 @@ final class TrendingArtistsService {
         case titleAndArtist
     }
 
+    /// Returns normalized forms of `artist`, its split credits, and any canonical name / aliases from `ArtistDatabase`.
+    private nonisolated static func artistNameVariants(for artist: String) -> [String] {
+        var variants: [String] = []
+        var seen = Set<String>()
+        func add(_ raw: String) {
+            let norm = ArtistDatabase.normalizeLookupKey(raw)
+            if !norm.isEmpty && seen.insert(norm).inserted {
+                variants.append(norm)
+            }
+        }
+        add(artist)
+        if let entry = ArtistDatabase.lookup(artist) {
+            add(entry.canonicalName)
+            for alias in entry.aliases { add(alias) }
+        }
+        for part in ArtistDatabase.splitAndCanonicalize(artist) {
+            add(part)
+            if let entry = ArtistDatabase.lookup(part) {
+                add(entry.canonicalName)
+                for alias in entry.aliases { add(alias) }
+            }
+        }
+        return variants
+    }
+
     /// Matches a query to a song without caring where the spaces go or whether the artist's name is finished,
     /// so "no stylist destroy" finds "NOSTYLIST" by Destroy Lonely. Every word of the query has to be explained
     /// by the title or the artist; a song that only shares some words with the query is not a match.
@@ -3708,10 +3809,10 @@ final class TrendingArtistsService {
         // Checked first: "Acid Rap" is a whole title, not "Acid" by Chance the Rapper.
         if words.joined() == compactTitle { return .titleOnly }
 
-        let normArtist = ArtistDatabase.normalizeLookupKey(artist)
-        let compactArtist = normArtist.replacingOccurrences(of: " ", with: "")
+        let artistVariants = artistNameVariants(for: artist)
+        let compactArtists = artistVariants.map { $0.replacingOccurrences(of: " ", with: "") }
         // Featured artists are usually credited in the title: "President (feat. Ken Carson)".
-        let creditWords = (normArtist + " " + ArtistDatabase.normalizeLookupKey(suffix))
+        let creditWords = (artistVariants.joined(separator: " ") + " " + ArtistDatabase.normalizeLookupKey(suffix))
             .split(separator: " ").map(String.init)
         let connectors: Set<String> = ["by", "the", "and", "feat", "ft", "song"]
 
@@ -3719,7 +3820,8 @@ final class TrendingArtistsService {
             let significant = part.filter { !connectors.contains($0) }
             guard !significant.isEmpty else { return false }
             let compact = significant.joined()
-            if compact.count >= 3, compactArtist.hasPrefix(compact) { return true }
+            if compact.count >= 3, compactArtists.contains(where: { $0.hasPrefix(compact) }) { return true }
+            if artistVariants.contains(significant.joined(separator: " ")) { return true }
             return significant.allSatisfy { word in
                 creditWords.contains { $0 == word || (word.count >= 3 && $0.hasPrefix(word)) }
             }
@@ -3874,14 +3976,21 @@ final class TrendingArtistsService {
         }()
         async let searchFallback: [LookupSongMatch] = {
             guard genre.iTunesGenreID == nil || genre.searchTerms.count >= 2 else { return [] }
-            var combined: [LookupSongMatch] = []
-            for term in genre.searchTerms.prefix(2) {
-                if let enc = term.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-                    let hits = await searchITunesSongs(encoded: enc) ?? []
-                    combined.append(contentsOf: hits)
+            let terms = Array(genre.searchTerms.prefix(2))
+            return await withTaskGroup(of: (Int, [LookupSongMatch]).self) { group in
+                for (index, term) in terms.enumerated() {
+                    group.addTask {
+                        guard let enc = LookupOtherResultsService.queryEncoded(term) else { return (index, []) }
+                        let hits = await searchITunesSongs(encoded: enc) ?? []
+                        return (index, hits)
+                    }
                 }
+                var byIndex: [Int: [LookupSongMatch]] = [:]
+                for await (index, hits) in group {
+                    byIndex[index] = hits
+                }
+                return terms.indices.flatMap { byIndex[$0] ?? [] }
             }
-            return combined
         }()
 
         let (rss, dz, fb) = await (itunesRSS, deezerChart, searchFallback)

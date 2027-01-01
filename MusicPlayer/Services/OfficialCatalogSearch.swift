@@ -21,18 +21,50 @@ enum OfficialCatalogSearch {
         let merged = TrendingArtistsService.mergeOfficialSongs(
             iTunes: base, deezer: deezer, query: query, popularityRanks: ranks
         )
-        var songs: [LookupSongMatch] = []
-        for song in merged {
-            if !baseIDs.contains(song.id), let albumID = deezerAlbumIDs[song.id], await isBootlegCompilation(albumID) { continue }
-            songs.append(song)
+        let albumIDsToCheck = Set(merged.compactMap { song -> Int? in
+            guard apple == nil || !baseIDs.contains(song.id) else { return nil }
+            return deezerAlbumIDs[song.id]
+        })
+        let bootlegAlbumIDs: Set<Int>
+        if albumIDsToCheck.isEmpty {
+            bootlegAlbumIDs = []
+        } else {
+            bootlegAlbumIDs = await withTaskGroup(of: (Int, Bool).self) { group in
+                for albumID in albumIDsToCheck {
+                    group.addTask { (albumID, await isBootlegCompilation(albumID)) }
+                }
+                var found = Set<Int>()
+                for await (albumID, isBootleg) in group where isBootleg {
+                    found.insert(albumID)
+                }
+                return found
+            }
+        }
+        var songs = merged.filter { song in
+            guard apple == nil || !baseIDs.contains(song.id),
+                  let albumID = deezerAlbumIDs[song.id] else { return true }
+            return !bootlegAlbumIDs.contains(albumID)
         }
         if shouldAskYouTubeMusic(query: query, songs: songs, ranks: ranks) {
             let tracks = await searchYouTubeMusic(query: query)
-            for track in missingTracks(tracks, from: songs, query: query, ranks: ranks) {
-                if await isOnArtistsOwnRelease(track) { songs.append(track.song) }
+            let candidates = missingTracks(tracks, from: songs, query: query, ranks: ranks)
+            if !candidates.isEmpty {
+                let verified = await withTaskGroup(of: (Int, LookupSongMatch?).self) { group in
+                    for (index, track) in candidates.enumerated() {
+                        group.addTask {
+                            await isOnArtistsOwnRelease(track) ? (index, track.song) : (index, nil)
+                        }
+                    }
+                    var byIndex: [Int: LookupSongMatch] = [:]
+                    for await (index, song) in group {
+                        if let song { byIndex[index] = song }
+                    }
+                    return candidates.indices.compactMap { byIndex[$0] }
+                }
+                songs.append(contentsOf: verified)
             }
         }
-        return (songs, songs.count - baseSongs.count)
+        return (songs, max(0, songs.count - baseSongs.count))
     }
 
     /// Leaked songs do get onto the stores under the real artist's name, inside "Various Artists" bootlegs such as
@@ -62,7 +94,7 @@ enum OfficialCatalogSearch {
             .allSatisfy { $0 == .none }
     }
 
-    struct YouTubeMusicTrack {
+    struct YouTubeMusicTrack: Sendable {
         let song: LookupSongMatch
         let albumBrowseID: String
     }
@@ -310,6 +342,8 @@ enum OfficialCatalogSearch {
         }
     }
 
+    private static let isoDateFormatter = ISO8601DateFormatter()
+
     static func deezerReleases(from rows: [[String: Any]], defaultArtist: String?) -> [DeezerRelease] {
         rows.compactMap { row in
             guard let id = (row["id"] as? NSNumber)?.intValue, id > 0,
@@ -318,7 +352,7 @@ enum OfficialCatalogSearch {
                   !artist.isEmpty else { return nil }
             let cover = (row["cover_xl"] as? String) ?? (row["cover_big"] as? String) ?? (row["cover_medium"] as? String)
             let day = (row["release_date"] as? String) ?? ""
-            let date = ISO8601DateFormatter().date(from: "\(day)T00:00:00Z")
+            let date = isoDateFormatter.date(from: "\(day)T00:00:00Z")
             let kind = ((row["record_type"] as? String) ?? "album").lowercased()
             return DeezerRelease(
                 item: ArtistReleaseItem(
@@ -507,16 +541,23 @@ extension LookupCatalogResults {
     func addingOfficialUploads(_ uploads: [LookupSongMatch], query: String) -> LookupCatalogResults {
         let new = uploads.filter { upload in !songs.contains { OfficialCatalogSearch.isSameSong($0, upload) } }
         guard !new.isEmpty else { return self }
-        let updated = LookupCatalogResults(
-            artists: artists, albums: albums, songs: new + songs, genreMatch: genreMatch, genreTracks: genreTracks
-        )
+        let updatedSongs = new + songs
+        let updatedOrder: [LookupResultSection]
+        if songs.isEmpty {
+            let updated = LookupCatalogResults(
+                artists: artists, albums: albums, songs: updatedSongs, genreMatch: genreMatch, genreTracks: genreTracks
+            )
+            updatedOrder = TrendingArtistsService.preferredLookupSectionOrder(query: query, results: updated)
+        } else {
+            updatedOrder = sectionOrder
+        }
         return LookupCatalogResults(
             artists: artists,
             albums: albums,
-            songs: updated.songs,
+            songs: updatedSongs,
             genreMatch: genreMatch,
             genreTracks: genreTracks,
-            sectionOrder: TrendingArtistsService.preferredLookupSectionOrder(query: query, results: updated)
+            sectionOrder: updatedOrder
         )
     }
 }

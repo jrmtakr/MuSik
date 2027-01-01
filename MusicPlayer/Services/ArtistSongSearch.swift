@@ -241,34 +241,118 @@ enum ArtistSongSearch {
         return parseDeezerRows(deezer ?? [], target: target) + parseITunesRows(iTunes ?? [], target: target)
     }
 
-    /// Every track on the given releases. Not complete when a request failed, so the caller can try again later.
+    /// Groups positive iTunes release IDs so each lookup stays under `limit=200` (default cumulative `trackCount <= 160`
+    /// or 8 albums per batch) and never silently truncates tracks.
+    static func iTunesReleaseBatches(
+        from releases: [ArtistReleaseItem],
+        maxTracksPerBatch: Int = 160,
+        maxAlbumsPerBatch: Int = 8
+    ) -> [[Int]] {
+        var batches: [[Int]] = []
+        var currentBatch: [Int] = []
+        var currentTracks = 0
+        for release in releases where release.collectionId > 0 {
+            let estimatedTracks = release.trackCount > 0 ? release.trackCount : (release.isSingleOrEP ? 3 : 12)
+            if !currentBatch.isEmpty && (currentTracks + estimatedTracks > maxTracksPerBatch || currentBatch.count >= maxAlbumsPerBatch) {
+                batches.append(currentBatch)
+                currentBatch = []
+                currentTracks = 0
+            }
+            currentBatch.append(release.collectionId)
+            currentTracks += estimatedTracks
+        }
+        if !currentBatch.isEmpty {
+            batches.append(currentBatch)
+        }
+        return batches
+    }
+
+    /// Every track on the given releases. Positive IDs are batched for iTunes Lookup (capped by track count and
+    /// concurrency); negative IDs are Deezer releases fetched via `OfficialCatalogSearch.tracks(for:)`.
+    /// Not complete when an iTunes batch request failed, so the caller can try again later.
     static func fetchReleaseSongs(
-        collectionIDs: [Int],
+        iTunesReleases: [ArtistReleaseItem],
+        deezerReleases: [ArtistReleaseItem],
         target: ArtistSongSearchTarget
     ) async -> (songs: [ArtistCatalogSong], isComplete: Bool) {
-        // Apple takes many release ids per request, which keeps this to a few requests even for a long career.
-        let batches = stride(from: 0, to: collectionIDs.count, by: 20).map {
-            Array(collectionIDs[$0..<min($0 + 20, collectionIDs.count)])
-        }
-        return await withTaskGroup(of: (Int, [ArtistCatalogSong]?).self) { group in
-            for (index, batch) in batches.enumerated() {
-                group.addTask {
-                    let ids = batch.map(String.init).joined(separator: ",")
-                    let rows = await fetchRows("https://itunes.apple.com/lookup?id=\(ids)&entity=song&limit=200", key: "results")
-                    return (index, rows.map { parseITunesRows($0, target: target) })
+        let iTunesBatches = iTunesReleaseBatches(from: iTunesReleases)
+        async let iTunesResult: (songs: [ArtistCatalogSong], isComplete: Bool) = {
+            guard !iTunesBatches.isEmpty else { return ([], true) }
+            return await withTaskGroup(of: (Int, [ArtistCatalogSong]?).self) { group in
+                let maxConcurrent = 4
+                var nextIndex = 0
+                func enqueueNext() {
+                    guard nextIndex < iTunesBatches.count else { return }
+                    let index = nextIndex
+                    let batch = iTunesBatches[index]
+                    nextIndex += 1
+                    group.addTask {
+                        let ids = batch.map(String.init).joined(separator: ",")
+                        let rows = await fetchRows("https://itunes.apple.com/lookup?id=\(ids)&entity=song&limit=200", key: "results")
+                        return (index, rows.map { parseITunesRows($0, target: target) })
+                    }
                 }
+                for _ in 0..<min(maxConcurrent, iTunesBatches.count) { enqueueNext() }
+                var byBatch: [Int: [ArtistCatalogSong]] = [:]
+                for await (index, songs) in group {
+                    if let songs { byBatch[index] = songs }
+                    enqueueNext()
+                }
+                return (iTunesBatches.indices.flatMap { byBatch[$0] ?? [] }, byBatch.count == iTunesBatches.count)
             }
-            var byBatch: [Int: [ArtistCatalogSong]] = [:]
-            for await (index, songs) in group { byBatch[index] = songs }
-            return (batches.indices.flatMap { byBatch[$0] ?? [] }, byBatch.count == batches.count)
-        }
+        }()
+
+        async let deezerSongs: [ArtistCatalogSong] = {
+            guard !deezerReleases.isEmpty else { return [] }
+            return await withTaskGroup(of: (Int, [ArtistCatalogSong]).self) { group in
+                let maxConcurrent = 4
+                var nextIndex = 0
+                func enqueueNext() {
+                    guard nextIndex < deezerReleases.count else { return }
+                    let index = nextIndex
+                    let release = deezerReleases[index]
+                    nextIndex += 1
+                    group.addTask {
+                        let tracks = await OfficialCatalogSearch.tracks(for: release)
+                        let converted = tracks.compactMap { track -> ArtistCatalogSong? in
+                            let artist = track.artistName.isEmpty ? release.artistName : track.artistName
+                            guard isOfficialSong(
+                                title: track.title,
+                                artist: artist,
+                                album: release.title,
+                                isListedUnderArtistID: true,
+                                hasDifferentArtistID: false,
+                                target: target
+                            ) else { return nil }
+                            return ArtistCatalogSong(song: ArtistTopSongItem(
+                                title: track.title,
+                                artistName: artist,
+                                albumTitle: release.title,
+                                durationSeconds: track.durationSeconds,
+                                artworkURL: release.artworkURL,
+                                previewURL: nil
+                            ))
+                        }
+                        return (index, converted)
+                    }
+                }
+                for _ in 0..<min(maxConcurrent, deezerReleases.count) { enqueueNext() }
+                var byIndex: [Int: [ArtistCatalogSong]] = [:]
+                for await (index, songs) in group {
+                    byIndex[index] = songs
+                    enqueueNext()
+                }
+                return deezerReleases.indices.flatMap { byIndex[$0] ?? [] }
+            }
+        }()
+
+        let (iTunes, deezer) = await (iTunesResult, deezerSongs)
+        return (iTunes.songs + deezer, iTunes.isComplete)
     }
 
     /// Asks both stores for one song by this artist. Covers releases the artist page didn't load.
     static func fetchSongs(named query: String, target: ArtistSongSearchTarget) async -> [ArtistCatalogSong]? {
-        var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "&+=?#")
-        guard let term = "\(query) \(target.name)".addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+        guard let term = LookupOtherResultsService.queryEncoded("\(query) \(target.name)") else { return nil }
         async let iTunesRows = fetchRows("https://itunes.apple.com/search?media=music&entity=song&limit=50&term=\(term)", key: "results")
         async let deezerRows = fetchRows("https://api.deezer.com/search/track?limit=50&q=\(term)", key: "data")
         let (iTunes, deezer) = await (iTunesRows, deezerRows)
@@ -305,7 +389,7 @@ final class ArtistSongSearchModel {
     private(set) var couldNotLoad = false
 
     @ObservationIgnored private var target: ArtistSongSearchTarget?
-    @ObservationIgnored private var releaseIDs: [Int] = []
+    @ObservationIgnored private var releases: [ArtistReleaseItem] = []
     @ObservationIgnored private var catalog: [ArtistCatalogSong] = []
     @ObservationIgnored private var query = ""
     @ObservationIgnored private var hasPopularSongs = false
@@ -339,16 +423,21 @@ final class ArtistSongSearchModel {
             reset()
             target = newTarget
         }
-        releaseIDs = (profile.albums + profile.singlesAndEPs).map(\.collectionId)
+        releases = profile.albums + profile.singlesAndEPs
         guard loadTask == nil, !(hasPopularSongs && hasReleaseSongs) else { return }
         // This runs on every keystroke, and Apple blocks apps that retry too eagerly.
         if let lastLoadStart, Date.now.timeIntervalSince(lastLoadStart) < 15 { return }
         lastLoadStart = .now
         let needsPopularSongs = !hasPopularSongs
-        let collectionIDs = releaseIDs
+        let iTunesReleases = releases.filter { $0.collectionId > 0 }
+        let deezerReleases = releases.filter { $0.collectionId < 0 }
         loadTask = Task { [weak self] in
             async let popularTask = needsPopularSongs ? ArtistSongSearch.fetchPopularSongs(target: newTarget) : nil
-            async let releasesTask = ArtistSongSearch.fetchReleaseSongs(collectionIDs: collectionIDs, target: newTarget)
+            async let releasesTask = ArtistSongSearch.fetchReleaseSongs(
+                iTunesReleases: iTunesReleases,
+                deezerReleases: deezerReleases,
+                target: newTarget
+            )
 
             let popular = await popularTask
             guard !Task.isCancelled else { return }
@@ -408,7 +497,13 @@ final class ArtistSongSearchModel {
     ) async {
         guard !Task.isCancelled, self.target == target else { return }
         hasReleaseSongs = releases.isComplete
-        catalog += releases.songs
+        var seen = Set(catalog.map { "\($0.song.id)|\($0.song.albumTitle ?? "")" })
+        for entry in releases.songs {
+            let key = "\(entry.song.id)|\(entry.song.albumTitle ?? "")"
+            if seen.insert(key).inserted {
+                catalog.append(entry)
+            }
+        }
         await showMatches()
         loadTask = nil
     }

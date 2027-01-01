@@ -447,11 +447,7 @@ struct SongEntryMenuButton: View {
                 artworkURLString: resolvedArtwork,
                 isVideo: false
             )
-            mediaManager.likedStreams.insert(like, at: 0)
-            // Persist library state cleanly via removeStreamLike with a non-matching sentinel.
-            mediaManager.removeStreamLike(
-                LikedStream(videoID: "__persist_\(UUID().uuidString)__", title: "", artist: "")
-            )
+            mediaManager.addStreamLike(like)
             mediaManager.statusMessage = "Added to Favorites"
         }
     }
@@ -580,6 +576,13 @@ struct TrendingSongMenuButton: View {
                 videoID: song.videoID
             ),
             isBusy: trendingService.resolvingSongID == song.id,
+            exactUpload: SongEntryMenuButton.exactYouTubeUpload(
+                videoID: song.videoID,
+                title: song.title,
+                artist: song.artist,
+                durationSeconds: song.durationSeconds,
+                artworkURLString: song.artworkURL?.absoluteString
+            ),
             onStartRadio: {
                 showPlayerSheet = true
                 Task {

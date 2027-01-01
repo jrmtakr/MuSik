@@ -338,6 +338,10 @@ struct MediaArtworkView: View {
     var cornerRadius: CGFloat = 12
     var iconSize: CGFloat = 22
 
+    private func shouldRequestThumbnail(for path: String) -> Bool {
+        path.hasPrefix(MediaManager.queuedRemotePathPrefix) || !path.hasPrefix("__remote__/")
+    }
+
     var body: some View {
         Group {
             if let image {
@@ -365,17 +369,17 @@ struct MediaArtworkView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .onAppear {
-            if image == nil && !item.relativePath.hasPrefix("__remote__/") {
+            if image == nil && shouldRequestThumbnail(for: item.relativePath) {
                 MediaManager.shared.ensureThumbnailLoaded(for: item)
             }
         }
         .onChange(of: item.relativePath) { _, newPath in
-            if image == nil && !newPath.hasPrefix("__remote__/") {
+            if image == nil && shouldRequestThumbnail(for: newPath) {
                 MediaManager.shared.ensureThumbnailLoaded(for: item)
             }
         }
         .onChange(of: image == nil) { _, isMissing in
-            if isMissing && !item.relativePath.hasPrefix("__remote__/") {
+            if isMissing && shouldRequestThumbnail(for: item.relativePath) {
                 MediaManager.shared.ensureThumbnailLoaded(for: item)
             }
         }

@@ -853,7 +853,7 @@ struct DiscoveryView: View {
 
             if song.videoID != nil {
                 Button {
-                    let q = "\(song.artist) \(song.title)".addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+                    let q = LookupOtherResultsService.queryEncoded("\(song.artist) \(song.title)") ?? ""
                     openURLInBrowser("https://m.youtube.com/results?search_query=\(q)", title: song.title)
                 } label: {
                     Label("Search on YouTube", systemImage: "magnifyingglass")

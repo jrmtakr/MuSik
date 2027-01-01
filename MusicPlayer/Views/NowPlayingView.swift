@@ -28,7 +28,8 @@ struct NowPlayingView: View {
     @State private var showEqualizerSheet = false
     @State private var showQueueSheet = false
     @State private var showAddToQueuePicker = false
-    @State private var isEditingQueueOrder = false
+    @State private var queueEditMode: EditMode = .inactive
+    @State private var discoverQueue = DiscoverQueueService.shared
     @State private var showFullscreenFFmpegVideo = false
     @State private var editingInfoItem: MediaItem?
     @State private var verifyArtistItem: MediaItem?
@@ -104,6 +105,21 @@ struct NowPlayingView: View {
                 if let current = mediaManager.currentItem,
                    songIDService.lastCompletedRelativePath == current.relativePath || lyricsService.currentLyrics == nil {
                     lyricsService.loadLyricsIfNeeded(for: current, forceReload: lyricsService.currentLyrics == nil)
+                }
+            }
+            .onChange(of: displayMode) { _, newMode in
+                if newMode != .queue && queueEditMode != .inactive {
+                    queueEditMode = .inactive
+                }
+            }
+            .onChange(of: discoverQueue.isPlayingFromDiscoverQueue) { _, isDiscover in
+                if isDiscover && queueEditMode != .inactive {
+                    queueEditMode = .inactive
+                }
+            }
+            .onChange(of: mediaManager.upNextItems.isEmpty) { _, isEmpty in
+                if isEmpty && queueEditMode != .inactive {
+                    queueEditMode = .inactive
                 }
             }
             .onAppear {
@@ -1046,7 +1062,7 @@ struct NowPlayingView: View {
                         isEmbeddedDarkGlass: true,
                         onAddSongs: { showAddToQueuePicker = true }
                     )
-                    .environment(\.editMode, .constant(isEditingQueueOrder ? .active : .inactive))
+                    .environment(\.editMode, $queueEditMode)
                     .songMenuHost(openArtistPage: { selectedArtistProfileName = $0 })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 case .player, .driving:
@@ -1155,17 +1171,21 @@ struct NowPlayingView: View {
             .buttonStyle(.plain)
 
             if displayMode == .queue {
-                Button {
-                    isEditingQueueOrder.toggle()
-                } label: {
-                    Text(isEditingQueueOrder ? "Done" : "Edit")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.white.opacity(0.16), in: Capsule())
+                if !mediaManager.upNextItems.isEmpty && !discoverQueue.isPlayingFromDiscoverQueue {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            queueEditMode = (queueEditMode == .active) ? .inactive : .active
+                        }
+                    } label: {
+                        Text(queueEditMode == .active ? "Done" : "Edit")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.white.opacity(0.16), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             } else {
                 Menu {
                     Button {
@@ -1331,11 +1351,12 @@ struct NowPlayingView: View {
                 }
             } label: {
                 let active = displayMode == .queue
+                let upNextCount = mediaManager.upNextItems.count
                 HStack(spacing: 5) {
                     Image(systemName: "list.bullet")
                         .font(.subheadline.weight(.semibold))
-                    if !mediaManager.upNextPaths.isEmpty {
-                        Text("\(mediaManager.upNextPaths.count)")
+                    if upNextCount > 0 {
+                        Text("\(upNextCount)")
                             .font(.caption.weight(.bold))
                             .monospacedDigit()
                     }

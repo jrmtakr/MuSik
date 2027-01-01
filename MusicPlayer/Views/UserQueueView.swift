@@ -87,6 +87,7 @@ struct UserQueueContentView: View {
     @State private var selectedTab: QueuePanelTab = .upNext
     @State private var discoverQueue = DiscoverQueueService.shared
     @State private var downloader = WebMediaDownloader.shared
+    @State private var groupService = GroupPlaylistService.shared
 
     private struct QueuedRow: Identifiable {
         let index: Int
@@ -96,6 +97,35 @@ struct UserQueueContentView: View {
 
     private var queuedRows: [QueuedRow] {
         mediaManager.upNextItems.enumerated().map { QueuedRow(index: $0.offset, item: $0.element) }
+    }
+
+    private var manualQueuedRows: [QueuedRow] {
+        guard !mediaManager.manualQueuePaths.isEmpty else { return [] }
+        let manualSet = Set(mediaManager.manualQueuePaths)
+        return queuedRows.filter { manualSet.contains($0.item.relativePath) }
+    }
+
+    private var activeGroupContinueData: (group: GroupPlaylist, tracks: [GroupPlaylistTrack])? {
+        guard let activeGroupID = groupService.activeGroupID,
+              let group = groupService.groups.first(where: { $0.id == activeGroupID }) else {
+            return nil
+        }
+        let ordered = groupService.orderedTracks(for: group)
+        guard !ordered.isEmpty else { return (group, []) }
+
+        let upcoming: [GroupPlaylistTrack]
+        if let activeTrackID = groupService.activeGroupTrackID,
+           let idx = ordered.firstIndex(where: { $0.id == activeTrackID }) {
+            let after = Array(ordered.dropFirst(idx + 1))
+            if mediaManager.repeatMode == .all {
+                upcoming = after + Array(ordered.prefix(idx))
+            } else {
+                upcoming = after
+            }
+        } else {
+            upcoming = ordered
+        }
+        return (group, upcoming)
     }
 
     private var continueItems: [MediaItem] {
@@ -111,11 +141,20 @@ struct UserQueueContentView: View {
                 controlsAndNowPlayingSection
                 if selectedTab == .upNext {
                     userQueueSection
-                    let upcoming = continueItems
-                    if !upcoming.isEmpty {
-                        continuePlayingSection(upcoming)
+                    if let activeGroup = activeGroupContinueData {
+                        if !activeGroup.tracks.isEmpty {
+                            groupContinuePlayingSection(group: activeGroup.group, tracks: activeGroup.tracks)
+                        }
+                    } else {
+                        let upcoming = continueItems
+                        if !upcoming.isEmpty {
+                            continuePlayingSection(upcoming)
+                        }
                     }
                 } else {
+                    if !mediaManager.manualQueuePaths.isEmpty && !manualQueuedRows.isEmpty {
+                        manualQueueInDiscoverSection(manualQueuedRows)
+                    }
                     discoverQueueSection(scrollProxy: scrollProxy)
                 }
             }
@@ -247,10 +286,25 @@ struct UserQueueContentView: View {
                let pl = mediaManager.playlists.first(where: { $0.id == activeID }) {
                 return pl.name
             }
+            if let groupID = groupService.activeGroupID,
+               let group = groupService.groups.first(where: { $0.id == groupID }) {
+                return group.name
+            }
             if let scope = mediaManager.activeOfflineScope {
                 return scope.displayTitle
             }
             return "My Queue (\(queuedRows.count))"
+        }()
+
+        let manualCount = manualQueuedRows.count
+        let modeSubtitle: String = {
+            if isDiscoverActive {
+                if manualCount > 0 {
+                    return "Playing \(manualCount) queued \(manualCount == 1 ? "track" : "tracks") next, then Discover Queue"
+                }
+                return "Playing next from Discover Queue"
+            }
+            return "Playing next from \(personalLabel)"
         }()
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -295,7 +349,7 @@ struct UserQueueContentView: View {
                 Image(systemName: isDiscoverActive ? "sparkles" : "music.note.list")
                     .font(.caption2)
                     .foregroundStyle(isDiscoverActive ? .purple : Color.accentColor)
-                Text(isDiscoverActive ? "Playing next from Discover Queue" : "Playing next from \(personalLabel)")
+                Text(modeSubtitle)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.68) : .secondary)
                     .lineLimit(1)
@@ -347,6 +401,7 @@ struct UserQueueContentView: View {
 
                         Button {
                             AppHaptics.selection()
+                            discoverQueue.switchToDiscoverQueue(playNextNow: false)
                             selectedTab = .discover
                             if let current = mediaManager.currentItem {
                                 discoverQueue.refreshIfNeeded(for: current, force: discoverQueue.items.isEmpty)
@@ -403,13 +458,7 @@ struct UserQueueContentView: View {
                         }
                         .buttonStyle(.plain)
 
-                        LocalSongMenuButton(
-                            item: row.item,
-                            onPlay: { mediaManager.playQueuedItem(at: row.index) },
-                            tint: rowMenuTint,
-                            onMoveToTop: row.index > 0 ? { mediaManager.moveQueuedItemToTop(at: row.index) } : nil,
-                            onRemoveFromQueue: { mediaManager.removeFromUpNext(at: IndexSet(integer: row.index)) }
-                        )
+                        queuedRowMenu(for: row)
                     }
                     .contextMenu {
                         Button {
@@ -461,6 +510,251 @@ struct UserQueueContentView: View {
                     .font(.caption.weight(.semibold))
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func queuedRowMenu(for row: QueuedRow) -> some View {
+        if row.item.relativePath.hasPrefix(MediaManager.queuedRemotePathPrefix) {
+            let remoteTrack = mediaManager.queuedRemoteTrack(forPath: row.item.relativePath)
+            SongEntryMenuButton(
+                title: remoteTrack?.title ?? row.item.displayTitle,
+                artist: remoteTrack?.artist ?? row.item.artist ?? "",
+                durationSeconds: remoteTrack?.durationSeconds ?? row.item.durationSeconds,
+                localMatch: nil,
+                videoID: remoteTrack?.videoID,
+                artworkURLString: remoteTrack?.artworkURLString,
+                tint: rowMenuTint,
+                onPlay: { mediaManager.playQueuedItem(at: row.index) },
+                onPlayNext: row.index > 0 ? { mediaManager.moveQueuedItemToTop(at: row.index) } : nil,
+                removeLabel: "Remove from Queue",
+                onRemove: { mediaManager.removeFromUpNext(at: IndexSet(integer: row.index)) }
+            )
+        } else {
+            LocalSongMenuButton(
+                item: row.item,
+                onPlay: { mediaManager.playQueuedItem(at: row.index) },
+                tint: rowMenuTint,
+                onMoveToTop: row.index > 0 ? { mediaManager.moveQueuedItemToTop(at: row.index) } : nil,
+                onRemoveFromQueue: { mediaManager.removeFromUpNext(at: IndexSet(integer: row.index)) }
+            )
+        }
+    }
+
+    private func manualQueueInDiscoverSection(_ rows: [QueuedRow]) -> some View {
+        Section {
+            ForEach(rows) { row in
+                HStack(spacing: 8) {
+                    Button {
+                        mediaManager.playQueuedItem(at: row.index)
+                    } label: {
+                        HStack(spacing: 10) {
+                            MediaArtworkView(
+                                item: row.item,
+                                image: mediaManager.thumbnails[row.item.relativePath],
+                                cornerRadius: 7,
+                                iconSize: 14
+                            )
+                            .frame(width: 38, height: 38)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(row.item.displayTitle)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(isEmbeddedDarkGlass ? .white : .primary)
+                                    .lineLimit(1)
+                                Text(row.item.artist ?? row.item.fileExtension.uppercased())
+                                    .font(.caption)
+                                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.68) : .secondary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer()
+
+                            if let dur = row.item.formattedDuration {
+                                Text(dur)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.55) : .secondary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    queuedRowMenu(for: row)
+                }
+                .contextMenu {
+                    Button {
+                        mediaManager.playQueuedItem(at: row.index)
+                    } label: {
+                        Label("Play Now", systemImage: "play.fill")
+                    }
+                    if row.index > 0 {
+                        Button {
+                            mediaManager.moveQueuedItemToTop(at: row.index)
+                        } label: {
+                            Label("Move to Top (Play Next)", systemImage: "arrow.up.to.line")
+                        }
+                    }
+                    Button(role: .destructive) {
+                        mediaManager.removeFromUpNext(at: IndexSet(integer: row.index))
+                    } label: {
+                        Label("Remove from Queue", systemImage: "trash")
+                    }
+                }
+                .listRowBackground(Color.clear)
+            }
+            .onDelete { offsets in
+                let mapped = IndexSet(offsets.compactMap { idx in
+                    rows.indices.contains(idx) ? rows[idx].index : nil
+                })
+                if !mapped.isEmpty {
+                    mediaManager.removeFromUpNext(at: mapped)
+                }
+            }
+        } header: {
+            HStack {
+                Text("Playing Next (Manual) (\(rows.count))")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.85) : .secondary)
+                Spacer()
+                Button("Clear", role: .destructive) {
+                    let indices = IndexSet(rows.map(\.index))
+                    if !indices.isEmpty {
+                        mediaManager.removeFromUpNext(at: indices)
+                    }
+                }
+                .font(.caption.weight(.semibold))
+            }
+        }
+    }
+
+    private func groupContinuePlayingSection(group: GroupPlaylist, tracks: [GroupPlaylistTrack]) -> some View {
+        Section {
+            ForEach(tracks.prefix(80)) { track in
+                let localMatch = groupService.matchingLocalItem(for: track)
+                let fallbackArtURL = track.artworkURLString.flatMap(URL.init(string:))
+                    ?? track.youtubeVideoID.flatMap { URL(string: "https://i.ytimg.com/vi/\($0)/hqdefault.jpg") }
+
+                HStack(spacing: 12) {
+                    Button {
+                        AppHaptics.selection()
+                        Task {
+                            _ = await groupService.playTrack(track, in: group.id, downloader: downloader)
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            if let localMatch {
+                                MediaArtworkView(
+                                    item: localMatch,
+                                    image: mediaManager.thumbnails[localMatch.relativePath],
+                                    cornerRadius: 8,
+                                    iconSize: 15
+                                )
+                                .frame(width: 42, height: 42)
+                            } else if let artURL = fallbackArtURL {
+                                AsyncImage(url: artURL) { phase in
+                                    switch phase {
+                                    case .success(let image):
+                                        image
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fill)
+                                    default:
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .fill(Color.secondary.opacity(0.22))
+                                            Image(systemName: "music.note")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .frame(width: 42, height: 42)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            } else {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(Color.secondary.opacity(0.22))
+                                    Image(systemName: "music.note")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(width: 42, height: 42)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(track.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.92) : .primary)
+                                    .lineLimit(1)
+                                Text(track.artist.isEmpty ? "Added by \(track.addedBy)" : track.artist)
+                                    .font(.caption)
+                                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.6) : .secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+
+                            if let dur = track.formattedDuration {
+                                Text(dur)
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.55) : .secondary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    SongEntryMenuButton(
+                        title: track.title,
+                        artist: track.artist,
+                        durationSeconds: track.durationSeconds,
+                        localMatch: localMatch,
+                        videoID: track.youtubeVideoID,
+                        artworkURLString: track.artworkURLString,
+                        excludeGroupID: group.id,
+                        tint: rowMenuTint,
+                        onPlay: {
+                            Task {
+                                _ = await groupService.playTrack(track, in: group.id, downloader: downloader)
+                            }
+                        },
+                        onPlayNext: {
+                            if let localMatch {
+                                mediaManager.addToNextPlay(localMatch)
+                            } else {
+                                mediaManager.addRemoteToQueue(
+                                    title: track.title,
+                                    artist: track.artist,
+                                    videoID: track.youtubeVideoID,
+                                    artworkURLString: track.artworkURLString,
+                                    durationSeconds: track.durationSeconds,
+                                    isVideo: false,
+                                    playNext: true
+                                )
+                            }
+                        },
+                        onAddToQueue: {
+                            if let localMatch {
+                                mediaManager.addToQueue(localMatch)
+                            } else {
+                                mediaManager.addRemoteToQueue(
+                                    title: track.title,
+                                    artist: track.artist,
+                                    videoID: track.youtubeVideoID,
+                                    artworkURLString: track.artworkURLString,
+                                    durationSeconds: track.durationSeconds,
+                                    isVideo: false,
+                                    playNext: false
+                                )
+                            }
+                        }
+                    )
+                }
+                .listRowBackground(Color.clear)
+            }
+        } header: {
+            Text("Continue Playing • \(group.name)")
+                .font(.caption.weight(.bold))
+                .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.75) : .secondary)
         }
     }
 
@@ -780,6 +1074,8 @@ struct UserQueueContentView: View {
                 artist: item.artist,
                 durationSeconds: item.durationSeconds,
                 localMatch: localMatch,
+                videoID: item.videoID,
+                artworkURLString: item.artworkURL?.absoluteString,
                 tint: rowMenuTint,
                 onPlay: { Task { await discoverQueue.playItem(item, userTapped: true) } },
                 onPlayNext: { discoverQueue.enqueueNext(item, downloader: downloader) },

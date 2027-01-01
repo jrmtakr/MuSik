@@ -1680,14 +1680,15 @@ struct SearchHistoryDropdownView: View {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 28, height: 28)
+                            .frame(minWidth: 40, minHeight: 36)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Delete \(entry) from search history")
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .padding(.vertical, 4)
 
                 if idx < entries.count - 1 {
                     Divider()

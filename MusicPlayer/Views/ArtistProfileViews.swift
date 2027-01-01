@@ -327,8 +327,8 @@ struct ArtistProfileView: View {
             Button {
                 isSongSearchFocused = false
                 if let localMatch {
-                    if mediaManager.play(localMatch) {
-                        playerSheetBinding.wrappedValue = true
+                    mediaManager.playFromRow(localMatch, showPlayerSheet: playerSheetBinding) {
+                        mediaManager.play(localMatch)
                     }
                 } else {
                     if busyStreamKey == song.id {
@@ -383,18 +383,22 @@ struct ArtistProfileView: View {
 
             CatalogSongMenuButton(
                 title: song.title,
-                artist: song.artistName,
+                artist: artist,
                 artworkURL: song.artworkURL,
                 durationSeconds: song.durationSeconds,
                 localMatch: localMatch,
                 isBusy: isPlayingThis || isDownloading,
                 onStartRadio: {
+                    guard busyStreamKey != song.id else {
+                        playerSheetBinding.wrappedValue = true
+                        return
+                    }
                     playerSheetBinding.wrappedValue = true
                     busyStreamKey = song.id
                     Task {
                         _ = await trendingService.startRadioFromCatalogTrack(
                             title: song.title,
-                            artist: song.artistName,
+                            artist: artist,
                             artworkURL: song.artworkURL,
                             durationSeconds: song.durationSeconds
                         )
@@ -467,6 +471,10 @@ struct ArtistProfileView: View {
 
     private func playMusicVideo(_ video: ArtistMusicVideoItem) async {
         let key = "mv-\(video.trackId)"
+        guard busyStreamKey != key else {
+            playerSheetBinding.wrappedValue = true
+            return
+        }
         let artistName = profile?.canonicalName ?? video.artistName
         mediaManager.preparePendingRemoteTrack(
             title: video.title,
@@ -854,6 +862,11 @@ struct ArtistReleaseDetailView: View {
     @State private var saveProgressText = ""
     @State private var busyTrackKey: String?
     @State private var navigateToArtistName: String?
+    @State private var localPlayerSheet = false
+
+    private var playerSheetBinding: Binding<Bool> {
+        showPlayerSheet ?? $localPlayerSheet
+    }
 
     private func goToArtist(_ name: String) -> (() -> Void)? {
         guard let page = SongMenuArtist.pageName(for: name) else { return nil }
@@ -941,12 +954,13 @@ struct ArtistReleaseDetailView: View {
                         HStack(spacing: 12) {
                             Button {
                                 if let localMatch {
-                                    _ = mediaManager.play(localMatch)
-                                    showPlayerSheet?.wrappedValue = true
+                                    mediaManager.playFromRow(localMatch, showPlayerSheet: playerSheetBinding) {
+                                        mediaManager.play(localMatch)
+                                    }
                                     return
                                 }
                                 if busyTrackKey == track.id {
-                                    showPlayerSheet?.wrappedValue = true
+                                    playerSheetBinding.wrappedValue = true
                                     return
                                 }
                                 let trackArtist = track.artistName.isEmpty ? release.artistName : track.artistName
@@ -956,7 +970,7 @@ struct ArtistReleaseDetailView: View {
                                     artworkURL: release.artworkURL,
                                     durationSeconds: track.durationSeconds
                                 )
-                                showPlayerSheet?.wrappedValue = true
+                                playerSheetBinding.wrappedValue = true
                                 busyTrackKey = track.id
                                 Task {
                                     _ = await trendingService.playArtistTrackAdFree(
@@ -1009,7 +1023,11 @@ struct ArtistReleaseDetailView: View {
                                 localMatch: localMatch,
                                 isBusy: busyTrackKey == track.id,
                                 onStartRadio: {
-                                    showPlayerSheet?.wrappedValue = true
+                                    guard busyTrackKey != track.id else {
+                                        playerSheetBinding.wrappedValue = true
+                                        return
+                                    }
+                                    playerSheetBinding.wrappedValue = true
                                     busyTrackKey = track.id
                                     Task {
                                         _ = await trendingService.startRadioFromCatalogTrack(
@@ -1050,7 +1068,12 @@ struct ArtistReleaseDetailView: View {
         .navigationTitle(release.title)
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(item: $navigateToArtistName) { name in
-            ArtistProfileView(artistName: name, showPlayerSheet: showPlayerSheet)
+            ArtistProfileView(artistName: name, showPlayerSheet: playerSheetBinding)
+        }
+        .sheet(isPresented: $localPlayerSheet) {
+            if showPlayerSheet == nil {
+                NowPlayingView()
+            }
         }
         .task(id: release.collectionId) {
             isLoadingTracks = true
@@ -1277,6 +1300,7 @@ struct LookupTabView: View {
     @Binding var showPlayerSheet: Bool
 
     @State private var query = ""
+    @State private var activeQuery = ""
     @State private var results = LookupCatalogResults(artists: [], albums: [], songs: [])
     @State private var otherSections: [LookupOtherSection] = []
     @State private var isSearchingOther = false
@@ -1370,7 +1394,17 @@ struct LookupTabView: View {
             .onChange(of: query) { _, newValue in
                 scheduleSearch(for: newValue)
             }
-            .onDisappear { versionCheckTask?.cancel() }
+            .onDisappear {
+                searchTask?.cancel()
+                searchTask = nil
+                versionCheckTask?.cancel()
+                versionCheckTask = nil
+                if isSearching || isSearchingOther {
+                    isSearching = false
+                    isSearchingOther = false
+                    activeQuery = ""
+                }
+            }
             .songMenuHost(openArtistPage: { navigateToArtistName = $0 })
             .navigationDestination(item: $navigateToArtistName) { artistName in
                 ArtistProfileView(artistName: artistName, showPlayerSheet: $showPlayerSheet)
@@ -1639,8 +1673,10 @@ struct LookupTabView: View {
             "Saved \(item.dateAdded.formatted(isThisYear ? day : day.year()))"
         ].compactMap { $0 }.joined(separator: " • ")
         func play() {
-            _ = mediaManager.play(item)
-            showPlayerSheet = true
+            recordCurrentQueryInHistory()
+            mediaManager.playFromRow(item, showPlayerSheet: $showPlayerSheet) {
+                mediaManager.play(item)
+            }
         }
 
         return HStack(spacing: 8) {
@@ -1811,6 +1847,7 @@ struct LookupTabView: View {
             Button {
                 AppHaptics.selection()
                 isSearchFocused = false
+                recordCurrentQueryInHistory()
                 SystemActionRouter.shared.pendingBrowserURLString = source.searchPageURL(for: query)?.absoluteString
             } label: {
                 HStack(spacing: 6) {
@@ -1842,9 +1879,11 @@ struct LookupTabView: View {
 
         return HStack(spacing: 8) {
             Button {
+                recordCurrentQueryInHistory()
                 if let localMatch {
-                    _ = mediaManager.play(localMatch)
-                    showPlayerSheet = true
+                    mediaManager.playFromRow(localMatch, showPlayerSheet: $showPlayerSheet) {
+                        mediaManager.play(localMatch)
+                    }
                     return
                 }
                 if busySongID == upload.id {
@@ -1916,6 +1955,10 @@ struct LookupTabView: View {
                 isBusy: busySongID == upload.id,
                 exactUpload: upload,
                 onStartRadio: {
+                    guard busySongID != upload.id else {
+                        showPlayerSheet = true
+                        return
+                    }
                     showPlayerSheet = true
                     busySongID = upload.id
                     Task {
@@ -1968,7 +2011,10 @@ struct LookupTabView: View {
                                 seedImageURL: artist.artworkURL,
                                 showPlayerSheet: $showPlayerSheet
                             )
-                            .onAppear { trendingService.recordLookupArtist(artist.name) }
+                            .onAppear {
+                                recordCurrentQueryInHistory()
+                                trendingService.recordLookupArtist(artist.name)
+                            }
                         } label: {
                             HStack(spacing: 12) {
                                 artistAvatar(url: artist.artworkURL, name: artist.name)
@@ -2016,6 +2062,7 @@ struct LookupTabView: View {
                     ForEach(Array(results.albums.enumerated()), id: \.element.id) { idx, album in
                         NavigationLink {
                             ArtistReleaseDetailView(release: album, showPlayerSheet: $showPlayerSheet)
+                                .onAppear { recordCurrentQueryInHistory() }
                         } label: {
                             HStack(spacing: 12) {
                                 AsyncImage(url: album.artworkURL) { img in
@@ -2080,9 +2127,11 @@ struct LookupTabView: View {
                         let otherVersions = otherSavedVersions[song.id] ?? []
                         HStack(spacing: 8) {
                             Button {
+                                recordCurrentQueryInHistory()
                                 if let localMatch {
-                                    _ = mediaManager.play(localMatch)
-                                    showPlayerSheet = true
+                                    mediaManager.playFromRow(localMatch, showPlayerSheet: $showPlayerSheet) {
+                                        mediaManager.play(localMatch)
+                                    }
                                     return
                                 }
                                 if busySongID == song.id {
@@ -2161,6 +2210,10 @@ struct LookupTabView: View {
                                 otherSavedVersions: otherVersions,
                                 onPlayOfficial: { playOfficialVersion(song) },
                                 onStartRadio: {
+                                    guard busySongID != song.id else {
+                                        showPlayerSheet = true
+                                        return
+                                    }
                                     showPlayerSheet = true
                                     busySongID = song.id
                                     Task {
@@ -2212,6 +2265,11 @@ struct LookupTabView: View {
 
     /// Plays what is online now even though a saved copy exists. The saved copy stays as it is.
     private func playOfficialVersion(_ song: LookupSongMatch) {
+        guard busySongID != song.id else {
+            showPlayerSheet = true
+            return
+        }
+        let otherVersions = otherSavedVersions[song.id] ?? []
         mediaManager.preparePendingRemoteTrack(
             title: song.title,
             artist: song.artistName,
@@ -2226,7 +2284,8 @@ struct LookupTabView: View {
                 artist: song.artistName,
                 artworkURL: song.artworkURL,
                 expectedDurationSeconds: song.durationSeconds,
-                exactUpload: song.exactUpload
+                exactUpload: song.exactUpload,
+                otherSavedVersions: otherVersions
             )
             if busySongID == song.id { busySongID = nil }
         }
@@ -2289,6 +2348,7 @@ struct LookupTabView: View {
                 Button {
                     guard !isStartingRadio else { return }
                     AppHaptics.light()
+                    recordCurrentQueryInHistory()
                     isStartingRadio = true
                     showPlayerSheet = true
                     let snapshot = tracks
@@ -2369,6 +2429,7 @@ struct LookupTabView: View {
                     HStack(spacing: 8) {
                         Button {
                             AppHaptics.selection()
+                            recordCurrentQueryInHistory()
                             if busySongID == song.id {
                                 showPlayerSheet = true
                                 return
@@ -2434,6 +2495,10 @@ struct LookupTabView: View {
                             localMatch: localMatch,
                             isBusy: busySongID == song.id,
                             onStartRadio: {
+                                guard busySongID != song.id else {
+                                    showPlayerSheet = true
+                                    return
+                                }
                                 showPlayerSheet = true
                                 busySongID = song.id
                                 Task {
@@ -2504,12 +2569,25 @@ struct LookupTabView: View {
         )
     }
 
+    private func recordCurrentQueryInHistory() {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 2 {
+            searchHistory.record(trimmed)
+        }
+    }
+
     private func scheduleSearch(for text: String, immediate: Bool = false) {
-        searchTask?.cancel()
-        versionCheckTask?.cancel()
-        isSearchingOther = false
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == activeQuery && !trimmed.isEmpty {
+            return
+        }
+        searchTask?.cancel()
+        searchTask = nil
+        versionCheckTask?.cancel()
+        versionCheckTask = nil
+        isSearchingOther = false
         guard trimmed.count >= 2 else {
+            activeQuery = ""
             isSearching = false
             results = LookupCatalogResults(artists: [], albums: [], songs: [])
             displayedGenreTracks = []
@@ -2519,6 +2597,7 @@ struct LookupTabView: View {
             otherSavedVersions = [:]
             return
         }
+        activeQuery = trimmed
         isSearching = true
         searchTask = Task {
             if !immediate {
@@ -2606,126 +2685,206 @@ struct CatalogSongMenuButton: View {
     let onGoToArtist: (() -> Void)?
     let onSaveOffline: () -> Void
 
+    @State private var showNewPlaylistAlert = false
+    @State private var newPlaylistName = ""
+
+    private var resolvedVideoID: String? {
+        exactUpload?.source == .youtube ? exactUpload?.uploadID : nil
+    }
+
+    private var resolvedArtworkURLString: String? {
+        (artworkURL ?? exactUpload?.artworkURL)?.absoluteString
+    }
+
     var body: some View {
-        if isBusy {
-            ProgressView()
-                .scaleEffect(0.8)
-                .frame(width: 34, height: 34)
-        } else {
-            Menu {
-                if localMatch != nil, let onPlayOfficial {
+        Group {
+            if isBusy {
+                ProgressView()
+                    .scaleEffect(0.8)
+                    .frame(width: 34, height: 34)
+            } else {
+                Menu {
+                    if localMatch != nil, let onPlayOfficial {
+                        Button {
+                            AppHaptics.selection()
+                            onPlayOfficial()
+                        } label: {
+                            Text("Play the official version")
+                            Text("Tapping the song plays your saved copy")
+                            Image(systemName: "play.circle")
+                        }
+                        Divider()
+                    }
+
                     Button {
                         AppHaptics.selection()
-                        onPlayOfficial()
+                        trendingService.queueCatalogTrack(
+                            title: title,
+                            artist: artist,
+                            playNext: true,
+                            downloader: downloader,
+                            expectedDurationSeconds: durationSeconds,
+                            exactUpload: exactUpload,
+                            otherSavedVersions: otherSavedVersions,
+                            artworkURL: artworkURL
+                        )
                     } label: {
-                        Text("Play the official version")
-                        Text("Tapping the song plays your saved copy")
-                        Image(systemName: "play.circle")
+                        Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
                     }
+
+                    Button {
+                        AppHaptics.selection()
+                        trendingService.queueCatalogTrack(
+                            title: title,
+                            artist: artist,
+                            playNext: false,
+                            downloader: downloader,
+                            expectedDurationSeconds: durationSeconds,
+                            exactUpload: exactUpload,
+                            otherSavedVersions: otherSavedVersions,
+                            artworkURL: artworkURL
+                        )
+                    } label: {
+                        Label("Add to Queue", systemImage: "text.append")
+                    }
+
+                    Button {
+                        AppHaptics.selection()
+                        onStartRadio()
+                    } label: {
+                        Label("Start Radio", systemImage: "dot.radiowaves.left.and.right")
+                    }
+
                     Divider()
-                }
 
-                Button {
-                    AppHaptics.selection()
-                    trendingService.queueCatalogTrack(
-                        title: title,
-                        artist: artist,
-                        playNext: true,
-                        downloader: downloader,
-                        expectedDurationSeconds: durationSeconds,
-                        exactUpload: exactUpload,
-                        otherSavedVersions: otherSavedVersions
-                    )
-                } label: {
-                    Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
-                }
-
-                Button {
-                    AppHaptics.selection()
-                    trendingService.queueCatalogTrack(
-                        title: title,
-                        artist: artist,
-                        playNext: false,
-                        downloader: downloader,
-                        expectedDurationSeconds: durationSeconds,
-                        exactUpload: exactUpload,
-                        otherSavedVersions: otherSavedVersions
-                    )
-                } label: {
-                    Label("Add to Queue", systemImage: "text.append")
-                }
-
-                Button {
-                    AppHaptics.selection()
-                    onStartRadio()
-                } label: {
-                    Label("Start Radio", systemImage: "dot.radiowaves.left.and.right")
-                }
-
-                Divider()
-
-                if localMatch != nil {
-                    Label("Saved Offline", systemImage: "checkmark.circle.fill")
-                } else {
-                    Button {
-                        AppHaptics.selection()
-                        onSaveOffline()
-                    } label: {
-                        Label("Save Offline", systemImage: "arrow.down.circle")
+                    if let localMatch {
+                        let isFav = mediaManager.isFavorite(localMatch)
+                        Button {
+                            AppHaptics.selection()
+                            mediaManager.toggleFavorite(localMatch)
+                        } label: {
+                            Label(isFav ? "Remove Favorite" : "Favorite", systemImage: isFav ? "heart.slash" : "heart")
+                        }
+                    } else {
+                        let isLiked = mediaManager.isStreamLiked(
+                            title: title,
+                            artist: artist,
+                            videoID: resolvedVideoID
+                        )
+                        Button {
+                            AppHaptics.selection()
+                            mediaManager.toggleStreamLike(
+                                title: title,
+                                artist: artist,
+                                videoID: resolvedVideoID,
+                                durationSeconds: durationSeconds,
+                                artworkURLString: resolvedArtworkURLString
+                            )
+                        } label: {
+                            Label(isLiked ? "Remove Favorite" : "Favorite", systemImage: isLiked ? "heart.slash" : "heart")
+                        }
                     }
-                }
 
-                if !mediaManager.playlists.isEmpty {
+                    if localMatch != nil {
+                        Label("Saved Offline", systemImage: "checkmark.circle.fill")
+                    } else {
+                        Button {
+                            AppHaptics.selection()
+                            onSaveOffline()
+                        } label: {
+                            Label("Save Offline", systemImage: "arrow.down.circle")
+                        }
+                    }
+
                     Menu {
-                        ForEach(mediaManager.playlists) { playlist in
-                            let alreadyIn = localMatch.map { mediaManager.playlistContains($0, in: playlist) } ?? false
-                            Button {
-                                if let localMatch {
-                                    if alreadyIn {
-                                        mediaManager.remove(localMatch, from: playlist)
+                        Button {
+                            AppHaptics.selection()
+                            newPlaylistName = ""
+                            showNewPlaylistAlert = true
+                        } label: {
+                            Label("New Playlist...", systemImage: "plus")
+                        }
+
+                        if !mediaManager.playlists.isEmpty {
+                            Divider()
+                            ForEach(mediaManager.playlists) { playlist in
+                                let alreadyIn = localMatch.map { mediaManager.playlistContains($0, in: playlist) } ?? false
+                                Button {
+                                    if let localMatch {
+                                        if alreadyIn {
+                                            mediaManager.remove(localMatch, from: playlist)
+                                        } else {
+                                            mediaManager.add(localMatch, to: playlist)
+                                        }
                                     } else {
-                                        mediaManager.add(localMatch, to: playlist)
+                                        mediaManager.statusMessage = "Adding to \"\(playlist.name)\": \(title)"
+                                        Task {
+                                            _ = await trendingService.downloadArtistTrackOffline(
+                                                title: title,
+                                                artist: artist,
+                                                downloader: downloader,
+                                                targetPlaylistID: playlist.id,
+                                                expectedDurationSeconds: durationSeconds,
+                                                exactUpload: exactUpload
+                                            )
+                                        }
                                     }
-                                } else {
-                                    mediaManager.statusMessage = "Adding to \"\(playlist.name)\": \(title)"
-                                    Task {
-                                        _ = await trendingService.downloadArtistTrackOffline(
-                                            title: title,
-                                            artist: artist,
-                                            downloader: downloader,
-                                            targetPlaylistID: playlist.id,
-                                            expectedDurationSeconds: durationSeconds,
-                                            exactUpload: exactUpload
-                                        )
-                                    }
+                                } label: {
+                                    Label(playlist.name, systemImage: alreadyIn ? "checkmark" : "plus")
                                 }
-                            } label: {
-                                Label(playlist.name, systemImage: alreadyIn ? "checkmark" : "plus")
                             }
                         }
                     } label: {
                         Label("Add to Playlist", systemImage: "text.badge.plus")
                     }
-                }
 
-                if let onGoToArtist {
-                    Divider()
-                    Button {
-                        AppHaptics.selection()
-                        onGoToArtist()
-                    } label: {
-                        Label("Go to Artist", systemImage: "person.crop.circle")
+                    if let onGoToArtist {
+                        Divider()
+                        Button {
+                            AppHaptics.selection()
+                            onGoToArtist()
+                        } label: {
+                            Label("Go to Artist", systemImage: "person.crop.circle")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("More options for \(title)")
+            }
+        }
+        .alert("New Playlist", isPresented: $showNewPlaylistAlert) {
+            TextField("Playlist name", text: $newPlaylistName)
+            Button("Cancel", role: .cancel) {
+                newPlaylistName = ""
+            }
+            Button("Create & Add") {
+                let name = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                newPlaylistName = ""
+                guard !name.isEmpty else { return }
+                if let localMatch {
+                    mediaManager.createPlaylist(name: name, initialPaths: [localMatch.relativePath])
+                } else if let created = mediaManager.createPlaylist(name: name) {
+                    mediaManager.statusMessage = "Adding to \"\(created.name)\": \(title)"
+                    Task {
+                        _ = await trendingService.downloadArtistTrackOffline(
+                            title: title,
+                            artist: artist,
+                            downloader: downloader,
+                            targetPlaylistID: created.id,
+                            expectedDurationSeconds: durationSeconds,
+                            exactUpload: exactUpload
+                        )
                     }
                 }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 34, height: 34)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("More options for \(title)")
+        } message: {
+            Text("Enter a name for your new offline playlist.")
         }
     }
 }

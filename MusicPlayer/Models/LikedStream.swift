@@ -22,7 +22,7 @@ struct LikedStream: Codable, Hashable, Identifiable, Sendable {
               titleKey == ArtistDatabase.normalizeLookupKey(otherTitle),
               ArtistDatabase.normalizeLookupKey(artist) == ArtistDatabase.normalizeLookupKey(otherArtist ?? "") else { return false }
         if let durationSeconds, let otherDuration, durationSeconds > 1, otherDuration > 1 {
-            return abs(durationSeconds - otherDuration) <= 2
+            return abs(durationSeconds - otherDuration) <= 6
         }
         return true
     }

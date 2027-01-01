@@ -102,6 +102,7 @@ final class MediaManager {
         let artworkURLString: String?
         let durationSeconds: Double?
         let isVideo: Bool
+        var otherSavedVersions: Set<String> = []
         var resolvedResult: YouTubeResolvedResult?
         var resolvedAt: Date?
         var resolvedPathGen: UInt64?
@@ -157,6 +158,8 @@ final class MediaManager {
     @ObservationIgnored private var queuedRemoteTracksByPath: [String: QueuedRemoteTrack] = [:]
     @ObservationIgnored private var queuedRemotePrewarmTask: Task<Void, Never>?
     @ObservationIgnored private var queuedRemoteResolveTask: Task<Void, Never>?
+    @ObservationIgnored private var consecutiveQueuedRemoteFailures: Int = 0
+    private static let maxConsecutiveQueuedRemoteFailures = 5
     var customMetadataByPath: [String: CustomTrackMetadata] = [:]
     @ObservationIgnored private var lastPlayedAtByPath: [String: Date] = [:]
     @ObservationIgnored private var didUserClearQueueThisSession = false
@@ -1435,7 +1438,8 @@ final class MediaManager {
         maxDimension: CGFloat = 600,
         saveState: Bool = true
     ) {
-        guard !relativePath.hasPrefix("__remote__/") else { return }
+        guard !relativePath.hasPrefix("__remote__/"),
+              !relativePath.hasPrefix(Self.queuedRemotePathPrefix) else { return }
         var entry = customMetadataByPath[relativePath] ?? CustomTrackMetadata()
         let oldCover = entry.coverFileName
         let coversDir = coversDirectoryURL
@@ -1525,6 +1529,32 @@ final class MediaManager {
         guard !path.hasPrefix("__remote__/"),
               thumbnails[path] == nil,
               !thumbnailLoadInFlight.contains(path) else {
+            return
+        }
+        if path.hasPrefix(Self.queuedRemotePathPrefix) {
+            guard let artStr = queuedRemoteTracksByPath[path]?.artworkURLString,
+                  let artURL = URL(string: artStr) else {
+                return
+            }
+            thumbnailLoadInFlight.insert(path)
+            let task = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer {
+                    self.thumbnailLoadInFlight.remove(path)
+                    self.thumbnailLoadTasks.removeValue(forKey: path)
+                }
+                guard let (data, resp) = try? await URLSession.shared.data(from: artURL),
+                      !Task.isCancelled else { return }
+                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    return
+                }
+                let decoded = await Task.detached(priority: .utility) {
+                    Self.decodeDownscaledImage(from: data, maxDimension: maxDimension)
+                }.value
+                guard !Task.isCancelled, let decoded else { return }
+                self.cacheThumbnail(decoded, forPath: path, maxDimension: maxDimension, alreadyScaled: true)
+            }
+            thumbnailLoadTasks[path] = task
             return
         }
         // Cancel stale high-res now-playing thumbnail decode when user skips rapidly.
@@ -2430,6 +2460,7 @@ final class MediaManager {
         remoteStreamProxiedPort = nil
         activePlaylistID = playlistID
         activeOfflineScope = (playlistID == nil && !fromDiscoverQueue) ? offlineScope : nil
+        consecutiveQueuedRemoteFailures = 0
         if let playlistID {
             lastPlaylistID = playlistID
             if let pl = playlists.first(where: { $0.id == playlistID }),
@@ -2442,6 +2473,17 @@ final class MediaManager {
             } else {
                 resumePlaylistTrackPath = nil
             }
+        } else if let scope = activeOfflineScope {
+            let scopePaths = Set(items(forOfflineScope: scope).map(\.relativePath))
+            if scopePaths.contains(item.relativePath) {
+                resumePlaylistTrackPath = item.relativePath
+            } else if let resumePath = resumePlaylistTrackPath, scopePaths.contains(resumePath) {
+                // Keep the resume anchor while playing an externally queued song inside this offline scope.
+            } else {
+                resumePlaylistTrackPath = nil
+            }
+        } else if !fromDiscoverQueue {
+            resumePlaylistTrackPath = item.relativePath
         } else {
             resumePlaylistTrackPath = nil
         }
@@ -2715,10 +2757,14 @@ final class MediaManager {
         artworkURL: URL?,
         durationSeconds: Double?,
         keepExternalQueue: Bool = false,
-        preservePlaylistContext: Bool = false
+        preservePlaylistContext: Bool = false,
+        userInitiated: Bool = true
     ) {
         let title = Self.stripYouTubeTagNoise(from: title)
         playbackIntentGeneration &+= 1
+        if userInitiated {
+            userDidPause = false
+        }
         startupAutoPlayTask?.cancel()
         startupAutoPlayTask = nil
         interruptionResumeTask?.cancel()
@@ -2837,6 +2883,30 @@ final class MediaManager {
         remoteTrackArtist = artist
         remoteTrackSourceVideoID = sourceVideoID
         remoteTrackDurationSeconds = durationSeconds
+        if let vid = sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+            var backfilled = false
+            for idx in likedStreams.indices where (likedStreams[idx].videoID?.isEmpty ?? true) {
+                if likedStreams[idx].isSameSong(
+                    videoID: nil,
+                    title: title,
+                    artist: artist,
+                    durationSeconds: durationSeconds
+                ) {
+                    likedStreams[idx].videoID = vid
+                    if (likedStreams[idx].artworkURLString?.isEmpty ?? true),
+                       let artStr = artworkURL?.absoluteString, !artStr.isEmpty {
+                        likedStreams[idx].artworkURLString = artStr
+                    }
+                    if likedStreams[idx].durationSeconds == nil, let dur = durationSeconds, dur > 1 {
+                        likedStreams[idx].durationSeconds = dur
+                    }
+                    backfilled = true
+                }
+            }
+            if backfilled {
+                saveLibraryState()
+            }
+        }
         recordListeningHistory(
             title: title,
             artist: artist,
@@ -3615,6 +3685,7 @@ final class MediaManager {
                         }
                         if elapsed > 2.0 {
                             self.consecutiveQuickLocalFailures = 0
+                            self.consecutiveQueuedRemoteFailures = 0
                         }
                     }
                     if settling && abs(elapsed - self.seekSettlingTarget) > 0.15 {
@@ -4621,6 +4692,7 @@ final class MediaManager {
         queuedRemoteResolveTask?.cancel()
         queuedRemoteResolveTask = nil
         isExecutingQueuedRemoteResolveTask = false
+        consecutiveQueuedRemoteFailures = 0
         consecutiveQuickLocalFailures = 0
         didTriggerNearEndPrewarmForItemID = nil
         bluetoothTakeoverTask?.cancel()
@@ -4985,12 +5057,27 @@ final class MediaManager {
     }
 
     func isFavorite(_ item: MediaItem) -> Bool {
+        if item.relativePath.hasPrefix(Self.queuedRemotePathPrefix) {
+            guard let remote = queuedRemoteTracksByPath[item.relativePath] else { return false }
+            return isStreamLiked(title: remote.title, artist: remote.artist, videoID: remote.videoID)
+        }
         guard item.relativePath.hasPrefix("__remote__/") else { return likedPaths.contains(item.relativePath) }
         return likedStreams.contains { isLike($0, for: item) }
             || savedPath(ofStream: item).map(likedPaths.contains) == true
     }
 
     func toggleFavorite(_ item: MediaItem) {
+        if item.relativePath.hasPrefix(Self.queuedRemotePathPrefix) {
+            guard let remote = queuedRemoteTracksByPath[item.relativePath] else { return }
+            toggleStreamLike(
+                title: remote.title,
+                artist: remote.artist,
+                videoID: remote.videoID,
+                durationSeconds: remote.durationSeconds,
+                artworkURLString: remote.artworkURLString
+            )
+            return
+        }
         AppHaptics.selection()
         let isStream = item.relativePath.hasPrefix("__remote__/")
         // A stream of a song that's already saved is liked as the saved song.
@@ -5010,6 +5097,105 @@ final class MediaManager {
         saveLibraryState()
         if currentItem?.relativePath == item.relativePath {
             updateNowPlayingInfo(for: item)
+        }
+    }
+
+    func isStreamLiked(title: String, artist: String, videoID: String?) -> Bool {
+        let cleanVID = videoID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveVID = (cleanVID?.isEmpty == false) ? cleanVID : nil
+        if let vid = effectiveVID {
+            if !videoIDIndexValid { rebuildMediaLookupIndexes() }
+            if let savedPath = videoIDToRelativePath[vid], likedPaths.contains(savedPath) {
+                return true
+            }
+        }
+        return likedStreams.contains {
+            $0.isSameSong(videoID: effectiveVID, title: title, artist: artist, durationSeconds: nil)
+        }
+    }
+
+    func addStreamLike(_ stream: LikedStream) {
+        let cleanVID = stream.videoID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveVID = (cleanVID?.isEmpty == false) ? cleanVID : nil
+        if let vid = effectiveVID {
+            if !videoIDIndexValid { rebuildMediaLookupIndexes() }
+            if let savedPath = videoIDToRelativePath[vid] {
+                likedPaths.insert(savedPath)
+                likedStreams.removeAll {
+                    $0.isSameSong(videoID: vid, title: stream.title, artist: stream.artist, durationSeconds: stream.durationSeconds)
+                }
+                saveLibraryState()
+                if let currentItem { updateNowPlayingInfo(for: currentItem) }
+                return
+            }
+        }
+        if let existingIdx = likedStreams.firstIndex(where: {
+            $0.isSameSong(videoID: effectiveVID, title: stream.title, artist: stream.artist, durationSeconds: stream.durationSeconds)
+        }) {
+            if (likedStreams[existingIdx].videoID?.isEmpty ?? true), let effectiveVID {
+                likedStreams[existingIdx].videoID = effectiveVID
+            }
+            if (likedStreams[existingIdx].artworkURLString?.isEmpty ?? true),
+               let art = stream.artworkURLString, !art.isEmpty {
+                likedStreams[existingIdx].artworkURLString = art
+            }
+            if likedStreams[existingIdx].durationSeconds == nil, let dur = stream.durationSeconds {
+                likedStreams[existingIdx].durationSeconds = dur
+            }
+        } else {
+            var normalized = stream
+            normalized.videoID = effectiveVID
+            likedStreams.insert(normalized, at: 0)
+        }
+        saveLibraryState()
+        if let currentItem { updateNowPlayingInfo(for: currentItem) }
+    }
+
+    func toggleStreamLike(
+        title: String,
+        artist: String,
+        videoID: String?,
+        durationSeconds: Double?,
+        artworkURLString: String?
+    ) {
+        AppHaptics.selection()
+        let cleanTitle = Self.stripYouTubeTagNoise(from: title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = cleanTitle.isEmpty ? title : cleanTitle
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanVID = videoID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveVID = (cleanVID?.isEmpty == false) ? cleanVID : nil
+        var savedPath: String?
+        if let vid = effectiveVID {
+            if !videoIDIndexValid { rebuildMediaLookupIndexes() }
+            savedPath = videoIDToRelativePath[vid]
+        }
+        let currentlyLiked = (savedPath.map(likedPaths.contains) == true)
+            || likedStreams.contains {
+                $0.isSameSong(videoID: effectiveVID, title: displayTitle, artist: cleanArtist, durationSeconds: durationSeconds)
+            }
+        if currentlyLiked {
+            if let savedPath { likedPaths.remove(savedPath) }
+            likedStreams.removeAll {
+                $0.isSameSong(videoID: effectiveVID, title: displayTitle, artist: cleanArtist, durationSeconds: durationSeconds)
+            }
+            statusMessage = "Removed from Favorites"
+            saveLibraryState()
+            if let currentItem { updateNowPlayingInfo(for: currentItem) }
+        } else {
+            let trimmedArt = artworkURLString?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveArt = (trimmedArt?.isEmpty == false)
+                ? trimmedArt
+                : effectiveVID.map { "https://i.ytimg.com/vi/\($0)/hqdefault.jpg" }
+            let stream = LikedStream(
+                videoID: effectiveVID,
+                title: displayTitle,
+                artist: cleanArtist,
+                durationSeconds: durationSeconds,
+                artworkURLString: effectiveArt,
+                isVideo: false
+            )
+            addStreamLike(stream)
+            statusMessage = "Added to Favorites"
         }
     }
 
@@ -5212,6 +5398,9 @@ final class MediaManager {
         let pool = items.map(\.relativePath)
             .filter { $0 != currentRel && shuffleAllSkippedCopies[$0] == nil }
             .shuffled()
+        queuedRemotePrewarmTask?.cancel()
+        queuedRemotePrewarmTask = nil
+        queuedRemoteTracksByPath.removeAll()
         manualQueuePaths = []
         didUserClearQueueThisSession = false
         upNextPaths = pool
@@ -5261,7 +5450,8 @@ final class MediaManager {
     }
 
     func addMultipleToQueue(_ newItems: [MediaItem], playNext: Bool = false) {
-        let paths = newItems.map(\.relativePath).filter { !$0.isEmpty }
+        var seen = Set<String>()
+        let paths = newItems.map(\.relativePath).filter { !$0.isEmpty && seen.insert($0).inserted }
         guard !paths.isEmpty else { return }
         didUserClearQueueThisSession = false
         let set = Set(paths)
@@ -5303,6 +5493,10 @@ final class MediaManager {
         )
     }
 
+    func queuedRemoteTrack(forPath path: String) -> QueuedRemoteTrack? {
+        queuedRemoteTracksByPath[path]
+    }
+
     /// Queues a remote track in memory (zero disk writes) and pre-warms the next 2 queued remote tracks in RAM.
     @discardableResult
     func addRemoteToQueue(
@@ -5312,6 +5506,7 @@ final class MediaManager {
         artworkURLString: String? = nil,
         durationSeconds: Double? = nil,
         isVideo: Bool = false,
+        otherSavedVersions: Set<String> = [],
         playNext: Bool
     ) -> String {
         let cleanTitle = Self.stripYouTubeTagNoise(from: title).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5327,16 +5522,27 @@ final class MediaManager {
         }
         let queuePath = "\(Self.queuedRemotePathPrefix)\(keyID)"
         let existing = queuedRemoteTracksByPath[queuePath]
+        let effectiveVID = (trimmedVID?.isEmpty == false ? trimmedVID : existing?.videoID)
+        let trimmedArt = artworkURLString?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveArtworkURLString: String? = {
+            if let trimmedArt, !trimmedArt.isEmpty { return trimmedArt }
+            if let existingArt = existing?.artworkURLString, !existingArt.isEmpty { return existingArt }
+            if let vid = effectiveVID, !vid.isEmpty {
+                return "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+            }
+            return nil
+        }()
         let track = QueuedRemoteTrack(
             id: keyID,
             itemID: existing?.itemID ?? UUID(),
             queuePath: queuePath,
             title: displayTitle,
             artist: cleanArtist,
-            videoID: (trimmedVID?.isEmpty == false ? trimmedVID : existing?.videoID),
-            artworkURLString: artworkURLString ?? existing?.artworkURLString,
+            videoID: effectiveVID,
+            artworkURLString: effectiveArtworkURLString,
             durationSeconds: durationSeconds ?? existing?.durationSeconds,
             isVideo: isVideo,
+            otherSavedVersions: (existing?.otherSavedVersions ?? []).union(otherSavedVersions),
             resolvedResult: existing?.resolvedResult,
             resolvedAt: existing?.resolvedAt,
             resolvedPathGen: existing?.resolvedPathGen
@@ -5412,7 +5618,7 @@ final class MediaManager {
 
         // Ensure lock-screen readable protection on the next 1-2 upcoming local queued files.
         var localURLsToProtect: [URL] = []
-        for item in upNextItems.prefix(2) where !item.relativePath.hasPrefix("__remote__/") {
+        for item in upNextItems.prefix(2) where !item.relativePath.hasPrefix("__remote__/") && !item.relativePath.hasPrefix(Self.queuedRemotePathPrefix) {
             localURLsToProtect.append(item.fileURL)
         }
         if localURLsToProtect.isEmpty {
@@ -5574,7 +5780,9 @@ final class MediaManager {
         keepExternalQueue: Bool,
         fromDiscoverQueue: Bool
     ) {
-        if let vid = track.videoID, !vid.isEmpty, let local = existingMediaItem(forVideoID: vid) {
+        if let vid = track.videoID, !vid.isEmpty,
+           let local = existingMediaItem(forVideoID: vid),
+           !track.otherSavedVersions.contains(local.relativePath) {
             play(
                 local,
                 inPlaylist: activePlaylistID,
@@ -5589,7 +5797,8 @@ final class MediaManager {
         if let local = findVerifiedLocalMatch(
             title: track.title,
             artist: track.artist,
-            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(track.durationSeconds)
+            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(track.durationSeconds),
+            excluding: track.otherSavedVersions
         ) {
             play(
                 local,
@@ -5601,6 +5810,13 @@ final class MediaManager {
             )
             prewarmNextQueuedTracks()
             return
+        }
+
+        if let prevPath = currentItem?.relativePath,
+           !prevPath.hasPrefix("__remote__/"),
+           !prevPath.hasPrefix(Self.queuedRemotePathPrefix),
+           activePlaylistID == nil {
+            resumePlaylistTrackPath = prevPath
         }
 
         let artworkURL = track.artworkURLString.flatMap(URL.init(string:))
@@ -5657,6 +5873,7 @@ final class MediaManager {
                         titleHint: track.title,
                         authorHint: track.artist,
                         durationHint: track.durationSeconds,
+                        interactiveFast: true,
                         preferAudio: !track.isVideo
                     )
                 }
@@ -5664,17 +5881,29 @@ final class MediaManager {
 
             guard !Task.isCancelled, self.playbackIntentGeneration == intentGen else { return }
             guard let resolved, !resolved.streams.isEmpty else {
-                if !self.userDidPause {
-                    self.playNext(fromQueueOnly: true)
+                self.clearPendingRemotePlaceholder()
+                guard !self.userDidPause else { return }
+                guard self.consecutiveQueuedRemoteFailures < Self.maxConsecutiveQueuedRemoteFailures else {
+                    self.errorMessage = "Could not load \"\(track.title)\"."
+                    return
                 }
+                self.consecutiveQueuedRemoteFailures += 1
+                self.statusMessage = "\"\(track.title)\" couldn't load — playing next"
+                self.playNext(fromQueueOnly: false)
                 return
             }
 
             let ordered = DiscoverQueueService.prioritizedPlayableStreams(from: resolved.streams, preferVideo: track.isVideo)
             guard let primary = ordered.first else {
-                if !self.userDidPause {
-                    self.playNext(fromQueueOnly: true)
+                self.clearPendingRemotePlaceholder()
+                guard !self.userDidPause else { return }
+                guard self.consecutiveQueuedRemoteFailures < Self.maxConsecutiveQueuedRemoteFailures else {
+                    self.errorMessage = "Could not load \"\(track.title)\"."
+                    return
                 }
+                self.consecutiveQueuedRemoteFailures += 1
+                self.statusMessage = "\"\(track.title)\" couldn't load — playing next"
+                self.playNext(fromQueueOnly: false)
                 return
             }
             let primaryIsVideo = DiscoverQueueService.candidateIsVideo(primary, preferVideo: track.isVideo)
@@ -5685,6 +5914,42 @@ final class MediaManager {
                     isVideo: DiscoverQueueService.candidateIsVideo(stream, preferVideo: track.isVideo)
                 )
             }
+            let resolvedDuration = track.durationSeconds ?? resolved.durationSeconds
+            let effectiveArtworkURL = artworkURL
+                ?? finalVID.flatMap { !$0.isEmpty ? URL(string: "https://i.ytimg.com/vi/\($0)/hqdefault.jpg") : nil }
+            let retryVID = finalVID
+            let retryTitle = track.title
+            let retryArtist = track.artist
+            let retryPreferVideo = track.isVideo
+            let retryResolve: (@MainActor () async -> [RemoteStreamCandidate]?)? = retryVID.flatMap { vid in
+                guard !vid.isEmpty, let watchURL = URL(string: "https://www.youtube.com/watch?v=\(vid)") else {
+                    return nil
+                }
+                return {
+                    guard let fresh = await YouTubeStreamResolver.resolveStreamsWithUnrestrictedFallback(
+                        for: watchURL,
+                        videoID: vid,
+                        titleHint: retryTitle,
+                        authorHint: retryArtist,
+                        durationHint: resolvedDuration,
+                        bypassCache: true,
+                        interactiveFast: true,
+                        preferAudio: !retryPreferVideo,
+                        preferAlternateClients: true
+                    ) else { return nil }
+                    return DiscoverQueueService.prioritizedPlayableStreams(
+                        from: fresh.streams,
+                        preferVideo: retryPreferVideo
+                    ).map { stream in
+                        RemoteStreamCandidate(
+                            url: stream.url,
+                            headers: stream.customHeaders,
+                            isVideo: DiscoverQueueService.candidateIsVideo(stream, preferVideo: retryPreferVideo)
+                        )
+                    }
+                }
+            }
+            let startedGen = self.playbackIntentGeneration
             self.playRemoteStream(
                 url: primary.url,
                 title: track.title,
@@ -5693,10 +5958,26 @@ final class MediaManager {
                 isVideo: primaryIsVideo,
                 keepExternalQueue: keepExternalQueue,
                 sourceVideoID: finalVID,
-                artworkURL: artworkURL,
-                durationSeconds: track.durationSeconds ?? resolved.durationSeconds,
+                artworkURL: effectiveArtworkURL,
+                durationSeconds: resolvedDuration,
                 fromDiscoverQueue: fromDiscoverQueue,
                 fallbackCandidates: fallbacks,
+                onRetryResolve: retryResolve,
+                onTerminalFailure: { [weak self] in
+                    guard let self else { return false }
+                    if self.userDidPause { return true }
+                    guard self.playbackIntentGeneration == startedGen else { return false }
+                    if self.currentTime > 5 {
+                        self.consecutiveQueuedRemoteFailures = 0
+                    }
+                    guard self.consecutiveQueuedRemoteFailures < Self.maxConsecutiveQueuedRemoteFailures else {
+                        return false
+                    }
+                    self.consecutiveQueuedRemoteFailures += 1
+                    self.statusMessage = "\"\(retryTitle)\" couldn't play — playing next"
+                    self.playNext(fromQueueOnly: false)
+                    return true
+                },
                 preservePlaylistContext: true
             )
             self.prewarmNextQueuedTracks()
@@ -5704,7 +5985,14 @@ final class MediaManager {
     }
 
     func playQueuedItem(at queueIndex: Int) {
-        if DiscoverQueueService.isPlayingFromDiscoverQueueSync {
+        let currentUpNext = upNextItems
+        guard currentUpNext.indices.contains(queueIndex) else { return }
+        let selected = currentUpNext[queueIndex]
+        let isManualItem = manualQueuePaths.contains(selected.relativePath)
+        let keepExternalQueue = isManualItem && externalQueueNextHandler != nil && !isPlayingJam
+        let fromDiscoverQueue = isManualItem && DiscoverQueueService.isPlayingFromDiscoverQueueSync
+
+        if !fromDiscoverQueue && DiscoverQueueService.isPlayingFromDiscoverQueueSync {
             if let restoredPlaylistID = DiscoverQueueService.exitDiscoverModeSync() {
                 activePlaylistID = restoredPlaylistID
             }
@@ -5712,9 +6000,8 @@ final class MediaManager {
                 DiscoverQueueService.shared.switchToPersonalQueue(playNextNow: false, restorePlaylistID: false)
             }
         }
-        let currentUpNext = upNextItems
-        guard currentUpNext.indices.contains(queueIndex) else { return }
-        let selected = currentUpNext[queueIndex]
+
+        consecutiveQueuedRemoteFailures = 0
         let remainingPaths = Array(currentUpNext.dropFirst(queueIndex + 1)).map(\.relativePath)
         let queuedRemote = queuedRemoteTracksByPath.removeValue(forKey: selected.relativePath)
         upNextPaths = remainingPaths
@@ -5725,13 +6012,19 @@ final class MediaManager {
         }
         saveLibraryState()
         if let queuedRemote {
-            playQueuedRemoteTrack(queuedRemote, keepExternalQueue: false, fromDiscoverQueue: false)
+            playQueuedRemoteTrack(
+                queuedRemote,
+                keepExternalQueue: keepExternalQueue,
+                fromDiscoverQueue: fromDiscoverQueue
+            )
         } else {
             play(
                 selected,
                 inPlaylist: activePlaylistID,
                 offlineScope: activePlaylistID == nil ? activeOfflineScope : nil,
-                resetExhaustedShuffle: false
+                resetExhaustedShuffle: false,
+                keepExternalQueue: keepExternalQueue,
+                fromDiscoverQueue: fromDiscoverQueue
             )
             prewarmNextQueuedTracks()
         }
@@ -5771,11 +6064,16 @@ final class MediaManager {
     func moveUpNext(from source: IndexSet, to destination: Int) {
         var visiblePaths = upNextItems.map(\.relativePath)
         guard !visiblePaths.isEmpty else { return }
-        let manualSet = Set(manualQueuePaths)
+        var manualSet = Set(manualQueuePaths)
         visiblePaths.move(fromOffsets: source, toOffset: destination)
         let visibleSet = Set(visiblePaths)
         let hiddenPaths = upNextPaths.filter { !visibleSet.contains($0) }
         upNextPaths = visiblePaths + hiddenPaths
+        if let lastManualIndex = upNextPaths.lastIndex(where: { manualSet.contains($0) }) {
+            for idx in 0...lastManualIndex {
+                manualSet.insert(upNextPaths[idx])
+            }
+        }
         manualQueuePaths = upNextPaths.filter { manualSet.contains($0) }
         saveLibraryState()
         prewarmNextQueuedTracks()
@@ -5897,14 +6195,22 @@ final class MediaManager {
         if isPlayingJam, let nextHandler = externalQueueNextHandler, nextHandler(true) {
             return
         }
-        // Always honor manually queued "Play Next" / "Add to Queue" tracks first, even while Discover Queue or an external queue is active,
-        // without tearing down the active Discover Queue or external Jam/Collab queue behind them.
-        if !manualQueuePaths.isEmpty, let queued = popNextManualQueuedItem() {
-            playPoppedQueueEntry(
-                queued,
-                keepExternalQueue: true,
-                fromDiscoverQueue: DiscoverQueueService.isPlayingFromDiscoverQueueSync
-            )
+        let inDiscoverOrExternalMode = DiscoverQueueService.isPlayingFromDiscoverQueueSync || externalQueueNextHandler != nil
+        if inDiscoverOrExternalMode {
+            // Honor manually queued "Play Next" / "Add to Queue" tracks ahead of Discover Queue or an external queue,
+            // without tearing down the active Discover Queue or external Jam/Collab queue behind them.
+            if !manualQueuePaths.isEmpty, let queued = popNextManualQueuedItem() {
+                playPoppedQueueEntry(
+                    queued,
+                    keepExternalQueue: true,
+                    fromDiscoverQueue: DiscoverQueueService.isPlayingFromDiscoverQueueSync
+                )
+                return
+            }
+        } else if let queued = popNextQueuedItem() {
+            // In personal mode, pop `upNextPaths` directly so playback preserves the exact visible order
+            // (including after drag-to-reorder) while keeping `manualQueuePaths` strictly synced.
+            playPoppedQueueEntry(queued, keepExternalQueue: false, fromDiscoverQueue: false)
             return
         }
 
@@ -7302,6 +7608,7 @@ final class MediaManager {
            !didUserClearQueueThisSession,
            activePlaylistID == nil,
            activeOfflineScope == nil,
+           externalQueueNextHandler == nil,
            !DiscoverQueueService.isPlayingFromDiscoverQueueSync,
            !upNextPaths.contains(relPath),
            currentItem?.relativePath != relPath,
@@ -7875,6 +8182,17 @@ final class MediaManager {
             shuffleBag.sync(queue: pool.map(\.relativePath), current: pick.relativePath, contextKey: scope.contextKey)
         } else {
             pick = pool[0]
+        }
+
+        let manualSet = Set(manualQueuePaths)
+        let prunedUpNext = upNextPaths.filter { manualSet.contains($0) }
+        if prunedUpNext.count != upNextPaths.count {
+            upNextPaths = prunedUpNext
+            let remainingSet = Set(prunedUpNext)
+            for key in Array(queuedRemoteTracksByPath.keys) where !remainingSet.contains(key) {
+                queuedRemoteTracksByPath.removeValue(forKey: key)
+            }
+            saveLibraryState()
         }
 
         return play(pick, inPlaylist: nil, offlineScope: scope, resetExhaustedShuffle: false)
@@ -9381,6 +9699,7 @@ final class MediaManager {
                     }
                     if elapsed > 2.0 {
                         self.consecutiveQuickLocalFailures = 0
+                        self.consecutiveQueuedRemoteFailures = 0
                     }
                     if Self.timeWorthPublishing(elapsed, previous: self.currentTime, inBackground: self.isInBackground) {
                         self.currentTime = elapsed
@@ -9735,14 +10054,22 @@ final class MediaManager {
             return
         }
 
-        // Always honor manually queued "Play Next" / "Add to Queue" tracks first, even while Discover Queue or an external queue is active,
-        // without tearing down the active Discover Queue or external queue behind them.
-        if !manualQueuePaths.isEmpty, let queued = popNextManualQueuedItem() {
-            playPoppedQueueEntry(
-                queued,
-                keepExternalQueue: true,
-                fromDiscoverQueue: DiscoverQueueService.isPlayingFromDiscoverQueueSync
-            )
+        let inDiscoverOrExternalMode = DiscoverQueueService.isPlayingFromDiscoverQueueSync || externalQueueNextHandler != nil
+        if inDiscoverOrExternalMode {
+            // Honor manually queued "Play Next" / "Add to Queue" tracks ahead of Discover Queue or an external queue,
+            // without tearing down the active Discover Queue or external queue behind them.
+            if !manualQueuePaths.isEmpty, let queued = popNextManualQueuedItem() {
+                playPoppedQueueEntry(
+                    queued,
+                    keepExternalQueue: true,
+                    fromDiscoverQueue: DiscoverQueueService.isPlayingFromDiscoverQueueSync
+                )
+                return
+            }
+        } else if let queued = popNextQueuedItem() {
+            // In personal mode, pop `upNextPaths` directly so playback preserves the exact visible order
+            // (including after drag-to-reorder) while keeping `manualQueuePaths` strictly synced.
+            playPoppedQueueEntry(queued, keepExternalQueue: false, fromDiscoverQueue: false)
             return
         }
 
@@ -9888,6 +10215,7 @@ final class MediaManager {
             }
             if elapsed > 2.0 {
                 self.consecutiveQuickLocalFailures = 0
+                self.consecutiveQueuedRemoteFailures = 0
             }
             if Self.timeWorthPublishing(elapsed, previous: self.currentTime, inBackground: self.isInBackground) {
                 self.currentTime = elapsed
