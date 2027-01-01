@@ -489,9 +489,14 @@ actor VocalSeparator {
             sampleCount = stereo.left.count
             let left = stereo.left
             let right = stereo.right
-            vocals = await Task.detached(priority: Task.currentPriority) {
+            let separateTask = Task.detached(priority: Task.currentPriority) {
                 Self.separate(left: left, right: right, model: model)
-            }.value
+            }
+            vocals = await withTaskCancellationHandler {
+                await separateTask.value
+            } onCancel: {
+                separateTask.cancel()
+            }
         }
         guard let vocals else { return nil }
         let resampled = Self.resample(vocals, from: Self.sampleRate, to: 16_000)
@@ -772,9 +777,9 @@ actor VocalSeparator {
     /// Intel simulators).
     static func writeFloat16(_ values: [Float], into array: MLMultiArray) -> Bool {
         guard array.dataType == .float16, array.count == values.count else { return false }
-        var values = values
-        return values.withUnsafeMutableBufferPointer { src in
-            var source = vImage_Buffer(data: src.baseAddress!, height: 1, width: vImagePixelCount(src.count),
+        return values.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return true }
+            var source = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: base), height: 1, width: vImagePixelCount(src.count),
                                        rowBytes: src.count * MemoryLayout<Float>.size)
             var dest = vImage_Buffer(data: array.dataPointer, height: 1, width: vImagePixelCount(src.count),
                                      rowBytes: src.count * 2)
@@ -963,7 +968,14 @@ actor VocalSeparator {
         guard let tracks = try? await asset.loadTracks(withMediaType: .audio), let track = tracks.first else {
             return nil
         }
-        return await Task.detached(priority: .utility) {
+        let claimedSeconds = (try? await asset.load(.duration).seconds) ?? maxSeconds
+        let estimatedSeconds: Double
+        if claimedSeconds.isFinite, claimedSeconds > 0 {
+            estimatedSeconds = min(maxSeconds, claimedSeconds + 1.0)
+        } else {
+            estimatedSeconds = min(maxSeconds, 60.0)
+        }
+        let readTask = Task.detached(priority: .utility) { () -> (left: [Float], right: [Float])? in
             guard let reader = try? AVAssetReader(asset: asset) else { return nil }
             let settings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatLinearPCM,
@@ -981,9 +993,12 @@ actor VocalSeparator {
             guard reader.startReading() else { return nil }
             let maxFrames = max(0, Int(Self.sampleRate * maxSeconds))
             guard maxFrames > 0 else { return nil }
-            let initialCap = min(maxFrames, Int(Self.sampleRate * 300))
+            // Size upfront capacity from the track's duration (capped at 180s) instead of a fixed 300s buffer.
+            let estimatedFrames = max(Int(Self.sampleRate * 5), Int(Self.sampleRate * min(estimatedSeconds, 180.0)))
+            let initialCap = min(maxFrames, estimatedFrames)
             var left = [Float](repeating: 0, count: initialCap)
             var right = [Float](repeating: 0, count: initialCap)
+            var scratch: [Float] = []
             var written = 0
             while reader.status == .reading, written < maxFrames {
                 if Task.isCancelled {
@@ -992,10 +1007,11 @@ actor VocalSeparator {
                 }
                 let gotMore = autoreleasepool { () -> Bool in
                     guard let sb = output.copyNextSampleBuffer(), let bb = CMSampleBufferGetDataBuffer(sb) else { return false }
+                    var lenAtOffset = 0
                     var totalLen = 0
                     var pointer: UnsafeMutablePointer<Int8>?
-                    if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen,
-                                                   dataPointerOut: &pointer) == noErr, let ptr = pointer {
+                    if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: &lenAtOffset, totalLengthOut: &totalLen,
+                                                   dataPointerOut: &pointer) == noErr, totalLen > 0 {
                         let frameCount = min(totalLen / (2 * MemoryLayout<Float>.size), maxFrames - written)
                         if frameCount > 0 {
                             if written + frameCount > left.count {
@@ -1006,15 +1022,41 @@ actor VocalSeparator {
                                     right.append(contentsOf: repeatElement(0, count: grow))
                                 }
                             }
-                            ptr.withMemoryRebound(to: DSPComplex.self, capacity: frameCount) { cp in
-                                left.withUnsafeMutableBufferPointer { lb in
-                                    right.withUnsafeMutableBufferPointer { rb in
-                                        var split = DSPSplitComplex(realp: lb.baseAddress! + written, imagp: rb.baseAddress! + written)
-                                        vDSP_ctoz(cp, 2, &split, 1, vDSP_Length(frameCount))
+                            if lenAtOffset == totalLen, let ptr = pointer {
+                                ptr.withMemoryRebound(to: DSPComplex.self, capacity: frameCount) { cp in
+                                    left.withUnsafeMutableBufferPointer { lb in
+                                        right.withUnsafeMutableBufferPointer { rb in
+                                            var split = DSPSplitComplex(realp: lb.baseAddress! + written, imagp: rb.baseAddress! + written)
+                                            vDSP_ctoz(cp, 2, &split, 1, vDSP_Length(frameCount))
+                                        }
                                     }
                                 }
+                                written += frameCount
+                            } else {
+                                let neededFloats = frameCount * 2
+                                let neededBytes = neededFloats * MemoryLayout<Float>.size
+                                if scratch.count < neededFloats {
+                                    scratch = [Float](repeating: 0, count: neededFloats)
+                                }
+                                let copied = scratch.withUnsafeMutableBytes { rawBuf -> Bool in
+                                    guard let base = rawBuf.baseAddress else { return false }
+                                    return CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: neededBytes, destination: base) == noErr
+                                }
+                                if copied {
+                                    scratch.withUnsafeBufferPointer { sbBuf in
+                                        guard let base = sbBuf.baseAddress else { return }
+                                        base.withMemoryRebound(to: DSPComplex.self, capacity: frameCount) { cp in
+                                            left.withUnsafeMutableBufferPointer { lb in
+                                                right.withUnsafeMutableBufferPointer { rb in
+                                                    var split = DSPSplitComplex(realp: lb.baseAddress! + written, imagp: rb.baseAddress! + written)
+                                                    vDSP_ctoz(cp, 2, &split, 1, vDSP_Length(frameCount))
+                                                }
+                                            }
+                                        }
+                                    }
+                                    written += frameCount
+                                }
                             }
-                            written += frameCount
                         }
                     }
                     CMSampleBufferInvalidate(sb)
@@ -1029,7 +1071,12 @@ actor VocalSeparator {
                 right.removeLast(right.count - written)
             }
             return (left, right)
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await readTask.value
+        } onCancel: {
+            readTask.cancel()
+        }
     }
 }
 

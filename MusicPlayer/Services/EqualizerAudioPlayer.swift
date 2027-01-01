@@ -479,6 +479,10 @@ final class EqualizerAudioPlayer {
         let prevDeckIsA = activeDeckIsA
         let prevFile = currentFile
         let prevDuration = duration
+        let prevScheduleGeneration = scheduleGeneration
+        let prevSeekOffsetSeconds = seekOffsetSeconds
+        let prevCurrentTime = currentTime
+        let prevIsPlaying = isPlaying
         scheduleGeneration &+= 1
         crossfadeTimer?.invalidate()
         crossfadeTimer = nil
@@ -498,6 +502,10 @@ final class EqualizerAudioPlayer {
             activeDeckIsA = prevDeckIsA
             currentFile = prevFile
             duration = prevDuration
+            scheduleGeneration = prevScheduleGeneration
+            seekOffsetSeconds = prevSeekOffsetSeconds
+            currentTime = prevCurrentTime
+            isPlaying = prevIsPlaying
             throw NSError(domain: "EqualizerAudioPlayer", code: -7, userInfo: [NSLocalizedDescriptionKey: "Failed to schedule crossfade segment"])
         }
         fadingInNode.play()
@@ -509,6 +517,10 @@ final class EqualizerAudioPlayer {
             activeDeckIsA = prevDeckIsA
             currentFile = prevFile
             duration = prevDuration
+            scheduleGeneration = prevScheduleGeneration
+            seekOffsetSeconds = prevSeekOffsetSeconds
+            currentTime = prevCurrentTime
+            isPlaying = prevIsPlaying
             throw NSError(domain: "EqualizerAudioPlayer", code: -8, userInfo: [NSLocalizedDescriptionKey: "Incoming crossfade deck did not start"])
         }
 

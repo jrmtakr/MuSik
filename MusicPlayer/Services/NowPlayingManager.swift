@@ -36,6 +36,7 @@ final class NowPlayingManager {
         commandCenter.pauseCommand.removeTarget(nil)
         commandCenter.pauseCommand.isEnabled = true
         commandCenter.pauseCommand.addTarget { _ in
+            guard MediaManager.shared.currentItem != nil else { return .noActionableNowPlayingItem }
             runOnMainNow(onPause)
             return .success
         }
@@ -43,6 +44,7 @@ final class NowPlayingManager {
         commandCenter.nextTrackCommand.removeTarget(nil)
         commandCenter.nextTrackCommand.isEnabled = true
         commandCenter.nextTrackCommand.addTarget { _ in
+            guard MediaManager.shared.currentItem != nil else { return .noActionableNowPlayingItem }
             DispatchQueue.main.async { onNext() }
             return .success
         }
@@ -50,6 +52,7 @@ final class NowPlayingManager {
         commandCenter.previousTrackCommand.removeTarget(nil)
         commandCenter.previousTrackCommand.isEnabled = true
         commandCenter.previousTrackCommand.addTarget { _ in
+            guard MediaManager.shared.currentItem != nil else { return .noActionableNowPlayingItem }
             DispatchQueue.main.async { onPrev() }
             return .success
         }
@@ -58,6 +61,7 @@ final class NowPlayingManager {
         if let onTogglePlayPause {
             commandCenter.togglePlayPauseCommand.isEnabled = true
             commandCenter.togglePlayPauseCommand.addTarget { _ in
+                guard MediaManager.shared.currentItem != nil else { return .noActionableNowPlayingItem }
                 runOnMainNow(onTogglePlayPause)
                 return .success
             }
@@ -69,6 +73,7 @@ final class NowPlayingManager {
         if let onSeek {
             commandCenter.changePlaybackPositionCommand.isEnabled = true
             commandCenter.changePlaybackPositionCommand.addTarget { event in
+                guard MediaManager.shared.currentItem != nil else { return .noActionableNowPlayingItem }
                 guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
                     return .commandFailed
                 }
@@ -84,6 +89,7 @@ final class NowPlayingManager {
             commandCenter.likeCommand.isEnabled = true
             commandCenter.likeCommand.localizedTitle = "Favorite"
             commandCenter.likeCommand.addTarget { _ in
+                guard MediaManager.shared.currentItem != nil else { return .noActionableNowPlayingItem }
                 DispatchQueue.main.async { onLikeToggle() }
                 return .success
             }
@@ -96,6 +102,7 @@ final class NowPlayingManager {
             commandCenter.changePlaybackRateCommand.isEnabled = true
             commandCenter.changePlaybackRateCommand.supportedPlaybackRates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
             commandCenter.changePlaybackRateCommand.addTarget { event in
+                guard MediaManager.shared.currentItem != nil else { return .noActionableNowPlayingItem }
                 guard let rateEvent = event as? MPChangePlaybackRateCommandEvent else {
                     return .commandFailed
                 }

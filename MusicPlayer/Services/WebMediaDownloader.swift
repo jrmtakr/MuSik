@@ -2,6 +2,7 @@ import AVFoundation
 import CommonCrypto
 import Foundation
 import Observation
+import UIKit
 
 final class MediaInterceptURLProtocol: URLProtocol, URLSessionDataDelegate {
     private static let handledKey = "MusicPlayerURLProtocolHandled"
@@ -310,11 +311,30 @@ final class WebMediaDownloader {
     /// five or more. Kept under 10 MiB, the request size yt-dlp stays within because YouTube slows larger ones.
     nonisolated static let wholeSongPieceBytes: Int64 = 8 * 1_048_576
 
+    nonisolated static let hlsBackgroundSessionIdentifier = "com.personal.musicplayer.hls.bg"
+    @ObservationIgnored private var backgroundHLSEventsCompletionHandler: (() -> Void)?
+
     @ObservationIgnored private lazy var hlsSession: AVAssetDownloadURLSession = {
-        let config = URLSessionConfiguration.background(withIdentifier: "com.personal.musicplayer.hls.bg")
+        let config = URLSessionConfiguration.background(withIdentifier: Self.hlsBackgroundSessionIdentifier)
         config.urlCache = MediaInterceptURLProtocol.sharedCache
+        config.isDiscretionary = false
+        config.sessionSendsLaunchEvents = true
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         return AVAssetDownloadURLSession(configuration: config, assetDownloadDelegate: delegateProxy, delegateQueue: nil)
     }()
+
+    func handleBackgroundHLSEvents(completionHandler: @escaping () -> Void) {
+        backgroundHLSEventsCompletionHandler = completionHandler
+        _ = hlsSession
+    }
+
+    fileprivate func handleBackgroundHLSSessionFinishedAllEvents() {
+        let handler = backgroundHLSEventsCompletionHandler
+        backgroundHLSEventsCompletionHandler = nil
+        handler?()
+    }
 
     nonisolated static let browserUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
@@ -895,7 +915,9 @@ final class WebMediaDownloader {
         // Native InnerTube URLs bound to a com.google.* client UA always get 403 in Safari WKWebView;
         // do not stall ~10s per stream opening an embed page only to capture a SABR stream.
         let isNativeAndroidOrIOSURL = headers["User-Agent"]?.hasPrefix("com.google.") == true
-        if !isNativeAndroidOrIOSURL,
+        let isBackgrounded = await MainActor.run { UIApplication.shared.applicationState == .background }
+        if !isBackgrounded,
+           !isNativeAndroidOrIOSURL,
            url.host?.lowercased().contains("googlevideo.com") == true || pageURL != nil {
             return await BrowserYouTubeResolver.shared.downloadMediaInBrowser(
                 url: url,
@@ -1252,7 +1274,6 @@ final class WebMediaDownloader {
                 if let expectedTotal, expectedTotal > 0, written < expectedTotal {
                     return nil
                 }
-                try? handle.synchronize()
                 if let rf = try? FileHandle(forReadingFrom: dest),
                    let head = try? rf.read(upToCount: 512) {
                     try? rf.close()
@@ -1376,7 +1397,6 @@ final class WebMediaDownloader {
             }
 
             if allSucceeded {
-                try? handle.synchronize()
                 let diskSize = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value ?? 0
                 if diskSize == expectedTotal {
                     if !["mp4", "m4a", "m4v", "mov"].contains(ext.lowercased())
@@ -1545,7 +1565,6 @@ final class WebMediaDownloader {
             DebugLogBuffer.shared.append("MJRM dl truncated final host=\(url.host ?? "-") got=\(offset) expected=\(expectedTotal)")
             return nil
         }
-        try? handle.synchronize()
         let actualDiskSize = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value ?? 0
         guard actualDiskSize >= offset else { return nil }
         if let rf = try? FileHandle(forReadingFrom: dest),
@@ -2470,7 +2489,9 @@ final class WebMediaDownloader {
                     fetchedData = data
                 }
             } else if !quick, requestedByteRange == nil, seg.url.host?.lowercased().contains("googlevideo.com") == true {
-                if let browserData = await BrowserYouTubeResolver.shared.fetchDataInBrowser(url: seg.url, pageURL: fallbackPageURL),
+                let isBackgrounded = await MainActor.run { UIApplication.shared.applicationState == .background }
+                if !isBackgrounded,
+                   let browserData = await BrowserYouTubeResolver.shared.fetchDataInBrowser(url: seg.url, pageURL: fallbackPageURL),
                    !browserData.isEmpty,
                    !Self.isInvalidMediaPayloadHeader(browserData) {
                     fetchedData = browserData
@@ -2640,7 +2661,6 @@ final class WebMediaDownloader {
                     try writeHandle.write(contentsOf: partData)
                     expectedBytes += Int64(partData.count)
                 }
-                try writeHandle.synchronize()
             } catch {
                 return false
             }
@@ -2791,7 +2811,9 @@ final class WebMediaDownloader {
                 return data
             }
         }
-        if byteRange == nil, url.host?.lowercased().contains("googlevideo.com") == true || headers["Referer"] != nil {
+        if UIApplication.shared.applicationState != .background,
+           byteRange == nil,
+           url.host?.lowercased().contains("googlevideo.com") == true || headers["Referer"] != nil {
             if let browserData = await BrowserYouTubeResolver.shared.fetchDataInBrowser(
                 url: url,
                 pageURL: headers["Referer"].flatMap(URL.init(string:))
@@ -4312,6 +4334,12 @@ private final class DownloadDelegateProxy: NSObject, AVAssetDownloadDelegate, UR
         guard let error else { return }
         Task(priority: .utility) { @MainActor [weak owner] in
             owner?.handleFailedDownload(taskIdentifier: tid, error: error)
+        }
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        Task { @MainActor [weak owner] in
+            owner?.handleBackgroundHLSSessionFinishedAllEvents()
         }
     }
 

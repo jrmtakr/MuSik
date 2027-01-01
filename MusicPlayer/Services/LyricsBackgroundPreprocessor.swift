@@ -21,6 +21,8 @@ final class LyricsBackgroundPreprocessor {
     private var isRegistered = false
     /// Relative path of the local track currently being aligned in the background, if any.
     private(set) var activeRelativePath: String?
+    /// Timestamp when battery monitoring was enabled for the active BG task so brief initial `.unknown` states are tolerated.
+    private var batteryMonitoringStartedAt: Date?
 
     private init() {}
 
@@ -66,7 +68,9 @@ final class LyricsBackgroundPreprocessor {
 
     func handle(task: BGProcessingTask) {
         let taskHandle = BackgroundTaskHandle()
+        let wasBatteryMonitoringEnabled = UIDevice.current.isBatteryMonitoringEnabled
         UIDevice.current.isBatteryMonitoringEnabled = true
+        batteryMonitoringStartedAt = Date()
 
         task.expirationHandler = { [weak self] in
             taskHandle.cancelWorker()
@@ -80,6 +84,7 @@ final class LyricsBackgroundPreprocessor {
 
         let worker = Task { @MainActor [weak self] in
             guard let self else {
+                UIDevice.current.isBatteryMonitoringEnabled = wasBatteryMonitoringEnabled
                 taskHandle.complete(task, success: false)
                 return
             }
@@ -88,7 +93,17 @@ final class LyricsBackgroundPreprocessor {
             defer {
                 BGProcessingMLAllowance.isActive = false
                 self.activeRelativePath = nil
+                self.batteryMonitoringStartedAt = nil
                 taskHandle.setPrefetch(nil)
+                UIDevice.current.isBatteryMonitoringEnabled = wasBatteryMonitoringEnabled
+            }
+
+            // Allow a brief settling window if iOS initially reports `.unknown` right after enabling battery monitoring.
+            if UIDevice.current.batteryState == .unknown {
+                for _ in 0..<5 {
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    if Task.isCancelled || UIDevice.current.batteryState != .unknown { break }
+                }
             }
 
             guard AppSettings.isLyricAnalysisEnabled,
@@ -190,7 +205,7 @@ final class LyricsBackgroundPreprocessor {
 
                 // Clear VocalSeparator cache once per song after alignment attempt.
                 await VocalSeparator.shared.clearCache()
-                SyncedLyricsService.sweepOrphanedTempAudioFiles()
+                SongAudioListener.sweepOrphanedTempAudioFiles()
 
                 guard await self.sleepForAdaptiveCooldown() else { break }
             }
@@ -256,7 +271,7 @@ final class LyricsBackgroundPreprocessor {
                         }
                         self.recordFailure(cacheKey: key, isMostlyInstrumental: true)
                         await VocalSeparator.shared.clearCache()
-                        SyncedLyricsService.sweepOrphanedTempAudioFiles()
+                        SongAudioListener.sweepOrphanedTempAudioFiles()
                         guard await self.sleepForAdaptiveCooldown() else { break }
                         continue
                     }
@@ -288,7 +303,7 @@ final class LyricsBackgroundPreprocessor {
 
                     // Clear VocalSeparator cache once per song after final alignment.
                     await VocalSeparator.shared.clearCache()
-                    SyncedLyricsService.sweepOrphanedTempAudioFiles()
+                    SongAudioListener.sweepOrphanedTempAudioFiles()
 
                     guard await self.sleepForAdaptiveCooldown() else { break }
                 }
@@ -384,25 +399,47 @@ final class LyricsBackgroundPreprocessor {
     private func canContinueHardwareConditions() -> Bool {
         guard !Task.isCancelled, AppSettings.isLyricAnalysisEnabled else { return false }
         let batteryState = UIDevice.current.batteryState
-        guard batteryState == .charging || batteryState == .full else { return false }
+        switch batteryState {
+        case .charging, .full:
+            break
+        case .unknown:
+            // Tolerate brief `.unknown` right after enabling battery monitoring; abort once past the grace window.
+            guard let startedAt = batteryMonitoringStartedAt,
+                  Date().timeIntervalSince(startedAt) < 5.0 else {
+                return false
+            }
+        case .unplugged:
+            return false
+        @unknown default:
+            return false
+        }
         guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return false }
         return true
     }
 
-    /// Waits in 30s increments while thermal state is `.serious` or `.critical`, bounded by task cancellation / BG expiration.
+    /// Waits in 30s increments while thermal state is `.serious` or `.critical`, releasing ML models during the wait.
     private func waitForThermalClearanceIfNeeded() async -> Bool {
+        var releasedForThermal = false
         while canContinueHardwareConditions() {
             switch ProcessInfo.processInfo.thermalState {
             case .nominal, .fair:
                 return true
             case .serious, .critical:
-                Self.logger.debug("MJRM lyricsBG thermal throttle active; sleeping 30s")
+                if !releasedForThermal {
+                    releasedForThermal = true
+                    await releaseModelsAndCleanup()
+                }
+                Self.logger.debug("MJRM lyricsBG thermal throttle active; models released, sleeping 30s")
                 do {
                     try await Task.sleep(nanoseconds: Self.thermalThrottleSleepNanoseconds)
                 } catch {
                     return false
                 }
             @unknown default:
+                if !releasedForThermal {
+                    releasedForThermal = true
+                    await releaseModelsAndCleanup()
+                }
                 do {
                     try await Task.sleep(nanoseconds: Self.thermalThrottleSleepNanoseconds)
                 } catch {
@@ -443,7 +480,7 @@ final class LyricsBackgroundPreprocessor {
         await ForcedAligner.shared.releaseModelKeepingReadyStatus()
         await VocalSeparator.shared.clearCache()
         await VocalSeparator.shared.releaseModelIfIdle()
-        SyncedLyricsService.sweepOrphanedTempAudioFiles()
+        SongAudioListener.sweepOrphanedTempAudioFiles()
     }
 
     // MARK: - Failed & Instrumental Track Cooldown

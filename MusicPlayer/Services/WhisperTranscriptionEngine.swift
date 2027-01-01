@@ -533,8 +533,8 @@ actor WhisperTranscriptionEngine {
             }
             Task { await AnalysisGate.shared.release() }
         }
-        // Free idle aligner weights on <6 GB devices or during background tasks; 6 GB+ foreground devices can keep both resident.
-        let keepAlignerInRAM = ProcessInfo.processInfo.physicalMemory >= UInt64(6) * 1024 * 1024 * 1024 && !BGProcessingMLAllowance.isActive
+        // Free idle aligner weights unless there is ample available memory (>= 1.4 GB) and we are not in a BG task.
+        let keepAlignerInRAM = Self.canCoResideWhisperAndAligner()
         if !keepAlignerInRAM {
             await ForcedAligner.shared.releaseModelKeepingReadyStatus()
         }
@@ -640,12 +640,13 @@ actor WhisperTranscriptionEngine {
                 sliceOptions.detectLanguage = false
             }
             // Scale parallel slice workers: 1 in BG task / background (prevent Jetsam OOM),
-            // 3 on 8 GB+ foreground devices with nominal thermals, 2 otherwise.
+            // 3 on 8 GB+ foreground devices with nominal thermals & ample available memory, 2 otherwise.
             let isBackground = await MainActor.run { UIApplication.shared.applicationState == .background }
             if BGProcessingMLAllowance.isActive || isBackground {
                 sliceOptions.concurrentWorkerCount = 1
             } else if ProcessInfo.processInfo.thermalState == .nominal,
-                      ProcessInfo.processInfo.physicalMemory >= UInt64(8) * 1024 * 1024 * 1024 {
+                      ProcessInfo.processInfo.physicalMemory >= UInt64(8) * 1024 * 1024 * 1024,
+                      Self.canCoResideWhisperAndAligner() {
                 sliceOptions.concurrentWorkerCount = 3
             } else {
                 sliceOptions.concurrentWorkerCount = 2
@@ -1385,6 +1386,16 @@ actor WhisperTranscriptionEngine {
         return result
     }
 
+    /// True when the process has enough remaining memory headroom to keep both Whisper and ForcedAligner resident.
+    private nonisolated static func canCoResideWhisperAndAligner() -> Bool {
+        guard !BGProcessingMLAllowance.isActive else { return false }
+        #if targetEnvironment(simulator)
+        return ProcessInfo.processInfo.physicalMemory >= UInt64(8) * 1024 * 1024 * 1024
+        #else
+        return os_proc_available_memory() >= 1_400_000_000
+        #endif
+    }
+
     /// Extracts 16 kHz PCM and applies stereo Mid-Side Wiener center-vocal enhancement + sub-120 Hz attenuation
     /// so drums, wide guitars, and synths disturb Whisper far less while keeping exact sample timestamps.
     private static func extract16kVocalEnhancedPCM(
@@ -1397,7 +1408,7 @@ actor WhisperTranscriptionEngine {
             return nil
         }
         let targetSec = min(duration, maxSeconds)
-        return await Task.detached(priority: .utility) {
+        let extractTask = Task.detached(priority: .utility) { () -> (samples: [Float], durationSeconds: Double)? in
             guard let reader = try? AVAssetReader(asset: asset),
                   let track = asset.tracks(withMediaType: .audio).first else {
                 return nil
@@ -1423,35 +1434,67 @@ actor WhisperTranscriptionEngine {
             var sideSamples: [Float] = []
             midSamples.reserveCapacity(min(maxFrames, Int(sampleRate * 300)))
             sideSamples.reserveCapacity(min(maxFrames, Int(sampleRate * 300)))
+            var scratch: [Float] = []
 
             var sumMidSq: Double = 0
             var sumSideSq: Double = 0
             while reader.status == .reading, midSamples.count < maxFrames {
+                if Task.isCancelled {
+                    reader.cancelReading()
+                    return nil
+                }
                 let gotMore = autoreleasepool { () -> Bool in
                     guard let sb = output.copyNextSampleBuffer(),
                           let bb = CMSampleBufferGetDataBuffer(sb) else {
                         return false
                     }
+                    var lenAtOffset = 0
                     var totalLen = 0
                     var pointer: UnsafeMutablePointer<Int8>?
                     if CMBlockBufferGetDataPointer(
                         bb,
                         atOffset: 0,
-                        lengthAtOffsetOut: nil,
+                        lengthAtOffsetOut: &lenAtOffset,
                         totalLengthOut: &totalLen,
                         dataPointerOut: &pointer
-                    ) == noErr, let ptr = pointer, totalLen >= 8 {
+                    ) == noErr, totalLen >= 8 {
                         let frameCount = min(totalLen / (2 * MemoryLayout<Float>.size), maxFrames - midSamples.count)
-                        ptr.withMemoryRebound(to: Float.self, capacity: frameCount * 2) { fPtr in
-                            for idx in 0..<frameCount {
-                                let l = fPtr[idx * 2]
-                                let r = fPtr[idx * 2 + 1]
-                                let m = 0.5 * (l + r)
-                                let s = 0.5 * (l - r)
-                                midSamples.append(m)
-                                sideSamples.append(s)
-                                sumMidSq += Double(m * m)
-                                sumSideSq += Double(s * s)
+                        if frameCount > 0 {
+                            if lenAtOffset == totalLen, let ptr = pointer {
+                                ptr.withMemoryRebound(to: Float.self, capacity: frameCount * 2) { fPtr in
+                                    for idx in 0..<frameCount {
+                                        let l = fPtr[idx * 2]
+                                        let r = fPtr[idx * 2 + 1]
+                                        let m = 0.5 * (l + r)
+                                        let s = 0.5 * (l - r)
+                                        midSamples.append(m)
+                                        sideSamples.append(s)
+                                        sumMidSq += Double(m * m)
+                                        sumSideSq += Double(s * s)
+                                    }
+                                }
+                            } else {
+                                let neededFloats = frameCount * 2
+                                let neededBytes = neededFloats * MemoryLayout<Float>.size
+                                if scratch.count < neededFloats {
+                                    scratch = [Float](repeating: 0, count: neededFloats)
+                                }
+                                let copied = scratch.withUnsafeMutableBytes { rawBuf -> Bool in
+                                    guard let base = rawBuf.baseAddress else { return false }
+                                    return CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: neededBytes, destination: base) == noErr
+                                }
+                                if copied {
+                                    for idx in 0..<frameCount {
+                                        let l = scratch[idx * 2]
+                                        let r = scratch[idx * 2 + 1]
+                                        let m = 0.5 * (l + r)
+                                        let s = 0.5 * (l - r)
+                                        midSamples.append(m)
+                                        sideSamples.append(s)
+                                        sumMidSq += Double(m * m)
+                                        sumSideSq += Double(s * s)
+                                    }
+                                }
                             }
                         }
                     }
@@ -1460,6 +1503,7 @@ actor WhisperTranscriptionEngine {
                 }
                 if !gotMore { break }
             }
+            reader.cancelReading()
             guard !midSamples.isEmpty else { return nil }
             let actualDur = Double(midSamples.count) / sampleRate
 
@@ -1579,7 +1623,12 @@ actor WhisperTranscriptionEngine {
                 }
             }
             return (out, actualDur)
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await extractTask.value
+        } onCancel: {
+            extractTask.cancel()
+        }
     }
 }
 

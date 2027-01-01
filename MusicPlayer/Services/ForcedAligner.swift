@@ -362,6 +362,12 @@ actor ForcedAligner {
         }
         let key = (VocalSeparator.cacheKey(for: fileURL) ?? fileURL.path) + "|" + String(lines.map(\.text).joined(separator: "\n").hashValue)
         if let done = recent[key] { return .aligned(lyrics: done.lyrics, fit: done.fit) }
+        // Serialize ForcedAligner inference with WhisperTranscriptionEngine so both big models never run concurrently.
+        let acquired = await AnalysisGate.shared.acquire(path: fileURL.path)
+        guard acquired, !Task.isCancelled else {
+            if acquired { await AnalysisGate.shared.release() }
+            return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: "cancelled")
+        }
         idleUnloadTask?.cancel()
         idleUnloadTask = nil
         activeAlignments += 1
@@ -370,8 +376,9 @@ actor ForcedAligner {
             if activeAlignments == 0 {
                 scheduleIdleUnload()
             }
+            Task { await AnalysisGate.shared.release() }
         }
-        let keepWhisperInRAM = ProcessInfo.processInfo.physicalMemory >= UInt64(6) * 1024 * 1024 * 1024 && !BGProcessingMLAllowance.isActive
+        let keepWhisperInRAM = Self.canCoResideWhisperAndAligner()
         if !keepWhisperInRAM {
             await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
         }
@@ -406,8 +413,10 @@ actor ForcedAligner {
             return .rejected(fit: nil, skippedLines: 0, lineCount: lines.count, reason: "no alignable letters")
         }
         let lineCount = Set(words.map(\.line)).count
-        let result = await Task.detached(priority: Task.currentPriority) { () -> (frames: [Int], score: Double, emissionFrames: Int, skipped: Int, lineScores: [Int: Double])? in
-            guard let stitched = Self.emissions(for: vocals, model: model),
+        let alignTask = Task.detached(priority: Task.currentPriority) { () -> (frames: [Int], score: Double, emissionFrames: Int, skipped: Int, lineScores: [Int: Double])? in
+            guard !Task.isCancelled,
+                  let stitched = Self.emissions(for: vocals, model: model),
+                  !Task.isCancelled,
                   let path = Self.alignTokensSkippingLines(
                       tokens,
                       lineRanges: Self.letterRanges(of: words),
@@ -420,6 +429,7 @@ actor ForcedAligner {
             // Too many lines left out usually means the lines were hard to hear (a loud mix, a music video's
             // sound effects), not that they aren't sung: place every line instead.
             if Double(path.skippedLines.count) > Double(lineCount) * Self.maximumSkippedLineShare,
+               !Task.isCancelled,
                let every = Self.alignTokens(tokens, emissions: stitched.values, frames: stitched.frames, classes: Self.classes) {
                 Self.log("MJRM align placing every line: \(path.skippedLines.count) of \(lineCount) would have been left out")
                 let scores = Self.computePerLineScores(
@@ -439,7 +449,12 @@ actor ForcedAligner {
                 classes: Self.classes
             )
             return (path.frames, path.averageLogProb, stitched.frames, path.skippedLines.count, scores)
-        }.value
+        }
+        let result = await withTaskCancellationHandler {
+            await alignTask.value
+        } onCancel: {
+            alignTask.cancel()
+        }
         guard let result else {
             Self.log("MJRM align failed file=\(fileURL.lastPathComponent)")
             return .rejected(fit: nil, skippedLines: 0, lineCount: lineCount, reason: "aligner DP failed")
@@ -469,6 +484,16 @@ actor ForcedAligner {
         recentOrder.append(key)
         if recentOrder.count > 6 { recent[recentOrder.removeFirst()] = nil }
         return .aligned(lyrics: aligned, fit: result.score)
+    }
+
+    /// True when the process has enough remaining memory headroom to keep both Whisper and ForcedAligner resident.
+    private nonisolated static func canCoResideWhisperAndAligner() -> Bool {
+        guard !BGProcessingMLAllowance.isActive else { return false }
+        #if targetEnvironment(simulator)
+        return ProcessInfo.processInfo.physicalMemory >= UInt64(8) * 1024 * 1024 * 1024
+        #else
+        return os_proc_available_memory() >= 1_400_000_000
+        #endif
     }
 
     /// More than this share of lines left out means the lyrics don't belong to this recording.
@@ -918,7 +943,8 @@ actor ForcedAligner {
     /// log-probabilities. Each frame either stays (silence, or the same letter held) or moves on to the next letter.
     nonisolated static func alignTokens(_ tokens: [Int], emissions: [Float], frames: Int, classes: Int) -> (frames: [Int], averageLogProb: Double)? {
         let n = tokens.count
-        guard n > 0, frames >= n, emissions.count >= frames * classes else { return nil }
+        guard n > 0, frames >= n, classes > blank, emissions.count >= frames * classes else { return nil }
+        guard tokens.allSatisfy({ $0 >= 0 && $0 < classes }) else { return nil }
         let negInf = -Float.greatestFiniteMagnitude
         var previous = [Float](repeating: negInf, count: n + 1)
         var current = [Float](repeating: negInf, count: n + 1)
@@ -986,11 +1012,14 @@ actor ForcedAligner {
         classes: Int
     ) -> (frames: [Int], averageLogProb: Double, skippedLines: [Int])? {
         let n = tokens.count
-        guard n > 0, frames > 0, emissions.count >= frames * classes else { return nil }
-        let ranges = lineRanges.filter { !$0.isEmpty }
+        guard n > 0, frames > 0, classes > blank, emissions.count >= frames * classes else { return nil }
+        guard tokens.allSatisfy({ $0 >= 0 && $0 < classes }) else { return nil }
+        let ranges = lineRanges
+            .filter { !$0.isEmpty && $0.lowerBound >= 0 && $0.upperBound <= n }
+            .sorted { $0.lowerBound < $1.lowerBound }
         let rangeCount = ranges.count
         var rangeByEnd = [Int](repeating: -1, count: n + 1)
-        for (k, range) in ranges.enumerated() where range.upperBound <= n {
+        for (k, range) in ranges.enumerated() {
             rangeByEnd[range.upperBound] = k
         }
         let negInf = -Float.greatestFiniteMagnitude
@@ -1001,6 +1030,7 @@ actor ForcedAligner {
         // skipped[t * lines + k]: at frame t, reaching the end of line k came from leaving line k out.
         var skipped = [Bool](repeating: false, count: frames * max(1, rangeCount))
         var finalScore = negInf
+        var cancelled = false
         var maxReachable = 0
         var highWater = 0
         let strideN = n + 1
@@ -1017,10 +1047,16 @@ actor ForcedAligner {
                                 let movedPtr = movedBuf.baseAddress!
                                 let skippedPtr = skippedBuf.baseAddress!
                                 for t in 0..<frames {
+                                    if (t & 0xFF) == 0, Task.isCancelled {
+                                        cancelled = true
+                                        break
+                                    }
                                     let row = t * classes
                                     let blankScore = emPtr[row + blank]
                                     let movedRow = t * strideN
-                                    let lowest = frames >= n ? max(0, n - (frames - t)) : 0
+                                    // Disable lower-band pruning when line skipping is active: a valid path can stay
+                                    // behind `n - (frames - t)` and jump over trailing un-sung lines at the end.
+                                    let lowest = (rangeCount == 0 && frames >= n) ? max(0, n - (frames - t)) : 0
                                     let nextUpper = min(n, maxReachable + 1)
                                     var newMax = 0
                                     if lowest > 0 {
@@ -1082,7 +1118,7 @@ actor ForcedAligner {
                 }
             }
         }
-        guard finalScore > negInf else { return nil }
+        guard !cancelled, finalScore > negInf else { return nil }
         var tokenFrames = [Int](repeating: -1, count: n)
         var skippedLines: [Int] = []
         var j = n

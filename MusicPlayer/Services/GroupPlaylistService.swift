@@ -500,9 +500,11 @@ final class GroupPlaylistService {
 
     @ObservationIgnored private let deviceSenderID: String
     @ObservationIgnored private var groupPlayGeneration: UInt64 = 0
+    @ObservationIgnored private var consecutivePlaybackFailures = 0
     @ObservationIgnored private var shuffleBag = ShuffleBag()
     @ObservationIgnored private var stepPlaybackTask: Task<Void, Never>?
     @ObservationIgnored private var nextTrackPrewarmTask: Task<Void, Never>?
+    @ObservationIgnored private var networkPrewarmDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var networkObserver: NSObjectProtocol?
     @ObservationIgnored private var leftGroupCodes: Set<String> = []
 
@@ -548,8 +550,20 @@ final class GroupPlaylistService {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, let gid = self.activeGroupID, let tid = self.activeGroupTrackID else { return }
-                self.prewarmNextGroupTrack(after: tid, in: gid)
+                guard let self else { return }
+                self.networkPrewarmDebounceTask?.cancel()
+                guard NetworkStatus.shared.isConnected,
+                      self.activeGroupID != nil,
+                      self.activeGroupTrackID != nil else { return }
+                self.networkPrewarmDebounceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    guard !Task.isCancelled,
+                          let self,
+                          NetworkStatus.shared.isConnected,
+                          let gid = self.activeGroupID,
+                          let tid = self.activeGroupTrackID else { return }
+                    self.prewarmNextGroupTrack(after: tid, in: gid)
+                }
             }
         }
     }
@@ -826,6 +840,7 @@ final class GroupPlaylistService {
 
     func clearActiveGroupPlaybackState() {
         groupPlayGeneration &+= 1
+        consecutivePlaybackFailures = 0
         activeGroupID = nil
         activeGroupTrackID = nil
         shuffleBag.reset()
@@ -833,6 +848,8 @@ final class GroupPlaylistService {
         stepPlaybackTask = nil
         nextTrackPrewarmTask?.cancel()
         nextTrackPrewarmTask = nil
+        networkPrewarmDebounceTask?.cancel()
+        networkPrewarmDebounceTask = nil
     }
 
     func renameGroupPlaylist(id: UUID, to newName: String) {
@@ -1841,6 +1858,9 @@ final class GroupPlaylistService {
         var playGen: UInt64 = 0
         let startIntentGen = MediaManager.shared.playbackIntentGeneration
         if !saveOfflineOnly {
+            if !isAutoAdvance {
+                consecutivePlaybackFailures = 0
+            }
             groupPlayGeneration &+= 1
             playGen = groupPlayGeneration
             activeGroupID = groupID
@@ -1875,6 +1895,7 @@ final class GroupPlaylistService {
             if isAutoAdvance && MediaManager.shared.isUserPaused { return false }
             let started = MediaManager.shared.play(localMatch, inPlaylist: nil, keepExternalQueue: true)
             if started {
+                consecutivePlaybackFailures = 0
                 prewarmNextGroupTrack(after: track.id, in: groupID)
             }
             return started
@@ -1925,7 +1946,9 @@ final class GroupPlaylistService {
             videoID: vid,
             titleHint: track.title,
             authorHint: track.artist,
-            durationHint: safeExpectedDur
+            durationHint: safeExpectedDur,
+            interactiveFast: true,
+            preferAudio: true
         )
         guard isStillValidPlayback() else { return false }
         guard let resolved, !resolved.streams.isEmpty else {
@@ -2004,6 +2027,7 @@ final class GroupPlaylistService {
                 isVideo: DiscoverQueueService.candidateIsVideo($0, preferVideo: false)
             )
         }
+        let expectedPlayGen = playGen
         MediaManager.shared.playRemoteStream(
             url: primaryRemote.url,
             title: track.title,
@@ -2038,12 +2062,27 @@ final class GroupPlaylistService {
             onTerminalFailure: { [weak self] in
                 guard let self,
                       !MediaManager.shared.isUserPaused,
+                      self.groupPlayGeneration == expectedPlayGen,
                       self.activeGroupID == groupID,
+                      self.activeGroupTrackID == track.id,
                       let group = self.groups.first(where: { $0.id == groupID }),
                       group.tracks.count > 1 else {
                     return false
                 }
-                return self.stepGroupPlayback(offset: 1, downloader: downloader, isManualSkip: false)
+                if MediaManager.shared.currentTime > 5 {
+                    self.consecutivePlaybackFailures = 0
+                }
+                let cap = min(group.tracks.count, 5)
+                guard self.consecutivePlaybackFailures < cap else {
+                    return false
+                }
+                self.consecutivePlaybackFailures += 1
+                return self.stepGroupPlayback(
+                    offset: 1,
+                    downloader: downloader,
+                    isManualSkip: false,
+                    consecutiveFailures: self.consecutivePlaybackFailures
+                )
             }
         )
         prewarmNextGroupTrack(after: track.id, in: groupID)
@@ -2144,6 +2183,7 @@ final class GroupPlaylistService {
                             titleHint: nextTrack.title,
                             authorHint: nextTrack.artist,
                             durationHint: safeDur,
+                            allowBrowserResolver: false,
                             preferAudio: true
                         ), !resolved.streams.isEmpty else {
                             return
@@ -2174,7 +2214,15 @@ final class GroupPlaylistService {
         }
     }
 
-    private func stepGroupPlayback(offset: Int, downloader: WebMediaDownloader, isManualSkip: Bool) -> Bool {
+    private func stepGroupPlayback(
+        offset: Int,
+        downloader: WebMediaDownloader,
+        isManualSkip: Bool,
+        consecutiveFailures: Int = 0
+    ) -> Bool {
+        if consecutiveFailures == 0 {
+            consecutivePlaybackFailures = 0
+        }
         guard let gid = activeGroupID,
               let group = groups.first(where: { $0.id == gid }) else {
             return false
@@ -2247,7 +2295,19 @@ final class GroupPlaylistService {
                self.groupPlayGeneration == expectedGen,
                MediaManager.shared.playbackIntentGeneration == startIntentGen,
                !MediaManager.shared.isUserPaused {
-                MediaManager.shared.pause()
+                let nextFailures = consecutiveFailures + 1
+                let cap = min(count, 5)
+                if count > 1 && nextFailures < cap && self.activeGroupID == gid {
+                    self.consecutivePlaybackFailures = nextFailures
+                    _ = self.stepGroupPlayback(
+                        offset: offset >= 0 ? 1 : -1,
+                        downloader: downloader,
+                        isManualSkip: false,
+                        consecutiveFailures: nextFailures
+                    )
+                } else {
+                    MediaManager.shared.pause()
+                }
             }
         }
         return true

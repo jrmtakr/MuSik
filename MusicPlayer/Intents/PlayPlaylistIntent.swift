@@ -848,18 +848,45 @@ struct PlayDiscoverQueueIntent: AudioPlaybackIntent {
     static var description = IntentDescription("Starts playing fresh recommended music from MuseJRM's Discover Queue.")
     static var openAppWhenRun: Bool = false
 
+    @MainActor
+    private final class DiscoverOutcome {
+        var done = false
+        var started = false
+        var title: String?
+        nonisolated init() {}
+    }
+
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let started = await SiriPlaybackStarter.shared.run {
-            await DiscoverQueueService.shared.playNextAutoDiscover(after: MediaManager.shared.currentItem, forceAdvance: true)
-        }
-        if started {
-            let title = await MainActor.run { MediaManager.shared.currentItem?.displayTitle }
-            if let title {
-                return .result(dialog: "Playing \(title) from Discover Queue.")
+        let dialog: String = await SiriPlaybackStarter.shared.run {
+            let deadline = Date().addingTimeInterval(PlaySongIntent.siriAnswerSeconds)
+            let outcome = DiscoverOutcome()
+            let seed = MediaManager.shared.currentItem
+            SiriPlaybackStarter.shared.search {
+                let ok = await DiscoverQueueService.shared.playNextAutoDiscover(
+                    after: seed,
+                    forceAdvance: true,
+                    allowDuringInterruption: true
+                )
+                guard !Task.isCancelled else { return }
+                outcome.started = ok
+                outcome.title = ok ? MediaManager.shared.currentItem?.displayTitle : nil
+                outcome.done = true
             }
-            return .result(dialog: "Starting Discover Queue.")
+            while Date() < deadline {
+                if outcome.done {
+                    if outcome.started {
+                        if let title = outcome.title {
+                            return "Playing \(title) from Discover Queue."
+                        }
+                        return "Starting Discover Queue."
+                    }
+                    return "Couldn't load Discover Queue right now. Check your connection and try again."
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            return "Starting Discover Queue. Music will begin in a moment."
         }
-        return .result(dialog: "Couldn't load Discover Queue right now. Check your connection and try again.")
+        return .result(dialog: IntentDialog(stringLiteral: dialog))
     }
 }
 
@@ -923,20 +950,76 @@ struct SkipTrackIntent: AudioPlaybackIntent {
     @Parameter(title: "Direction", default: .next)
     var direction: SkipTrackDirection
 
+    @MainActor
+    private final class SkipOutcome {
+        var done = false
+        var title: String?
+        nonisolated init() {}
+    }
+
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let title: String? = await SiriPlaybackStarter.shared.run {
+        let dialog: String = await SiriPlaybackStarter.shared.run {
+            let mm = MediaManager.shared
+            let isDiscoverNext = direction == .next
+                && !mm.isPlayingJam
+                && mm.manualQueuePaths.isEmpty
+                && DiscoverQueueService.shared.isPlayingFromDiscoverQueue
+            let isDiscoverPrevious = direction == .previous
+                && mm.currentTime <= 3
+                && !mm.isPlayingJam
+                && DiscoverQueueService.shared.isPlayingFromDiscoverQueue
+
+            if isDiscoverNext || isDiscoverPrevious {
+                let deadline = Date().addingTimeInterval(PlaySongIntent.siriAnswerSeconds)
+                let outcome = SkipOutcome()
+                let seed = mm.currentItem
+                SiriPlaybackStarter.shared.search {
+                    if isDiscoverNext {
+                        let started = await DiscoverQueueService.shared.playNextAutoDiscover(
+                            after: seed,
+                            forceAdvance: true,
+                            allowDuringInterruption: true
+                        )
+                        guard !Task.isCancelled else { return }
+                        if !started {
+                            MediaManager.shared.playNext(fromQueueOnly: true)
+                        }
+                    } else {
+                        let handled = await DiscoverQueueService.shared.playPreviousDiscoverItem(
+                            allowDuringInterruption: true
+                        )
+                        guard !Task.isCancelled else { return }
+                        if !handled {
+                            MediaManager.shared.seek(to: 0)
+                        }
+                    }
+                    outcome.title = MediaManager.shared.currentItem?.displayTitle
+                    outcome.done = true
+                }
+                while Date() < deadline {
+                    if outcome.done {
+                        if let title = outcome.title {
+                            return "Now playing \(title)."
+                        }
+                        return "Nothing is currently queued."
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                return isDiscoverNext ? "Skipping to the next song." : "Going back to the previous song."
+            }
+
             switch direction {
             case .next:
-                MediaManager.shared.playNext()
+                mm.playNext()
             case .previous:
-                MediaManager.shared.playPrevious()
+                mm.playPrevious()
             }
-            return MediaManager.shared.currentItem?.displayTitle
+            if let title = mm.currentItem?.displayTitle {
+                return "Now playing \(title)."
+            }
+            return "Nothing is currently queued."
         }
-        if let title {
-            return .result(dialog: "Now playing \(title).")
-        }
-        return .result(dialog: "Nothing is currently queued.")
+        return .result(dialog: IntentDialog(stringLiteral: dialog))
     }
 }
 

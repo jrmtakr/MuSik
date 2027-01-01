@@ -36,8 +36,8 @@ final class SiriPlaybackStarter {
         searchTask?.cancel()
         searchTask = nil
         let songsStartedBefore = MediaManager.shared.playbackIntentGeneration
+        MediaManager.shared.recordSiriStartAttempt()
         beginBackgroundTask()
-        stayAwake()
 
         let result = await command()
         guard current == request else { return result }
@@ -66,10 +66,18 @@ final class SiriPlaybackStarter {
     /// Finding a song that outlives Siri's answer. A newer Siri request cancels it.
     func search(_ work: @escaping @MainActor () async -> Void) {
         searchTask?.cancel()
+        stayAwake()
         searchTask = Task {
             await work()
-            if !Task.isCancelled { self.searchTask = nil }
+            if !Task.isCancelled {
+                self.searchTask = nil
+                MediaManager.shared.recordSiriStartAttempt()
+            }
         }
+    }
+
+    func stopSilencePublic() {
+        stopSilence()
     }
 
     /// Informs the user when the requested song couldn't be reached, without replacing it with a random song.
@@ -83,6 +91,7 @@ final class SiriPlaybackStarter {
 
     /// Siri has already gone, so the app speaks for itself.
     private func say(_ text: String) async {
+        stopSilence()
         DebugLogBuffer.shared.append("MJRM Siri start says: \(text)")
         voice.speak(AVSpeechUtterance(string: text))
         let limit = Date().addingTimeInterval(8)
@@ -183,18 +192,25 @@ final class SiriPlaybackStarter {
                 everHeard = true
             }
             secondsHeard = 0
-            // A song in another app, or Siri still talking. Require startedASong before retrying.
-            guard startedASong, manager.needsPlaybackRetry, !AVAudioSession.sharedInstance().isOtherAudioPlaying else { continue }
+            // Yield while Siri/system interruption is active or MediaManager's own interruption resume loop is running.
+            guard startedASong,
+                  !manager.isAudioInterrupted,
+                  !manager.hasActiveInterruptionResumeTask,
+                  manager.needsPlaybackRetry,
+                  !AVAudioSession.sharedInstance().isOtherAudioPlaying else { continue }
+            manager.recordSiriStartAttempt()
             tries += 1
             let started = manager.retrySiriStart(mayMix: tries > Self.triesBeforeMixing)
             DebugLogBuffer.shared.append("MJRM Siri start, try \(tries): \(started ? "started" : "not yet")")
         }
         DebugLogBuffer.shared.append("MJRM Siri start gave up")
-        // The speaker is free but the stream never came through.
+        // The speaker is free or the stream failed and never came through.
+        let streamFailedOrFree = manager.player?.currentItem?.status == .failed
+            || (!manager.isAudioInterrupted && !manager.needsPlaybackRetry)
         guard !everHeard,
               secondsHeard == 0,
               manager.soundPosition == nil,
-              !manager.needsPlaybackRetry,
+              streamFailedOrFree,
               manager.playbackIntentGeneration != songsStartedBefore,
               let song = manager.currentItem,
               song.relativePath.hasPrefix("__remote__/"),

@@ -36,7 +36,23 @@ final class JamSongs {
 
     /// The streams of a song that's about to play. Ready at once if it was prepared, otherwise the fastest search there is.
     func streams(for song: Song) async -> YouTubeResolvedResult? {
-        if let ready = found[song.videoID], ready.isGood { return ready.result }
+        if let ready = found[song.videoID], ready.isGood {
+            let unexpired = ready.result.streams.filter { YouTubeStreamResolver.isStreamURLUnexpired($0.url) }
+            if !unexpired.isEmpty {
+                let r = ready.result
+                return YouTubeResolvedResult(
+                    videoID: r.videoID,
+                    title: r.title,
+                    author: r.author,
+                    durationSeconds: r.durationSeconds,
+                    streams: unexpired,
+                    errorReason: r.errorReason,
+                    shortDescription: r.shortDescription,
+                    channelID: r.channelID
+                )
+            }
+            found[song.videoID] = nil
+        }
         return await search(song)
     }
 
@@ -91,6 +107,7 @@ final class JamSongs {
             for song in wanted {
                 guard !Task.isCancelled, let self else { return }
                 guard let result = await self.streams(for: song), !Task.isCancelled else { continue }
+                guard !NetworkStatus.shared.isConstrained else { continue }
                 guard let stream = Self.playable(result).first, !stream.isHLS else { continue }
                 await LocalMediaCacheProxy.prepareOpening(of: stream.url, headers: stream.customHeaders,
                                                           bytes: Self.openingBytes)

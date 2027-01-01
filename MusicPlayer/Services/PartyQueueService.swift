@@ -244,7 +244,10 @@ final class PartyQueueService {
     @ObservationIgnored private var guestSyncTask: Task<Void, Never>?
     @ObservationIgnored private var partyPlayGeneration: UInt64 = 0
     @ObservationIgnored private var isAdvancingFIFO = false
+    @ObservationIgnored private var lastFIFOReturnedDueToDebounce = false
     @ObservationIgnored private var lastFIFOAdvanceAt: Date = .distantPast
+    @ObservationIgnored private var networkPathObserver: NSObjectProtocol?
+    @ObservationIgnored private var networkQueueRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var lastSnapshotBroadcastByParty: [UUID: Date] = [:]
     @ObservationIgnored private var lastGuestSyncedSignature: String?
     @ObservationIgnored private var lastGuestSyncedTrackID: UUID?
@@ -300,6 +303,26 @@ final class PartyQueueService {
         }
         self.listenOnThisDevice = d.bool(forKey: Self.listenTogetherDefaultsKey)
         loadParties()
+        networkPathObserver = NotificationCenter.default.addObserver(
+            forName: NetworkStatus.pathDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.networkQueueRefreshTask?.cancel()
+                guard NetworkStatus.shared.isConnected, self.activePartyID != nil else { return }
+                self.networkQueueRefreshTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    guard !Task.isCancelled,
+                          let self,
+                          NetworkStatus.shared.isConnected,
+                          let activeID = self.activePartyID else { return }
+                    self.lastPreparedQueue = nil
+                    self.queueChanged(in: activeID)
+                }
+            }
+        }
     }
 
     func isHost(of partyID: UUID) -> Bool {
@@ -519,6 +542,8 @@ final class PartyQueueService {
             activePartyID = nil
             hostSyncLoopTask?.cancel()
             hostSyncLoopTask = nil
+            networkQueueRefreshTask?.cancel()
+            networkQueueRefreshTask = nil
             MediaManager.shared.externalQueueNextHandler = nil
             MediaManager.shared.externalQueuePreviousHandler = nil
         }
@@ -927,6 +952,7 @@ final class PartyQueueService {
         downloader: WebMediaDownloader,
         specificEntry: PartyQueueEntry? = nil
     ) async -> Bool {
+        lastFIFOReturnedDueToDebounce = false
         guard let party = parties.first(where: { $0.id == partyID }) else { return false }
         let isKicked = (party.kickedSenderIDs ?? []).contains(deviceSenderID)
         let isMember = isHost(of: partyID)
@@ -934,7 +960,10 @@ final class PartyQueueService {
         guard party.isEnded != true, !isKicked, isMember else { return false }
         guard activePartyID == nil || activePartyID == partyID else { return false }
 
-        guard !isAdvancingFIFO else { return false }
+        guard !isAdvancingFIFO else {
+            lastFIFOReturnedDueToDebounce = true
+            return false
+        }
         let now = Date().timeIntervalSince1970
         if specificEntry == nil {
             if let live = party.livePlayback,
@@ -942,9 +971,11 @@ final class PartyQueueService {
                live.entryID == party.nowPlayingEntry?.id,
                live.positionSeconds < 1.5,
                (now - live.updatedAt) < 1.0 {
+                lastFIFOReturnedDueToDebounce = true
                 return false
             }
             if Date().timeIntervalSince(lastFIFOAdvanceAt) < 1.0 {
+                lastFIFOReturnedDueToDebounce = true
                 return false
             }
         }
@@ -1045,7 +1076,7 @@ final class PartyQueueService {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let started = await self.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
-                if !started && self.resolvingEntryID == nil && !MediaManager.shared.isUserPaused {
+                if !started && !self.lastFIFOReturnedDueToDebounce && self.resolvingEntryID == nil && !MediaManager.shared.isUserPaused {
                     MediaManager.shared.pause()
                 }
             }
@@ -1075,6 +1106,13 @@ final class PartyQueueService {
         guard isPartyStillActive(partyID) else { return false }
         partyPlayGeneration &+= 1
         let gen = partyPlayGeneration
+        let startIntentGen = MediaManager.shared.playbackIntentGeneration
+        func isStillValidLoad() -> Bool {
+            partyPlayGeneration == gen &&
+            !Task.isCancelled &&
+            isPartyStillActive(partyID) &&
+            MediaManager.shared.playbackIntentGeneration == startIntentGen
+        }
         if let friendSongID, friendSongID != targetEntry.id { dropFriendSong() }
 
         let anyCopy = matchingLocalItem(for: targetEntry)
@@ -1094,7 +1132,7 @@ final class PartyQueueService {
         let hostHasFile = state?.isOwnFile == true
         if (videoID ?? "").isEmpty, !hostHasFile {
             videoID = await findVideoID(of: targetEntry, in: partyID)
-            guard partyPlayGeneration == gen, !Task.isCancelled, isPartyStillActive(partyID) else { return false }
+            guard isStillValidLoad() else { return false }
         }
         if let vid = videoID, !vid.isEmpty,
            let localByVID = MediaManager.shared.existingMediaItem(forVideoID: vid),
@@ -1121,13 +1159,13 @@ final class PartyQueueService {
             searches.append { await driver.song(targetEntry.id, onlyIfQuick: true).map(SongSource.friend) }
         }
         var source = await FirstFound<SongSource>().of(searches)
-        guard partyPlayGeneration == gen, !Task.isCancelled, isPartyStillActive(partyID) else {
+        guard isStillValidLoad() else {
             driver?.stopSong(targetEntry.id)
             return false
         }
         if source == nil, let driver {
             source = await driver.song(targetEntry.id, onlyIfQuick: false).map(SongSource.friend)
-            guard partyPlayGeneration == gen, !Task.isCancelled, isPartyStillActive(partyID) else {
+            guard isStillValidLoad() else {
                 driver.stopSong(targetEntry.id)
                 return false
             }
@@ -1135,7 +1173,7 @@ final class PartyQueueService {
         // Another recording of the song still beats silence.
         if source == nil, let anyCopy { return playSavedCopy(anyCopy, of: targetEntry, in: partyID) }
         if source == nil, let song, let result = await songs.streams(for: song) { source = .internet(result) }
-        guard partyPlayGeneration == gen, !Task.isCancelled, isPartyStillActive(partyID) else { return false }
+        guard isStillValidLoad() else { return false }
         guard let source else {
             MediaManager.shared.errorMessage = "Could not load \"\(targetEntry.title)\"."
             return false
@@ -1189,6 +1227,7 @@ final class PartyQueueService {
                 return Self.candidates(from: JamSongs.playable(fresh))
             }
         }
+        var startedStreamGen: UInt64?
         MediaManager.shared.playRemoteStream(
             url: primary.url,
             title: targetEntry.title,
@@ -1205,6 +1244,8 @@ final class PartyQueueService {
             onTerminalFailure: { [weak self] in
                 guard let self,
                       !MediaManager.shared.isUserPaused,
+                      self.partyPlayGeneration == gen,
+                      (startedStreamGen == nil || MediaManager.shared.playbackIntentGeneration == startedStreamGen),
                       self.activePartyID == partyID,
                       let party = self.parties.first(where: { $0.id == partyID }),
                       party.isEnded != true else {
@@ -1220,13 +1261,21 @@ final class PartyQueueService {
                 guard !party.upNext.isEmpty else {
                     return false
                 }
+                let failureGen = MediaManager.shared.playbackIntentGeneration
                 Task { @MainActor [weak self] in
-                    _ = await self?.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
+                    guard !Task.isCancelled,
+                          let self,
+                          self.partyPlayGeneration == gen,
+                          self.activePartyID == partyID,
+                          MediaManager.shared.playbackIntentGeneration == failureGen,
+                          !MediaManager.shared.isUserPaused else { return }
+                    _ = await self.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
                 }
                 return true
             },
             initialSeekTime: startPosition(of: targetEntry.id, in: partyID)
         )
+        startedStreamGen = MediaManager.shared.playbackIntentGeneration
         return true
     }
 

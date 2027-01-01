@@ -16,8 +16,15 @@ private final class ProxyRuntimeState: @unchecked Sendable {
     /// In-memory index of complete `.bin` disk cache entries so range requests skip per-request filesystem metadata I/O.
     private var diskCacheIndex: [String: (size: Int64, mime: String)] = [:]
     private var diskCacheIndexLoaded = false
+    private var indexGeneration: UInt64 = 0
     private var touchedMtimeKeys: Set<String> = []
     private var runningCachedBytes: Int64 = 0
+
+    func currentIndexGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return indexGeneration
+    }
 
     func cachedEntry(forKey key: String) -> (size: Int64, mime: String)? {
         lock.lock()
@@ -30,6 +37,7 @@ private final class ProxyRuntimeState: @unchecked Sendable {
         let previousSize = diskCacheIndex[key]?.size ?? 0
         diskCacheIndex[key] = (size, mime)
         runningCachedBytes = max(0, runningCachedBytes - previousSize + size)
+        indexGeneration &+= 1
         lock.unlock()
     }
 
@@ -39,15 +47,25 @@ private final class ProxyRuntimeState: @unchecked Sendable {
             runningCachedBytes = max(0, runningCachedBytes - removed.size)
         }
         touchedMtimeKeys.remove(key)
+        indexGeneration &+= 1
         lock.unlock()
     }
 
-    func replaceDiskCacheIndex(_ entries: [String: (size: Int64, mime: String)], totalBytes: Int64) {
+    func replaceDiskCacheIndex(
+        _ entries: [String: (size: Int64, mime: String)],
+        totalBytes: Int64,
+        expectedGeneration: UInt64
+    ) -> Int64 {
         lock.lock()
+        defer { lock.unlock() }
+        guard indexGeneration == expectedGeneration else {
+            diskCacheIndexLoaded = true
+            return runningCachedBytes
+        }
         diskCacheIndex = entries
         diskCacheIndexLoaded = true
         runningCachedBytes = max(0, totalBytes)
-        lock.unlock()
+        return runningCachedBytes
     }
 
     func isDiskCacheIndexLoaded() -> Bool {
@@ -80,6 +98,7 @@ private final class ProxyRuntimeState: @unchecked Sendable {
             touchedMtimeKeys.removeAll()
         }
         diskCacheIndexLoaded = true
+        indexGeneration &+= 1
         lock.unlock()
     }
 
@@ -316,6 +335,7 @@ final class LocalMediaCacheProxy {
         let data: Data
         let totalLength: Int64
         let mime: String
+        let pathGeneration: UInt64
     }
 
     /// Fetches the start of a stream and keeps it in memory. The rest is fetched only once the song really plays.
@@ -335,6 +355,7 @@ final class LocalMediaCacheProxy {
         guard runtimeState.beginOpeningPrefetch(forKey: key) else { return }
         defer { runtimeState.endOpeningPrefetch(forKey: key) }
         guard runtimeState.opening(forKey: key) == nil, cachedDataURL(for: remoteURL) == nil else { return }
+        let pathGenBefore = NetworkStatus.shared.pathGeneration
         var request = URLRequest(url: remoteURL)
         let extra = sanitizedRequestHeaders(headers)
         if !extra.isEmpty { runtimeState.setHeaders(extra, forKey: key) }
@@ -343,6 +364,7 @@ final class LocalMediaCacheProxy {
         // Always use the fast non-background `upstreamSession` so 160 KB RAM openings share the pooled
         // TCP/TLS/H2 connection with continuation requests and are never deferred on 5G / Lock Screen.
         guard let (data, response) = try? await upstreamSession.data(for: request),
+              NetworkStatus.shared.pathGeneration == pathGenBefore,
               let http = response as? HTTPURLResponse, http.statusCode == 206,
               let contentRange = parseContentRange(http.value(forHTTPHeaderField: "Content-Range")),
               contentRange.start == 0 else { return }
@@ -352,7 +374,7 @@ final class LocalMediaCacheProxy {
               !WebMediaDownloader.isInvalidMediaPayloadHeader(data.prefix(512)) else { return }
         let mime = http.mimeType ?? inferredMIME(for: remoteURL)
         guard !isBlockedCacheMIME(mime) else { return }
-        let opening = Opening(data: data, totalLength: contentRange.total, mime: mime)
+        let opening = Opening(data: data, totalLength: contentRange.total, mime: mime, pathGeneration: pathGenBefore)
         runtimeState.storeOpening(opening, forKey: key, limit: 24)
     }
 
@@ -656,6 +678,7 @@ final class LocalMediaCacheProxy {
             if FileManager.default.fileExists(atPath: bin.path) {
                 try? FileManager.default.removeItem(at: bin)
                 try? FileManager.default.removeItem(at: meta)
+                runtimeState.removeCachedEntry(forKey: key)
             }
             return nil
         }
@@ -665,6 +688,7 @@ final class LocalMediaCacheProxy {
             if WebMediaDownloader.isInvalidMediaPayloadHeader(head) {
                 try? FileManager.default.removeItem(at: bin)
                 try? FileManager.default.removeItem(at: meta)
+                runtimeState.removeCachedEntry(forKey: key)
                 return nil
             }
         }
@@ -673,6 +697,7 @@ final class LocalMediaCacheProxy {
            lowerMime.hasPrefix("text/") || lowerMime.contains("html") || lowerMime.contains("json") || lowerMime.contains("xml") || lowerMime.contains("mpegurl") || lowerMime.contains("sabr") || lowerMime.contains("yt-ump") {
             try? FileManager.default.removeItem(at: bin)
             try? FileManager.default.removeItem(at: meta)
+            runtimeState.removeCachedEntry(forKey: key)
             return nil
         }
         return (bin, savedMime?.isEmpty == false ? savedMime : nil)
@@ -681,6 +706,7 @@ final class LocalMediaCacheProxy {
     func refreshCacheSize() {
         let dir = Self.proxyCacheDirectory
         Task.detached(priority: .utility) {
+            let genBefore = Self.runtimeState.currentIndexGeneration()
             var total: Int64 = 0
             var index: [String: (size: Int64, mime: String)] = [:]
             if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) {
@@ -698,8 +724,11 @@ final class LocalMediaCacheProxy {
                     }
                 }
             }
-            Self.runtimeState.replaceDiskCacheIndex(index, totalBytes: total)
-            let finalTotal = total
+            let finalTotal = Self.runtimeState.replaceDiskCacheIndex(
+                index,
+                totalBytes: total,
+                expectedGeneration: genBefore
+            )
             await MainActor.run { [weak self] in
                 self?.cachedBytes = finalTotal
             }
@@ -838,17 +867,19 @@ final class LocalMediaCacheProxy {
                 }
 
                 if method == "HEAD" {
-                    sendHeaderOnly(
-                        connection: connection,
-                        status: "200 OK",
-                        contentType: mime,
-                        contentLength: totalSize,
-                        extraHeaders: ["Accept-Ranges": "bytes"]
-                    )
-                    return
-                }
-
-                if let rangeHeader {
+                    if FileManager.default.fileExists(atPath: cacheBin.path) {
+                        sendHeaderOnly(
+                            connection: connection,
+                            status: "200 OK",
+                            contentType: mime,
+                            contentLength: totalSize,
+                            extraHeaders: ["Accept-Ranges": "bytes"]
+                        )
+                        return
+                    } else {
+                        runtimeState.removeCachedEntry(forKey: key)
+                    }
+                } else if let rangeHeader {
                     guard let slice = parseByteRange(rangeHeader, totalLength: totalSize) else {
                         sendHeaderOnly(
                             connection: connection,
@@ -922,10 +953,12 @@ final class LocalMediaCacheProxy {
             var upstreamRange = rangeHeader
             var startedFromOpening = false
             var expectedContinuationStart: Int64?
+            var expectedContinuationEnd: Int64?
             var openingTotalLength: Int64?
             var openingForCache: Opening?
             if method != "HEAD", let opening = runtimeState.opening(forKey: key) {
-                if !YouTubeStreamResolver.isStreamURLUnexpired(targetURL) {
+                if !YouTubeStreamResolver.isStreamURLUnexpired(targetURL)
+                    || opening.pathGeneration != NetworkStatus.shared.pathGeneration {
                     runtimeState.removeOpening(forKey: key)
                 } else {
                     let range = rangeHeader.map { parseByteRange($0, totalLength: opening.totalLength) }
@@ -937,6 +970,7 @@ final class LocalMediaCacheProxy {
                             upstreamRange = "bytes=\(restFrom)-\(range.end)"
                             startedFromOpening = true
                             expectedContinuationStart = restFrom
+                            expectedContinuationEnd = range.end
                             openingTotalLength = opening.totalLength
                             if range.start == 0 && range.end == opening.totalLength - 1 {
                                 openingForCache = opening
@@ -988,6 +1022,7 @@ final class LocalMediaCacheProxy {
             )
             context.didSendHeader = startedFromOpening
             context.expectedContinuationStart = expectedContinuationStart
+            context.expectedContinuationEnd = expectedContinuationEnd
             context.openingTotalLength = openingTotalLength
             if !startedFromOpening, let rangeHeader {
                 context.requestedRangeStart = parseRequestedRangeStart(rangeHeader)
@@ -1231,7 +1266,9 @@ private final class ProxyStreamContext: @unchecked Sendable {
     weak var dataTask: URLSessionDataTask?
 
     var didSendHeader = false
+    var sentTerminalResponse = false
     var expectedContinuationStart: Int64?
+    var expectedContinuationEnd: Int64?
     var openingTotalLength: Int64?
     var requestedRangeStart: Int64?
     var mime = "video/mp4"
@@ -1243,11 +1280,15 @@ private final class ProxyStreamContext: @unchecked Sendable {
     var tempHandle: FileHandle?
     var writtenBytes: Int64 = 0
     private var lastReportedProgressBytes: Int64 = 0
+    private var inFlightSendBytes: Int64 = 0
+    private var taskSuspendedForBackpressure = false
     private let transferID = UUID()
     private var playerLeft = false
     private var aborted = false
     private static let maxCacheBytes: Int64 = 250 * 1024 * 1024
     private static let progressThrottleBytes: Int64 = 262_144
+    private static let backpressureHighWaterBytes: Int64 = 2 * 1024 * 1024
+    private static let backpressureLowWaterBytes: Int64 = 512 * 1024
 
     init(
         connection: NWConnection,
@@ -1305,6 +1346,10 @@ private final class ProxyStreamContext: @unchecked Sendable {
         queue.async {
             guard !self.playerLeft else { return }
             self.playerLeft = true
+            if self.taskSuspendedForBackpressure {
+                self.taskSuspendedForBackpressure = false
+                self.dataTask?.resume()
+            }
             self.stopUnlessSaving()
         }
     }
@@ -1326,10 +1371,13 @@ private final class ProxyStreamContext: @unchecked Sendable {
                 // so misaligned bytes are never spliced into the active audio or disk cache.
                 let cr = LocalMediaCacheProxy.parseContentRange(httpResp.value(forHTTPHeaderField: "Content-Range"))
                 let expectedStart = self.expectedContinuationStart
+                let expectedEnd = self.expectedContinuationEnd
                 let expectedTotal = self.openingTotalLength
                 let validContinuation = httpResp.statusCode == 206
                     && expectedStart != nil
                     && cr?.start == expectedStart
+                    && expectedEnd != nil
+                    && cr?.end == expectedEnd
                     && (expectedTotal == nil || cr?.total == expectedTotal)
                 let respMime = httpResp.mimeType ?? self.mime
                 if !validContinuation || LocalMediaCacheProxy.isBlockedCacheMIME(respMime) || httpResp.statusCode >= 400 {
@@ -1353,6 +1401,8 @@ private final class ProxyStreamContext: @unchecked Sendable {
             if let reqStart = self.requestedRangeStart, reqStart > 0, httpResp.statusCode == 200 {
                 self.aborted = true
                 self.didSendHeader = true
+                self.sentTerminalResponse = true
+                LocalMediaCacheProxy.recordUpstreamFailure(statusCode: 502, forKey: self.cacheKey)
                 LocalMediaCacheProxy.sendSimpleResponse(connection: self.connection, status: "502 Bad Gateway", body: Data())
                 return .cancel
             }
@@ -1413,10 +1463,28 @@ private final class ProxyStreamContext: @unchecked Sendable {
             self.upstreamReceivedBytes += Int64(data.count)
             // Send chunk to AVPlayer BEFORE writing to temp disk file so playback is never stalled behind disk I/O.
             if !self.playerLeft {
+                let chunkSize = Int64(data.count)
+                self.inFlightSendBytes += chunkSize
+                if !self.taskSuspendedForBackpressure,
+                   self.inFlightSendBytes > Self.backpressureHighWaterBytes,
+                   (!self.canCache || !StreamedCopyTracker.shared.isSaveWaiting(key: self.cacheKey)) {
+                    self.taskSuspendedForBackpressure = true
+                    self.dataTask?.suspend()
+                }
                 self.connection.send(content: data, completion: .contentProcessed { [weak self] sendError in
-                    guard let self, sendError != nil else { return }
-                    self.playerDidLeave()
-                    self.connection.cancel()
+                    guard let self else { return }
+                    self.queue.async {
+                        self.inFlightSendBytes = max(0, self.inFlightSendBytes - chunkSize)
+                        if self.taskSuspendedForBackpressure,
+                           self.inFlightSendBytes < Self.backpressureLowWaterBytes {
+                            self.taskSuspendedForBackpressure = false
+                            self.dataTask?.resume()
+                        }
+                    }
+                    if sendError != nil {
+                        self.playerDidLeave()
+                        self.connection.cancel()
+                    }
                 })
             }
             if self.canCache, let handle = self.tempHandle {
@@ -1514,7 +1582,10 @@ private final class ProxyStreamContext: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: tmp)
             }
 
-            if !self.didSendHeader {
+            self.taskSuspendedForBackpressure = false
+            if self.sentTerminalResponse {
+                // Terminal HTTP error response already queued on connection; its contentProcessed handler will cancel.
+            } else if !self.didSendHeader {
                 // A song that was skipped didn't fail: going back to it has to work.
                 if error != nil, !self.playerLeft {
                     LocalMediaCacheProxy.recordUpstreamFailure(statusCode: 502, forKey: self.cacheKey)

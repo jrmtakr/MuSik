@@ -548,12 +548,27 @@ enum YouTubeStreamResolver {
             return false
         }
 
-        // 1. Race VISIONOS (delivers non-SABR, non-1MB-throttled H.264/AAC HLS) alongside ANDROID & IOS.
+        // 1. Race VISIONOS (delivers non-SABR, non-1MB-throttled H.264/AAC HLS) alongside ANDROID, IOS & ANDROID_VR.
         //    When retrying after playback failure (`preferAlternateClients`), prioritize VISIONOS + alternate clients.
         if !preferAlternateClients {
-            await withTaskGroup(of: (Int, YouTubeResolvedResult?).self) { stage1 in
+            let stage1Count = 4
+            let shouldProbeStage1 = !interactiveFast && !skipReachabilityProbe
+            await withTaskGroup(of: (Int, YouTubeResolvedResult?, [DetectedBrowserMedia]?).self) { stage1 in
+                @Sendable
+                func finishStage1Client(_ idx: Int, _ res: YouTubeResolvedResult?) async -> (Int, YouTubeResolvedResult?, [DetectedBrowserMedia]?) {
+                    guard shouldProbeStage1, let res, !res.streams.isEmpty else {
+                        return (idx, res, nil)
+                    }
+                    let probed = await filterReachableStreams(
+                        res.streams,
+                        interactiveFast: false,
+                        preferAudio: preferAudio
+                    )
+                    return (idx, res, probed)
+                }
+
                 stage1.addTask {
-                    (0, await fetchInnerTube(
+                    let res = await fetchInnerTube(
                         videoID: videoID,
                         sourcePageURL: url,
                         clientName: "VISIONOS",
@@ -565,10 +580,11 @@ enum YouTubeStreamResolver {
                         cookiesHeader: nil,
                         signatureTimestamp: cachedSTS,
                         requestTimeout: clientTimeout
-                    ))
+                    )
+                    return await finishStage1Client(0, res)
                 }
                 stage1.addTask {
-                    (1, await fetchInnerTube(
+                    let res = await fetchInnerTube(
                         videoID: videoID,
                         sourcePageURL: url,
                         clientName: "ANDROID",
@@ -583,10 +599,11 @@ enum YouTubeStreamResolver {
                         visitorData: nil,
                         cookiesHeader: nil,
                         requestTimeout: clientTimeout
-                    ))
+                    )
+                    return await finishStage1Client(1, res)
                 }
                 stage1.addTask {
-                    (2, await fetchInnerTube(
+                    let res = await fetchInnerTube(
                         videoID: videoID,
                         sourcePageURL: url,
                         clientName: "IOS",
@@ -602,53 +619,101 @@ enum YouTubeStreamResolver {
                         visitorData: nil,
                         cookiesHeader: nil,
                         requestTimeout: clientTimeout
-                    ))
+                    )
+                    return await finishStage1Client(2, res)
                 }
-                var resultsByIndex: [(Int, YouTubeResolvedResult)] = []
+                stage1.addTask {
+                    let res = await fetchInnerTube(
+                        videoID: videoID,
+                        sourcePageURL: url,
+                        clientName: "ANDROID_VR",
+                        clientHeaderID: "28",
+                        clientVersion: androidVRClientVersion,
+                        userAgent: androidVRUserAgent,
+                        extraClientFields: [
+                            "deviceMake": "Oculus",
+                            "deviceModel": "Quest 3",
+                            "osName": "Android",
+                            "osVersion": "12L",
+                            "androidSdkVersion": 32
+                        ],
+                        visitorData: nil,
+                        cookiesHeader: nil,
+                        requestTimeout: clientTimeout
+                    )
+                    return await finishStage1Client(3, res)
+                }
+                var resultsByIndex: [(Int, YouTubeResolvedResult, [DetectedBrowserMedia]?)] = []
                 if interactiveFast {
                     // Race to the first working stream on interactive taps instead of blocking on the slowest client.
                     var scheduledGrace = false
                     var completed = 0
-                    for await (idx, res) in stage1 {
+                    for await (idx, res, probed) in stage1 {
                         if idx == -1 {
                             stage1.cancelAll()
                             break
                         }
                         completed += 1
                         if let res {
-                            resultsByIndex.append((idx, res))
+                            resultsByIndex.append((idx, res, probed))
                             if !res.streams.isEmpty {
-                                // VISIONOS (idx 0) or IOS (idx 2) responded with fresh streams; take immediately or allow 180ms grace for VISIONOS.
-                                if idx == 0 || completed >= 3 {
+                                // VISIONOS (idx 0) responded with fresh streams; take immediately or allow 180ms grace for VISIONOS.
+                                if idx == 0 || completed >= stage1Count {
                                     stage1.cancelAll()
                                     break
                                 } else if !scheduledGrace {
                                     scheduledGrace = true
                                     stage1.addTask {
                                         try? await Task.sleep(nanoseconds: 180_000_000)
-                                        return (-1, nil)
+                                        return (-1, nil, nil)
                                     }
                                 }
                             }
                         }
-                        if completed >= 3 {
+                        if completed >= stage1Count {
                             stage1.cancelAll()
                             break
                         }
                     }
-                    for (_, res) in resultsByIndex.sorted(by: { $0.0 < $1.0 }) {
+                    for (_, res, _) in resultsByIndex.sorted(by: { $0.0 < $1.0 }) {
                         // Skip the extra HEAD/Range RTT on freshly signed Stage-1 InnerTube streams;
                         // AVPlayer starts streaming on the very first round-trip and falls back automatically if needed.
                         _ = await evaluateCandidate(res, forceSkipProbe: true)
                     }
                 } else {
-                    for await (idx, res) in stage1 {
-                        if let res { resultsByIndex.append((idx, res)) }
+                    // Early-exit Stage 1 once the first reachable client returns valid streams (+350ms grace).
+                    var scheduledGrace = false
+                    var completed = 0
+                    for await (idx, res, probed) in stage1 {
+                        if idx == -1 {
+                            stage1.cancelAll()
+                            break
+                        }
+                        completed += 1
+                        if let res {
+                            resultsByIndex.append((idx, res, probed))
+                            let hasReachableStreams = !res.streams.isEmpty
+                                && (skipReachabilityProbe || !(probed ?? []).isEmpty)
+                            if hasReachableStreams {
+                                if completed >= stage1Count {
+                                    stage1.cancelAll()
+                                    break
+                                } else if !scheduledGrace {
+                                    scheduledGrace = true
+                                    stage1.addTask {
+                                        try? await Task.sleep(nanoseconds: 350_000_000)
+                                        return (-1, nil, nil)
+                                    }
+                                }
+                            }
+                        }
+                        if completed >= stage1Count {
+                            stage1.cancelAll()
+                            break
+                        }
                     }
-                    let ordered = resultsByIndex.sorted(by: { $0.0 < $1.0 }).map(\.1)
-                    let probed = skipReachabilityProbe ? nil : await probeAll(ordered.map(\.streams), preferAudio: preferAudio)
-                    for (i, res) in ordered.enumerated() {
-                        _ = await evaluateCandidate(res, probed: probed?[i])
+                    for (_, res, probed) in resultsByIndex.sorted(by: { $0.0 < $1.0 }) {
+                        _ = await evaluateCandidate(res, probed: probed)
                     }
                 }
             }
@@ -1055,8 +1120,13 @@ enum YouTubeStreamResolver {
         var representativeByBucket: [ProbeBucket: DetectedBrowserMedia] = [:]
         for s in streams {
             let bucket = ProbeBucket(media: s)
-            if interactiveFast, preferAudio, case .adaptiveMux = bucket {
-                continue
+            if preferAudio {
+                switch bucket {
+                case .adaptiveMux, .progressive:
+                    continue
+                case .audio, .hls:
+                    break
+                }
             }
             if representativeByBucket[bucket] == nil {
                 representativeByBucket[bucket] = s
@@ -1191,7 +1261,7 @@ enum YouTubeStreamResolver {
             timeoutRequest: 8,
             timeoutResource: 15,
             maxConnections: 8,
-            waitsForConnectivity: false
+            waitsForConnectivity: true
         )
         return URLSession(configuration: config)
     }()

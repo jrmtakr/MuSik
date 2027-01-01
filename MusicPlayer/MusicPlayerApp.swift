@@ -46,6 +46,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     ) {
         if identifier == PlaylistImportManager.backgroundSessionIdentifier {
             PlaylistImportManager.shared.handleBackgroundSessionEvents(completionHandler: completionHandler)
+        } else if identifier == WebMediaDownloader.hlsBackgroundSessionIdentifier {
+            WebMediaDownloader.shared.handleBackgroundHLSEvents(completionHandler: completionHandler)
         } else if identifier == SpeechModelBackgroundDownloader.sessionIdentifier {
             SpeechModelBackgroundDownloader.shared.backgroundEventsCompletionHandler = completionHandler
             SpeechModelBackgroundDownloader.shared.reconnect()

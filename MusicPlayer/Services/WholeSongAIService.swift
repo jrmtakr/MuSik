@@ -34,6 +34,7 @@ final class WholeSongAIService {
     var resultsByPath: [String: WholeSongAIResult] = [:]
 
     @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var activeRunID: UUID?
     @ObservationIgnored private var pendingSaveTask: Task<Void, Never>?
     @ObservationIgnored private var attemptedPaths: [String: Date] = [:]
     @ObservationIgnored private var listenCache = ListenCache()
@@ -48,10 +49,14 @@ final class WholeSongAIService {
     ]
 
     /// Short-TTL LRU cache of `SongAudioListener.ListenSummary` keyed by lyrics cache key so
-    /// repeated callers don't run Whisper twice on the same track.
+    /// repeated callers don't run Whisper twice on the same track. Validates file size, mtime, and covered seconds.
     private struct ListenCache {
         private struct Entry {
             let summary: SongAudioListener.ListenSummary
+            let relativePath: String
+            let fileSize: Int64
+            let fileModTime: Int
+            let coveredSeconds: Double
             let storedAt: Date
         }
 
@@ -65,11 +70,22 @@ final class WholeSongAIService {
             self.ttl = ttl
         }
 
-        mutating func get(_ key: String, now: Date = Date()) -> SongAudioListener.ListenSummary? {
+        mutating func get(
+            _ key: String,
+            fileSize: Int64,
+            fileModTime: Int,
+            requiredSeconds: Double,
+            now: Date = Date()
+        ) -> SongAudioListener.ListenSummary? {
             guard let entry = entries[key] else { return nil }
-            if now.timeIntervalSince(entry.storedAt) > ttl {
+            if now.timeIntervalSince(entry.storedAt) > ttl
+                || entry.fileSize != fileSize
+                || entry.fileModTime != fileModTime {
                 entries.removeValue(forKey: key)
                 accessOrder.removeAll { $0 == key }
+                return nil
+            }
+            if requiredSeconds > 1.0 && entry.coveredSeconds < requiredSeconds - 1.0 {
                 return nil
             }
             accessOrder.removeAll { $0 == key }
@@ -77,10 +93,25 @@ final class WholeSongAIService {
             return entry.summary
         }
 
-        mutating func set(_ summary: SongAudioListener.ListenSummary, for key: String, now: Date = Date()) {
+        mutating func set(
+            _ summary: SongAudioListener.ListenSummary,
+            for key: String,
+            relativePath: String,
+            fileSize: Int64,
+            fileModTime: Int,
+            coveredSeconds: Double,
+            now: Date = Date()
+        ) {
             guard summary.listenedBy != .waitingForModel else { return }
             pruneExpired(now: now)
-            entries[key] = Entry(summary: summary, storedAt: now)
+            entries[key] = Entry(
+                summary: summary,
+                relativePath: relativePath,
+                fileSize: fileSize,
+                fileModTime: fileModTime,
+                coveredSeconds: coveredSeconds,
+                storedAt: now
+            )
             accessOrder.removeAll { $0 == key }
             accessOrder.append(key)
             while accessOrder.count > maxEntries {
@@ -92,6 +123,18 @@ final class WholeSongAIService {
         mutating func remove(_ key: String) {
             entries.removeValue(forKey: key)
             accessOrder.removeAll { $0 == key }
+        }
+
+        mutating func removeWhere(_ predicate: (String) -> Bool) {
+            let toRemove = entries.compactMap { key, entry in
+                predicate(entry.relativePath) ? key : nil
+            }
+            guard !toRemove.isEmpty else { return }
+            let removeSet = Set(toRemove)
+            for key in toRemove {
+                entries.removeValue(forKey: key)
+            }
+            accessOrder.removeAll { removeSet.contains($0) }
         }
 
         private mutating func pruneExpired(now: Date) {
@@ -227,14 +270,35 @@ final class WholeSongAIService {
         startWholeSongListen(for: item, force: false)
     }
 
-    func cachedListenSummary(for item: MediaItem) -> SongAudioListener.ListenSummary? {
-        let key = SyncedLyricsService.shared.cacheKey(for: item)
-        return listenCache.get(key)
+    private static func fileSignature(for url: URL) -> (size: Int64, modTime: Int)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let modTime = Int((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
+        return (size, modTime)
     }
 
-    func cacheListenSummary(_ summary: SongAudioListener.ListenSummary, for item: MediaItem) {
+    func cachedListenSummary(for item: MediaItem, requiredSeconds: Double? = nil) -> SongAudioListener.ListenSummary? {
+        guard let sig = Self.fileSignature(for: item.fileURL) else { return nil }
         let key = SyncedLyricsService.shared.cacheKey(for: item)
-        listenCache.set(summary, for: key)
+        let needed = min(1800.0, requiredSeconds ?? item.durationSeconds ?? 0)
+        return listenCache.get(key, fileSize: sig.size, fileModTime: sig.modTime, requiredSeconds: needed)
+    }
+
+    func cacheListenSummary(_ summary: SongAudioListener.ListenSummary, for item: MediaItem, coveredSeconds: Double? = nil) {
+        guard let sig = Self.fileSignature(for: item.fileURL) else { return }
+        let key = SyncedLyricsService.shared.cacheKey(for: item)
+        let covered = coveredSeconds
+            ?? item.durationSeconds.map { min(1800.0, $0) }
+            ?? summary.words.map(\.endTime).max()
+            ?? 0
+        listenCache.set(
+            summary,
+            for: key,
+            relativePath: item.relativePath,
+            fileSize: sig.size,
+            fileModTime: sig.modTime,
+            coveredSeconds: covered
+        )
     }
 
     func triggerIfFirstTimeUnknown(item: MediaItem) {
@@ -261,6 +325,9 @@ final class WholeSongAIService {
         }
         if force {
             attemptedPaths.removeValue(forKey: item.relativePath)
+            let listenKey = SyncedLyricsService.shared.cacheKey(for: item)
+            listenCache.remove(listenKey)
+            listenCache.removeWhere { $0 == item.relativePath }
         } else if hasCompletedFirstListen(for: item) ||
                     isOnRetryCooldown(item.relativePath) ||
                     activeTrackPath == item.relativePath ||
@@ -270,6 +337,8 @@ final class WholeSongAIService {
         }
 
         activeTask?.cancel()
+        let runID = UUID()
+        activeRunID = runID
         activeTrackPath = item.relativePath
         progressFraction = 0.02
         statusMessage = "Preparing to listen to whole song..."
@@ -277,7 +346,7 @@ final class WholeSongAIService {
 
         let capturedItem = item
         activeTask = Task { [weak self] in
-            await self?.runFullSongAnalysis(for: capturedItem)
+            await self?.runFullSongAnalysis(for: capturedItem, runID: runID)
         }
     }
 
@@ -313,6 +382,7 @@ final class WholeSongAIService {
     func cancelActiveListen() {
         activeTask?.cancel()
         activeTask = nil
+        activeRunID = nil
         activeTrackPath = nil
         progressFraction = 0
         statusMessage = nil
@@ -325,6 +395,7 @@ final class WholeSongAIService {
         if let attemptDate = attemptedPaths.removeValue(forKey: oldPath) {
             attemptedPaths[newPath] = attemptDate
         }
+        listenCache.removeWhere { $0 == oldPath || $0 == newPath }
         if var existing = resultsByPath.removeValue(forKey: oldPath) {
             existing = WholeSongAIResult(
                 relativePath: newPath,
@@ -350,6 +421,7 @@ final class WholeSongAIService {
             resultsByPath.removeValue(forKey: key)
             changed = true
         }
+        listenCache.removeWhere(predicate)
         if let active = activeTrackPath, predicate(active) {
             cancelActiveListen()
         }
@@ -360,9 +432,10 @@ final class WholeSongAIService {
 
     // MARK: - Full-Song Listening & Decision Pipeline
 
-    private func runFullSongAnalysis(for item: MediaItem) async {
+    private func runFullSongAnalysis(for item: MediaItem, runID: UUID) async {
         defer {
-            if activeTrackPath == item.relativePath {
+            if activeRunID == runID {
+                activeRunID = nil
                 activeTrackPath = nil
             }
         }
@@ -370,7 +443,7 @@ final class WholeSongAIService {
         if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
             _ = await Self.requestSpeechPermission()
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, activeRunID == runID else { return }
 
         let sourceFileURL = item.fileURL
         let asset = AVURLAsset(url: sourceFileURL)
@@ -385,16 +458,16 @@ final class WholeSongAIService {
         }).value, infoDur.isFinite, infoDur > 1.0 {
             totalSec = infoDur
         }
+        guard !Task.isCancelled, activeRunID == runID else { return }
 
         // Step 1: Listen across the entire audio/video (WhisperKit first -> FFmpeg + overlapping SFSpeech fallback),
         // reusing a short-TTL cached summary when available.
         progressFraction = 0.04
         statusMessage = "Listening to whole song..."
 
-        let targetPath = item.relativePath
-        let listenCacheKey = SyncedLyricsService.shared.cacheKey(for: item)
+        let requiredSeconds = totalSec > 1.0 ? min(totalSec, 1800.0) : (item.durationSeconds.map { min($0, 1800.0) } ?? 0)
         let summary: SongAudioListener.ListenSummary
-        if let cachedSummary = listenCache.get(listenCacheKey) {
+        if let cachedSummary = cachedListenSummary(for: item, requiredSeconds: requiredSeconds) {
             summary = cachedSummary
             progressFraction = 0.84
             statusMessage = "Using recent audio analysis..."
@@ -407,19 +480,20 @@ final class WholeSongAIService {
                 skipBackupWhenModelCanListenLater: true
             ) { [weak self] chunkIdx, totalChunks, _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.activeTrackPath == targetPath else { return }
+                    guard let self, self.activeRunID == runID else { return }
                     let denom = Double(max(1, totalChunks))
                     self.progressFraction = max(0.04, (Double(max(0, chunkIdx - 1)) / denom) * 0.82)
                     self.statusMessage = "Listening to whole song (\(chunkIdx)/\(totalChunks))..."
                 }
             }
-            if Task.isCancelled { return }
+            if Task.isCancelled || activeRunID != runID { return }
             if freshSummary.listenedBy != .waitingForModel {
-                listenCache.set(freshSummary, for: listenCacheKey)
+                let coveredSec = max(requiredSeconds, freshSummary.words.map(\.endTime).max() ?? 0)
+                cacheListenSummary(freshSummary, for: item, coveredSeconds: coveredSec)
             }
             summary = freshSummary
         }
-        if Task.isCancelled { return }
+        if Task.isCancelled || activeRunID != runID { return }
         if summary.listenedBy == .waitingForModel {
             // Not counted as listened to: cooldown prevents tight retry loops while model is unavailable.
             attemptedPaths[item.relativePath] = .now
@@ -493,7 +567,7 @@ final class WholeSongAIService {
         )
 
         let (verification, prefetchedCandidates) = await (verificationTask, prefetchedCandidatesTask)
-        if Task.isCancelled { return }
+        if Task.isCancelled || activeRunID != runID { return }
 
         let topCandidate = verification.candidates.first
         let topHasLyricEvidence = topCandidate?.matchReasons.contains(where: { $0.contains("Lyrics") }) == true
@@ -559,7 +633,7 @@ final class WholeSongAIService {
                 downloadedArtwork = UIImage(data: imgData)
             }
         }
-        if Task.isCancelled { return }
+        if Task.isCancelled || activeRunID != runID { return }
 
         // Only overwrite track title/artist/album when verification reached high confidence.
         let cleanFinalArtist = decidedArtist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -685,6 +759,7 @@ final class WholeSongAIService {
         resultsByPath[item.relativePath] = record
         scheduleSave()
 
+        guard !Task.isCancelled, activeRunID == runID else { return }
         progressFraction = 1.0
         if isConfidentMatch {
             let albumSuffix = (cleanFinalAlbum?.isEmpty == false) ? " • \(cleanFinalAlbum!)" : ""

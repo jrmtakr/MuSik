@@ -134,6 +134,8 @@ final class DiscoverQueueService {
     var isLoading: Bool = false
     var isResolvingPlayback: Bool = false
     @ObservationIgnored private var playRequestGeneration = 0
+    @ObservationIgnored private var consecutivePlaybackFailures = 0
+    private static let maxConsecutivePlaybackFailures = 5
     @ObservationIgnored private var lastPlayAttemptStartedPlayback = false
     @ObservationIgnored private var nextPlayNextSeq = 0
     @ObservationIgnored private var recentPlayNextCompletions: [(seq: Int, path: String)] = []
@@ -352,6 +354,7 @@ final class DiscoverQueueService {
         }
 
         items = queueItems
+        consecutivePlaybackFailures = 0
         isAutoPlayEnabled = true
         enterDiscoverPlaybackMode(preservingPlaylistID: mm.activePlaylistID)
         mm.statusMessage = "\(genre.displayName) Radio: \(queueItems.count + 1) tracks queued"
@@ -395,6 +398,13 @@ final class DiscoverQueueService {
                       (startedStreamGen == nil || mm.playbackIntentGeneration == startedStreamGen) else {
                     return false
                 }
+                if mm.currentTime > 5 {
+                    self.consecutivePlaybackFailures = 0
+                }
+                guard self.consecutivePlaybackFailures < Self.maxConsecutivePlaybackFailures else {
+                    return false
+                }
+                self.consecutivePlaybackFailures += 1
                 let failureGen = mm.playbackIntentGeneration
                 Task { @MainActor [weak self] in
                     guard !Task.isCancelled,
@@ -403,7 +413,7 @@ final class DiscoverQueueService {
                           self.isPlayingFromDiscoverQueue,
                           MediaManager.shared.playbackIntentGeneration == failureGen,
                           !MediaManager.shared.isUserPaused else { return }
-                    _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true)
+                    _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true, fromTerminalFailure: true)
                 }
                 return true
             }
@@ -459,17 +469,31 @@ final class DiscoverQueueService {
     }
 
     private func isCurrentOrPlayed(_ candidate: DiscoverQueueItem, exclusionIDs: Set<String>) -> Bool {
-        if exclusionIDs.contains(candidate.id) { return true }
-        if let vid = candidate.videoID, !vid.isEmpty, exclusionIDs.contains(vid) { return true }
-        if let rel = candidate.localRelativePath, !rel.isEmpty, exclusionIDs.contains("local:\(rel)") { return true }
         if let current = MediaManager.shared.currentItem, matches(candidate, item: current) {
             return true
         }
+        if candidate.id.hasPrefix("siri_queue_") {
+            return false
+        }
+        if exclusionIDs.contains(candidate.id) { return true }
+        if let vid = candidate.videoID, !vid.isEmpty, exclusionIDs.contains(vid) { return true }
+        if let rel = candidate.localRelativePath, !rel.isEmpty, exclusionIDs.contains("local:\(rel)") { return true }
         let norm = Self.normalizedTrackKey(title: candidate.title, artist: candidate.artist)
         if !norm.isEmpty && playedNormKeys.contains(norm) {
             return true
         }
         return false
+    }
+
+    private func preservingPinnedSiriQueue(_ merged: [DiscoverQueueItem]) -> [DiscoverQueueItem] {
+        let pinnedQueued = items.filter { $0.id.hasPrefix("siri_queue_") }
+        guard !pinnedQueued.isEmpty else { return merged }
+        let pinnedIDs = Set(pinnedQueued.map(\.id))
+        let pinnedVideoIDs = Set(pinnedQueued.compactMap(\.videoID))
+        let filtered = merged.filter { item in
+            !pinnedIDs.contains(item.id) && (item.videoID == nil || !pinnedVideoIDs.contains(item.videoID!))
+        }
+        return pinnedQueued + filtered
     }
 
     func handleNowPlayingChanged(to item: MediaItem, fromDiscoverQueue: Bool = false) {
@@ -527,7 +551,7 @@ final class DiscoverQueueService {
 
         // Populate instant offline related tracks right away so UI & end-of-track transitions work immediately.
         let offlineMatches = buildLocalRelatedItems(for: item, cleanArtist: cleanMeta.artist, cleanTitle: cleanMeta.song)
-        items = mergeOnline([], withOffline: offlineMatches, seedItem: item)
+        items = preservingPinnedSiriQueue(mergeOnline([], withOffline: offlineMatches, seedItem: item))
         isLoading = true
 
         let itemID = MediaManager.shared.sourceVideoID(for: item)
@@ -559,17 +583,7 @@ final class DiscoverQueueService {
             }
 
             let merged = self.mergeOnline(fetched.items, withOffline: offlineMatches, seedItem: capturedItem)
-            let pinnedQueued = self.items.filter { $0.id.hasPrefix("siri_queue_") }
-            if pinnedQueued.isEmpty {
-                self.items = merged
-            } else {
-                let pinnedIDs = Set(pinnedQueued.map(\.id))
-                let pinnedVideoIDs = Set(pinnedQueued.compactMap(\.videoID))
-                let filtered = merged.filter { item in
-                    !pinnedIDs.contains(item.id) && (item.videoID == nil || !pinnedVideoIDs.contains(item.videoID!))
-                }
-                self.items = pinnedQueued + filtered
-            }
+            self.items = self.preservingPinnedSiriQueue(merged)
             self.isLoading = false
             self.prefetchUpcoming()
         }
@@ -689,17 +703,7 @@ final class DiscoverQueueService {
             statusMessage = nil
             return
         }
-        let pinnedQueued = items.filter { $0.id.hasPrefix("siri_queue_") }
-        if pinnedQueued.isEmpty {
-            items = merged
-        } else {
-            let pinnedIDs = Set(pinnedQueued.map(\.id))
-            let pinnedVideoIDs = Set(pinnedQueued.compactMap(\.videoID))
-            let filtered = merged.filter { item in
-                !pinnedIDs.contains(item.id) && (item.videoID == nil || !pinnedVideoIDs.contains(item.videoID!))
-            }
-            items = pinnedQueued + filtered
-        }
+        items = preservingPinnedSiriQueue(merged)
         isLoading = false
         statusMessage = nil
         prefetchUpcoming()
@@ -729,12 +733,19 @@ final class DiscoverQueueService {
         _ discoverItem: DiscoverQueueItem,
         userTapped: Bool = false,
         autoAdvanceOnFailure: Bool = true,
+        autoAdvanceOnResolveFailure: Bool? = nil,
+        autoAdvanceOnPlaybackFailure: Bool? = nil,
         reseedDiscoverQueue: Bool = false,
         allowDuringInterruption: Bool = false
     ) async -> Bool {
         guard userTapped || !isResolvingPlayback else { return false }
+        let shouldAutoAdvanceOnResolveFailure = autoAdvanceOnResolveFailure ?? autoAdvanceOnFailure
+        let shouldAutoAdvanceOnPlaybackFailure = autoAdvanceOnPlaybackFailure ?? autoAdvanceOnFailure
         let shouldReseed = reseedDiscoverQueue || discoverItem.reseedDiscoverQueueOnPlay
         if userTapped {
+            if shouldAutoAdvanceOnResolveFailure {
+                consecutivePlaybackFailures = 0
+            }
             prefetchTask?.cancel()
             prefetchTask = nil
         }
@@ -771,6 +782,9 @@ final class DiscoverQueueService {
                 playedDiscoverStack.removeFirst(playedDiscoverStack.count - 40)
             }
             let startedLocal = mm.play(localMatch, inPlaylist: nil, fromDiscoverQueue: !shouldReseed)
+            if startedLocal {
+                consecutivePlaybackFailures = 0
+            }
             lastPlayAttemptStartedPlayback = startedLocal
             scheduleDeferredPrefetch()
             return startedLocal
@@ -801,13 +815,20 @@ final class DiscoverQueueService {
                     guard let self else { return false }
                     let mm = MediaManager.shared
                     guard !mm.isUserPaused else { return true }
-                    guard autoAdvanceOnFailure,
+                    guard shouldAutoAdvanceOnPlaybackFailure,
                           !isSiriTrack,
                           self.playRequestGeneration == generation,
                           self.isPlayingFromDiscoverQueue,
                           (startedStreamGen == nil || mm.playbackIntentGeneration == startedStreamGen) else {
                         return false
                     }
+                    if mm.currentTime > 5 {
+                        self.consecutivePlaybackFailures = 0
+                    }
+                    guard self.consecutivePlaybackFailures < Self.maxConsecutivePlaybackFailures else {
+                        return false
+                    }
+                    self.consecutivePlaybackFailures += 1
                     let failureGen = mm.playbackIntentGeneration
                     Task { @MainActor [weak self] in
                         guard !Task.isCancelled,
@@ -816,7 +837,7 @@ final class DiscoverQueueService {
                               self.isPlayingFromDiscoverQueue,
                               MediaManager.shared.playbackIntentGeneration == failureGen,
                               !MediaManager.shared.isUserPaused else { return }
-                        _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true)
+                        _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true, fromTerminalFailure: true)
                     }
                     return true
                 }
@@ -832,8 +853,8 @@ final class DiscoverQueueService {
                   mm.playbackIntentGeneration == startIntentGen,
                   !Task.isCancelled else { return false }
             lastPlayAttemptStartedPlayback = false
-            if autoAdvanceOnFailure && !isSiriTrack && isPlayingFromDiscoverQueue && !items.isEmpty && (userTapped || !mm.isUserPaused) {
-                return await playNextAutoDiscover(after: mm.currentItem, forceAdvance: true)
+            if shouldAutoAdvanceOnResolveFailure && !isSiriTrack && isPlayingFromDiscoverQueue && !items.isEmpty && (userTapped || !mm.isUserPaused) {
+                return await playNextAutoDiscover(after: mm.currentItem, forceAdvance: true, allowDuringInterruption: allowDuringInterruption)
             }
             return false
         }
@@ -886,7 +907,7 @@ final class DiscoverQueueService {
             recordPlayedDiscoverItem(discoverItem)
             items.removeAll { $0.id == discoverItem.id }
             lastPlayAttemptStartedPlayback = false
-            if userTapped && autoAdvanceOnFailure && !discoverItem.id.hasPrefix("siri_") && isPlayingFromDiscoverQueue {
+            if userTapped && shouldAutoAdvanceOnResolveFailure && !discoverItem.id.hasPrefix("siri_") && isPlayingFromDiscoverQueue {
                 let failGen = mm.playbackIntentGeneration
                 mm.statusMessage = "\"\(discoverItem.title)\" unavailable — finding next..."
                 Task { @MainActor [weak self] in
@@ -896,7 +917,7 @@ final class DiscoverQueueService {
                           self.isPlayingFromDiscoverQueue,
                           MediaManager.shared.playbackIntentGeneration == failGen,
                           !MediaManager.shared.isUserPaused else { return }
-                    _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true)
+                    _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true, allowDuringInterruption: allowDuringInterruption)
                 }
             }
             return false
@@ -987,9 +1008,16 @@ final class DiscoverQueueService {
                       (startedStreamGen == nil || mm.playbackIntentGeneration == startedStreamGen) else {
                     return false
                 }
-                if autoAdvanceOnFailure,
+                if shouldAutoAdvanceOnPlaybackFailure,
                    !isSiriTrack,
                    self.isPlayingFromDiscoverQueue {
+                    if mm.currentTime > 5 {
+                        self.consecutivePlaybackFailures = 0
+                    }
+                    guard self.consecutivePlaybackFailures < Self.maxConsecutivePlaybackFailures else {
+                        return false
+                    }
+                    self.consecutivePlaybackFailures += 1
                     let failureGen = mm.playbackIntentGeneration
                     mm.statusMessage = "\"\(capturedItem.title)\" couldn't play — playing next"
                     Task { @MainActor [weak self] in
@@ -999,7 +1027,7 @@ final class DiscoverQueueService {
                               self.isPlayingFromDiscoverQueue,
                               MediaManager.shared.playbackIntentGeneration == failureGen,
                               !MediaManager.shared.isUserPaused else { return }
-                        _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true)
+                        _ = await self.playNextAutoDiscover(after: nil, forceAdvance: true, fromTerminalFailure: true)
                     }
                     return true
                 }
@@ -1449,11 +1477,12 @@ final class DiscoverQueueService {
     }
 
     @discardableResult
-    func playPreviousDiscoverItem() async -> Bool {
+    func playPreviousDiscoverItem(allowDuringInterruption: Bool = false) async -> Bool {
         guard playedDiscoverStack.count >= 2 else { return false }
+        consecutivePlaybackFailures = 0
         _ = playedDiscoverStack.popLast()
         guard let prev = playedDiscoverStack.popLast() else { return false }
-        return await playItem(prev, userTapped: true)
+        return await playItem(prev, userTapped: true, allowDuringInterruption: allowDuringInterruption)
     }
 
     nonisolated static func selectBackupLibraryTrack(
@@ -1475,7 +1504,15 @@ final class DiscoverQueueService {
     }
 
     @discardableResult
-    func playNextAutoDiscover(after item: MediaItem?, forceAdvance: Bool = false) async -> Bool {
+    func playNextAutoDiscover(
+        after item: MediaItem?,
+        forceAdvance: Bool = false,
+        allowDuringInterruption: Bool = false,
+        fromTerminalFailure: Bool = false
+    ) async -> Bool {
+        if !fromTerminalFailure {
+            consecutivePlaybackFailures = 0
+        }
         if !forceAdvance && isResolvingPlayback {
             DebugLogBuffer.shared.append("MJRM discover next: already starting a song, waiting")
             let deadline = Date().addingTimeInterval(20)
@@ -1508,9 +1545,16 @@ final class DiscoverQueueService {
                 guard !Task.isCancelled else { return false }
                 if !forceAdvance && MediaManager.shared.isUserPaused { return false }
                 if !self.isPlayingFromDiscoverQueue { return true }
-                // Pass `autoAdvanceOnFailure: false` so `tryWave` owns sequential advancement cleanly
-                // without spawning competing recursive `playNextAutoDiscover` tasks that cancel each other!
-                if await self.playItem(candidate, userTapped: forceAdvance, autoAdvanceOnFailure: false) {
+                // Pass `autoAdvanceOnResolveFailure: false` so `tryWave` owns sequential advancement cleanly
+                // without spawning competing recursive `playNextAutoDiscover` tasks, while keeping
+                // `autoAdvanceOnPlaybackFailure: true` so terminal stream failures still advance.
+                if await self.playItem(
+                    candidate,
+                    userTapped: forceAdvance,
+                    autoAdvanceOnResolveFailure: false,
+                    autoAdvanceOnPlaybackFailure: true,
+                    allowDuringInterruption: allowDuringInterruption
+                ) {
                     DebugLogBuffer.shared.append("MJRM discover next: playing \(candidate.title)")
                     return true
                 }
@@ -1542,6 +1586,7 @@ final class DiscoverQueueService {
                library: mm.items
            ),
            mm.play(backup, inPlaylist: nil, fromDiscoverQueue: true) {
+            consecutivePlaybackFailures = 0
             recordPlayedTrack(backup)
             DebugLogBuffer.shared.append("MJRM discover backup: playing offline \(backup.displayTitle)")
             scheduleDeferredPrefetch()

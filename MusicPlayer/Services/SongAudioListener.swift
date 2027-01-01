@@ -196,43 +196,105 @@ enum SongAudioListener {
 
     private static func cachedReadableAudioURL(forKey key: String) -> URL? {
         let now = Date()
-        let (hit, toRemove): (URL?, [URL]) = readableAudioCacheLock.withLock { cache in
+        let (candidate, toRemove): (URL?, [URL]) = readableAudioCacheLock.withLock { cache in
             var expired: [URL] = []
             for (k, entry) in cache where now.timeIntervalSince(entry.lastUsed) > readableAudioCacheTTL {
                 cache.removeValue(forKey: k)
                 if entry.isTemporary { expired.append(entry.url) }
             }
-            guard var entry = cache[key] else { return (nil, expired) }
-            if FileManager.default.fileExists(atPath: entry.url.path) {
-                entry.lastUsed = now
-                cache[key] = entry
-                return (entry.url, expired)
-            }
-            cache.removeValue(forKey: key)
-            return (nil, expired)
+            let stillReferenced = Set(cache.values.filter(\.isTemporary).map { $0.url.standardizedFileURL.path })
+            let safeToRemove = expired.filter { !stillReferenced.contains($0.standardizedFileURL.path) }
+            guard var entry = cache[key] else { return (nil, safeToRemove) }
+            entry.lastUsed = now
+            cache[key] = entry
+            return (entry.url, safeToRemove)
         }
         for url in toRemove { try? FileManager.default.removeItem(at: url) }
-        return hit
+        guard let candidate else { return nil }
+        // Perform filesystem I/O outside OSAllocatedUnfairLock to avoid priority inversion and lock contention.
+        if FileManager.default.fileExists(atPath: candidate.path) {
+            return candidate
+        }
+        readableAudioCacheLock.withLock { cache in
+            if cache[key]?.url == candidate {
+                cache.removeValue(forKey: key)
+            }
+        }
+        return nil
     }
 
-    private static func storeReadableAudioURL(_ preparedURL: URL, isTemporary: Bool, forKey key: String) {
+    /// Stores a prepared readable audio URL and returns the canonical URL to use.
+    /// Avoids deleting an actively-used temp URL on concurrent overwrite or LRU eviction; aged files are cleaned by `sweepOrphanedTempAudioFiles()`.
+    @discardableResult
+    private static func storeReadableAudioURL(_ preparedURL: URL, isTemporary: Bool, forKey key: String) -> URL {
         let now = Date()
-        let toRemove: [URL] = readableAudioCacheLock.withLock { cache in
-            var evicted: [URL] = []
-            if let existing = cache[key], existing.isTemporary, existing.url != preparedURL {
-                evicted.append(existing.url)
+        let (canonicalURL, staleDuplicate, expiredToRemove): (URL, URL?, [URL]) = readableAudioCacheLock.withLock { cache in
+            var expired: [URL] = []
+            if var existing = cache[key],
+               existing.isTemporary == isTemporary,
+               existing.url != preparedURL,
+               now.timeIntervalSince(existing.lastUsed) <= readableAudioCacheTTL {
+                existing.lastUsed = now
+                cache[key] = existing
+                return (existing.url, isTemporary ? preparedURL : nil, expired)
             }
             cache[key] = CachedReadableAudio(url: preparedURL, isTemporary: isTemporary, lastUsed: now)
             while cache.count > readableAudioCacheCap,
                   let oldest = cache.min(by: { $0.value.lastUsed < $1.value.lastUsed }) {
                 cache.removeValue(forKey: oldest.key)
-                if oldest.value.isTemporary, oldest.value.url != preparedURL {
-                    evicted.append(oldest.value.url)
+                if oldest.value.isTemporary,
+                   oldest.value.url != preparedURL,
+                   now.timeIntervalSince(oldest.value.lastUsed) > readableAudioCacheTTL {
+                    expired.append(oldest.value.url)
                 }
             }
-            return evicted
+            let stillReferenced = Set(cache.values.filter(\.isTemporary).map { $0.url.standardizedFileURL.path })
+            let safeExpired = expired.filter { !stillReferenced.contains($0.standardizedFileURL.path) }
+            return (preparedURL, nil, safeExpired)
         }
-        for url in toRemove { try? FileManager.default.removeItem(at: url) }
+        for url in expiredToRemove { try? FileManager.default.removeItem(at: url) }
+        if let staleDuplicate {
+            // Confirm the reused cached file still exists on disk; if not, keep our newly prepared URL.
+            if FileManager.default.fileExists(atPath: canonicalURL.path) {
+                try? FileManager.default.removeItem(at: staleDuplicate)
+                return canonicalURL
+            }
+            readableAudioCacheLock.withLock { cache in
+                cache[key] = CachedReadableAudio(url: preparedURL, isTemporary: isTemporary, lastUsed: Date())
+            }
+            return preparedURL
+        }
+        return canonicalURL
+    }
+
+    /// Standardized paths of temporary audio files currently tracked by the prepared-audio cache.
+    static func cachedTemporaryAudioPaths() -> Set<String> {
+        readableAudioCacheLock.withLock { cache in
+            Set(cache.values.filter(\.isTemporary).map { $0.url.standardizedFileURL.path })
+        }
+    }
+
+    /// Deletes orphaned temporary audio files (`audio_remux_*`, `audio_dec_*`, `listen_*`) older than `minimumAgeSeconds`
+    /// while skipping any path currently tracked in the prepared-audio cache.
+    static func sweepOrphanedTempAudioFiles(minimumAgeSeconds: TimeInterval = 15 * 60) {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+        let protectedPaths = cachedTemporaryAudioPaths()
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey]
+        guard let entries = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: keys) else { return }
+        let prefixes = ["audio_remux_", "audio_dec_", "listen_"]
+        let now = Date()
+        for url in entries {
+            let name = url.lastPathComponent
+            guard prefixes.contains(where: { name.hasPrefix($0) }) else { continue }
+            if protectedPaths.contains(url.standardizedFileURL.path) { continue }
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            if let fileDate = values?.contentModificationDate ?? values?.creationDate,
+               now.timeIntervalSince(fileDate) < minimumAgeSeconds {
+                continue
+            }
+            try? fm.removeItem(at: url)
+        }
     }
 
     /// Async version of `prepareReadableAudioFile(for:)`: uses non-deprecated `loadTracks(withMediaType: .audio)`
@@ -259,8 +321,8 @@ enum SongAudioListener {
            let tracks = try? await AVURLAsset(url: remuxURL).loadTracks(withMediaType: .audio),
            !tracks.isEmpty {
             if let cacheKey {
-                storeReadableAudioURL(remuxURL, isTemporary: true, forKey: cacheKey)
-                return (remuxURL, nil)
+                let canonical = storeReadableAudioURL(remuxURL, isTemporary: true, forKey: cacheKey)
+                return (canonical, nil)
             }
             return (remuxURL, remuxURL)
         }
@@ -276,8 +338,8 @@ enum SongAudioListener {
            let tracks = try? await AVURLAsset(url: wavURL).loadTracks(withMediaType: .audio),
            !tracks.isEmpty {
             if let cacheKey {
-                storeReadableAudioURL(wavURL, isTemporary: true, forKey: cacheKey)
-                return (wavURL, nil)
+                let canonical = storeReadableAudioURL(wavURL, isTemporary: true, forKey: cacheKey)
+                return (canonical, nil)
             }
             return (wavURL, wavURL)
         }
@@ -304,8 +366,8 @@ enum SongAudioListener {
            FileManager.default.fileExists(atPath: remuxURL.path),
            !AVURLAsset(url: remuxURL).tracks(withMediaType: .audio).isEmpty {
             if let cacheKey {
-                storeReadableAudioURL(remuxURL, isTemporary: true, forKey: cacheKey)
-                return (remuxURL, nil)
+                let canonical = storeReadableAudioURL(remuxURL, isTemporary: true, forKey: cacheKey)
+                return (canonical, nil)
             }
             return (remuxURL, remuxURL)
         }
@@ -317,8 +379,8 @@ enum SongAudioListener {
            FileManager.default.fileExists(atPath: wavURL.path),
            !AVURLAsset(url: wavURL).tracks(withMediaType: .audio).isEmpty {
             if let cacheKey {
-                storeReadableAudioURL(wavURL, isTemporary: true, forKey: cacheKey)
-                return (wavURL, nil)
+                let canonical = storeReadableAudioURL(wavURL, isTemporary: true, forKey: cacheKey)
+                return (canonical, nil)
             }
             return (wavURL, wavURL)
         }
@@ -913,16 +975,31 @@ enum SongAudioListener {
         guard reader.startReading() else { return nil }
 
         var pcmData = Data()
+        var scratch: [UInt8] = []
         while reader.status == .reading {
             guard let sb = output.copyNextSampleBuffer(),
                   let bb = CMSampleBufferGetDataBuffer(sb) else {
                 break
             }
+            var lenAtOffset = 0
             var totalLen = 0
             var ptr: UnsafeMutablePointer<Int8>?
-            if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &ptr) == noErr,
-               let ptr, totalLen > 0 {
-                pcmData.append(Data(bytes: ptr, count: totalLen))
+            if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: &lenAtOffset, totalLengthOut: &totalLen, dataPointerOut: &ptr) == noErr,
+               totalLen > 0 {
+                if lenAtOffset == totalLen, let ptr {
+                    pcmData.append(Data(bytes: ptr, count: totalLen))
+                } else {
+                    if scratch.count < totalLen {
+                        scratch = [UInt8](repeating: 0, count: totalLen)
+                    }
+                    let copied = scratch.withUnsafeMutableBytes { rawBuf -> Bool in
+                        guard let base = rawBuf.baseAddress else { return false }
+                        return CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: totalLen, destination: base) == noErr
+                    }
+                    if copied {
+                        pcmData.append(contentsOf: scratch.prefix(totalLen))
+                    }
+                }
             }
             CMSampleBufferInvalidate(sb)
         }
@@ -4877,24 +4954,52 @@ enum SongAudioListener {
         let scale: Float = 1.0 / 32768.0
         var sumMidSq: Double = 0
         var sumSideSq: Double = 0
+        var scratch: [Int16] = []
         while reader.status == .reading, midSamples.count < maxSamples {
             guard let sb = output.copyNextSampleBuffer(),
                   let bb = CMSampleBufferGetDataBuffer(sb) else { break }
+            var lenAtOffset = 0
             var length = 0
             var pointer: UnsafeMutablePointer<Int8>?
-            if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer) == noErr,
-               let ptr = pointer, length >= 4 {
+            if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: &lenAtOffset, totalLengthOut: &length, dataPointerOut: &pointer) == noErr,
+               length >= 4 {
                 let frameCount = min(length / (2 * MemoryLayout<Int16>.size), maxSamples - midSamples.count)
-                ptr.withMemoryRebound(to: Int16.self, capacity: frameCount * 2) { i16 in
-                    for f in 0..<frameCount {
-                        let l = Float(i16[f * 2]) * scale
-                        let r = Float(i16[f * 2 + 1]) * scale
-                        let m = 0.5 * (l + r)
-                        let s = 0.5 * (l - r)
-                        midSamples.append(m)
-                        sideSamples.append(s)
-                        sumMidSq += Double(m * m)
-                        sumSideSq += Double(s * s)
+                if frameCount > 0 {
+                    if lenAtOffset == length, let ptr = pointer {
+                        ptr.withMemoryRebound(to: Int16.self, capacity: frameCount * 2) { i16 in
+                            for f in 0..<frameCount {
+                                let l = Float(i16[f * 2]) * scale
+                                let r = Float(i16[f * 2 + 1]) * scale
+                                let m = 0.5 * (l + r)
+                                let s = 0.5 * (l - r)
+                                midSamples.append(m)
+                                sideSamples.append(s)
+                                sumMidSq += Double(m * m)
+                                sumSideSq += Double(s * s)
+                            }
+                        }
+                    } else {
+                        let neededSamples = frameCount * 2
+                        let neededBytes = neededSamples * MemoryLayout<Int16>.size
+                        if scratch.count < neededSamples {
+                            scratch = [Int16](repeating: 0, count: neededSamples)
+                        }
+                        let copied = scratch.withUnsafeMutableBytes { rawBuf -> Bool in
+                            guard let base = rawBuf.baseAddress else { return false }
+                            return CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: neededBytes, destination: base) == noErr
+                        }
+                        if copied {
+                            for f in 0..<frameCount {
+                                let l = Float(scratch[f * 2]) * scale
+                                let r = Float(scratch[f * 2 + 1]) * scale
+                                let m = 0.5 * (l + r)
+                                let s = 0.5 * (l - r)
+                                midSamples.append(m)
+                                sideSamples.append(s)
+                                sumMidSq += Double(m * m)
+                                sumSideSq += Double(s * s)
+                            }
+                        }
                     }
                 }
             }

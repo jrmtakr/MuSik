@@ -464,7 +464,7 @@ struct AppleMusicLyricsView: View {
             }
         }
         .onChange(of: songIDService.completedRevision) { _, _ in
-            guard songIDService.lastCompletedRelativePath == item.relativePath || lyricsService.currentLyrics == nil else {
+            guard songIDService.lastCompletedRelativePath == item.relativePath else {
                 return
             }
             let latest = mediaManager.currentItem?.relativePath == item.relativePath ? (mediaManager.currentItem ?? item) : item
@@ -642,8 +642,8 @@ struct AppleMusicLyricsView: View {
         }()
 
         let blurRadius: CGFloat = {
-            guard lyrics.isTimeSynced, !isUserScrolling, !isActive else { return 0 }
-            return min(2.4, CGFloat(distance) * 0.55)
+            guard lyrics.isTimeSynced, !isUserScrolling, !isActive, distance >= 2 else { return 0 }
+            return 1.6
         }()
 
         let scale: CGFloat = (!lyrics.isTimeSynced || isActive) ? 1.0 : 0.94

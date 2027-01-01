@@ -421,17 +421,18 @@ final class PlaylistImportManager {
     @ObservationIgnored private var resolveStartedAtByTrackID: [UUID: Date] = [:]
     @ObservationIgnored private var lastDownloadProgressAtByTrackID: [UUID: Date] = [:]
     @ObservationIgnored private var downloadStageByTrackID: [UUID: BackgroundDownloadTaskMetadata.Stage] = [:]
+    @ObservationIgnored private var resolvedNamesByTrackID: [UUID: WebMediaDownloader.ImportNames] = [:]
     @ObservationIgnored private var watchdogTask: Task<Void, Never>?
 
     /// A resolve (finding video + stream) taking longer than this is treated as hung.
-    private static let resolveHardTimeout: TimeInterval = 150
+    private static let resolveHardTimeout: TimeInterval = 45
     /// A foreground download receiving no bytes for this long is treated as stalled.
     private static let downloadStallTimeout: TimeInterval = 75
 
-    private static let maxConcurrentForegroundResolvers = 2
-    private static let maxConcurrentDownloadsForeground = 4
-    private static let maxConcurrentDownloadsBackground = 4
-    private static let lookaheadResolveBuffer = 1
+    private static let maxConcurrentForegroundResolvers = 4
+    private static let maxConcurrentDownloadsForeground = 6
+    private static let maxConcurrentDownloadsBackground = 6
+    private static let lookaheadResolveBuffer = 2
     nonisolated static let rateLimitBackoffDuration: TimeInterval = 60
     nonisolated static let minimumFreeStorageForVideoUpgradeBytes: Int64 = 5_000_000_000
 
@@ -479,14 +480,15 @@ final class PlaylistImportManager {
         if isConstrained || thermalState == .serious {
             return (1, 2)
         }
-        // Wi-Fi and unconstrained 5G/cellular (foreground & background): 2 resolvers + 4 parallel downloads.
+        // Wi-Fi and unconstrained 5G/cellular (foreground & background): 4 resolvers + 6 parallel downloads.
         let downloads = isBackgrounded ? maxConcurrentDownloadsBackground : maxConcurrentDownloadsForeground
         return (maxConcurrentForegroundResolvers, downloads)
     }
 
-    /// Whether the import may start another song. While the app downloads songs itself, at most `maxDownloads` songs
-    /// are in progress in all, or two after recent trouble. In the careful states (Low Power Mode, a hot phone, data
-    /// saver, a YouTube block) a song being downloaded counts as one being found, so it stays one at a time.
+    /// Whether the import may start another song. While the app downloads songs itself, at most
+    /// `maxDownloads + lookaheadResolveBuffer` songs are in progress (or two after recent trouble).
+    /// In the careful states (Low Power Mode, a hot phone, data saver, a YouTube block) a song being
+    /// downloaded counts as one being found, so it stays one at a time.
     nonisolated static func mayStartAnotherSong(
         finding: Int,
         downloadingInApp: Int,
@@ -503,7 +505,7 @@ final class PlaylistImportManager {
         if limits.maxResolvers < maxConcurrentForegroundResolvers {
             inAppLimit = limits.maxResolvers
         } else {
-            inAppLimit = recentTrouble ? maxConcurrentForegroundResolvers : limits.maxDownloads
+            inAppLimit = recentTrouble ? 2 : (limits.maxDownloads + lookaheadResolveBuffer)
         }
         return finding + downloadingInApp < inAppLimit
     }
@@ -556,6 +558,8 @@ final class PlaylistImportManager {
         config.allowsExpensiveNetworkAccess = true
         config.allowsConstrainedNetworkAccess = true
         config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 300
 
         self.backgroundSession = URLSession(configuration: config, delegate: proxy, delegateQueue: nil)
 
@@ -842,6 +846,7 @@ final class PlaylistImportManager {
         lastDownloadProgressAtByTrackID.removeValue(forKey: trackID)
         downloadStageByTrackID.removeValue(forKey: trackID)
         activeDownloadProgressByTrackID.removeValue(forKey: trackID)
+        resolvedNamesByTrackID.removeValue(forKey: trackID)
         removePairedVideoURL(forTrackID: trackID)
     }
 
@@ -1276,8 +1281,11 @@ final class PlaylistImportManager {
         }
 
         // Background URLSession transfers are scheduled by iOS and can legitimately pause while the
-        // app is suspended, so stall detection only applies in the foreground.
-        if UIApplication.shared.applicationState == .active {
+        // app is suspended, so stall detection applies whenever the app is actively running (foreground,
+        // silent keep-alive, or active playback).
+        if UIApplication.shared.applicationState == .active
+            || ImportKeepAlive.shared.isRunning
+            || MediaManager.shared.isPlaying {
             for (trackID, task) in activeDownloadTasksByTrackID {
                 let last = lastDownloadProgressAtByTrackID[trackID] ?? now
                 guard now.timeIntervalSince(last) > Self.downloadStallTimeout else { continue }
@@ -1559,6 +1567,13 @@ final class PlaylistImportManager {
         }
 
         // Step 3: Resolve streams (fast InnerTube with reachability check -> Built-in Browser WKWebView fallback)
+        let downloadDecision = Self.effectiveDownloadFormat(
+            preferred: job.preferredFormat,
+            isOnCellular: NetworkStatus.shared.isOnCellular
+        )
+        let effectiveFormat = downloadDecision.format
+        let deferVideoUpgrade = downloadDecision.deferVideoUpgrade
+
         var resolvedResult: YouTubeResolvedResult?
         var apiErrorReason: String?
         var cookiesHeader = await BrowserYouTubeResolver.youtubeCookieHeader()
@@ -1572,7 +1587,8 @@ final class PlaylistImportManager {
                 cookiesHeader: cookiesHeader,
                 referer: watchURL.absoluteString,
                 visitorData: nil,
-                skipReachabilityProbe: false
+                skipReachabilityProbe: false,
+                preferAudio: effectiveFormat == .audioOnly
             )
             guard stillValid() else { return }
             apiErrorReason = resolvedResult?.errorReason
@@ -1672,17 +1688,14 @@ final class PlaylistImportManager {
                 playlistLabels: track.smallLabels ?? []
             )
         }
-        defer { namesTask?.cancel() }
-
-        let downloadDecision = Self.effectiveDownloadFormat(
-            preferred: job.preferredFormat,
-            isOnCellular: NetworkStatus.shared.isOnCellular
-        )
-        let effectiveFormat = downloadDecision.format
-        let deferVideoUpgrade = downloadDecision.deferVideoUpgrade
+        var ownedNamesTask = namesTask
+        defer { ownedNamesTask?.cancel() }
 
         var triedForegroundInAppDownload = false
-        if track.retryCount > 0 || UIApplication.shared.applicationState == .active {
+        if track.retryCount > 0
+            || UIApplication.shared.applicationState == .active
+            || ImportKeepAlive.shared.isRunning
+            || MediaManager.shared.isPlaying {
             triedForegroundInAppDownload = true
             beginInAppDownload(jobID: jobID, trackID: trackID)
             if let primaryCandidate = resolvedResult.streams.first {
@@ -1803,17 +1816,16 @@ final class PlaylistImportManager {
             return
         }
 
-        // iOS finishes this download even if the app is closed, so the name has to be known before it starts.
-        let names = await namesTask?.value ?? givenNames
-        guard stillValid() else { return }
+        // Enqueue immediately with `givenNames` so background URLSession starts without waiting on name lookup;
+        // apply the resolved names asynchronously once `namesTask` finishes.
         enqueueBackgroundDownload(
             jobID: jobID,
             track: track,
             videoID: resolvedVideoID,
-            resolvedTitle: names.title ?? rawTitleForImport,
-            resolvedArtist: names.artist ?? "",
-            resolvedUploader: names.uploader,
-            resolvedSmallLabels: names.releaseTags,
+            resolvedTitle: givenNames.title ?? rawTitleForImport,
+            resolvedArtist: givenNames.artist ?? "",
+            resolvedUploader: givenNames.uploader,
+            resolvedSmallLabels: givenNames.releaseTags,
             durationSeconds: resolvedResult.durationSeconds,
             primaryURL: picked.primaryURL,
             pairedAudioURL: picked.pairedAudioURL,
@@ -1822,6 +1834,49 @@ final class PlaylistImportManager {
             fileExtension: picked.fileExtension,
             usedBrowser: usedBrowser
         )
+        if let pendingNamesTask = ownedNamesTask {
+            ownedNamesTask = nil
+            Task { @MainActor [weak self] in
+                let resolvedNames = await pendingNamesTask.value
+                self?.applyResolvedNamesToBackgroundDownload(
+                    resolvedNames,
+                    trackID: trackID,
+                    fallbackTitle: rawTitleForImport
+                )
+            }
+        }
+    }
+
+    private func applyResolvedNamesToBackgroundDownload(
+        _ names: WebMediaDownloader.ImportNames,
+        trackID: UUID,
+        fallbackTitle: String
+    ) {
+        guard let task = activeDownloadTasksByTrackID[trackID] else { return }
+        resolvedNamesByTrackID[trackID] = names
+        guard let desc = task.taskDescription,
+              let data = desc.data(using: .utf8),
+              let old = try? JSONDecoder().decode(BackgroundDownloadTaskMetadata.self, from: data) else {
+            return
+        }
+        let updated = BackgroundDownloadTaskMetadata(
+            jobID: old.jobID,
+            trackID: old.trackID,
+            videoID: old.videoID,
+            title: names.title ?? fallbackTitle,
+            artist: names.artist ?? old.artist,
+            uploader: names.uploader ?? old.uploader,
+            smallLabels: names.releaseTags ?? old.smallLabels,
+            durationSeconds: old.durationSeconds,
+            fileExtension: old.fileExtension,
+            stage: old.stage,
+            pairedAudioStagingFileName: old.pairedAudioStagingFileName,
+            resolvedViaBrowser: old.resolvedViaBrowser
+        )
+        if let updatedData = try? JSONEncoder().encode(updated),
+           let updatedString = String(data: updatedData, encoding: .utf8) {
+            task.taskDescription = updatedString
+        }
     }
 
     private func selectBestStream(
@@ -2022,12 +2077,15 @@ final class PlaylistImportManager {
             if let paired = loadPairedVideoURL(forTrackID: metadata.trackID),
                let track = job.tracks.first(where: { $0.id == metadata.trackID }) {
                 removePairedVideoURL(forTrackID: metadata.trackID)
+                let resolvedNames = resolvedNamesByTrackID[metadata.trackID]
                 enqueueBackgroundDownload(
                     jobID: metadata.jobID,
                     track: track,
                     videoID: metadata.videoID,
-                    resolvedTitle: metadata.title,
-                    resolvedArtist: metadata.artist,
+                    resolvedTitle: resolvedNames?.title ?? metadata.title,
+                    resolvedArtist: resolvedNames?.artist ?? metadata.artist,
+                    resolvedUploader: resolvedNames?.uploader ?? metadata.uploader,
+                    resolvedSmallLabels: resolvedNames?.releaseTags ?? metadata.smallLabels,
                     durationSeconds: metadata.durationSeconds,
                     primaryURL: paired.url,
                     pairedAudioURL: nil,
@@ -2202,7 +2260,13 @@ final class PlaylistImportManager {
         metadata: BackgroundDownloadTaskMetadata,
         verifiedDuration: Double? = nil
     ) {
-        let baseTitle = metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedNames = resolvedNamesByTrackID.removeValue(forKey: metadata.trackID)
+        let effectiveTitle = resolvedNames?.title ?? metadata.title
+        let effectiveArtist = resolvedNames?.artist ?? metadata.artist
+        let effectiveUploader = resolvedNames?.uploader ?? metadata.uploader
+        let effectiveSmallLabels = resolvedNames?.releaseTags ?? metadata.smallLabels
+
+        let baseTitle = effectiveTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let preferredName = (baseTitle.isEmpty ? metadata.videoID : baseTitle) + ".\(ext)"
         let platform = sourcePlatform(forJobID: metadata.jobID)
         let isCatalog = Self.shouldAllowAlternateUploadFallback(for: platform)
@@ -2210,23 +2274,24 @@ final class PlaylistImportManager {
         let imported = MediaManager.shared.fastImportDownloadedFile(
             from: fileURL,
             preferredFileName: preferredName,
-            title: metadata.title,
-            artist: metadata.artist.isEmpty ? nil : metadata.artist,
-            uploaderName: metadata.uploader,
-            releaseTags: metadata.smallLabels,
+            title: effectiveTitle,
+            artist: effectiveArtist.isEmpty ? nil : effectiveArtist,
+            uploaderName: effectiveUploader,
+            releaseTags: effectiveSmallLabels,
             durationSeconds: (verifiedDuration ?? 0) > 0 ? verifiedDuration : metadata.durationSeconds,
             sourceVideoID: metadata.videoID,
             playlistID: jobs.first(where: { $0.id == metadata.jobID })?.targetPlaylistID,
             flushState: false,
-            isVerifiedCatalogMetadata: isCatalog
+            isVerifiedCatalogMetadata: isCatalog,
+            alreadyValidatedDuration: verifiedDuration
         )
 
         if let imported {
             recordImportedTrackSuccess(
                 imported: imported,
                 videoID: metadata.videoID,
-                title: metadata.title,
-                artist: metadata.artist.isEmpty ? nil : metadata.artist,
+                title: effectiveTitle,
+                artist: effectiveArtist.isEmpty ? nil : effectiveArtist,
                 jobID: metadata.jobID,
                 trackID: metadata.trackID,
                 usedBrowser: metadata.resolvedViaBrowser
@@ -2297,6 +2362,7 @@ final class PlaylistImportManager {
         activeDownloadProgressByTrackID.removeValue(forKey: metadata.trackID)
         lastDownloadProgressAtByTrackID.removeValue(forKey: metadata.trackID)
         downloadStageByTrackID.removeValue(forKey: metadata.trackID)
+        resolvedNamesByTrackID.removeValue(forKey: metadata.trackID)
 
         let reason: PlaylistImportFailureReason
         switch nsErr.code {
@@ -2323,6 +2389,7 @@ final class PlaylistImportManager {
         activeDownloadProgressByTrackID.removeValue(forKey: metadata.trackID)
         lastDownloadProgressAtByTrackID.removeValue(forKey: metadata.trackID)
         downloadStageByTrackID.removeValue(forKey: metadata.trackID)
+        resolvedNamesByTrackID.removeValue(forKey: metadata.trackID)
         if let audioName = metadata.pairedAudioStagingFileName,
            metadata.stage == .pairedVideo {
             try? FileManager.default.removeItem(at: Self.stagingDirectoryURL.appendingPathComponent(audioName))
@@ -2346,7 +2413,11 @@ final class PlaylistImportManager {
         }
     }
 
-    private func handleBackgroundSessionFinishedAllEvents() {
+    private func handleBackgroundSessionFinishedAllEvents() async {
+        // Run one pump enqueue cycle after all in-flight finish tasks have settled so newly freed
+        // slots schedule the next batch of downloads before iOS re-suspends the app.
+        ensurePumping()
+        await Task.yield()
         MediaManager.shared.flushBatchPlaylistImport(playlistID: nil, summary: nil, reloadLibrary: false)
         persistJobsNow()
         let handler = backgroundEventsCompletionHandler
@@ -2686,7 +2757,7 @@ final class PlaylistImportManager {
 
     private func savePairedVideoURL(_ url: URL, headers: [String: String], forTrackID id: UUID) {
         if let data = try? JSONEncoder().encode(PairedVideoRef(url: url, headers: headers)) {
-            try? data.write(to: pairedRefURL(forTrackID: id), options: [.atomic])
+            try? data.write(to: pairedRefURL(forTrackID: id), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
 
@@ -2834,7 +2905,7 @@ final class PlaylistImportManager {
         let targetURL = Self.jobsFileURL
         persistQueue.async {
             if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: targetURL, options: [.atomic])
+                try? data.write(to: targetURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             }
         }
     }
@@ -2845,7 +2916,7 @@ final class PlaylistImportManager {
         let targetURL = Self.jobsFileURL
         persistQueue.sync {
             if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: targetURL, options: [.atomic])
+                try? data.write(to: targetURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             }
         }
     }
@@ -2880,9 +2951,34 @@ final class PlaylistImportManager {
         private let lock = NSLock()
         private var cachedMetadataByTaskID: [Int: BackgroundDownloadTaskMetadata] = [:]
         private var lastProgressEmitAtByTaskID: [Int: TimeInterval] = [:]
+        private var pendingFinishTasks: [UUID: Task<Void, Never>] = [:]
 
         init(manager: PlaylistImportManager) {
             self.manager = manager
+        }
+
+        private func trackFinishTask(_ operation: @escaping @Sendable () async -> Void) {
+            let id = UUID()
+            lock.lock()
+            let task = Task { [weak self] in
+                defer { self?.finishTrackedTask(id) }
+                await operation()
+            }
+            pendingFinishTasks[id] = task
+            lock.unlock()
+        }
+
+        private func finishTrackedTask(_ id: UUID) {
+            lock.lock()
+            pendingFinishTasks.removeValue(forKey: id)
+            lock.unlock()
+        }
+
+        private func snapshotPendingFinishTasks() -> [Task<Void, Never>] {
+            lock.lock()
+            let tasks = Array(pendingFinishTasks.values)
+            lock.unlock()
+            return tasks
         }
 
         private func decodeMetadata(from task: URLSessionTask) -> BackgroundDownloadTaskMetadata? {
@@ -2965,12 +3061,15 @@ final class PlaylistImportManager {
                 try FileManager.default.moveItem(at: location, to: stagedURL)
                 MediaManager.ensureLockScreenReadableProtection(at: stagedURL)
             } catch {
-                Task { @MainActor [weak self] in
-                    self?.manager?.handleDownloadFailureOrRetry(
-                        metadata: meta,
-                        message: "Couldn't move downloaded file: \(error.localizedDescription)",
-                        reason: .saveFailed
-                    )
+                let errorDesc = error.localizedDescription
+                trackFinishTask { [weak self] in
+                    await MainActor.run {
+                        self?.manager?.handleDownloadFailureOrRetry(
+                            metadata: meta,
+                            message: "Couldn't move downloaded file: \(errorDesc)",
+                            reason: .saveFailed
+                        )
+                    }
                 }
                 return
             }
@@ -2978,7 +3077,7 @@ final class PlaylistImportManager {
             let httpStatus = (downloadTask.response as? HTTPURLResponse)?.statusCode
             let expectedLen = downloadTask.response?.expectedContentLength ?? -1
             let taskID = downloadTask.taskIdentifier
-            Task { @MainActor [weak self] in
+            trackFinishTask { [weak self] in
                 await self?.manager?.handleBackgroundDownloadFinished(
                     stagedFileURL: stagedURL,
                     metadata: meta,
@@ -2994,14 +3093,20 @@ final class PlaylistImportManager {
             let meta = decodeMetadata(from: task)
             clearCachedState(forTaskID: taskID)
             guard let error, let meta else { return }
-            Task(priority: .utility) { @MainActor [weak self] in
-                self?.manager?.handleBackgroundTaskError(metadata: meta, error: error, taskIdentifier: taskID)
+            trackFinishTask { [weak self] in
+                await MainActor.run {
+                    self?.manager?.handleBackgroundTaskError(metadata: meta, error: error, taskIdentifier: taskID)
+                }
             }
         }
 
         func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+            let inFlightTasks = snapshotPendingFinishTasks()
             Task { @MainActor [weak self] in
-                self?.manager?.handleBackgroundSessionFinishedAllEvents()
+                for task in inFlightTasks {
+                    await task.value
+                }
+                await self?.manager?.handleBackgroundSessionFinishedAllEvents()
             }
         }
     }

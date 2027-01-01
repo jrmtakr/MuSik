@@ -478,13 +478,22 @@ enum FFmpegMediaService {
     /// Returns the true length when a repair was made. The original is untouched unless the copy is proven complete.
     /// - Parameter maxFragmentedBytes: fragmented files above this size are left for a later background pass.
     @discardableResult
-    static func repairInflatedM4ADurationInPlace(url: URL, maxFragmentedBytes: Int64 = .max) -> Double? {
+    static func repairInflatedM4ADurationInPlace(
+        url: URL,
+        maxFragmentedBytes: Int64 = .max,
+        nonBlocking: Bool = false
+    ) -> Double? {
         guard url.isFileURL else { return nil }
         let ext = url.pathExtension.lowercased()
         guard ["m4a", "m4b"].contains(ext) else { return nil }
 
-        // The library pass and a tap on the same song can meet here; the second one waits and finds a healthy file.
+        // The library pass and a tap on the same song can meet here; the second one waits and finds a healthy file
+        // unless `nonBlocking` is true (so main-thread callers return immediately instead of blocking).
         repairCondition.lock()
+        if nonBlocking && pathsBeingRepaired.contains(url.path) {
+            repairCondition.unlock()
+            return nil
+        }
         while pathsBeingRepaired.contains(url.path) { repairCondition.wait() }
         pathsBeingRepaired.insert(url.path)
         repairCondition.unlock()

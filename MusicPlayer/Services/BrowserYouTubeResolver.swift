@@ -69,7 +69,6 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
     static func youtubeCookieHeader(forceRefresh: Bool = false, timeoutSeconds: Double = 1.0) async -> String? {
         if !forceRefresh,
            let cached = cachedCookieState,
-           YouTubeStreamResolver.hasSignedInCookies(cached.value),
            Date().timeIntervalSince(cached.fetchedAt) < 60 {
             return cached.value
         }
@@ -210,8 +209,18 @@ final class BrowserYouTubeResolver: NSObject, WKNavigationDelegate, WKScriptMess
             return nil
         }
 
+        // Skip WKWebView immediately while backgrounded/locked so frozen WebContent processes
+        // never stall for 11-12.5s holding the global serial lock.
+        if UIApplication.shared.applicationState == .background {
+            return nil
+        }
+
         guard await acquireLock(timeoutSeconds: priorityLockTimeout, highPriority: highPriority) else { return nil }
         defer { releaseLock() }
+
+        if UIApplication.shared.applicationState == .background {
+            return nil
+        }
 
         idleCleanupTask?.cancel()
         idleCleanupTask = nil

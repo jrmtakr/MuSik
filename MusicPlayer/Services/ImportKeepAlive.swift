@@ -32,46 +32,56 @@ final class ImportKeepAlive {
 
     /// When the user has a loaded/paused track in MuseJRM AND no other app is currently playing audio,
     /// keep `.playback` WITHOUT `.mixWithOthers` so iOS never evicts MuseJRM from Control Center.
-    /// Otherwise mix with other apps so silent keep-alive NEVER interrupts Spotify, YouTube, Instagram, or Siri.
+    /// Otherwise (or when `forceMixWithOthers` is true for silent keep-alive during a locked playlist import)
+    /// mix with other apps so silent keep-alive NEVER interrupts Spotify, YouTube, Instagram, or Siri,
+    /// and never flips Control Center to "playing" while a loaded track is paused.
     nonisolated static func audioSessionOptions(
         hasLoadedTrack: Bool,
-        isOtherAudioPlaying: Bool = false
+        isOtherAudioPlaying: Bool = false,
+        forceMixWithOthers: Bool = false
     ) -> AVAudioSession.CategoryOptions {
-        (hasLoadedTrack && !isOtherAudioPlaying) ? [] : [.mixWithOthers]
+        if forceMixWithOthers { return [.mixWithOthers] }
+        return (hasLoadedTrack && !isOtherAudioPlaying) ? [] : [.mixWithOthers]
     }
 
-    /// Silent keep-alive audio must NEVER run when a track is loaded and paused (unless a Jam is
-    /// actively loading the next synced song), because playing an `AVAudioPlayer` on a non-mixing
-    /// `.playback` session flips iOS Lock Screen / Control Center to the "playing" two-lines (`||`)
-    /// icon while the song is actually paused. When music is already playing, real audio keeps the app awake.
+    /// Silent keep-alive audio runs when nothing is loaded, when a Jam is waiting for the next synced song,
+    /// or when a playlist import has active background work while playback is paused (using `.mixWithOthers`
+    /// so iOS does not suspend the app after 30s when locked with paused music).
+    /// When music is already playing, real audio keeps the app awake.
     nonisolated static func shouldRunSilentKeepAlive(
         hasLoadedTrack: Bool,
         isPlaying: Bool,
-        isWaitingForJamSong: Bool
+        isWaitingForJamSong: Bool,
+        hasActivePlaylistImport: Bool = false
     ) -> Bool {
         if isWaitingForJamSong { return true }
         if isPlaying { return false }
+        if hasActivePlaylistImport { return true }
         if hasLoadedTrack { return false }
         return true
     }
 
     func start() {
         guard Self.isEnabled, player == nil else { return }
-        // Never spin up silent audio keep-alive while MuseJRM is playing, paused with a loaded track,
-        // interrupted by Siri/calls, recovering from a route/config change, or transitioning between tracks.
+        // Never spin up silent audio keep-alive while MuseJRM is playing, interrupted by Siri/calls,
+        // recovering from a route/config change, or transitioning between tracks.
         guard !MediaManager.shared.isPlaybackTransitioningOrInterrupted else { return }
+        let hasLoadedTrack = MediaManager.shared.currentItem != nil
+        let hasActivePlaylistImport = PlaylistImportManager.shared.hasActiveBackgroundWork
         guard Self.shouldRunSilentKeepAlive(
-            hasLoadedTrack: MediaManager.shared.currentItem != nil,
+            hasLoadedTrack: hasLoadedTrack,
             isPlaying: MediaManager.shared.isPlaying,
-            isWaitingForJamSong: PartyQueueService.shared.isWaitingForSong
+            isWaitingForJamSong: PartyQueueService.shared.isWaitingForSong,
+            hasActivePlaylistImport: hasActivePlaylistImport
         ) else {
             return
         }
         let session = AVAudioSession.sharedInstance()
         do {
             let options = Self.audioSessionOptions(
-                hasLoadedTrack: MediaManager.shared.currentItem != nil,
-                isOtherAudioPlaying: session.isOtherAudioPlaying
+                hasLoadedTrack: hasLoadedTrack,
+                isOtherAudioPlaying: session.isOtherAudioPlaying,
+                forceMixWithOthers: hasActivePlaylistImport && hasLoadedTrack
             )
             if session.category != .playback || session.mode != .default || session.categoryOptions != options {
                 try session.setCategory(.playback, mode: .default, options: options)
@@ -126,9 +136,11 @@ final class ImportKeepAlive {
         player.stop()
         self.player = nil
         // Restore the normal (non-mixing) music category ONLY when no other app is playing audio
-        // and MuseJRM isn't actively configuring/resuming its own playback session.
+        // and MuseJRM isn't actively playing or configuring/resuming its own playback session.
         let session = AVAudioSession.sharedInstance()
-        if !preservingPlaybackSession && !MediaManager.shared.isPlaybackTransitioningOrInterrupted {
+        if !preservingPlaybackSession
+            && !MediaManager.shared.isPlaying
+            && !MediaManager.shared.isPlaybackTransitioningOrInterrupted {
             if !session.isOtherAudioPlaying {
                 if session.category != .playback || session.mode != .default || !session.categoryOptions.isEmpty {
                     try? session.setCategory(.playback, mode: .default)
@@ -301,7 +313,8 @@ final class BackgroundWorkCoordinator {
         let allowSilentKeepAlive = ImportKeepAlive.shouldRunSilentKeepAlive(
             hasLoadedTrack: MediaManager.shared.currentItem != nil,
             isPlaying: MediaManager.shared.isPlaying,
-            isWaitingForJamSong: PartyQueueService.shared.isWaitingForSong
+            isWaitingForJamSong: PartyQueueService.shared.isWaitingForSong,
+            hasActivePlaylistImport: PlaylistImportManager.shared.hasActiveBackgroundWork
         )
         if allowSilentKeepAlive && !MediaManager.shared.isPlaybackTransitioningOrInterrupted {
             ImportKeepAlive.shared.start()
@@ -351,6 +364,14 @@ final class BackgroundWorkCoordinator {
             }
         }
         SongIdentificationService.shared.resumePendingIfNeeded()
+        // Skip Whisper warm-up while a playlist import is actively running in the background so CPU/RAM
+        // and thermal headroom stay dedicated to downloads.
+        guard !PlaylistImportManager.shared.hasActiveBackgroundWork else {
+            if !hasActiveCacheOrAnalysis {
+                completeBGProcessingTaskIfIdle()
+            }
+            return
+        }
         // Use background time iOS grants (often while charging) to finish setting up the speech model.
         // Also moves the model onto the Neural Engine if it's still on a slower chip.
         isWarmingSpeechModelInBG = true
