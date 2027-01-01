@@ -860,10 +860,20 @@ struct PlayDiscoverQueueIntent: AudioPlaybackIntent {
         let dialog: String = await SiriPlaybackStarter.shared.run {
             let deadline = Date().addingTimeInterval(PlaySongIntent.siriAnswerSeconds)
             let outcome = DiscoverOutcome()
-            let seed = MediaManager.shared.currentItem
+            let mm = MediaManager.shared
+            if mm.items.isEmpty {
+                mm.loadLocalFiles()
+            }
+            var seed = mm.currentItem
+            if seed == nil && DiscoverQueueService.shared.seedKey.isEmpty,
+               let fallbackSeed = mm.recentItems.first ?? mm.items.first {
+                DiscoverQueueService.shared.refreshIfNeeded(for: fallbackSeed, force: true)
+                seed = fallbackSeed
+            }
+            let effectiveSeed = seed
             SiriPlaybackStarter.shared.search {
                 let ok = await DiscoverQueueService.shared.playNextAutoDiscover(
-                    after: seed,
+                    after: effectiveSeed,
                     forceAdvance: true,
                     allowDuringInterruption: true
                 )
@@ -954,29 +964,157 @@ struct SkipTrackIntent: AudioPlaybackIntent {
     private final class SkipOutcome {
         var done = false
         var title: String?
+        var errorDialog: String?
         nonisolated init() {}
+    }
+
+    private static let pendingRemotePrefix = "__remote__/https://music.youtube.com/pending/"
+
+    @MainActor
+    private static func waitForSkipOutcome(
+        _ outcome: SkipOutcome,
+        deadline: Date,
+        inProgressFallback: String,
+        emptyFallback: String = "Nothing is currently queued."
+    ) async -> String {
+        while Date() < deadline {
+            if outcome.done {
+                if let errorDialog = outcome.errorDialog {
+                    return errorDialog
+                }
+                if let title = outcome.title {
+                    return "Now playing \(title)."
+                }
+                return emptyFallback
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return inProgressFallback
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let dialog: String = await SiriPlaybackStarter.shared.run {
             let mm = MediaManager.shared
+            let inProgressDialog = direction == .next
+                ? "Skipping to the next song."
+                : "Going back to the previous song."
+
+            // 1. Jam playback: check guest permissions & empty queue explicitly, and resolve async FIFO skips via search().
+            if mm.isPlayingJam {
+                let partyService = PartyQueueService.shared
+                guard let partyID = partyService.activePartyID,
+                      let party = partyService.activeJamSession else {
+                    return "The Jam has ended."
+                }
+                guard partyService.canControlPlayback(in: partyID) else {
+                    return "Only the Jam host can skip tracks right now."
+                }
+                if direction == .previous {
+                    await partyService.seekJam(to: 0, in: partyID)
+                    if let title = mm.currentItem?.displayTitle {
+                        return "Restarting \(title)."
+                    }
+                    return "Restarting track."
+                }
+                guard !party.upNext.isEmpty else {
+                    return "The Jam queue is empty."
+                }
+                let nextQueuedTitle = party.upNext.first?.title
+                let deadline = Date().addingTimeInterval(PlaySongIntent.siriAnswerSeconds)
+                let outcome = SkipOutcome()
+                SiriPlaybackStarter.shared.search {
+                    let started = await partyService.startOrAdvanceFIFOPlayback(
+                        in: partyID,
+                        downloader: WebMediaDownloader.shared
+                    )
+                    guard !Task.isCancelled else { return }
+                    if started {
+                        outcome.title = MediaManager.shared.currentItem?.displayTitle
+                            ?? partyService.activeJamSession?.nowPlayingEntry?.title
+                            ?? nextQueuedTitle
+                    } else {
+                        outcome.errorDialog = "Couldn't skip to the next Jam song right now."
+                    }
+                    outcome.done = true
+                }
+                return await Self.waitForSkipOutcome(
+                    outcome,
+                    deadline: deadline,
+                    inProgressFallback: inProgressDialog,
+                    emptyFallback: "The Jam queue is empty."
+                )
+            }
+
+            // 2. Queued remote track at head of active queue (manualQueuePaths in Discover/external mode, upNextPaths in personal mode).
+            let inDiscoverOrExternalMode = DiscoverQueueService.shared.isPlayingFromDiscoverQueue
+                || mm.externalQueueNextHandler != nil
+            let nextQueuedPath = inDiscoverOrExternalMode
+                ? mm.manualQueuePaths.first
+                : mm.upNextPaths.first
+            if direction == .next,
+               nextQueuedPath?.hasPrefix(MediaManager.queuedRemotePathPrefix) == true {
+                let deadline = Date().addingTimeInterval(PlaySongIntent.siriAnswerSeconds)
+                let outcome = SkipOutcome()
+                SiriPlaybackStarter.shared.search {
+                    MediaManager.shared.playNext()
+                    let resolveDeadline = Date().addingTimeInterval(25)
+                    while Date() < resolveDeadline, !Task.isCancelled, !MediaManager.shared.isUserPaused {
+                        let isPending = MediaManager.shared.currentItem?.relativePath.hasPrefix(Self.pendingRemotePrefix) == true
+                        if !isPending { break }
+                        try? await Task.sleep(nanoseconds: 150_000_000)
+                    }
+                    guard !Task.isCancelled else { return }
+                    outcome.title = MediaManager.shared.currentItem?.displayTitle
+                    outcome.done = true
+                }
+                return await Self.waitForSkipOutcome(
+                    outcome,
+                    deadline: deadline,
+                    inProgressFallback: inProgressDialog
+                )
+            }
+
+            // 3. Discover Queue active OR async Discover rollover (shouldAutoContinueWithDiscover / single-track / end-of-queue).
+            let shouldFallbackSingleTrack = MediaManager.shouldFallbackToDiscoverForSingleTrackQueue(
+                activeQueueCount: mm.activeQueue.count,
+                hasQueuedUpNext: !mm.upNextPaths.isEmpty,
+                repeatMode: mm.repeatMode,
+                isVideo: mm.currentItem?.isVideo ?? false
+            )
+            let isAtEndOfLinearQueueToDiscover = !mm.isShuffleEnabled
+                && mm.repeatMode == .off
+                && !(mm.currentItem?.isVideo ?? false)
+                && DiscoverQueueService.isAutoPlayEnabledSync
+                && mm.activeQueue.count > 1
+                && mm.activeQueue.last?.relativePath == mm.currentItem?.relativePath
+            let isDiscoverRolloverNext = direction == .next
+                && mm.externalQueueNextHandler == nil
+                && mm.upNextPaths.isEmpty
+                && (mm.shouldAutoContinueWithDiscover || shouldFallbackSingleTrack || isAtEndOfLinearQueueToDiscover)
             let isDiscoverNext = direction == .next
-                && !mm.isPlayingJam
                 && mm.manualQueuePaths.isEmpty
                 && DiscoverQueueService.shared.isPlayingFromDiscoverQueue
             let isDiscoverPrevious = direction == .previous
                 && mm.currentTime <= 3
-                && !mm.isPlayingJam
                 && DiscoverQueueService.shared.isPlayingFromDiscoverQueue
 
-            if isDiscoverNext || isDiscoverPrevious {
+            if isDiscoverNext || isDiscoverRolloverNext || isDiscoverPrevious {
                 let deadline = Date().addingTimeInterval(PlaySongIntent.siriAnswerSeconds)
                 let outcome = SkipOutcome()
-                let seed = mm.currentItem
+                var seed = mm.currentItem
+                if seed == nil && DiscoverQueueService.shared.seedKey.isEmpty {
+                    if mm.items.isEmpty { mm.loadLocalFiles() }
+                    if let fallbackSeed = mm.recentItems.first ?? mm.items.first {
+                        DiscoverQueueService.shared.refreshIfNeeded(for: fallbackSeed, force: true)
+                        seed = fallbackSeed
+                    }
+                }
+                let effectiveSeed = seed
+                let advanceDiscover = isDiscoverNext || isDiscoverRolloverNext
                 SiriPlaybackStarter.shared.search {
-                    if isDiscoverNext {
+                    if advanceDiscover {
                         let started = await DiscoverQueueService.shared.playNextAutoDiscover(
-                            after: seed,
+                            after: effectiveSeed,
                             forceAdvance: true,
                             allowDuringInterruption: true
                         )
@@ -996,18 +1134,61 @@ struct SkipTrackIntent: AudioPlaybackIntent {
                     outcome.title = MediaManager.shared.currentItem?.displayTitle
                     outcome.done = true
                 }
-                while Date() < deadline {
-                    if outcome.done {
-                        if let title = outcome.title {
-                            return "Now playing \(title)."
-                        }
-                        return "Nothing is currently queued."
-                    }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                }
-                return isDiscoverNext ? "Skipping to the next song." : "Going back to the previous song."
+                return await Self.waitForSkipOutcome(
+                    outcome,
+                    deadline: deadline,
+                    inProgressFallback: inProgressDialog
+                )
             }
 
+            // 4. Group Playlist async skip (externalQueueNextHandler / PreviousHandler backed by GroupPlaylistService).
+            let isGroupNext = direction == .next
+                && mm.manualQueuePaths.isEmpty
+                && mm.externalQueueNextHandler != nil
+                && GroupPlaylistService.shared.activeGroupID != nil
+            let isGroupPrevious = direction == .previous
+                && mm.currentTime <= 3
+                && mm.externalQueuePreviousHandler != nil
+                && GroupPlaylistService.shared.activeGroupID != nil
+            if isGroupNext || isGroupPrevious {
+                let deadline = Date().addingTimeInterval(PlaySongIntent.siriAnswerSeconds)
+                let outcome = SkipOutcome()
+                let skipDirection = direction
+                SiriPlaybackStarter.shared.search {
+                    let genBefore = MediaManager.shared.playbackIntentGeneration
+                    switch skipDirection {
+                    case .next:
+                        MediaManager.shared.playNext()
+                    case .previous:
+                        MediaManager.shared.playPrevious()
+                    }
+                    let resolveDeadline = Date().addingTimeInterval(25)
+                    let settleDeadline = Date().addingTimeInterval(1.0)
+                    var sawResolving = false
+                    while Date() < resolveDeadline, !Task.isCancelled, !MediaManager.shared.isUserPaused {
+                        let resolving = GroupPlaylistService.shared.resolvingTrackID != nil
+                            || MediaManager.shared.currentItem?.relativePath.hasPrefix(Self.pendingRemotePrefix) == true
+                        if resolving { sawResolving = true }
+                        if MediaManager.shared.playbackIntentGeneration != genBefore && !resolving {
+                            break
+                        }
+                        if !resolving && (sawResolving || Date() >= settleDeadline) {
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    guard !Task.isCancelled else { return }
+                    outcome.title = MediaManager.shared.currentItem?.displayTitle
+                    outcome.done = true
+                }
+                return await Self.waitForSkipOutcome(
+                    outcome,
+                    deadline: deadline,
+                    inProgressFallback: inProgressDialog
+                )
+            }
+
+            // 5. Synchronous local / offline queue skip (or previous > 3s restart).
             switch direction {
             case .next:
                 mm.playNext()

@@ -655,13 +655,18 @@ final class EqualizerAudioPlayer {
         scheduleGeneration &+= 1
         stopProgressTimer()
         abortCrossfade()
+        removeAudioCaptureTap()
         deckA.stop()
         deckB.stop()
         deckA.volume = 1.0
         deckB.volume = 1.0
-        if engine.isRunning {
-            engine.pause()
-        }
+        // Fully stop and reset the audio engine on teardown so switching away to remote AVPlayer
+        // or FFmpeg never leaves a stale paused HAL graph fighting the session in background.
+        engine.stop()
+        engine.reset()
+        deckAFormat = nil
+        deckBFormat = nil
+        needsGraphRebuild = true
         currentFile = nil
         isPlaying = false
         currentTime = 0

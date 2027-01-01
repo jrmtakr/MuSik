@@ -17,6 +17,8 @@ final class SiriPlaybackStarter {
     nonisolated static let bufferingGraceSeconds: TimeInterval = 60
     /// Tries without mixing first: sound that mixes has no lock screen controls.
     nonisolated static let triesBeforeMixing = 3
+    /// Grace period to wait for AVAudioSession's `.ended` interruption notification once other audio stops.
+    nonisolated static let stuckInterruptionGraceSeconds: TimeInterval = 1.5
 
     private let voice = AVSpeechSynthesizer()
     private var silence: AVAudioPlayer?
@@ -24,6 +26,7 @@ final class SiriPlaybackStarter {
     private var searchTask: Task<Void, Never>?
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var request = 0
+    private var isAwaitingSiriDialog = false
 
     private init() {}
 
@@ -39,22 +42,36 @@ final class SiriPlaybackStarter {
         MediaManager.shared.recordSiriStartAttempt()
         beginBackgroundTask()
 
+        isAwaitingSiriDialog = true
         let result = await command()
+        if current == request {
+            isAwaitingSiriDialog = false
+        }
         guard current == request else { return result }
-        let postCommandGeneration: UInt64? = searchTask == nil ? MediaManager.shared.playbackIntentGeneration : nil
+        let postCommandWasDiscover = DiscoverQueueService.shared.isPlayingFromDiscoverQueue
+        var postCommandGeneration: UInt64? = searchTask == nil ? MediaManager.shared.playbackIntentGeneration : nil
         var heardDuringRun = false
         if searchTask == nil, MediaManager.shared.playbackIntentGeneration != songsStartedBefore {
             heardDuringRun = await Self.waitUntilHeard(until: Date().addingTimeInterval(1.5))
         }
         guard current == request else { return result }
-        if let postCommandGeneration, MediaManager.shared.playbackIntentGeneration != postCommandGeneration {
-            finish()
-            return result
+        if let gen = postCommandGeneration, MediaManager.shared.playbackIntentGeneration != gen {
+            // An internal Discover failure auto-advance before first audio is not a user override.
+            if !heardDuringRun,
+               postCommandWasDiscover,
+               DiscoverQueueService.shared.isPlayingFromDiscoverQueue,
+               !MediaManager.shared.isUserPaused {
+                postCommandGeneration = MediaManager.shared.playbackIntentGeneration
+            } else {
+                finish()
+                return result
+            }
         }
         watchTask = Task { [weak self] in
             await self?.keepTrying(
                 songsStartedBefore: songsStartedBefore,
                 postStartGeneration: postCommandGeneration,
+                postStartWasDiscover: postCommandWasDiscover,
                 alreadyHeard: heardDuringRun
             )
             guard let self, self.request == current, !Task.isCancelled else { return }
@@ -66,7 +83,11 @@ final class SiriPlaybackStarter {
     /// Finding a song that outlives Siri's answer. A newer Siri request cancels it.
     func search(_ work: @escaping @MainActor () async -> Void) {
         searchTask?.cancel()
-        stayAwake()
+        // Defer silent `.mixWithOthers` activation until after Siri's dialog returns (unless background time is nearly
+        // exhausted) to avoid disrupting active Siri + Apple Maps navigation sessions.
+        if !isAwaitingSiriDialog || UIApplication.shared.backgroundTimeRemaining < 10 {
+            stayAwake()
+        }
         searchTask = Task {
             await work()
             if !Task.isCancelled {
@@ -130,6 +151,7 @@ final class SiriPlaybackStarter {
     private func keepTrying(
         songsStartedBefore: UInt64,
         postStartGeneration: UInt64? = nil,
+        postStartWasDiscover: Bool = false,
         alreadyHeard: Bool = false
     ) async {
         let manager = MediaManager.shared
@@ -141,11 +163,15 @@ final class SiriPlaybackStarter {
         var tries = 0
         var last = manager.soundPosition
         var expectedGeneration = postStartGeneration
+        var expectedGenerationWasDiscover = postStartGeneration != nil ? postStartWasDiscover : false
+        var interruptedSpeakerFreeSince: Date?
         while Date() < min(deadline, giveUp) {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
             if searchTask != nil {
                 expectedGeneration = nil
+                expectedGenerationWasDiscover = false
+                interruptedSpeakerFreeSince = nil
                 loadWindowStart = Date()
                 deadline = loadWindowStart.addingTimeInterval(Self.retrySeconds)
                 last = manager.soundPosition
@@ -154,10 +180,26 @@ final class SiriPlaybackStarter {
             }
             let currentGen = manager.playbackIntentGeneration
             if let expectedGen = expectedGeneration {
-                // Any track change (foreground, background, lock screen, CarPlay, AirPods) stops keepTrying immediately.
-                if currentGen != expectedGen { return }
+                // Any track change (foreground, background, lock screen, CarPlay, AirPods) stops keepTrying immediately,
+                // EXCEPT internal Discover failure auto-advances while still waiting for first audio.
+                if currentGen != expectedGen {
+                    let isInternalDiscoverAdvance = !everHeard
+                        && expectedGenerationWasDiscover
+                        && DiscoverQueueService.shared.isPlayingFromDiscoverQueue
+                        && !manager.isUserPaused
+                    if isInternalDiscoverAdvance {
+                        expectedGeneration = currentGen
+                        loadWindowStart = Date()
+                        deadline = min(loadWindowStart.addingTimeInterval(Self.retrySeconds), giveUp)
+                        tries = 0
+                        interruptedSpeakerFreeSince = nil
+                    } else {
+                        return
+                    }
+                }
             } else {
                 expectedGeneration = currentGen
+                expectedGenerationWasDiscover = DiscoverQueueService.shared.isPlayingFromDiscoverQueue
             }
             let startedASong = currentGen != songsStartedBefore
             guard Self.shouldBePlaying(
@@ -166,6 +208,12 @@ final class SiriPlaybackStarter {
                 userDidPause: manager.isUserPaused,
                 isStillSearching: false
             ) else { return }
+
+            // While Discover is internally resolving a failure replacement before first audio, wait instead of retrying.
+            if !everHeard && expectedGenerationWasDiscover && DiscoverQueueService.shared.isResolvingPlayback {
+                interruptedSpeakerFreeSince = nil
+                continue
+            }
 
             // If the requested track is actively loading/buffering and hasn't failed, extend wait up to ~60s.
             let isActivelyBuffering = manager.currentItem != nil
@@ -183,6 +231,7 @@ final class SiriPlaybackStarter {
             if Self.isMoving(from: last, to: now) {
                 secondsHeard += 1
                 everHeard = true
+                interruptedSpeakerFreeSince = nil
                 stopSilence()
                 // Siri can still cut in when it speaks its answer, so make sure the song lasts.
                 if secondsHeard >= 3 { return }
@@ -193,11 +242,26 @@ final class SiriPlaybackStarter {
             }
             secondsHeard = 0
             // Yield while Siri/system interruption is active or MediaManager's own interruption resume loop is running.
+            // If Siri's card dismissed without posting `.ended`, `isAudioInterrupted` can stay stuck while
+            // `isOtherAudioPlaying` is false — allow retry after a ~1.5s grace period once the speaker is free.
+            let otherAudioPlaying = AVAudioSession.sharedInstance().isOtherAudioPlaying
+            let interruptionClearedOrStuck: Bool
+            if !manager.isAudioInterrupted {
+                interruptedSpeakerFreeSince = nil
+                interruptionClearedOrStuck = true
+            } else if !otherAudioPlaying {
+                let freeSince = interruptedSpeakerFreeSince ?? Date()
+                interruptedSpeakerFreeSince = freeSince
+                interruptionClearedOrStuck = Date().timeIntervalSince(freeSince) >= Self.stuckInterruptionGraceSeconds
+            } else {
+                interruptedSpeakerFreeSince = nil
+                interruptionClearedOrStuck = false
+            }
             guard startedASong,
-                  !manager.isAudioInterrupted,
+                  interruptionClearedOrStuck,
                   !manager.hasActiveInterruptionResumeTask,
                   manager.needsPlaybackRetry,
-                  !AVAudioSession.sharedInstance().isOtherAudioPlaying else { continue }
+                  !otherAudioPlaying else { continue }
             manager.recordSiriStartAttempt()
             tries += 1
             let started = manager.retrySiriStart(mayMix: tries > Self.triesBeforeMixing)

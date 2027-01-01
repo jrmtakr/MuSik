@@ -245,6 +245,9 @@ final class LocalMediaCacheProxy {
     @ObservationIgnored private var consecutiveRestartAttempts = 0
     @ObservationIgnored private var pendingRestartTask: Task<Void, Never>?
     @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
+    @ObservationIgnored private var foregroundObserver: NSObjectProtocol?
+    @ObservationIgnored private var networkPathObserver: NSObjectProtocol?
+    @ObservationIgnored private var readyContinuations: [UUID: CheckedContinuation<UInt16?, Never>] = [:]
     private nonisolated static let runtimeState = ProxyRuntimeState()
     private nonisolated static let upstreamRelay = ProxyUpstreamRelay()
     private nonisolated static let diskCacheCapBytes: Int64 = 180 * 1024 * 1024
@@ -453,7 +456,72 @@ final class LocalMediaCacheProxy {
         ) { _ in
             Self.dropOpenings()
         }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.consecutiveRestartAttempts = 0
+                if self.port == nil {
+                    self.start()
+                }
+            }
+        }
+        networkPathObserver = NotificationCenter.default.addObserver(
+            forName: NetworkStatus.pathDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Self.dropOpenings()
+        }
         refreshCacheSize()
+    }
+
+    private func resumeReadyContinuations(with port: UInt16?) {
+        guard !readyContinuations.isEmpty else { return }
+        let pending = readyContinuations
+        readyContinuations.removeAll()
+        for continuation in pending.values {
+            continuation.resume(returning: port)
+        }
+    }
+
+    func ensureStarted(timeoutMs: Int = 500) async -> UInt16? {
+        if let activePort = Self.currentPort ?? port {
+            return activePort
+        }
+        start()
+        if let activePort = Self.currentPort ?? port {
+            return activePort
+        }
+        guard timeoutMs > 0 else { return nil }
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if let activePort = Self.currentPort ?? self.port {
+                    continuation.resume(returning: activePort)
+                    return
+                }
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.readyContinuations[waiterID] = continuation
+                let timeoutNs = UInt64(timeoutMs) * 1_000_000
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNs)
+                    guard let self, let pending = self.readyContinuations.removeValue(forKey: waiterID) else { return }
+                    pending.resume(returning: Self.currentPort ?? self.port)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let pending = self.readyContinuations.removeValue(forKey: waiterID) else { return }
+                pending.resume(returning: Self.currentPort ?? self.port)
+            }
+        }
     }
 
     private static func makeLoopbackListener(preferredPort: UInt16?) throws -> NWListener {
@@ -472,6 +540,13 @@ final class LocalMediaCacheProxy {
     }
 
     func start() {
+        startListener(resetRestartAttempts: true)
+    }
+
+    private func startListener(resetRestartAttempts: Bool) {
+        if resetRestartAttempts {
+            consecutiveRestartAttempts = 0
+        }
         // If an existing listener is wedged in `.waiting` (port == nil) after background suspension, tear it down first.
         if let existing = listener, port == nil {
             switch existing.state {
@@ -501,6 +576,7 @@ final class LocalMediaCacheProxy {
                             self.port = actualPort
                             self.lastBoundPort = actualPort
                             self.consecutiveRestartAttempts = 0
+                            self.resumeReadyContinuations(with: actualPort)
                         }
                     }
                 case .waiting:
@@ -518,6 +594,7 @@ final class LocalMediaCacheProxy {
                             self.listener = nil
                             self.port = nil
                             if case .failed = state {
+                                self.lastBoundPort = nil
                                 self.scheduleRestartIfNeeded()
                             }
                         }
@@ -534,7 +611,7 @@ final class LocalMediaCacheProxy {
     }
 
     private func scheduleRestartIfNeeded() {
-        guard MediaManager.shared.hasActiveOrInterruptedPlayback else { return }
+        guard MediaManager.shared.isPlaybackTransitioningOrInterrupted else { return }
         guard consecutiveRestartAttempts < 3 else { return }
         consecutiveRestartAttempts += 1
         pendingRestartTask?.cancel()
@@ -545,7 +622,7 @@ final class LocalMediaCacheProxy {
             self.listener?.cancel()
             self.listener = nil
             self.port = nil
-            self.start()
+            self.startListener(resetRestartAttempts: false)
         }
     }
 
@@ -1373,12 +1450,19 @@ private final class ProxyStreamContext: @unchecked Sendable {
                 let expectedStart = self.expectedContinuationStart
                 let expectedEnd = self.expectedContinuationEnd
                 let expectedTotal = self.openingTotalLength
-                let validContinuation = httpResp.statusCode == 206
-                    && expectedStart != nil
-                    && cr?.start == expectedStart
-                    && expectedEnd != nil
-                    && cr?.end == expectedEnd
-                    && (expectedTotal == nil || cr?.total == expectedTotal)
+                let validContinuation: Bool
+                if httpResp.statusCode == 206,
+                   let cr,
+                   let expectedStart,
+                   let expectedEnd,
+                   cr.start == expectedStart,
+                   cr.end >= cr.start,
+                   cr.end <= expectedEnd,
+                   (expectedTotal == nil || cr.total == expectedTotal) {
+                    validContinuation = true
+                } else {
+                    validContinuation = false
+                }
                 let respMime = httpResp.mimeType ?? self.mime
                 if !validContinuation || LocalMediaCacheProxy.isBlockedCacheMIME(respMime) || httpResp.statusCode >= 400 {
                     self.aborted = true
@@ -1391,9 +1475,19 @@ private final class ProxyStreamContext: @unchecked Sendable {
                     return .cancel
                 }
                 LocalMediaCacheProxy.clearUpstreamFailure(for: self.targetURL)
-                self.upstreamExpectedLength = httpResp.expectedContentLength >= 0
-                    ? httpResp.expectedContentLength
-                    : (cr.map { $0.end - $0.start + 1 } ?? -1)
+                if let cr, let expectedEnd, cr.end < expectedEnd {
+                    self.expectedContinuationEnd = cr.end
+                    self.discardTempCache()
+                    let chunkLength = cr.end - cr.start + 1
+                    self.upstreamExpectedLength = httpResp.expectedContentLength >= 0
+                        ? min(httpResp.expectedContentLength, chunkLength)
+                        : chunkLength
+                    self.expectedLength = self.upstreamExpectedLength
+                } else {
+                    self.upstreamExpectedLength = httpResp.expectedContentLength >= 0
+                        ? httpResp.expectedContentLength
+                        : (cr.map { $0.end - $0.start + 1 } ?? -1)
+                }
                 return .allow
             }
             // If the client requested `Range: bytes=N-` (N > 0) and upstream ignored Range by returning 200 OK from byte 0,

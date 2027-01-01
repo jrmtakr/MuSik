@@ -45,7 +45,7 @@ final class NowPlayingManager {
         commandCenter.nextTrackCommand.isEnabled = true
         commandCenter.nextTrackCommand.addTarget { _ in
             guard MediaManager.shared.currentItem != nil else { return .noActionableNowPlayingItem }
-            DispatchQueue.main.async { onNext() }
+            runOnMainNow(onNext)
             return .success
         }
 
@@ -53,7 +53,7 @@ final class NowPlayingManager {
         commandCenter.previousTrackCommand.isEnabled = true
         commandCenter.previousTrackCommand.addTarget { _ in
             guard MediaManager.shared.currentItem != nil else { return .noActionableNowPlayingItem }
-            DispatchQueue.main.async { onPrev() }
+            runOnMainNow(onPrev)
             return .success
         }
 
@@ -61,7 +61,13 @@ final class NowPlayingManager {
         if let onTogglePlayPause {
             commandCenter.togglePlayPauseCommand.isEnabled = true
             commandCenter.togglePlayPauseCommand.addTarget { _ in
-                guard MediaManager.shared.currentItem != nil else { return .noActionableNowPlayingItem }
+                if MediaManager.shared.currentItem == nil {
+                    guard MediaManager.shared.isAutoPlayOnBluetoothEnabled else {
+                        return .noActionableNowPlayingItem
+                    }
+                    runOnMainNow(onPlay)
+                    return .success
+                }
                 runOnMainNow(onTogglePlayPause)
                 return .success
             }

@@ -1392,7 +1392,7 @@ final class TrendingArtistsService {
     ) async -> Bool {
         let requestKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))|\(isVideo)|\(exactUpload?.id ?? "")"
         // Ignore duplicate rapid taps on the exact same song while it is already resolving/starting.
-        if activePlayRequestKey == requestKey {
+        if !fromDiscoverQueue && activePlayRequestKey == requestKey {
             return true
         }
         activePlayRequestGeneration &+= 1
@@ -1454,7 +1454,8 @@ final class TrendingArtistsService {
             )
         }
         // If another song was tapped, or playback intent changed / user paused / audio interrupted while resolving, abort cleanly.
-        guard activePlayRequestGeneration == myGeneration,
+        guard !Task.isCancelled,
+              activePlayRequestGeneration == myGeneration,
               MediaManager.shared.playbackIntentGeneration == initialPlaybackGen,
               !MediaManager.shared.isUserPaused,
               (allowDuringInterruption || !MediaManager.shared.isAudioSessionInterrupted) else {

@@ -398,14 +398,14 @@ enum YouTubeStreamResolver {
         apiWarmupController.ensureStarted()
         guard let videoID = extractVideoID(from: url) else { return nil }
         let hasCookies = hasSignedInCookies(cookiesHeader)
-        let pathGen = NetworkStatus.shared.pathGeneration
+        let startPathGen = NetworkStatus.shared.pathGeneration
         if bypassCache || preferAlternateClients {
             await resolvedStreamCache.invalidate(videoID: videoID)
         } else if !skipReachabilityProbe,
                   let cached = await resolvedStreamCache.get(
                       videoID: videoID,
                       hasCookies: hasCookies,
-                      pathGen: pathGen,
+                      pathGen: startPathGen,
                       interactiveFast: interactiveFast,
                       preferAudio: preferAudio
                   ) {
@@ -443,11 +443,12 @@ enum YouTubeStreamResolver {
                     group.cancelAll()
                     // Cache interactiveFast results under their dedicated `videoID|audio|fast` key (never polluting
                     // the probed download cache) with TTL tied to URL `expire - 300s`.
-                    if let res, !res.streams.isEmpty, !skipReachabilityProbe {
+                    let storePathGen = NetworkStatus.shared.pathGeneration
+                    if let res, !res.streams.isEmpty, !skipReachabilityProbe, storePathGen == startPathGen {
                         await resolvedStreamCache.store(
                             res,
                             hasCookies: hasCookies,
-                            pathGen: pathGen,
+                            pathGen: storePathGen,
                             interactiveFast: interactiveFast,
                             preferAudio: preferAudio
                         )

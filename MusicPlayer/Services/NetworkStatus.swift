@@ -8,33 +8,49 @@ final class NetworkStatus: @unchecked Sendable {
     static let didChangeNotification = Notification.Name("musejrm.networkStatusDidChange")
     static let pathDidChangeNotification = Notification.Name("musejrm.networkPathDidChange")
 
+    private static let trackedInterfaceTypes: [NWInterface.InterfaceType] = [
+        .wifi, .cellular, .wiredEthernet, .other
+    ]
+
     private let monitor = NWPathMonitor()
     private let lock = NSLock()
     private var metered = false
     private var constrained = false
     private var satisfied = true
+    private var hasReceivedInitialPath = false
+    private var activeInterfaceTypes: [NWInterface.InterfaceType] = []
     private var generation: UInt64 = 0
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             self.lock.lock()
+            let hadPriorPath = self.hasReceivedInitialPath
             let wasWiFi = self.satisfied && !self.metered && !self.constrained
             let wasSatisfied = self.satisfied
-            let hadPriorPath = self.generation > 0
+            let previousInterfaceTypes = self.activeInterfaceTypes
+            self.hasReceivedInitialPath = true
             self.satisfied = (path.status == .satisfied)
             self.metered = path.isExpensive || path.isConstrained
             self.constrained = path.isConstrained
             let isNowWiFi = self.satisfied && !self.metered && !self.constrained
-            self.generation &+= 1
             let isNowSatisfied = self.satisfied
+            let currentInterfaceTypes = Self.trackedInterfaceTypes.filter { path.usesInterfaceType($0) }
+            self.activeInterfaceTypes = currentInterfaceTypes
+            let interfaceTypesChanged = hadPriorPath && currentInterfaceTypes != previousInterfaceTypes
+            let effectivePathChanged = hadPriorPath && (
+                isNowWiFi != wasWiFi || isNowSatisfied != wasSatisfied || interfaceTypesChanged
+            )
+            if effectivePathChanged {
+                self.generation &+= 1
+            }
             self.lock.unlock()
             if isNowWiFi && !wasWiFi {
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
                 }
             }
-            if hadPriorPath && isNowSatisfied && (isNowWiFi != wasWiFi || !wasSatisfied) {
+            if effectivePathChanged && isNowSatisfied {
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(name: Self.pathDidChangeNotification, object: nil)
                 }
