@@ -146,6 +146,11 @@ final class EqualizerAudioPlayer {
         }
     }
 
+    private static func clampedTimePitchRate(_ raw: Float) -> Float {
+        guard raw.isFinite else { return 1.0 }
+        return min(32.0, max(1.0 / 32.0, raw))
+    }
+
     private func applyEQAndRateToNodes() {
         for (index, freq) in frequencies.enumerated() where index < eqNode.bands.count {
             let band = eqNode.bands[index]
@@ -155,7 +160,7 @@ final class EqualizerAudioPlayer {
             band.gain = index < bandGains.count ? bandGains[index] : 0
             band.bypass = !isEnabled
         }
-        timePitchNode.rate = playbackRate * pace
+        timePitchNode.rate = Self.clampedTimePitchRate(playbackRate * pace)
         deckA.volume = 1.0
         deckB.volume = 1.0
     }
@@ -469,7 +474,7 @@ final class EqualizerAudioPlayer {
             try connectDeck(isDeckA: incomingDeckIsA, format: format, forceReconnect: true)
         }
 
-        timePitchNode.rate = playbackRate * pace
+        timePitchNode.rate = Self.clampedTimePitchRate(playbackRate * pace)
         if !engine.isRunning {
             engine.prepare()
             try engine.start()
@@ -724,13 +729,13 @@ final class EqualizerAudioPlayer {
 
     func setPlaybackRate(_ rate: Float) {
         playbackRate = rate
-        timePitchNode.rate = rate * pace
+        timePitchNode.rate = Self.clampedTimePitchRate(rate * pace)
     }
 
     func setPace(_ pace: Float) {
         guard pace != self.pace else { return }
         self.pace = pace
-        timePitchNode.rate = playbackRate * pace
+        timePitchNode.rate = Self.clampedTimePitchRate(playbackRate * pace)
     }
 
     /// The moment of the song coming out of the speaker or headphones right now. Nil while nothing is playing.
@@ -772,12 +777,13 @@ final class EqualizerAudioPlayer {
             guard !self.needsGraphRebuild, self.engine.isRunning else { return }
             let format = self.engine.mainMixerNode.outputFormat(forBus: 0)
             guard format.channelCount > 0, format.sampleRate > 0 else { return }
-            self.engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, time in
+            // Pass format: nil so Bluetooth HFP<->A2DP route changes never throw an uncatchable Obj-C NSException.
+            self.engine.mainMixerNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { buffer, time in
                 handler(buffer, time)
             }
             self.hasCaptureTap = true
         }
-        if Thread.isMainThread { install() } else { DispatchQueue.main.sync(execute: install) }
+        if Thread.isMainThread { install() } else { DispatchQueue.main.async(execute: install) }
     }
 
     func removeAudioCaptureTap() {

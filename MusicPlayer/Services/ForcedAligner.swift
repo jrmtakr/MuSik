@@ -31,7 +31,7 @@ actor ForcedAligner {
     /// Version tag saved onto finalized lyrics so model upgrades can re-check low-confidence tracks once.
     /// Stays on the old name until the new model is set up on the phone.
     nonisolated static var currentAlignerVersion: String {
-        FileManager.default.fileExists(atPath: Source.wanted.compiledURL.path) ? Source.wanted.version : Source.stock.version
+        Source.wanted.isSetUp ? Source.wanted.version : Source.stock.version
     }
     /// Per-line minimum average log-probability; below this, keep the downloaded line time rather than bad word times.
     nonisolated static let minimumLineAverageLogProb = -6.0
@@ -44,6 +44,7 @@ actor ForcedAligner {
     ]
 
     private static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "ForcedAligner")
+    private static let excludedBackupLock = OSAllocatedUnfairLock(initialState: false)
 
     /// Where one aligner model is downloaded from and kept. Each version has its own files on the phone, so the old
     /// one keeps working until the new one is ready.
@@ -77,18 +78,95 @@ actor ForcedAligner {
 
         var packageURL: URL { ForcedAligner.modelsFolder.appendingPathComponent(fileStem + ".mlpackage", isDirectory: true) }
         var compiledURL: URL { ForcedAligner.modelsFolder.appendingPathComponent(fileStem + ".mlmodelc", isDirectory: true) }
-        var isSetUp: Bool { FileManager.default.fileExists(atPath: compiledURL.path) }
+
+        /// True only when all `.mlpackage` files are already present on disk at their expected byte sizes.
+        var arePackageFilesComplete: Bool {
+            guard !files.isEmpty else { return false }
+            return files.allSatisfy { file in
+                let dest = packageURL.appendingPathComponent(file.path)
+                guard let size = Self.fileSize(at: dest) else { return false }
+                return file.bytes > 0 ? size == file.bytes : size > 0
+            }
+        }
+
+        /// Verifies the compiled `.mlmodelc` directory contains actual compiled CoreML contents
+        /// (`coremldata.bin` or `model.mil`, plus non-empty compiled weights), rejecting empty or partial dirs.
+        var isSetUp: Bool {
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: compiledURL.path, isDirectory: &isDir), isDir.boolValue else {
+                return false
+            }
+            let hasCoreMLData = Self.nonEmptyFileExists(at: compiledURL.appendingPathComponent("coremldata.bin"))
+            let hasModelMIL = Self.nonEmptyFileExists(at: compiledURL.appendingPathComponent("model.mil"))
+            guard hasCoreMLData || hasModelMIL else {
+                return false
+            }
+            if let weightSpec = files.first(where: { $0.path.hasSuffix("weight.bin") }), weightSpec.bytes > 0 {
+                let minimumExpected = max(Int64(1), weightSpec.bytes / 2)
+                let directWeight = Self.fileSize(at: compiledURL.appendingPathComponent("weights/weight.bin")) ?? 0
+                if directWeight >= minimumExpected {
+                    return true
+                }
+                let espressoWeight = Self.fileSize(at: compiledURL.appendingPathComponent("model.espresso.weights")) ?? 0
+                if espressoWeight >= minimumExpected {
+                    return true
+                }
+                let weightsDir = compiledURL.appendingPathComponent("weights", isDirectory: true)
+                var totalWeightBytes: Int64 = 0
+                if let entries = try? fm.contentsOfDirectory(at: weightsDir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) {
+                    for entry in entries {
+                        if let vals = try? entry.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                           vals.isRegularFile == true,
+                           let sz = vals.fileSize {
+                            totalWeightBytes += Int64(sz)
+                        }
+                    }
+                }
+                guard totalWeightBytes >= minimumExpected else {
+                    return false
+                }
+            }
+            return true
+        }
+
+        static func fileSize(at url: URL) -> Int64? {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? NSNumber else {
+                return nil
+            }
+            return size.int64Value
+        }
+
+        private static func nonEmptyFileExists(at url: URL) -> Bool {
+            guard let size = fileSize(at: url) else { return false }
+            return size > 0
+        }
     }
 
     nonisolated static var modelsFolder: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        var dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("AlignerModels", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let existed = FileManager.default.fileExists(atPath: dir.path)
+        if !existed {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let needsExclusion = !existed || excludedBackupLock.withLock { marked -> Bool in
+            if marked { return false }
+            marked = true
+            return true
+        }
+        if needsExclusion {
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? dir.setResourceValues(values)
+        }
         return dir
     }
 
     private var model: MLModel?
-    private var loadTask: Task<MLModel?, Never>?
+    private var loadTask: Task<(model: MLModel, version: String)?, Never>?
+    private var downloadTask: Task<Bool, Never>?
     private var lastFailure: Date?
     private var recent: [String: (lyrics: ResolvedTrackLyrics, fit: Double)] = [:]
     private var recentOrder: [String] = []
@@ -133,7 +211,8 @@ actor ForcedAligner {
         idleUnloadTask = nil
         guard activeAlignments == 0, loadTask == nil, model != nil else { return }
         model = nil
-        if hasVerifiedReady {
+        if hasVerifiedReady || Self.isWantedReadyOnDisk {
+            hasVerifiedReady = true
             Self.publish(.ready, fraction: 1)
         }
         Self.log("MJRM alignModel idle-unloaded to free memory")
@@ -156,6 +235,18 @@ actor ForcedAligner {
 
     // MARK: Status shown in Settings
 
+    private static let verifiedReadyVersionKey = "musejrm.aligner.verifiedReadyVersion.v1"
+
+    nonisolated static var verifiedReadyVersion: String? {
+        UserDefaults.standard.string(forKey: verifiedReadyVersionKey)
+    }
+
+    /// True when the wanted aligner's `.mlmodelc` is intact on disk and has already been verified ready on this device.
+    nonisolated static var isWantedReadyOnDisk: Bool {
+        let wanted = Source.wanted
+        return wanted.isSetUp && verifiedReadyVersion == wanted.version
+    }
+
     nonisolated static func publish(_ phase: SpeechModelStatus.Phase, fraction: Double? = nil) {
         Task { @MainActor in
             let status = SpeechModelStatus.shared
@@ -177,12 +268,20 @@ actor ForcedAligner {
     }
 
     func refreshStatus() {
-        let onPhone = Source.wanted.isSetUp || Source.stock.isSetUp
-        if model != nil || (hasVerifiedReady && onPhone) {
-            Self.publish(.ready, fraction: 1)
-        } else if loadTask != nil {
+        if downloadTask != nil || loadTask != nil || ForcedAlignerBackgroundDownloader.shared.hasActiveDownload {
             return
-        } else if onPhone {
+        }
+        let wanted = Source.wanted
+        let wantedReady = wanted.isSetUp
+        let stockReady = Source.stock.isSetUp
+        let onPhone = wantedReady || stockReady
+        let verified = Self.verifiedReadyVersion
+        let isVerifiedOnDisk = (wantedReady && verified == wanted.version)
+            || (stockReady && verified == Source.stock.version)
+        if model != nil || ((hasVerifiedReady || isVerifiedOnDisk) && onPhone) {
+            if isVerifiedOnDisk { hasVerifiedReady = true }
+            Self.publish(.ready, fraction: 1)
+        } else if onPhone || wanted.arePackageFilesComplete {
             Self.publish(.downloaded, fraction: 1)
         } else if lastFailure != nil {
             Self.publish(.failed)
@@ -218,76 +317,192 @@ actor ForcedAligner {
             return nil
         }
         if let model { return model }
-        if let loadTask { return await loadTask.value }
+        if let loadTask { return await loadTask.value?.model }
+        if !allowDownload {
+            if downloadTask != nil || ForcedAlignerBackgroundDownloader.shared.hasActiveDownload {
+                return nil
+            }
+            if !Source.wanted.isSetUp && !Source.stock.isSetUp {
+                return nil
+            }
+        }
         if !retryNow, let lastFailure, Date().timeIntervalSince(lastFailure) < 300 { return nil }
         if retryNow { UserDefaults.standard.removeObject(forKey: Self.crashCountKey) }
         guard !Self.setupKeepsFailing() else {
             Self.publish(.failed)
             return nil
         }
-        let task = Task<MLModel?, Never> {
+        let alreadyVerifiedInMem = hasVerifiedReady
+        let task = Task<(model: MLModel, version: String)?, Never> {
             let wanted = Source.wanted
             if !wanted.isSetUp, allowDownload { await Self.downloadAndCompile(wanted) }
-            if wanted.isSetUp, let loaded = Self.load(wanted) {
+            if wanted.isSetUp, let loaded = Self.load(wanted, alreadyVerified: alreadyVerifiedInMem) {
                 Self.removeOtherModels(keeping: wanted)
-                return loaded
+                return (loaded, wanted.version)
             }
             // The new model isn't here yet or doesn't load on this phone: keep timing lyrics with the stock one.
             guard wanted.version != Source.stock.version, Source.stock.isSetUp else { return nil }
-            return Self.load(.stock)
+            guard let fallback = Self.load(.stock, alreadyVerified: alreadyVerifiedInMem) else { return nil }
+            return (fallback, Source.stock.version)
         }
         loadTask = task
         let loaded = await task.value
         loadTask = nil
         if let loaded {
-            model = loaded
+            model = loaded.model
             hasVerifiedReady = true
             lastFailure = nil
             UserDefaults.standard.removeObject(forKey: Self.crashCountKey)
+            UserDefaults.standard.set(loaded.version, forKey: Self.verifiedReadyVersionKey)
             Self.publish(.ready, fraction: 1)
+            return loaded.model
         } else {
-            lastFailure = Date()
-            Self.publish(.failed)
+            if downloadTask == nil && !ForcedAlignerBackgroundDownloader.shared.hasActiveDownload {
+                lastFailure = Date()
+                Self.publish(.failed)
+            }
+            return nil
         }
-        return loaded
     }
 
     /// Downloads the model's files without setting it up, so the download can run alongside the speech model's while
     /// the memory-heavy setup waits until the speech model is ready.
     func downloadOnly() async {
+        _ = await downloadOnlyIfNeeded()
+    }
+
+    private func downloadOnlyIfNeeded() async -> Bool {
         let wanted = Source.wanted
-        guard model == nil, loadTask == nil, !wanted.isSetUp else { return }
-        Self.publish(.downloading, fraction: 0)
-        if await Self.downloadPackage(wanted) {
+        if model != nil || wanted.isSetUp {
+            return true
+        }
+        if let loadTask {
+            return await loadTask.value != nil
+        }
+        if let existing = downloadTask {
+            return await existing.value
+        }
+        if wanted.arePackageFilesComplete {
+            Self.publish(.downloaded, fraction: 1)
+            return true
+        }
+        let task = Task<Bool, Never> {
+            if !ForcedAlignerBackgroundDownloader.shared.isDownloading(version: wanted.version) {
+                Self.publish(.downloading, fraction: Self.existingPackageFraction(for: wanted))
+            } else {
+                Self.publish(.downloading)
+            }
+            return await Self.downloadPackage(wanted)
+        }
+        downloadTask = task
+        let ok = await task.value
+        downloadTask = nil
+        if ok {
             Self.publish(.downloaded, fraction: 1)
         } else {
             lastFailure = Date()
             Self.publish(.failed)
         }
+        return ok
+    }
+
+    /// User-initiated retry from Settings: downloads (resuming any active background download), then acquires
+    /// `AnalysisGate` and releases idle Whisper weights before compiling/loading the 631 MB aligner.
+    func retryDownloadAndSetup() async {
+        lastFailure = nil
+        UserDefaults.standard.removeObject(forKey: Self.crashCountKey)
+        let downloaded = await downloadOnlyIfNeeded()
+        guard !Task.isCancelled else { return }
+        guard downloaded || Source.wanted.isSetUp || Source.stock.isSetUp else { return }
+        let acquired = await AnalysisGate.shared.acquire(path: "__retry_aligner__")
+        guard acquired else { return }
+        await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
+        _ = await loadedModel(allowDownload: true, retryNow: true)
+        if model != nil {
+            releaseModelKeepingReadyStatus()
+        }
+        await AnalysisGate.shared.release()
+    }
+
+    private static func existingPackageFraction(for source: Source) -> Double {
+        let total = source.files.reduce(Int64(0)) { $0 + max(0, $1.bytes) }
+        guard total > 0 else { return 0 }
+        var present: Int64 = 0
+        for file in source.files {
+            let dest = source.packageURL.appendingPathComponent(file.path)
+            if let size = Source.fileSize(at: dest), file.bytes > 0, size == file.bytes {
+                present += file.bytes
+            }
+        }
+        return min(1, max(0, Double(present) / Double(total)))
     }
 
     private static func downloadAndCompile(_ source: Source) async {
         let fm = FileManager.default
-        publish(.downloading, fraction: 0)
-        guard await downloadPackage(source) else { return }
-        publish(.preparing, fraction: 1)
-        guard let compiled = try? await MLModel.compileModel(at: source.packageURL) else { return }
-        try? fm.removeItem(at: source.compiledURL)
-        guard (try? fm.moveItem(at: compiled, to: source.compiledURL)) != nil else { return }
-        try? fm.removeItem(at: source.packageURL)
-    }
-
-    private static func load(_ source: Source) -> MLModel? {
+        if !source.arePackageFilesComplete {
+            if !ForcedAlignerBackgroundDownloader.shared.isDownloading(version: source.version) {
+                publish(.downloading, fraction: existingPackageFraction(for: source))
+            } else {
+                publish(.downloading)
+            }
+            guard await downloadPackage(source) else { return }
+        }
         publish(.preparing, fraction: 1)
         let defaults = UserDefaults.standard
         defaults.set(launchID, forKey: pendingKey)
         defaults.synchronize()
+        defer { defaults.removeObject(forKey: pendingKey) }
+
+        let compiled: URL
+        do {
+            compiled = try await MLModel.compileModel(at: source.packageURL)
+        } catch {
+            log("MJRM alignModel compileModel failed version=\(source.version) error=\(String(describing: error).prefix(300))")
+            return
+        }
+        let stagingURL = modelsFolder.appendingPathComponent(".\(source.fileStem).\(UUID().uuidString).mlmodelc.tmp", isDirectory: true)
+        defer { try? fm.removeItem(at: stagingURL) }
+        do {
+            try fm.moveItem(at: compiled, to: stagingURL)
+            if fm.fileExists(atPath: source.compiledURL.path) {
+                _ = try fm.replaceItemAt(source.compiledURL, withItemAt: stagingURL)
+            } else {
+                try fm.moveItem(at: stagingURL, to: source.compiledURL)
+            }
+        } catch {
+            log("MJRM alignModel moveItem failed version=\(source.version) error=\(String(describing: error).prefix(300))")
+            try? fm.removeItem(at: compiled)
+            return
+        }
+        do {
+            try fm.removeItem(at: source.packageURL)
+        } catch {
+            log("MJRM alignModel cleanup package warning version=\(source.version) error=\(String(describing: error).prefix(200))")
+        }
+    }
+
+    private static func load(_ source: Source, alreadyVerified: Bool) -> MLModel? {
+        let isFirstTimeSetup = !alreadyVerified && (verifiedReadyVersion != source.version)
+        let defaults = UserDefaults.standard
+        if isFirstTimeSetup {
+            publish(.preparing, fraction: 1)
+            defaults.set(launchID, forKey: pendingKey)
+            defaults.synchronize()
+        }
+        defer {
+            if isFirstTimeSetup {
+                defaults.removeObject(forKey: pendingKey)
+            }
+        }
         let config = MLModelConfiguration()
         // Not the graphics chip: iOS blocks it in the background, and songs are timed on the home screen too.
         config.computeUnits = .cpuAndNeuralEngine
-        let loaded = try? MLModel(contentsOf: source.compiledURL, configuration: config)
-        defaults.removeObject(forKey: pendingKey)
-        return loaded
+        do {
+            return try MLModel(contentsOf: source.compiledURL, configuration: config)
+        } catch {
+            log("MJRM alignModel load failed version=\(source.version) error=\(String(describing: error).prefix(300))")
+            return nil
+        }
     }
 
     /// Each aligner takes about 630 MB, so older ones are deleted once a newer one has loaded.
@@ -300,34 +515,12 @@ actor ForcedAligner {
     }
 
     private static func downloadPackage(_ source: Source) async -> Bool {
-        let fm = FileManager.default
-        let total = Double(source.files.reduce(0) { $0 + $1.bytes })
-        var done = 0.0
-        for file in source.files {
-            let dest = source.packageURL.appendingPathComponent(file.path)
-            if let size = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value, size == file.bytes {
-                done += Double(file.bytes)
-                continue
-            }
-            let before = done
-            let bytes = Double(file.bytes)
-            let reporter = DownloadProgressReporter(onProgress: { ForcedAligner.publishProgress((before + bytes * $0) / total) })
-            guard let url = URL(string: source.baseURL + file.path),
-                  let fetched = try? await URLSession.shared.download(for: ModelCatalog.request(for: url), delegate: reporter),
-                  (fetched.1 as? HTTPURLResponse)?.statusCode == 200 else {
-                return false
-            }
-            do {
-                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
-                try fm.moveItem(at: fetched.0, to: dest)
-            } catch {
-                return false
-            }
-            done += bytes
-            publishProgress(done / total)
+        if source.arePackageFilesComplete {
+            return true
         }
-        return true
+        return await ForcedAlignerBackgroundDownloader.shared.download(source: source) { fraction in
+            ForcedAligner.publishProgress(fraction)
+        }
     }
 
     // MARK: Aligning
@@ -1302,5 +1495,476 @@ actor ForcedAligner {
     nonisolated static func log(_ line: String) {
         logger.notice("\(line, privacy: .public)")
         DebugLogBuffer.shared.append(line)
+    }
+}
+
+/// Downloads the 631 MB word-timing (`ForcedAligner`) model files using an iOS background `URLSession`,
+/// so locking the phone or switching apps mid-download never restarts `weight.bin` from 0%.
+/// Completed files are moved atomically into `AlignerModels/<fileStem>.mlpackage/...`, even when
+/// iOS relaunches the app in the background after termination.
+final class ForcedAlignerBackgroundDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    static let sessionIdentifier = "com.personal.musicplayer.aligner.bg"
+    static let shared = ForcedAlignerBackgroundDownloader()
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+        let progress: @Sendable (Double) -> Void
+    }
+
+    private struct QueuedStarter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
+    private let lock = NSLock()
+    private var _backgroundEventsCompletionHandler: (() -> Void)?
+    private var activeVersion: String?
+    private var pending: Set<String> = []
+    private var expectedBytes: [String: Int64] = [:]
+    private var writtenBytes: [String: Int64] = [:]
+    private var doneBytes: Int64 = 0
+    private var totalBytes: Int64 = 0
+    private var failed = false
+    private var lastReportedFraction = -1.0
+    private var waiters: [Waiter] = []
+    private var queuedStarters: [QueuedStarter] = []
+
+    /// Set by `AppDelegate` when iOS wakes the app for finished background downloads.
+    var backgroundEventsCompletionHandler: (() -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _backgroundEventsCompletionHandler
+        }
+        set {
+            lock.lock()
+            _backgroundEventsCompletionHandler = newValue
+            lock.unlock()
+        }
+    }
+
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
+        config.isDiscretionary = false
+        config.sessionSendsLaunchEvents = true
+        config.waitsForConnectivity = true
+        config.allowsCellularAccess = true
+        config.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    private override init() {}
+
+    /// Re-creates / re-attaches to the background `URLSession` on launch so iOS delivers in-flight downloads.
+    func reconnect() {
+        _ = session
+    }
+
+    /// Stores the system background URLSession completion handler and reconnects the session.
+    func handleBackgroundSessionEvents(completionHandler: @escaping () -> Void) {
+        backgroundEventsCompletionHandler = completionHandler
+        reconnect()
+    }
+
+    var hasActiveDownload: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeVersion != nil
+    }
+
+    func isDownloading(version: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeVersion == version
+    }
+
+    /// Resolves the destination file inside `AlignerModels/<fileStem>.mlpackage/...` for a background task,
+    /// working reliably even if iOS relaunched the app after termination.
+    static func destination(for task: URLSessionTask) -> URL? {
+        if let desc = task.taskDescription, let sep = desc.firstIndex(of: "|") {
+            let fileStem = String(desc[..<sep])
+            let relativePath = String(desc[desc.index(after: sep)...])
+            let parts = relativePath.split(separator: "/").map(String.init)
+            if !fileStem.isEmpty,
+               !fileStem.contains("/"),
+               !fileStem.contains(".."),
+               !relativePath.isEmpty,
+               !relativePath.hasPrefix("/"),
+               !parts.isEmpty,
+               !parts.contains("..") {
+                var dest = ForcedAligner.modelsFolder.appendingPathComponent(fileStem + ".mlpackage", isDirectory: true)
+                for part in parts {
+                    dest.appendPathComponent(part)
+                }
+                return dest
+            }
+        }
+        guard let urlString = task.originalRequest?.url?.absoluteString else { return nil }
+        for source in [ForcedAligner.Source.wanted, ForcedAligner.Source.stock] {
+            for file in source.files where source.baseURL + file.path == urlString {
+                return source.packageURL.appendingPathComponent(file.path)
+            }
+        }
+        return nil
+    }
+
+    /// Downloads every missing file of `source` via the background `URLSession`, coalescing concurrent callers
+    /// and re-attaching to any already-running background task without restarting from 0%.
+    func download(source: ForcedAligner.Source, progress: @escaping @Sendable (Double) -> Void) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if source.arePackageFilesComplete {
+            progress(1)
+            return true
+        }
+
+        enum SlotAction {
+            case start
+            case join
+            case waitForOther
+        }
+
+        while true {
+            if Task.isCancelled { return false }
+            let action: SlotAction = {
+                lock.lock()
+                defer { lock.unlock() }
+                if activeVersion == nil {
+                    activeVersion = source.version
+                    return .start
+                } else if activeVersion == source.version {
+                    return .join
+                } else {
+                    return .waitForOther
+                }
+            }()
+
+            switch action {
+            case .start:
+                let tasks = await withCheckedContinuation { (cont: CheckedContinuation<[URLSessionTask], Never>) in
+                    session.getAllTasks { cont.resume(returning: $0) }
+                }
+                var alreadyRunningBytes: [String: Int64] = [:]
+                for task in tasks {
+                    guard let key = task.originalRequest?.url?.absoluteString else { continue }
+                    if task.state == .suspended {
+                        task.resume()
+                        alreadyRunningBytes[key] = max(0, task.countOfBytesReceived)
+                    } else if task.state == .running {
+                        alreadyRunningBytes[key] = max(0, task.countOfBytesReceived)
+                    }
+                }
+
+                let waiterID = UUID()
+                return await withTaskCancellationHandler {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                        lock.lock()
+                        if Task.isCancelled {
+                            if waiters.isEmpty {
+                                activeVersion = nil
+                                let starters = queuedStarters
+                                queuedStarters.removeAll()
+                                lock.unlock()
+                                for starter in starters { starter.continuation.resume() }
+                                cont.resume(returning: false)
+                                return
+                            }
+                            let (toStart, immediateResult) = setupPendingLocked(
+                                source: source,
+                                alreadyRunningBytes: alreadyRunningBytes
+                            )
+                            lock.unlock()
+                            cont.resume(returning: false)
+                            if let immediateResult {
+                                finish(success: immediateResult)
+                            } else {
+                                reportProgress(force: true)
+                                startDownloadTasks(toStart)
+                            }
+                            return
+                        }
+
+                        waiters.append(Waiter(id: waiterID, continuation: cont, progress: progress))
+                        let (toStart, immediateResult) = setupPendingLocked(
+                            source: source,
+                            alreadyRunningBytes: alreadyRunningBytes
+                        )
+                        lock.unlock()
+
+                        if let immediateResult {
+                            finish(success: immediateResult)
+                            return
+                        }
+                        reportProgress(force: true)
+                        startDownloadTasks(toStart)
+                    }
+                } onCancel: { [weak self] in
+                    self?.cancelWaiter(id: waiterID)
+                }
+
+            case .join:
+                let ok = await joinActiveDownload(version: source.version, progress: progress)
+                if ok { return true }
+                if !Task.isCancelled, source.arePackageFilesComplete {
+                    progress(1)
+                    return true
+                }
+                return false
+
+            case .waitForOther:
+                await waitForActiveDownloadToFinish()
+            }
+        }
+    }
+
+    private func startDownloadTasks(_ entries: [(url: URL, taskDescription: String)]) {
+        for entry in entries {
+            let task = session.downloadTask(with: ModelCatalog.request(for: entry.url))
+            task.taskDescription = entry.taskDescription
+            task.resume()
+        }
+    }
+
+    /// Must be called while holding `lock`. Re-checks disk sizes before populating `pending` so files that
+    /// completed while waiting on `getAllTasks` are never queued forever.
+    private func setupPendingLocked(
+        source: ForcedAligner.Source,
+        alreadyRunningBytes: [String: Int64]
+    ) -> (toStart: [(url: URL, taskDescription: String)], immediateResult: Bool?) {
+        let total = max(Int64(1), source.files.reduce(Int64(0)) { $0 + max(0, $1.bytes) })
+        var alreadyDoneBytes: Int64 = 0
+        var missingFiles: [ModelCatalog.PackageFile] = []
+        for file in source.files {
+            let dest = source.packageURL.appendingPathComponent(file.path)
+            if let have = ForcedAligner.Source.fileSize(at: dest),
+               (file.bytes > 0 ? have == file.bytes : have > 0) {
+                alreadyDoneBytes += max(0, file.bytes)
+            } else {
+                missingFiles.append(file)
+            }
+        }
+        if missingFiles.isEmpty {
+            return ([], true)
+        }
+
+        failed = false
+        lastReportedFraction = -1
+        totalBytes = total
+        doneBytes = max(0, alreadyDoneBytes)
+        pending = []
+        writtenBytes = [:]
+        expectedBytes = [:]
+
+        var toStart: [(url: URL, taskDescription: String)] = []
+        for file in missingFiles {
+            guard let url = URL(string: source.baseURL + file.path) else {
+                return ([], false)
+            }
+            let key = url.absoluteString
+            pending.insert(key)
+            expectedBytes[key] = max(0, file.bytes)
+            if let inFlightBytes = alreadyRunningBytes[key] {
+                writtenBytes[key] = inFlightBytes
+            } else {
+                toStart.append((url: url, taskDescription: "\(source.fileStem)|\(file.path)"))
+            }
+        }
+        if pending.isEmpty {
+            return ([], false)
+        }
+        return (toStart, nil)
+    }
+
+    private func joinActiveDownload(version: String, progress: @escaping @Sendable (Double) -> Void) async -> Bool {
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+                lock.lock()
+                if Task.isCancelled || activeVersion != version {
+                    lock.unlock()
+                    cont.resume(returning: false)
+                    return
+                }
+                waiters.append(Waiter(id: waiterID, continuation: cont, progress: progress))
+                let currentFraction = currentFractionLocked()
+                lock.unlock()
+                if currentFraction > 0 {
+                    progress(currentFraction)
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.cancelWaiter(id: waiterID)
+        }
+    }
+
+    private func waitForActiveDownloadToFinish() async {
+        let starterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if Task.isCancelled || activeVersion == nil {
+                    lock.unlock()
+                    cont.resume()
+                    return
+                }
+                queuedStarters.append(QueuedStarter(id: starterID, continuation: cont))
+                lock.unlock()
+            }
+        } onCancel: { [weak self] in
+            self?.cancelQueuedStarter(id: starterID)
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        lock.lock()
+        guard let idx = waiters.firstIndex(where: { $0.id == id }) else {
+            lock.unlock()
+            return
+        }
+        let removed = waiters.remove(at: idx)
+        lock.unlock()
+        removed.continuation.resume(returning: false)
+    }
+
+    private func cancelQueuedStarter(id: UUID) {
+        lock.lock()
+        guard let idx = queuedStarters.firstIndex(where: { $0.id == id }) else {
+            lock.unlock()
+            return
+        }
+        let removed = queuedStarters.remove(at: idx)
+        lock.unlock()
+        removed.continuation.resume()
+    }
+
+    private func currentFractionLocked() -> Double {
+        let written = writtenBytes.values.reduce(0, +)
+        return min(1, max(0, Double(doneBytes + written) / Double(max(1, totalBytes))))
+    }
+
+    private func reportProgress(force: Bool = false) {
+        lock.lock()
+        let fraction = currentFractionLocked()
+        let shouldReport = force || fraction - lastReportedFraction >= 0.005 || fraction >= 1
+        if shouldReport { lastReportedFraction = fraction }
+        let handlers = waiters.map(\.progress)
+        lock.unlock()
+        if shouldReport {
+            for handler in handlers { handler(fraction) }
+        }
+    }
+
+    private func finish(success: Bool) {
+        lock.lock()
+        let currentWaiters = waiters
+        waiters.removeAll()
+        let starters = queuedStarters
+        queuedStarters.removeAll()
+        activeVersion = nil
+        pending.removeAll()
+        writtenBytes.removeAll()
+        expectedBytes.removeAll()
+        lock.unlock()
+        if success {
+            for waiter in currentWaiters { waiter.progress(1) }
+        }
+        for waiter in currentWaiters { waiter.continuation.resume(returning: success) }
+        for starter in starters { starter.continuation.resume() }
+    }
+
+    @discardableResult
+    private func markDone(_ key: String, success: Bool) -> Bool {
+        lock.lock()
+        guard pending.contains(key) else {
+            lock.unlock()
+            return false
+        }
+        pending.remove(key)
+        writtenBytes[key] = nil
+        if success {
+            doneBytes += expectedBytes[key] ?? 0
+        } else {
+            failed = true
+        }
+        let allDone = pending.isEmpty
+        let anyFailed = failed
+        lock.unlock()
+        reportProgress()
+        if allDone { finish(success: !anyFailed) }
+        return true
+    }
+
+    // MARK: URLSessionDownloadDelegate
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard let url = downloadTask.originalRequest?.url else { return }
+        let key = url.absoluteString
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status),
+              let dest = Self.destination(for: downloadTask) else {
+            ForcedAligner.log("MJRM alignModel background download bad response status=\(status) file=\(url.lastPathComponent)")
+            markDone(key, success: false)
+            return
+        }
+        // Temporary file is deleted as soon as this delegate method returns; stage + move atomically now.
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let staged = dest.deletingLastPathComponent()
+                .appendingPathComponent(".\(dest.lastPathComponent).\(UUID().uuidString).tmp")
+            defer { try? fm.removeItem(at: staged) }
+            try fm.moveItem(at: location, to: staged)
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: staged)
+            } else {
+                try fm.moveItem(at: staged, to: dest)
+            }
+            let wasTracked = markDone(key, success: true)
+            if !wasTracked {
+                let wanted = ForcedAligner.Source.wanted
+                if wanted.arePackageFilesComplete && !wanted.isSetUp {
+                    ForcedAligner.publish(.downloaded, fraction: 1)
+                }
+            }
+        } catch {
+            ForcedAligner.log("MJRM alignModel background move failed file=\(dest.lastPathComponent) error=\(String(describing: error).prefix(200))")
+            markDone(key, success: false)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard let key = downloadTask.originalRequest?.url?.absoluteString else { return }
+        lock.lock()
+        let tracked = pending.contains(key)
+        if tracked { writtenBytes[key] = max(0, totalBytesWritten) }
+        lock.unlock()
+        if tracked { reportProgress() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let error, let key = task.originalRequest?.url?.absoluteString else { return }
+        ForcedAligner.log("MJRM alignModel background download failed error=\(String(describing: error).prefix(200))")
+        markDone(key, success: false)
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        let handler: (() -> Void)? = {
+            lock.lock()
+            defer { lock.unlock() }
+            let current = _backgroundEventsCompletionHandler
+            _backgroundEventsCompletionHandler = nil
+            return current
+        }()
+        if let handler {
+            DispatchQueue.main.async {
+                handler()
+            }
+        }
     }
 }

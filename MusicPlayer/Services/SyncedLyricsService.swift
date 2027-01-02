@@ -623,17 +623,43 @@ final class SyncedLyricsService {
     /// The models are done with `key` (or were stopped for another song). When they finished, the lyrics are final:
     /// kept as they are if nothing better was found, and not timed again on the next play.
     /// `keepPending`: the model couldn't listen, so what's saved is shown as it is and listened to another time.
-    private func finishRefinement(_ key: String, completed: Bool, keepPending: Bool = false) {
+    private func finishRefinement(_ key: String, item: MediaItem? = nil, completed: Bool, keepPending: Bool = false) {
         if refiningKey == key { refiningKey = nil }
         if keepPending {
             if finalizingKey == key { finalizingKey = nil }
             return
         }
-        if completed, var lyrics = cachedLyrics(forKey: key), lyrics.alignmentVersion < Self.currentAlignmentVersion {
-            lyrics.alignmentVersion = Self.currentAlignmentVersion
-            setCachedLyrics(lyrics, forKey: key)
-            saveToDisk(lyrics)
-            if currentLyrics?.cacheKey == key { currentLyrics = lyrics }
+        if completed {
+            let existing: ResolvedTrackLyrics? = cachedLyrics(forKey: key)
+                ?? (item.flatMap { loadFromDisk(for: $0, key: key) })
+                ?? Self.loadFromDiskSync(key: key)
+            if var lyrics = existing,
+               !lyrics.sourceLabel.localizedCaseInsensitiveContains("Custom") {
+                let sig: (size: Int64, modTime: TimeInterval)? = {
+                    guard let item, !item.relativePath.hasPrefix("__remote__/") else { return nil }
+                    return Self.audioFileSignature(for: item.fileURL, bypassCache: true)
+                }()
+                let currentModel = WhisperTranscriptionEngine.currentModelVersion
+                let currentAligner = ForcedAligner.currentAlignerVersion
+                let needsUpdate = lyrics.alignmentVersion < Self.currentAlignmentVersion
+                    || lyrics.lyricsModelVersion != currentModel
+                    || lyrics.alignerVersion != currentAligner
+                    || (sig != nil && (lyrics.audioFileSize != sig?.size || lyrics.audioFileModTime != sig?.modTime))
+                if needsUpdate {
+                    lyrics.alignmentVersion = Self.currentAlignmentVersion
+                    lyrics.lyricsModelVersion = currentModel
+                    lyrics.alignerVersion = currentAligner
+                    if let sig {
+                        lyrics.audioFileSize = sig.size
+                        lyrics.audioFileModTime = sig.modTime
+                    }
+                    if memoryCache[key] != nil || currentLyrics?.cacheKey == key {
+                        setCachedLyrics(lyrics, forKey: key)
+                    }
+                    saveFinalizedToDisk(lyrics)
+                    if currentLyrics?.cacheKey == key { currentLyrics = lyrics }
+                }
+            }
         }
         // Always clear finalizingKey when leaving (even on cancel) so the "Syncing Lyrics..." spinner never gets wedged.
         if finalizingKey == key { finalizingKey = nil }
@@ -743,7 +769,21 @@ final class SyncedLyricsService {
         let oldKey = cacheKey(for: oldItem)
         let newKey = cacheKey(for: newItem)
         guard oldKey != newKey else { return }
-        if memoryCache[newKey] != nil { return }
+        if let existingMem = cachedLyrics(forKey: newKey) {
+            if currentLyrics?.cacheKey == oldKey {
+                currentLyrics = existingMem
+            }
+            return
+        }
+        if let existingDisk = loadFromDisk(for: newItem, key: newKey),
+           existingDisk.alignmentVersion >= Self.currentAlignmentVersion,
+           !Self.needsModelUpgradeRecheck(existingDisk, for: newItem) {
+            setCachedLyrics(existingDisk, forKey: newKey)
+            if currentLyrics?.cacheKey == oldKey || currentLyrics?.cacheKey == newKey {
+                currentLyrics = existingDisk
+            }
+            return
+        }
         guard let source = cachedLyrics(forKey: oldKey)
             ?? (currentLyrics?.cacheKey == oldKey ? currentLyrics : nil)
             ?? loadFromDisk(for: oldItem, key: oldKey) else {
@@ -839,11 +879,38 @@ final class SyncedLyricsService {
                 .lowercased()
             return "local_\(Self.stableFNV1aHex(normalizedPath))"
         }
-        return legacyMetadataCacheKey(for: item, artistOverride: artistOverride, titleOverride: titleOverride)
+        return remoteStreamCacheKey(for: item, artistOverride: artistOverride, titleOverride: titleOverride)
     }
 
-    /// Legacy metadata/duration-based cache key, still used for `__remote__/` streams and as a one-time
-    /// read-fallback/migration path for previously cached local files.
+    /// Stable cache key for `__remote__/` streamed items: keyed by `sourceVideoID` when known,
+    /// otherwise normalized `artist|title|version|durBucket` WITHOUT ephemeral signed URL query params.
+    private func remoteStreamCacheKey(for item: MediaItem, artistOverride: String? = nil, titleOverride: String? = nil) -> String {
+        if titleOverride == nil && artistOverride == nil,
+           let videoID = MediaManager.shared.sourceVideoID(for: item)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !videoID.isEmpty {
+            return "remote_vid_\(Self.stableFNV1aHex(videoID))"
+        }
+        let rawTitle = (titleOverride?.isEmpty == false ? titleOverride! : item.displayTitle)
+        let rawArtist = (artistOverride?.isEmpty == false ? artistOverride! : (item.artist ?? ""))
+        let cleaned = ArtistDatabase.cleanSongTitleForSearch(rawTitle: rawTitle, rawArtistTag: rawArtist)
+        let versionTag = Self.canonicalVersionGroups(in: rawTitle).sorted().joined(separator: ",")
+        let durBucket: String = {
+            guard let dur = item.durationSeconds, dur.isFinite, dur > 0 else { return "0" }
+            return String(Int((dur / 5.0).rounded()) * 5)
+        }()
+        let artistPart = (cleaned.artistHint ?? rawArtist).trimmingCharacters(in: .whitespacesAndNewlines)
+        let titlePart = cleaned.songOnly.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBase = "\(artistPart)|\(titlePart)|v:\(versionTag)|d:\(durBucket)".lowercased()
+        let keyBase = rawBase
+            .replacingOccurrences(of: "[^a-z0-9]+", with: "_", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let hash = Self.stableFNV1aHex(rawBase)
+        let prefix = keyBase.isEmpty ? "remote" : "remote_\(String(keyBase.prefix(64)))"
+        return "\(prefix)_\(hash)"
+    }
+
+    /// Legacy metadata/duration-based cache key, used as a one-time read-fallback/migration path for
+    /// previously cached local files.
     private func legacyMetadataCacheKey(for item: MediaItem, artistOverride: String? = nil, titleOverride: String? = nil) -> String {
         let rawTitle = (titleOverride?.isEmpty == false ? titleOverride! : item.displayTitle)
         let rawArtist = (artistOverride?.isEmpty == false ? artistOverride! : (item.artist ?? ""))
@@ -925,7 +992,7 @@ final class SyncedLyricsService {
            lastError != "Analyzing Lyrics" {
             return
         }
-        loadLyricsIfNeeded(for: current, forceReload: currentLyrics == nil || lastError == "Analyzing Lyrics")
+        loadLyricsIfNeeded(for: current, forceReload: lastError != nil && lastError != "Analyzing Lyrics")
     }
 
     func loadLyricsIfNeeded(for item: MediaItem, forceReload: Bool = false, customTitle: String? = nil, customArtist: String? = nil) {
@@ -1054,9 +1121,15 @@ final class SyncedLyricsService {
                     artist: item.artist ?? ""
                 )
                 guard !Task.isCancelled, self.activeFetchToken == fetchToken else { return }
-                if let offline {
+                if var offline {
+                    let sig = Self.audioFileSignature(for: item.fileURL, bypassCache: true)
+                    offline.alignmentVersion = Self.currentAlignmentVersion
+                    offline.lyricsModelVersion = WhisperTranscriptionEngine.currentModelVersion
+                    offline.alignerVersion = ForcedAligner.currentAlignerVersion
+                    offline.audioFileSize = sig?.size
+                    offline.audioFileModTime = sig?.modTime
                     setCachedLyrics(offline, forKey: key)
-                    saveToDisk(offline)
+                    saveFinalizedToDisk(offline)
                     currentLyrics = offline
                     lastError = nil
                 } else {
@@ -1079,14 +1152,26 @@ final class SyncedLyricsService {
                     // word-level refinement runs silently in `scheduleBackgroundLyricsRefinement` with the
                     // "Refining timing..." pill.
                     var alignedOffline = SongAudioListener.uncensoredLyrics(offline)
-                    alignedOffline.alignmentVersion = Self.pendingAlignmentVersion
+                    let sig = Self.audioFileSignature(for: item.fileURL, bypassCache: true)
+                    alignedOffline.audioFileSize = sig?.size
+                    alignedOffline.audioFileModTime = sig?.modTime
+                    let willRefine = AppSettings.isLyricAnalysisEnabled && !item.isHLS
+                    alignedOffline.alignmentVersion = willRefine ? Self.pendingAlignmentVersion : Self.currentAlignmentVersion
+                    if !willRefine {
+                        alignedOffline.lyricsModelVersion = WhisperTranscriptionEngine.currentModelVersion
+                        alignedOffline.alignerVersion = ForcedAligner.currentAlignerVersion
+                    }
                     setCachedLyrics(alignedOffline, forKey: key)
-                    saveToDisk(alignedOffline)
+                    if willRefine {
+                        saveToDisk(alignedOffline)
+                    } else {
+                        saveFinalizedToDisk(alignedOffline)
+                    }
                     currentLyrics = alignedOffline
                     lastError = nil
                     currentLoadingKey = nil
 
-                    if !item.isHLS {
+                    if willRefine {
                         self.scheduleBackgroundLyricsRefinement(
                             item: item,
                             cacheKey: key,
@@ -1374,20 +1459,30 @@ final class SyncedLyricsService {
         )
     }
 
+    private nonisolated static func canRunHeavyLyricsPass() async -> Bool {
+        guard ProcessInfo.processInfo.thermalState != .critical else { return false }
+        if BGProcessingMLAllowance.isActive { return true }
+        return await MainActor.run { UIApplication.shared.applicationState != .background }
+    }
+
     private func startCachedLyricsRecheckRefinement(
         for item: MediaItem,
         key: String,
         cached disk: ResolvedTrackLyrics
     ) {
+        // Lyric timing turned off in Settings: never loop "Refining timing..." on cached lyrics.
+        guard AppSettings.isLyricAnalysisEnabled,
+              ProcessInfo.processInfo.thermalState != .critical,
+              UIApplication.shared.applicationState != .background || BGProcessingMLAllowance.isActive else { return }
         activeRefinementTask?.cancel()
         beginRefinement(key)
         activeRefinementTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             var keepPending = false
-            defer { self.finishRefinement(key, completed: !Task.isCancelled, keepPending: keepPending) }
+            defer { self.finishRefinement(key, item: item, completed: !Task.isCancelled, keepPending: keepPending) }
             await PlaybackStartGate.waitForPlaybackToStart()
             await SongIdentificationService.waitUntilImportsFinish()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, await Self.canRunHeavyLyricsPass() else { return }
             let rebuild = Self.isTranscriptBuilt(disk)
             let isLegacyStudioCache = disk.sourceLabel.contains("Studio")
                 || disk.attributionText?.contains("Kugou") == true
@@ -1495,17 +1590,23 @@ final class SyncedLyricsService {
                     heard: heard,
                     listenedBy: summary.listenedBy
                 )
-                if !updatedOk && (rebuild || (isDotsOnly && summary.listenedBy == .model)) && !Task.isCancelled {
-                    // Nothing better came out of it: keep what's saved and don't listen on every play.
-                    var kept = disk
-                    kept.heardByModel = true
-                    kept.lyricsModelVersion = WhisperTranscriptionEngine.currentModelVersion
-                    kept.alignerVersion = ForcedAligner.currentAlignerVersion
-                    self.storeAlignedLyrics(kept, for: item)
-                } else if !updatedOk && !isContradicted && !isDotsOnly && (workingDisk.isTimeSynced || workingDisk.lines.count >= 4) && !Task.isCancelled {
-                    let reAligned = await SongAudioListener.autoAlign(lyrics: workingDisk, heard: heard, fileURL: item.fileURL)
-                    guard !Task.isCancelled else { return }
-                    self.storeAlignedLyrics(reAligned, for: item, heard: heard)
+                if !updatedOk && !Task.isCancelled {
+                    if self.waitingForModelKeys.contains(key)
+                        || (isDotsOnly && summary.listenedBy != .model && SongIdentificationService.isImportInProgress()) {
+                        keepPending = true
+                    } else if rebuild || isDotsOnly {
+                        // Nothing better came out of it (and we are not waiting for the model):
+                        // keep what's saved and mark it checked so it doesn't loop on every play.
+                        var kept = disk
+                        kept.heardByModel = true
+                        kept.lyricsModelVersion = WhisperTranscriptionEngine.currentModelVersion
+                        kept.alignerVersion = ForcedAligner.currentAlignerVersion
+                        self.storeAlignedLyrics(kept, for: item)
+                    } else if !isContradicted && (workingDisk.isTimeSynced || workingDisk.lines.count >= 4) {
+                        let reAligned = await SongAudioListener.autoAlign(lyrics: workingDisk, heard: heard, fileURL: item.fileURL)
+                        guard !Task.isCancelled else { return }
+                        self.storeAlignedLyrics(reAligned, for: item, heard: heard)
+                    }
                 }
             }
         }
@@ -1520,15 +1621,18 @@ final class SyncedLyricsService {
         rawArtist: String,
         candidates: [ResolvedTrackLyrics]
     ) {
+        guard AppSettings.isLyricAnalysisEnabled,
+              ProcessInfo.processInfo.thermalState != .critical,
+              UIApplication.shared.applicationState != .background || BGProcessingMLAllowance.isActive else { return }
         activeRefinementTask?.cancel()
         let refineKey = cacheKey(for: item)
         beginRefinement(refineKey)
         activeRefinementTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             var keepPending = false
-            defer { self.finishRefinement(refineKey, completed: !Task.isCancelled, keepPending: keepPending) }
+            defer { self.finishRefinement(refineKey, item: item, completed: !Task.isCancelled, keepPending: keepPending) }
             await PlaybackStartGate.waitForPlaybackToStart()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, await Self.canRunHeavyLyricsPass() else { return }
             if !candidates.isEmpty {
                 let fastLangCtx = SongAudioListener.detectLanguageContext(
                     title: rawTitle,
@@ -1727,7 +1831,7 @@ final class SyncedLyricsService {
         activeRefinementTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             var keepPending = false
-            defer { self.finishRefinement(key, completed: !Task.isCancelled, keepPending: keepPending) }
+            defer { self.finishRefinement(key, item: item, completed: !Task.isCancelled, keepPending: keepPending) }
             await PlaybackStartGate.waitForPlaybackToStart()
             await SongIdentificationService.waitUntilImportsFinish()
             guard !Task.isCancelled else { return }
@@ -3101,6 +3205,8 @@ final class SyncedLyricsService {
         listenedBy: SongAudioListener.Listener = .backup,
         verifiedWithoutHeard: Bool = false
     ) async -> Bool {
+        guard await Self.canRunHeavyLyricsPass() else { return false }
+
         func cleanupAfterAlignment() async {
             await VocalSeparator.shared.clearCache()
             SyncedLyricsService.sweepOrphanedTempAudioFiles()
@@ -3346,7 +3452,7 @@ final class SyncedLyricsService {
                     fallback: inst.sourceLabel,
                     rescueNote: rescueNote
                 )
-                inst.heardByModel = listenedBy == .model
+                inst.heardByModel = (listenedBy == .model) || titleIsInstrumental
                 storeAlignedLyrics(inst, for: item)
                 await flushStoredLyricsToDisk()
                 await cleanupAfterAlignment()
@@ -3467,6 +3573,12 @@ final class SyncedLyricsService {
         let sig: (size: Int64, modTime: TimeInterval)? = effectiveItem.relativePath.hasPrefix("__remote__/")
             ? nil
             : Self.audioFileSignature(for: effectiveItem.fileURL, bypassCache: true)
+        let stampedModelVersion: String? = isFinal
+            ? WhisperTranscriptionEngine.currentModelVersion
+            : lyrics.lyricsModelVersion
+        let stampedAlignerVersion: String? = isFinal
+            ? ForcedAligner.currentAlignerVersion
+            : lyrics.alignerVersion
         let stored = ResolvedTrackLyrics(
             cacheKey: key,
             trackTitle: lyrics.trackTitle,
@@ -3478,8 +3590,8 @@ final class SyncedLyricsService {
             tempoScale: lyrics.tempoScale,
             expectedDurationSeconds: effectiveItem.durationSeconds,
             alignmentVersion: isFinal ? Self.currentAlignmentVersion : Self.pendingAlignmentVersion,
-            lyricsModelVersion: lyrics.lyricsModelVersion ?? WhisperTranscriptionEngine.currentModelVersion,
-            alignerVersion: lyrics.alignerVersion ?? ForcedAligner.currentAlignerVersion,
+            lyricsModelVersion: stampedModelVersion,
+            alignerVersion: stampedAlignerVersion,
             matchScore: computedMatchScore,
             usedWhisperText: usedWhisper,
             heardByModel: lyrics.heardByModel,
@@ -3488,7 +3600,11 @@ final class SyncedLyricsService {
             lines: lyrics.lines
         )
         setCachedLyrics(stored, forKey: key)
-        saveToDisk(stored)
+        if isFinal {
+            saveFinalizedToDisk(stored)
+        } else {
+            saveToDisk(stored)
+        }
         SyncDiagnosticsService.shared.updateTrack(relativePath: effectiveItem.relativePath, fileName: effectiveItem.fileName) { diag in
             diag.durationSeconds = effectiveItem.durationSeconds
             diag.selectedLyricsSource = stored.sourceLabel
@@ -3563,7 +3679,7 @@ final class SyncedLyricsService {
             lines: parsed.lines
         )
         setCachedLyrics(custom, forKey: key)
-        saveToDisk(custom)
+        saveFinalizedToDisk(custom)
         currentLyrics = custom
         lastError = nil
         return true
@@ -5419,9 +5535,8 @@ final class SyncedLyricsService {
             guard let timestampRegex else { continue }
             let nsRange = NSRange(trimmed.startIndex..., in: trimmed)
             let matches = timestampRegex.matches(in: trimmed, range: nsRange)
-            guard !matches.isEmpty else { continue }
-
-            let lastEnd = matches.last!.range.upperBound
+            guard let lastMatch = matches.last else { continue }
+            let lastEnd = lastMatch.range.upperBound
             let bodyStartIdx = trimmed.index(trimmed.startIndex, offsetBy: lastEnd)
             let bodyText = String(trimmed[bodyStartIdx...]).trimmingCharacters(in: .whitespaces)
 
@@ -6102,6 +6217,37 @@ final class SyncedLyricsService {
         Self.diskWriteQueue.async {
             Self.writeLyricsToDiskSync(lyrics)
         }
+    }
+
+    /// Flushes finalized lyrics atomically and synchronously on `diskWriteQueue` under a short
+    /// `UIApplication` background-task assertion so force-closing right after alignment never drops the v18 file.
+    private func saveFinalizedToDisk(_ lyrics: ResolvedTrackLyrics) {
+        let taskBox = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
+        let endTask: @Sendable () -> Void = {
+            let id = taskBox.withLock { current -> UIBackgroundTaskIdentifier in
+                let prev = current
+                current = .invalid
+                return prev
+            }
+            guard id != .invalid else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            }
+        }
+        let startedID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.FlushFinalizedLyrics") {
+            endTask()
+        }
+        taskBox.withLock { $0 = startedID }
+        Self.diskWriteQueue.sync {
+            Self.writeLyricsToDiskSync(lyrics)
+        }
+        endTask()
     }
 
     /// Awaits the serialized atomic disk write so background processing tasks never lose completed songs.

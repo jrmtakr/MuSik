@@ -4,6 +4,9 @@ struct StorageManagerView: View {
     @Environment(MediaManager.self) private var mediaManager
     @Environment(AppSettings.self) private var settings
 
+    var showPlayerSheet: Binding<Bool>? = nil
+
+    @State private var localPlayerSheet = false
     @State private var breakdown = MediaManager.StorageBreakdown(
         likedCount: 0, likedBytes: 0,
         playlistProtectedCount: 0, playlistProtectedBytes: 0,
@@ -13,11 +16,21 @@ struct StorageManagerView: View {
     )
     @State private var isShrinkingVideos = false
     @State private var shrinkProgressText: String?
+    @State private var downloadedVideoCount = 0
+    @State private var downloadedVideoBytes: Int64 = 0
+    @State private var allShrinkableVideoCount = 0
+    @State private var allShrinkableVideoBytes: Int64 = 0
     @State private var clearableDownloads: [MediaItem] = []
     @State private var clearableSongs: [MediaItem] = []
     @State private var showClearDownloadsConfirm = false
     @State private var showClearEverythingConfirm = false
+    @State private var showShrinkDownloadedConfirm = false
+    @State private var showShrinkAllVideosConfirm = false
     @State private var lastActionSummary: String?
+
+    private var effectivePlayerSheet: Binding<Bool> {
+        showPlayerSheet ?? $localPlayerSheet
+    }
 
     private let ageOptions: [(label: String, days: Int)] = [
         ("7 days", 7),
@@ -168,26 +181,68 @@ struct StorageManagerView: View {
                     }
                 }
 
-                if breakdown.videoCount > 0 {
+                if downloadedVideoCount > 0 || isShrinkingVideos {
                     Button {
-                        Task { await shrinkAllVideos() }
+                        refresh()
+                        guard downloadedVideoCount > 0 else { return }
+                        showShrinkDownloadedConfirm = true
                     } label: {
                         HStack {
                             Label(
-                                isShrinkingVideos ? (shrinkProgressText ?? "Shrinking videos...") : "Shrink Videos to Audio-Only (.m4a)",
+                                isShrinkingVideos ? (shrinkProgressText ?? "Shrinking videos...") : "Shrink Downloaded Videos to Audio-Only (.m4a)",
                                 systemImage: "film.stack"
                             )
                             Spacer()
                             if isShrinkingVideos {
                                 ProgressView()
                             } else {
-                                Text("\(breakdown.videoCount) • \(formatBytes(breakdown.videoBytes))")
+                                Text("\(downloadedVideoCount) • \(formatBytes(downloadedVideoBytes))")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
                     }
+                    .disabled(isShrinkingVideos || downloadedVideoCount == 0)
+                    .confirmationDialog(
+                        "Shrink \(videoCount(downloadedVideoCount)) (\(formatBytes(downloadedVideoBytes))) to Audio-Only?",
+                        isPresented: $showShrinkDownloadedConfirm,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Shrink \(videoCount(downloadedVideoCount)) to Audio-Only", role: .destructive) {
+                            Task { await runShrinkVideos(includePersonalImports: false) }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Original video streams will be permanently converted to audio-only (.m4a) files. Your personal or imported Photos/Files videos will NOT be touched. Likes, playlists & artwork are preserved.")
+                    }
+                }
+
+                if personalVideoCount > 0 {
+                    Button(role: .destructive) {
+                        refresh()
+                        guard allShrinkableVideoCount > 0 else { return }
+                        showShrinkAllVideosConfirm = true
+                    } label: {
+                        HStack {
+                            Label("Shrink Videos, Including Personal Imports", systemImage: "exclamationmark.triangle")
+                            Spacer()
+                            Text("\(allShrinkableVideoCount) • \(formatBytes(allShrinkableVideoBytes))")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
                     .disabled(isShrinkingVideos)
+                    .confirmationDialog(
+                        "Shrink \(videoCount(allShrinkableVideoCount)) (\(formatBytes(allShrinkableVideoBytes))), including personal videos?",
+                        isPresented: $showShrinkAllVideosConfirm,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Shrink All \(videoCount(allShrinkableVideoCount)) to Audio-Only", role: .destructive) {
+                            Task { await runShrinkVideos(includePersonalImports: true) }
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("\(videoCount(personalVideoCount)) of these may be personal videos imported from Photos or Files. Their video streams will be permanently destroyed and converted to audio-only (.m4a) — MuseJRM cannot restore the original video. Likes, playlists & artwork are preserved.")
+                    }
                 }
 
                 if let lastActionSummary {
@@ -198,18 +253,33 @@ struct StorageManagerView: View {
             } header: {
                 Text("Quick Cleanup")
             } footer: {
-                if possibleImportCount > 0 {
-                    Text("Songs downloaded by older versions of MuseJRM look the same as songs you imported, so they count as possible imports.")
+                if possibleImportCount > 0 || personalVideoCount > 0 {
+                    Text("Songs and videos downloaded by older versions of MuseJRM look the same as files you imported yourself, so they are protected as possible personal imports unless explicitly included.")
                 }
             }
         }
         .navigationTitle("Storage & Auto-Cleanup")
         .navigationBarTitleDisplayMode(.inline)
+        .miniPlayerInset(showPlayerSheet: effectivePlayerSheet)
+        .sheet(isPresented: $localPlayerSheet) {
+            if showPlayerSheet == nil {
+                NowPlayingView()
+            }
+        }
         .onAppear { refresh() }
+        .onChange(of: mediaManager.libraryRevision) { _, _ in
+            if !isShrinkingVideos {
+                refresh()
+            }
+        }
     }
 
     private var possibleImportCount: Int {
-        clearableSongs.count - clearableDownloads.count
+        max(0, clearableSongs.count - clearableDownloads.count)
+    }
+
+    private var personalVideoCount: Int {
+        max(0, allShrinkableVideoCount - downloadedVideoCount)
     }
 
     private func clear(_ songs: [MediaItem], includingPossibleImports: Bool) {
@@ -222,6 +292,10 @@ struct StorageManagerView: View {
         count == 1 ? "1 song" : "\(count) songs"
     }
 
+    private func videoCount(_ count: Int) -> String {
+        count == 1 ? "1 video" : "\(count) videos"
+    }
+
     private func totalBytes(_ songs: [MediaItem]) -> Int64 {
         songs.reduce(0) { $0 + $1.fileSize }
     }
@@ -230,27 +304,30 @@ struct StorageManagerView: View {
         breakdown = mediaManager.storageBreakdown()
         clearableDownloads = mediaManager.clearableUnlikedItems(includingPossibleImports: false)
         clearableSongs = mediaManager.clearableUnlikedItems(includingPossibleImports: true)
+        downloadedVideoCount = mediaManager.shrinkableVideoCount(includePersonalImports: false)
+        downloadedVideoBytes = mediaManager.shrinkableVideoBytes(includePersonalImports: false)
+        allShrinkableVideoCount = mediaManager.shrinkableVideoCount(includePersonalImports: true)
+        allShrinkableVideoBytes = mediaManager.shrinkableVideoBytes(includePersonalImports: true)
     }
 
-    private func shrinkAllVideos() async {
+    private func runShrinkVideos(includePersonalImports: Bool) async {
         isShrinkingVideos = true
+        let targetCount = includePersonalImports ? allShrinkableVideoCount : downloadedVideoCount
+        shrinkProgressText = targetCount > 0 ? "Shrinking \(videoCount(targetCount))..." : "Shrinking videos..."
+        let beforeBytes = mediaManager.storageBreakdown().totalBytes
         defer {
             isShrinkingVideos = false
             shrinkProgressText = nil
             refresh()
         }
-        let videos = mediaManager.items.filter { $0.isVideo && $0.relativePath != mediaManager.currentItem?.relativePath }
-        var converted = 0
-        var savedBytes: Int64 = 0
-        for (idx, vid) in videos.enumerated() {
-            shrinkProgressText = "Shrinking \(idx + 1)/\(videos.count)..."
-            let before = vid.fileSize
-            if let shrunk = await mediaManager.shrinkVideoToAudioOnly(vid) {
-                converted += 1
-                savedBytes += max(0, before - shrunk.fileSize)
-            }
+        let converted = await mediaManager.shrinkAllVideos(includePersonalImports: includePersonalImports)
+        let afterBytes = mediaManager.storageBreakdown().totalBytes
+        let savedBytes = max(0, beforeBytes - afterBytes)
+        if converted > 0 {
+            lastActionSummary = "Shrunk \(videoCount(converted)) to audio-only, freed \(formatBytes(savedBytes)). Likes, playlists & artwork preserved."
+        } else {
+            lastActionSummary = "No eligible videos were shrunk (currently playing or queued videos are protected)."
         }
-        lastActionSummary = "Shrunk \(converted) videos to audio, freed \(formatBytes(savedBytes)). Likes, playlists & artwork preserved."
     }
 
     private func formatBytes(_ bytes: Int64) -> String {

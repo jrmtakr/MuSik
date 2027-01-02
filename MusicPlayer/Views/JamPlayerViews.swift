@@ -33,6 +33,7 @@ struct JamArtwork: View {
     let entry: PartyQueueEntry?
     var item: MediaItem?
     var cornerRadius: CGFloat = 8
+    var targetSize: CGSize = CGSize(width: 120, height: 120)
 
     private var url: URL? {
         if let text = entry?.artworkURLString, let url = URL(string: text) { return url }
@@ -44,15 +45,11 @@ struct JamArtwork: View {
         Color(.tertiarySystemFill)
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                if let item, let image = mediaManager.thumbnails[item.relativePath] {
+                if let item, let image = mediaManager.thumbnailSlot(for: item.relativePath).image {
                     Image(uiImage: image).resizable().scaledToFill()
                 } else if let url {
-                    AsyncImage(url: url) { phase in
-                        if let image = phase.image {
-                            image.resizable().scaledToFill()
-                        } else {
-                            note
-                        }
+                    RemoteArtworkImage(url: url, targetSize: targetSize, contentMode: .fill) {
+                        note
                     }
                 } else {
                     note
@@ -89,8 +86,12 @@ struct JamScrubber: View {
     @State private var dragged: Double?
     @State private var isDragging = false
 
+    private var isActivelyPlaying: Bool {
+        isHost ? mediaManager.isPlaying : (state?.isPlaying == true)
+    }
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.5)) { context in
+        TimelineView(.animation(minimumInterval: 0.5, paused: !isActivelyPlaying)) { context in
             let length = max(1, state?.durationSeconds ?? (isHost ? mediaManager.duration : 0))
             let live = isHost ? mediaManager.currentTime : (state?.estimatedPosition(at: context.date) ?? 0)
             let shown = min(max(dragged ?? live, 0), length)
@@ -151,8 +152,9 @@ struct JamMiniBar: View {
     let onTogglePlay: () -> Void
     let onSkip: () -> Void
     let onAdd: () -> Void
+    var onTap: (() -> Void)? = nil
 
-    var body: some View {
+    private var leadingTrackContent: some View {
         HStack(spacing: 14) {
             JamArtwork(entry: entry, item: item)
                 .frame(width: 44, height: 44)
@@ -166,6 +168,20 @@ struct JamMiniBar: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            if let onTap {
+                Button(action: onTap) {
+                    leadingTrackContent
+                }
+                .accessibilityLabel("Open the full player")
+            } else {
+                leadingTrackContent
+            }
             if canControl {
                 Button(action: onTogglePlay) {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
@@ -179,6 +195,7 @@ struct JamMiniBar: View {
                         .frame(width: 32, height: 40)
                 }
                 .disabled(!canSkip)
+                .opacity(canSkip ? 1 : 0.35)
                 .accessibilityLabel("Next song")
             }
             Button(action: onAdd) {
@@ -195,7 +212,7 @@ struct JamMiniBar: View {
         .padding(.vertical, 9)
         .background(.regularMaterial)
         .overlay(alignment: .top) {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
+            TimelineView(.animation(minimumInterval: 1.0, paused: !isPlaying)) { context in
                 let length = max(1, state?.durationSeconds ?? (isHost ? mediaManager.duration : 0))
                 let position = isHost ? mediaManager.currentTime : (state?.estimatedPosition(at: context.date) ?? 0)
                 Rectangle()

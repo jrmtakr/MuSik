@@ -41,6 +41,7 @@ final class WholeSongAIService {
     @ObservationIgnored private let diskQueue = DispatchQueue(label: "com.musicplayer.wholesongai.disk", qos: .utility)
     @ObservationIgnored private var mayOverwriteDisk = true
     @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
+    @ObservationIgnored private var backgroundObserver: NSObjectProtocol?
 
     private static let retryCooldownSeconds: TimeInterval = 600
     private static let unreleasedVersionTags: Set<String> = [
@@ -165,6 +166,22 @@ final class WholeSongAIService {
     private init() {
         _ = LibraryRestore.recoverAtLaunch
         loadFromDisk()
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.activeTask != nil || self.activeTrackPath != nil {
+                    self.cancelActiveListen()
+                }
+            }
+        }
+    }
+
+    private var isAppBackgrounded: Bool {
+        UIApplication.shared.applicationState == .background || MediaManager.shared.isInBackground
     }
 
     // MARK: - Public Query & Trigger APIs
@@ -236,6 +253,13 @@ final class WholeSongAIService {
     }
 
     func handlePlaybackStarted(for item: MediaItem) {
+        if isAppBackgrounded {
+            if activeTask != nil || activeTrackPath != nil {
+                cancelActiveListen()
+            }
+            return
+        }
+
         guard !item.relativePath.hasPrefix("__remote__/") else {
             if activeTrackPath != nil {
                 cancelActiveListen()
@@ -260,7 +284,8 @@ final class WholeSongAIService {
     }
 
     func resumeDeferredIfPlaying(_ item: MediaItem) {
-        guard MediaManager.shared.currentItem?.relativePath == item.relativePath,
+        guard !isAppBackgrounded,
+              MediaManager.shared.currentItem?.relativePath == item.relativePath,
               !SongIdentificationService.isImportInProgress(),
               !isOnRetryCooldown(item.relativePath),
               isUnknownSongNeedingFirstListen(item),
@@ -302,7 +327,8 @@ final class WholeSongAIService {
     }
 
     func triggerIfFirstTimeUnknown(item: MediaItem) {
-        guard !item.relativePath.hasPrefix("__remote__/"),
+        guard !isAppBackgrounded,
+              !item.relativePath.hasPrefix("__remote__/"),
               !hasCompletedFirstListen(for: item),
               !isOnRetryCooldown(item.relativePath),
               activeTrackPath != item.relativePath,

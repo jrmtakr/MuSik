@@ -4,13 +4,13 @@ import SwiftUI
 import UIKit
 import UserNotifications
 
-struct WrappedTrackSummary: Codable, Hashable {
+struct WrappedTrackSummary: Codable, Hashable, Sendable {
     var title: String
     var primaryArtist: String
     var relativePath: String?
 }
 
-struct WrappedArtistRecord: Codable, Hashable {
+struct WrappedArtistRecord: Codable, Hashable, Sendable {
     var canonicalName: String
     var genre: String?
     var totalSeconds: Double = 0
@@ -20,7 +20,7 @@ struct WrappedArtistRecord: Codable, Hashable {
     var trackPaths: [String: String] = [:]
 }
 
-struct WrappedYearStats: Codable, Hashable {
+struct WrappedYearStats: Codable, Hashable, Sendable {
     let year: Int
     var totalSeconds: Double = 0
     var totalPlays: Int = 0
@@ -33,7 +33,7 @@ struct WrappedYearStats: Codable, Hashable {
     var tracksMeta: [String: WrappedTrackSummary] = [:]
 }
 
-private struct WrappedPersistedDatabase: Codable {
+struct WrappedPersistedDatabase: Codable, Sendable {
     var years: [Int: WrappedYearStats] = [:]
     var customArtistAliases: [String: String] = [:]
     var ignoredChannelNames: [String]? = nil
@@ -127,8 +127,12 @@ struct WrappedSummaryReport {
             let hrs = totalSeconds / 3600.0
             return String(format: "%.1f hrs", hrs)
         }
+        let roundedSeconds = Int(totalSeconds.rounded())
+        if roundedSeconds < 60 {
+            return "\(max(0, roundedSeconds)) sec"
+        }
         let mins = max(1, Int((totalSeconds / 60.0).rounded()))
-        return totalSeconds < 60 ? "\(Int(totalSeconds.rounded())) sec" : "\(mins) min"
+        return "\(mins) min"
     }
 }
 
@@ -137,34 +141,67 @@ final class ListeningWrappedService {
     static let shared = ListeningWrappedService()
 
     private static let dec1NotificationID = "musicplayer.wrapped.december1"
+    private static let maxDirtyAgeBeforeForcedSave: TimeInterval = 15.0
+    private static let normalSaveThrottleInterval: TimeInterval = 5.0
+    private static let minCommitDeltaSeconds: Double = 0.05
+    private static let lockScreenCoalesceToleranceSeconds: Double = 3.5
 
     private var db = WrappedPersistedDatabase()
     var pendingOpenWrappedSheet = false
     var shouldPresentDecemberPremiere = false
     private(set) var lastUpdatedTick: Date = .now
 
-    // Active playback tracking state (wall-clock uptime heartbeat so seeks never inflate stats)
+    // Active playback tracking state (wall-clock uptime heartbeat + Lock Screen mediaDelta cross-check)
+    @ObservationIgnored private var activePlaybackInstanceID: UInt64?
     @ObservationIgnored private var activeTrackKey: String?
+    @ObservationIgnored private var activeMetadataSignature: String?
+    @ObservationIgnored private var activeSourcePath: String?
     @ObservationIgnored private var activeTrackTitle: String = ""
     @ObservationIgnored private var activeArtistName: String = ""
     @ObservationIgnored private var activeArtistGenre: String?
     @ObservationIgnored private var activeRelativePath: String?
     @ObservationIgnored private var lastHeartbeatUptime: TimeInterval?
+    @ObservationIgnored private var lastCommittedMediaTime: Double?
+    @ObservationIgnored private var activePlaybackRate: Double = 1.0
+    @ObservationIgnored private var activeTrackDuration: Double?
     @ObservationIgnored private var activeSessionAccumulatedSeconds: Double = 0
     @ObservationIgnored private var didCountPlayForCurrentSession = false
-    @ObservationIgnored private var pendingDiskSaveTask: Task<Void, Never>?
-    @ObservationIgnored private var lastNotificationRefreshAt: Date?
-    @ObservationIgnored private var mayOverwriteDisk = true
-    @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
 
-    private var storageFileURL: URL {
+    // Persistence state: max-dirty-age throttle + dedicated serial background queue + RecordFile spare backup
+    @ObservationIgnored private let recordFile: RecordFile<WrappedPersistedDatabase>
+    @ObservationIgnored private let persistenceQueue = DispatchQueue(
+        label: "com.musejrm.listeningwrapped.persistence",
+        qos: .utility
+    )
+    @ObservationIgnored private var pendingDiskSaveTask: Task<Void, Never>?
+    @ObservationIgnored private var isDirty = false
+    @ObservationIgnored private var dirtySinceUptime: TimeInterval?
+    @ObservationIgnored private var lastNotificationRefreshAt: Date?
+    @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
+    @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
+
+    // Thread-safe snapshot so non-isolated callers (e.g. DiscoverQueueService) can read ignoredChannels safely
+    @ObservationIgnored private let ignoredChannelsLock = NSLock()
+    @ObservationIgnored private var cachedIgnoredChannels: Set<String> = []
+
+    private static func makeStorageFileURL() -> URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("listening_wrapped.json")
     }
 
     var ignoredChannels: Set<String> {
-        Set(db.ignoredChannelNames ?? [])
+        ignoredChannelsLock.lock()
+        let copy = cachedIgnoredChannels
+        ignoredChannelsLock.unlock()
+        return copy
+    }
+
+    private func syncIgnoredChannelsCache() {
+        let next = Set(db.ignoredChannelNames ?? [])
+        ignoredChannelsLock.lock()
+        cachedIgnoredChannels = next
+        ignoredChannelsLock.unlock()
     }
 
     var countConfirmedFilesOnly: Bool {
@@ -191,8 +228,19 @@ final class ListeningWrappedService {
 
     private init() {
         _ = LibraryRestore.recoverAtLaunch
-        loadFromDisk()
+        self.recordFile = RecordFile<WrappedPersistedDatabase>(url: Self.makeStorageFileURL())
+        loadFromDisk(mergePreUnlockDelta: false)
+        registerLifecycleObservers()
         evaluateDecemberPremiereIfNeeded()
+    }
+
+    deinit {
+        if let obs = protectedDataObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        for obs in lifecycleObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     // MARK: - Playback Tracking
@@ -201,32 +249,87 @@ final class ListeningWrappedService {
         for item: MediaItem,
         resolvedTitle: String,
         resolvedArtistTag: String?,
-        isArtistVerified: Bool = false
+        isArtistVerified: Bool = false,
+        customGenre: String? = nil,
+        playbackInstanceID: UInt64? = nil,
+        mediaTime: Double? = nil,
+        playbackRate: Double = 1.0,
+        trackDuration: Double? = nil
     ) {
-        let sessionKey = "\(item.relativePath)|\(resolvedTitle)|\(resolvedArtistTag ?? "")|\(isArtistVerified ? "1" : "0")"
-        let extracted = ArtistDatabase.extractArtists(
-            rawArtistTag: resolvedArtistTag,
-            rawTitle: resolvedTitle,
-            fileName: item.fileName,
-            customAliases: db.customArtistAliases,
-            ignoredChannels: ignoredChannels,
+        let cleanTitle = Self.resolvedDisplayTitle(resolvedTitle, fallback: item.displayTitle)
+        let fallbackKey = Self.makeFallbackSessionKey(
+            path: item.relativePath,
+            title: cleanTitle,
+            artistTag: resolvedArtistTag,
             isArtistVerified: isArtistVerified
         )
+        let metaSig = Self.makeMetadataSignature(
+            path: item.relativePath,
+            title: cleanTitle,
+            artistTag: resolvedArtistTag,
+            isArtistVerified: isArtistVerified,
+            customGenre: customGenre
+        )
+        let cleanRate = Self.normalizedRate(playbackRate)
+        let cleanMedia = Self.normalizedMediaTime(mediaTime)
+        let cleanDuration = Self.normalizedDuration(trackDuration) ?? Self.normalizedDuration(item.durationSeconds)
 
-        if activeTrackKey == sessionKey {
-            // Same track resuming from pause
-            lastHeartbeatUptime = ProcessInfo.processInfo.systemUptime
+        if isSameActiveSession(fallbackKey: fallbackKey, playbackInstanceID: playbackInstanceID) {
+            if let playbackInstanceID, activePlaybackInstanceID == nil {
+                activePlaybackInstanceID = playbackInstanceID
+            }
+            if let cleanDuration {
+                activeTrackDuration = cleanDuration
+            }
+
+            // If already playing and metadata changed mid-song, commit pending delta first before refreshing labels.
+            if activeMetadataSignature != metaSig {
+                if lastHeartbeatUptime != nil {
+                    commitPendingDelta(
+                        isFinal: false,
+                        mediaTime: cleanMedia,
+                        playbackRate: cleanRate,
+                        trackDuration: activeTrackDuration,
+                        saveOnPauseOrFinal: false
+                    )
+                }
+                applyActiveMetadata(
+                    for: item,
+                    cleanTitle: cleanTitle,
+                    resolvedArtistTag: resolvedArtistTag,
+                    isArtistVerified: isArtistVerified,
+                    customGenre: customGenre,
+                    fallbackKey: fallbackKey,
+                    metadataSignature: metaSig
+                )
+            }
+
+            activePlaybackRate = cleanRate
+            if let cleanMedia {
+                lastCommittedMediaTime = cleanMedia
+            }
+            if lastHeartbeatUptime == nil {
+                lastHeartbeatUptime = ProcessInfo.processInfo.systemUptime
+            }
             return
         }
 
         // Switching tracks cleanly commits any accumulated delta first
         commitPendingDelta(isFinal: true)
 
-        activeTrackKey = sessionKey
-        activeTrackTitle = resolvedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? item.displayTitle : resolvedTitle
-        activeArtistName = extracted.primaryArtist
-        activeArtistGenre = extracted.genre
-        activeRelativePath = item.relativePath.hasPrefix("__remote__/") ? nil : item.relativePath
+        activePlaybackInstanceID = playbackInstanceID
+        applyActiveMetadata(
+            for: item,
+            cleanTitle: cleanTitle,
+            resolvedArtistTag: resolvedArtistTag,
+            isArtistVerified: isArtistVerified,
+            customGenre: customGenre,
+            fallbackKey: fallbackKey,
+            metadataSignature: metaSig
+        )
+        activeTrackDuration = cleanDuration
+        activePlaybackRate = cleanRate
+        lastCommittedMediaTime = cleanMedia
         activeSessionAccumulatedSeconds = 0
         didCountPlayForCurrentSession = false
         lastHeartbeatUptime = ProcessInfo.processInfo.systemUptime
@@ -237,82 +340,455 @@ final class ListeningWrappedService {
         resolvedTitle: String?,
         resolvedArtistTag: String?,
         isArtistVerified: Bool = false,
-        isPlaying: Bool
+        customGenre: String? = nil,
+        isPlaying: Bool,
+        playbackInstanceID: UInt64? = nil,
+        mediaTime: Double? = nil,
+        playbackRate: Double = 1.0,
+        trackDuration: Double? = nil
     ) {
         guard isPlaying, let item else {
-            pauseSession()
+            pauseSession(mediaTime: mediaTime, playbackRate: playbackRate)
             return
         }
 
-        let title = (resolvedTitle?.isEmpty == false ? resolvedTitle : nil) ?? item.displayTitle
-        let sessionKey = "\(item.relativePath)|\(title)|\(resolvedArtistTag ?? "")|\(isArtistVerified ? "1" : "0")"
+        let cleanTitle = Self.resolvedDisplayTitle(resolvedTitle, fallback: item.displayTitle)
+        let fallbackKey = Self.makeFallbackSessionKey(
+            path: item.relativePath,
+            title: cleanTitle,
+            artistTag: resolvedArtistTag,
+            isArtistVerified: isArtistVerified
+        )
+        let metaSig = Self.makeMetadataSignature(
+            path: item.relativePath,
+            title: cleanTitle,
+            artistTag: resolvedArtistTag,
+            isArtistVerified: isArtistVerified,
+            customGenre: customGenre
+        )
 
-        if activeTrackKey != sessionKey {
+        if !isSameActiveSession(fallbackKey: fallbackKey, playbackInstanceID: playbackInstanceID) {
             beginOrResumeSession(
                 for: item,
-                resolvedTitle: title,
+                resolvedTitle: cleanTitle,
                 resolvedArtistTag: resolvedArtistTag,
-                isArtistVerified: isArtistVerified
+                isArtistVerified: isArtistVerified,
+                customGenre: customGenre,
+                playbackInstanceID: playbackInstanceID,
+                mediaTime: mediaTime,
+                playbackRate: playbackRate,
+                trackDuration: trackDuration
             )
+            return
+        }
+
+        if let playbackInstanceID, activePlaybackInstanceID == nil {
+            activePlaybackInstanceID = playbackInstanceID
+        }
+        let cleanRate = Self.normalizedRate(playbackRate)
+        let cleanMedia = Self.normalizedMediaTime(mediaTime)
+        if let dur = Self.normalizedDuration(trackDuration) ?? Self.normalizedDuration(item.durationSeconds) {
+            activeTrackDuration = dur
+        }
+
+        // Mid-song metadata/auto-ID change under the same playbackInstanceID:
+        // commit pending delta under old labels, then update active labels WITHOUT resetting playCount or accumulated time!
+        if activeMetadataSignature != metaSig {
+            if lastHeartbeatUptime != nil {
+                commitPendingDelta(
+                    isFinal: false,
+                    mediaTime: cleanMedia,
+                    playbackRate: cleanRate,
+                    trackDuration: activeTrackDuration,
+                    saveOnPauseOrFinal: false
+                )
+            }
+            applyActiveMetadata(
+                for: item,
+                cleanTitle: cleanTitle,
+                resolvedArtistTag: resolvedArtistTag,
+                isArtistVerified: isArtistVerified,
+                customGenre: customGenre,
+                fallbackKey: fallbackKey,
+                metadataSignature: metaSig
+            )
+            activePlaybackRate = cleanRate
+            if let cleanMedia {
+                lastCommittedMediaTime = cleanMedia
+            }
+            if lastHeartbeatUptime == nil {
+                lastHeartbeatUptime = ProcessInfo.processInfo.systemUptime
+            }
             return
         }
 
         let nowUptime = ProcessInfo.processInfo.systemUptime
         if let prev = lastHeartbeatUptime {
-            let delta = nowUptime - prev
-            if delta >= 0.8 {
+            let wallDelta = nowUptime - prev
+            if wallDelta >= 0.8 {
+                let credited = computeCreditedDelta(
+                    wallDelta: wallDelta,
+                    mediaTime: cleanMedia,
+                    playbackRate: cleanRate,
+                    trackDuration: activeTrackDuration,
+                    didFinishTrack: false
+                )
                 lastHeartbeatUptime = nowUptime
-                let boundedDelta = min(delta, 5.0)
-                if boundedDelta > 0 {
-                    applyListeningDelta(seconds: boundedDelta, date: .now)
+                activePlaybackRate = cleanRate
+                if let cleanMedia {
+                    lastCommittedMediaTime = cleanMedia
+                }
+                if credited >= Self.minCommitDeltaSeconds {
+                    applyListeningDelta(seconds: credited, date: .now)
                 }
             }
         } else {
             lastHeartbeatUptime = nowUptime
+            activePlaybackRate = cleanRate
+            if let cleanMedia {
+                lastCommittedMediaTime = cleanMedia
+            }
         }
     }
 
-    func pauseSession() {
-        commitPendingDelta(isFinal: false)
+    func pauseSession(mediaTime: Double? = nil, playbackRate: Double = 1.0) {
+        commitPendingDelta(
+            isFinal: false,
+            mediaTime: mediaTime,
+            playbackRate: playbackRate,
+            trackDuration: activeTrackDuration,
+            saveOnPauseOrFinal: true
+        )
         lastHeartbeatUptime = nil
+        if let cleanMedia = Self.normalizedMediaTime(mediaTime) {
+            lastCommittedMediaTime = cleanMedia
+        }
+        activePlaybackRate = Self.normalizedRate(playbackRate)
     }
 
-    func endSession(didFinishTrack: Bool = false) {
-        commitPendingDelta(isFinal: true, didFinishTrack: didFinishTrack)
+    func endSession(
+        didFinishTrack: Bool = false,
+        mediaTime: Double? = nil,
+        playbackRate: Double = 1.0,
+        trackDuration: Double? = nil
+    ) {
+        if let dur = Self.normalizedDuration(trackDuration) {
+            activeTrackDuration = dur
+        }
+        commitPendingDelta(
+            isFinal: true,
+            didFinishTrack: didFinishTrack,
+            mediaTime: mediaTime,
+            playbackRate: playbackRate,
+            trackDuration: activeTrackDuration,
+            saveOnPauseOrFinal: true
+        )
+        activePlaybackInstanceID = nil
         activeTrackKey = nil
+        activeMetadataSignature = nil
+        activeSourcePath = nil
+        activeRelativePath = nil
         lastHeartbeatUptime = nil
+        lastCommittedMediaTime = nil
+        activeTrackDuration = nil
+        activePlaybackRate = 1.0
         activeSessionAccumulatedSeconds = 0
         didCountPlayForCurrentSession = false
     }
 
-    private func commitPendingDelta(isFinal: Bool, didFinishTrack: Bool = false) {
-        if let prev = lastHeartbeatUptime {
-            let nowUptime = ProcessInfo.processInfo.systemUptime
-            let delta = max(0, min(nowUptime - prev, 5.0))
-            if delta > 0.15 {
-                applyListeningDelta(seconds: delta, date: .now, forcePlayIfFinished: didFinishTrack && activeSessionAccumulatedSeconds + delta >= 3.0)
-            } else if didFinishTrack && !didCountPlayForCurrentSession && activeSessionAccumulatedSeconds >= 3.0 {
+    func adoptActiveTrack(
+        fromOldPath: String,
+        to newItem: MediaItem,
+        resolvedTitle: String,
+        resolvedArtistTag: String?,
+        isArtistVerified: Bool = false,
+        customGenre: String? = nil
+    ) {
+        let matchesActive = (activeTrackKey != nil) && (
+            activeRelativePath == fromOldPath ||
+                activeSourcePath == fromOldPath ||
+                (activeTrackKey?.hasPrefix("\(fromOldPath)|") == true)
+        )
+        guard matchesActive else {
+            if !fromOldPath.hasPrefix("__remote__/"), !newItem.relativePath.hasPrefix("__remote__/") {
+                rekeyPath(from: fromOldPath, to: newItem.relativePath)
+            }
+            return
+        }
+
+        // Commit any uncredited slice before adopting the new file/path so it gets backfilled too.
+        if lastHeartbeatUptime != nil {
+            commitPendingDelta(isFinal: false, saveOnPauseOrFinal: false)
+        }
+
+        let oldTitle = activeTrackTitle
+        let oldArtist = activeArtistName
+        let cleanTitle = Self.resolvedDisplayTitle(resolvedTitle, fallback: newItem.displayTitle)
+        let fallbackKey = Self.makeFallbackSessionKey(
+            path: newItem.relativePath,
+            title: cleanTitle,
+            artistTag: resolvedArtistTag,
+            isArtistVerified: isArtistVerified
+        )
+        let metaSig = Self.makeMetadataSignature(
+            path: newItem.relativePath,
+            title: cleanTitle,
+            artistTag: resolvedArtistTag,
+            isArtistVerified: isArtistVerified,
+            customGenre: customGenre
+        )
+
+        applyActiveMetadata(
+            for: newItem,
+            cleanTitle: cleanTitle,
+            resolvedArtistTag: resolvedArtistTag,
+            isArtistVerified: isArtistVerified,
+            customGenre: customGenre,
+            fallbackKey: fallbackKey,
+            metadataSignature: metaSig
+        )
+        if let dur = Self.normalizedDuration(newItem.durationSeconds) {
+            activeTrackDuration = dur
+        }
+
+        let newRelPath: String? = newItem.relativePath.hasPrefix("__remote__/") ? nil : newItem.relativePath
+        var didModifyDB = false
+
+        // Rekey existing local path references if moving from one local path to another
+        if !fromOldPath.hasPrefix("__remote__/"), let newRelPath, fromOldPath != newRelPath {
+            rekeyPathInDatabase(from: fromOldPath, to: newRelPath)
+            didModifyDB = true
+        }
+
+        // If artist or title changed during adoption, move this session's accumulated stats cleanly
+        let oldArtistKey = Self.safeArtistKey(oldArtist)
+        let newArtistKey = Self.safeArtistKey(activeArtistName)
+        let oldTitleNorm = ArtistDatabase.normalizeLookupKey(oldTitle)
+        let newTitleNorm = ArtistDatabase.normalizeLookupKey(activeTrackTitle)
+        if activeSessionAccumulatedSeconds > 0, (oldArtistKey != newArtistKey || oldTitleNorm != newTitleNorm) {
+            reattributeTrack(
+                relativePath: newRelPath,
+                oldTitle: oldTitle,
+                oldArtist: oldArtist,
+                newTitle: activeTrackTitle,
+                newArtist: activeArtistName,
+                saveImmediately: false,
+                genre: activeArtistGenre
+            )
+            didModifyDB = true
+        }
+
+        // Backfill relativePath into tracksMeta & artistRec.trackPaths so Strict Mode recognizes adopted streams!
+        if let newRelPath {
+            let currentYear = Self.gregorianLocalCalendar.component(.year, from: .now)
+            if var stats = db.years[currentYear] {
+                var yearChanged = false
+                for artistKey in [newArtistKey, oldArtistKey] {
+                    if var rec = stats.artists[artistKey] {
+                        for titleCandidate in [activeTrackTitle, oldTitle] where rec.tracksSeconds[titleCandidate] != nil {
+                            if rec.trackPaths[titleCandidate] == nil || rec.trackPaths[titleCandidate] == fromOldPath {
+                                rec.trackPaths[titleCandidate] = newRelPath
+                                yearChanged = true
+                            }
+                        }
+                        if rec.genre == nil, let activeArtistGenre {
+                            rec.genre = activeArtistGenre
+                            yearChanged = true
+                        }
+                        if yearChanged {
+                            stats.artists[artistKey] = rec
+                        }
+                    }
+                }
+                for globalKey in [
+                    Self.makeGlobalTrackKey(artist: activeArtistName, title: activeTrackTitle),
+                    Self.makeGlobalTrackKey(artist: oldArtist, title: oldTitle)
+                ] {
+                    if var meta = stats.tracksMeta[globalKey],
+                       meta.relativePath == nil || meta.relativePath == fromOldPath {
+                        meta.relativePath = newRelPath
+                        stats.tracksMeta[globalKey] = meta
+                        yearChanged = true
+                    }
+                }
+                if yearChanged {
+                    db.years[currentYear] = stats
+                    didModifyDB = true
+                }
+            }
+        }
+
+        if didModifyDB {
+            lastUpdatedTick = .now
+            scheduleDiskSave(immediate: false)
+        }
+    }
+
+    func noteSeekOrRateChange(mediaTime: Double?, playbackRate: Double = 1.0) {
+        if activeTrackKey != nil, lastHeartbeatUptime != nil {
+            // Commit pending wall-clock delta up to the seek/rate-change under the OLD rate,
+            // passing mediaTime: nil so a jump in mediaTime can NEVER spoof advancement.
+            commitPendingDelta(
+                isFinal: false,
+                mediaTime: nil,
+                playbackRate: activePlaybackRate,
+                trackDuration: activeTrackDuration,
+                saveOnPauseOrFinal: false
+            )
+            lastHeartbeatUptime = ProcessInfo.processInfo.systemUptime
+        }
+        activePlaybackRate = Self.normalizedRate(playbackRate)
+        lastCommittedMediaTime = Self.normalizedMediaTime(mediaTime)
+    }
+
+    private func isSameActiveSession(fallbackKey: String, playbackInstanceID: UInt64?) -> Bool {
+        guard activeTrackKey != nil else { return false }
+        if let playbackInstanceID {
+            if let activeID = activePlaybackInstanceID {
+                return activeID == playbackInstanceID
+            }
+            return activeTrackKey == fallbackKey
+        }
+        return activeTrackKey == fallbackKey
+    }
+
+    private func applyActiveMetadata(
+        for item: MediaItem,
+        cleanTitle: String,
+        resolvedArtistTag: String?,
+        isArtistVerified: Bool,
+        customGenre: String?,
+        fallbackKey: String,
+        metadataSignature: String
+    ) {
+        let extracted = ArtistDatabase.extractArtists(
+            rawArtistTag: resolvedArtistTag,
+            rawTitle: cleanTitle,
+            fileName: item.fileName,
+            customAliases: db.customArtistAliases,
+            ignoredChannels: ignoredChannels,
+            isArtistVerified: isArtistVerified
+        )
+        let normalizedGenre = ArtistDatabase.normalizeGenreLabel(customGenre)
+        activeTrackKey = fallbackKey
+        activeMetadataSignature = metadataSignature
+        activeSourcePath = item.relativePath
+        activeTrackTitle = cleanTitle
+        activeArtistName = extracted.primaryArtist
+        activeArtistGenre = normalizedGenre ?? extracted.genre ?? ArtistDatabase.genre(forArtist: extracted.primaryArtist)
+        activeRelativePath = item.relativePath.hasPrefix("__remote__/") ? nil : item.relativePath
+    }
+
+    private func playCountThresholdSeconds() -> Double {
+        let dur = activeTrackDuration ?? 60.0
+        return min(30.0, max(8.0, dur * 0.5))
+    }
+
+    private func finishPlayCountThresholdSeconds() -> Double {
+        let dur = activeTrackDuration ?? 60.0
+        return min(30.0, max(3.0, dur * 0.5))
+    }
+
+    private func computeCreditedDelta(
+        wallDelta: Double,
+        mediaTime: Double?,
+        playbackRate: Double,
+        trackDuration: Double?,
+        didFinishTrack: Bool
+    ) -> Double {
+        guard wallDelta.isFinite, wallDelta > 0 else { return 0 }
+        let safeRate = max(0.25, Self.normalizedRate(playbackRate))
+
+        if wallDelta <= 5.0 {
+            return wallDelta
+        }
+
+        // Wall delta > 5.0s (e.g. Lock Screen timer coalescing): cross-check against actual media progress.
+        if let prevMedia = lastCommittedMediaTime, prevMedia.isFinite, prevMedia >= 0 {
+            var effectiveMedia = mediaTime
+            // On EOF some players report mediaTime == nil or reset to 0; substitute trackDuration if known.
+            if didFinishTrack, let dur = trackDuration, dur.isFinite, dur > 1.0 {
+                if effectiveMedia == nil || (effectiveMedia ?? 0) < 0.5 {
+                    effectiveMedia = dur
+                }
+            }
+
+            if let currentMedia = effectiveMedia, currentMedia.isFinite, currentMedia >= 0 {
+                let mediaDelta = currentMedia - prevMedia
+                guard mediaDelta > 0 else { return 0 }
+                let expectedMedia = wallDelta * safeRate
+                let withinDuration = trackDuration.map { dur in
+                    dur <= 0 || (mediaDelta <= dur + 2.0 && currentMedia <= dur + 2.0)
+                } ?? true
+
+                if withinDuration && abs(mediaDelta - expectedMedia) <= Self.lockScreenCoalesceToleranceSeconds {
+                    return min(wallDelta, mediaDelta / safeRate)
+                }
+                // Media moved less (or jumped wildly): cap safely to 5s and actual media advance.
+                return min(5.0, min(wallDelta, mediaDelta / safeRate))
+            }
+        }
+
+        return min(wallDelta, 5.0)
+    }
+
+    private func commitPendingDelta(
+        isFinal: Bool,
+        didFinishTrack: Bool = false,
+        mediaTime: Double? = nil,
+        playbackRate: Double? = nil,
+        trackDuration: Double? = nil,
+        saveOnPauseOrFinal: Bool = true
+    ) {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let cleanRate = Self.normalizedRate(playbackRate ?? activePlaybackRate)
+        let cleanMedia = Self.normalizedMediaTime(mediaTime)
+        let effectiveDuration = Self.normalizedDuration(trackDuration) ?? activeTrackDuration
+
+        if activeTrackKey != nil {
+            if let prev = lastHeartbeatUptime {
+                let wallDelta = max(0, nowUptime - prev)
+                let credited = computeCreditedDelta(
+                    wallDelta: wallDelta,
+                    mediaTime: cleanMedia,
+                    playbackRate: cleanRate,
+                    trackDuration: effectiveDuration,
+                    didFinishTrack: didFinishTrack
+                )
+                lastHeartbeatUptime = nowUptime
+                if let cleanMedia {
+                    lastCommittedMediaTime = cleanMedia
+                }
+                if credited >= Self.minCommitDeltaSeconds {
+                    applyListeningDelta(
+                        seconds: credited,
+                        date: .now,
+                        didFinishTrack: didFinishTrack
+                    )
+                } else if didFinishTrack && !didCountPlayForCurrentSession && activeSessionAccumulatedSeconds >= finishPlayCountThresholdSeconds() {
+                    incrementPlayCounts(date: .now)
+                }
+            } else if didFinishTrack && !didCountPlayForCurrentSession && activeSessionAccumulatedSeconds >= finishPlayCountThresholdSeconds() {
                 incrementPlayCounts(date: .now)
             }
-        } else if didFinishTrack && !didCountPlayForCurrentSession && activeSessionAccumulatedSeconds >= 3.0 {
-            incrementPlayCounts(date: .now)
         }
-        if isFinal {
-            scheduleDiskSave(immediate: false)
+
+        if (isFinal || saveOnPauseOrFinal) && isDirty {
+            scheduleDiskSave(immediate: true)
         }
     }
 
     private func applyListeningDelta(
         seconds: Double,
         date: Date,
-        forcePlayIfFinished: Bool = false
+        didFinishTrack: Bool = false
     ) {
-        guard activeTrackKey != nil else { return }
-        let cal = Calendar.current
+        guard activeTrackKey != nil, seconds.isFinite, seconds > 0 else { return }
+        let cal = Self.gregorianLocalCalendar
         let year = cal.component(.year, from: date)
         let month = cal.component(.month, from: date)
         let hour = cal.component(.hour, from: date)
-        let dayStr = Self.dayKeyFormatter.string(from: date)
+        let dayStr = Self.dayString(for: date)
 
         var yStats = db.years[year] ?? WrappedYearStats(year: year)
         yStats.totalSeconds += seconds
@@ -320,12 +796,14 @@ final class ListeningWrappedService {
         yStats.secondsByHour[hour, default: 0] += seconds
         yStats.activeDayStrings.insert(dayStr)
 
-        let artistKey = ArtistDatabase.normalizeLookupKey(activeArtistName)
-        let safeArtistKey = artistKey.isEmpty ? "unknown artist" : artistKey
+        let safeArtistKey = Self.safeArtistKey(activeArtistName)
         var artistRec = yStats.artists[safeArtistKey] ?? WrappedArtistRecord(
             canonicalName: activeArtistName,
             genre: activeArtistGenre ?? ArtistDatabase.genre(forArtist: activeArtistName)
         )
+        if artistRec.genre == nil, let genre = activeArtistGenre ?? ArtistDatabase.genre(forArtist: activeArtistName) {
+            artistRec.genre = genre
+        }
         artistRec.totalSeconds += seconds
         artistRec.tracksSeconds[activeTrackTitle, default: 0] += seconds
         if let rel = activeRelativePath {
@@ -333,19 +811,20 @@ final class ListeningWrappedService {
         }
         yStats.artists[safeArtistKey] = artistRec
 
-        let trackNorm = ArtistDatabase.normalizeLookupKey(activeTrackTitle)
-        let safeTrackKey = trackNorm.isEmpty ? activeTrackTitle.lowercased() : trackNorm
-        yStats.tracksGlobalSeconds[safeTrackKey, default: 0] += seconds
-        yStats.tracksMeta[safeTrackKey] = WrappedTrackSummary(
+        let globalTrackKey = Self.makeGlobalTrackKey(artist: activeArtistName, title: activeTrackTitle)
+        yStats.tracksGlobalSeconds[globalTrackKey, default: 0] += seconds
+        yStats.tracksMeta[globalTrackKey] = WrappedTrackSummary(
             title: activeTrackTitle,
             primaryArtist: activeArtistName,
-            relativePath: activeRelativePath ?? yStats.tracksMeta[safeTrackKey]?.relativePath
+            relativePath: activeRelativePath ?? yStats.tracksMeta[globalTrackKey]?.relativePath
         )
 
         db.years[year] = yStats
         activeSessionAccumulatedSeconds += seconds
 
-        if !didCountPlayForCurrentSession && (activeSessionAccumulatedSeconds >= 8.0 || forcePlayIfFinished) {
+        let reachedPlayThreshold = activeSessionAccumulatedSeconds >= playCountThresholdSeconds()
+        let reachedFinishThreshold = didFinishTrack && activeSessionAccumulatedSeconds >= finishPlayCountThresholdSeconds()
+        if !didCountPlayForCurrentSession && (reachedPlayThreshold || reachedFinishThreshold) {
             incrementPlayCounts(date: date)
         }
 
@@ -354,28 +833,40 @@ final class ListeningWrappedService {
     }
 
     private func incrementPlayCounts(date: Date) {
-        guard !didCountPlayForCurrentSession else { return }
+        guard !didCountPlayForCurrentSession, activeTrackKey != nil else { return }
         didCountPlayForCurrentSession = true
 
-        let year = Calendar.current.component(.year, from: date)
+        let year = Self.gregorianLocalCalendar.component(.year, from: date)
         var yStats = db.years[year] ?? WrappedYearStats(year: year)
         yStats.totalPlays += 1
 
-        let artistKey = ArtistDatabase.normalizeLookupKey(activeArtistName)
-        let safeArtistKey = artistKey.isEmpty ? "unknown artist" : artistKey
+        let safeArtistKey = Self.safeArtistKey(activeArtistName)
         var artistRec = yStats.artists[safeArtistKey] ?? WrappedArtistRecord(
             canonicalName: activeArtistName,
             genre: activeArtistGenre ?? ArtistDatabase.genre(forArtist: activeArtistName)
         )
+        if artistRec.genre == nil, let genre = activeArtistGenre ?? ArtistDatabase.genre(forArtist: activeArtistName) {
+            artistRec.genre = genre
+        }
         artistRec.playCount += 1
         artistRec.tracksPlayCount[activeTrackTitle, default: 0] += 1
+        if let rel = activeRelativePath {
+            artistRec.trackPaths[activeTrackTitle] = rel
+        }
         yStats.artists[safeArtistKey] = artistRec
 
-        let trackNorm = ArtistDatabase.normalizeLookupKey(activeTrackTitle)
-        let safeTrackKey = trackNorm.isEmpty ? activeTrackTitle.lowercased() : trackNorm
-        yStats.tracksGlobalPlays[safeTrackKey, default: 0] += 1
+        let globalTrackKey = Self.makeGlobalTrackKey(artist: activeArtistName, title: activeTrackTitle)
+        yStats.tracksGlobalPlays[globalTrackKey, default: 0] += 1
+        if yStats.tracksMeta[globalTrackKey] == nil {
+            yStats.tracksMeta[globalTrackKey] = WrappedTrackSummary(
+                title: activeTrackTitle,
+                primaryArtist: activeArtistName,
+                relativePath: activeRelativePath
+            )
+        }
 
         db.years[year] = yStats
+        markDirty()
         evaluateDecemberPremiereIfNeeded()
         refreshDecemberNotificationIfDue()
     }
@@ -383,11 +874,11 @@ final class ListeningWrappedService {
     // MARK: - December 1st Annual Drop & Notifications
 
     static func isDecemberRevealActive(date: Date = .now) -> Bool {
-        Calendar.current.component(.month, from: date) == 12
+        gregorianLocalCalendar.component(.month, from: date) == 12
     }
 
     static func daysUntilDecemberFirst(from date: Date = .now) -> Int {
-        let cal = Calendar.current
+        let cal = gregorianLocalCalendar
         let month = cal.component(.month, from: date)
         if month == 12 { return 0 }
         let year = cal.component(.year, from: date)
@@ -401,7 +892,7 @@ final class ListeningWrappedService {
 
     func evaluateDecemberPremiereIfNeeded() {
         let now = Date()
-        let cal = Calendar.current
+        let cal = Self.gregorianLocalCalendar
         let year = cal.component(.year, from: now)
         guard Self.isDecemberRevealActive(date: now),
               !db.revealedYears.contains(year),
@@ -434,7 +925,7 @@ final class ListeningWrappedService {
 
     func scheduleDecemberFirstNotification() {
         guard db.reminderNotificationsEnabled else { return }
-        let currentYear = Calendar.current.component(.year, from: .now)
+        let currentYear = Self.gregorianLocalCalendar.component(.year, from: .now)
         let report = report(forYear: currentYear)
 
         let content = UNMutableNotificationContent()
@@ -449,6 +940,7 @@ final class ListeningWrappedService {
         content.userInfo = ["wrappedDeepLink": "musicplayer://wrapped"]
 
         var components = DateComponents()
+        components.calendar = Calendar(identifier: .gregorian)
         components.month = 12
         components.day = 1
         components.hour = 9
@@ -484,7 +976,8 @@ final class ListeningWrappedService {
     func renameOrMergeArtist(oldKey: String, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let catalogCanon = ArtistDatabase.canonicalizeSingle(trimmed)
+        let catalogCanon = ArtistDatabase.splitAndCanonicalize(trimmed, customAliases: db.customArtistAliases).first
+            ?? ArtistDatabase.canonicalizeSingle(trimmed, customAliases: db.customArtistAliases)
         let newKey = ArtistDatabase.normalizeLookupKey(catalogCanon)
         guard !newKey.isEmpty, oldKey != newKey else { return }
 
@@ -492,7 +985,12 @@ final class ListeningWrappedService {
             db.customArtistAliases[oldKey] = catalogCanon
         }
 
-        for year in db.years.keys {
+        if Self.safeArtistKey(activeArtistName) == oldKey {
+            activeArtistName = catalogCanon
+            activeArtistGenre = ArtistDatabase.genre(forArtist: catalogCanon) ?? activeArtistGenre
+        }
+
+        for year in Array(db.years.keys) {
             guard var stats = db.years[year],
                   let oldRec = stats.artists.removeValue(forKey: oldKey) else {
                 continue
@@ -514,9 +1012,28 @@ final class ListeningWrappedService {
             }
             stats.artists[newKey] = target
 
-            for (trackKey, meta) in stats.tracksMeta {
-                if ArtistDatabase.normalizeLookupKey(meta.primaryArtist) == oldKey {
+            for trackKey in Array(stats.tracksMeta.keys) {
+                guard let meta = stats.tracksMeta[trackKey] else { continue }
+                let metaArtistKey = Self.safeArtistKey(meta.primaryArtist)
+                let keyArtistPrefix = trackKey.components(separatedBy: "::").first ?? ""
+                guard metaArtistKey == oldKey || keyArtistPrefix == oldKey else { continue }
+
+                let destKey = Self.makeGlobalTrackKey(artist: catalogCanon, title: meta.title)
+                if destKey == trackKey {
                     stats.tracksMeta[trackKey]?.primaryArtist = catalogCanon
+                } else {
+                    let secs = stats.tracksGlobalSeconds.removeValue(forKey: trackKey) ?? 0
+                    let plays = stats.tracksGlobalPlays.removeValue(forKey: trackKey) ?? 0
+                    stats.tracksMeta.removeValue(forKey: trackKey)
+                    stats.tracksGlobalSeconds[destKey, default: 0] += secs
+                    stats.tracksGlobalPlays[destKey, default: 0] += plays
+                    let existing = stats.tracksMeta[destKey]
+                    let existingTitle = existing?.title
+                    stats.tracksMeta[destKey] = WrappedTrackSummary(
+                        title: (existingTitle?.isEmpty == false ? existingTitle : nil) ?? meta.title,
+                        primaryArtist: catalogCanon,
+                        relativePath: meta.relativePath ?? existing?.relativePath
+                    )
                 }
             }
             db.years[year] = stats
@@ -528,56 +1045,101 @@ final class ListeningWrappedService {
 
     func reattributeTrack(
         relativePath: String?,
-        oldTrackTitle: String?,
-        newTrackTitle: String? = nil,
-        toVerifiedArtist rawArtist: String,
+        oldTitle: String,
+        oldArtist: String?,
+        newTitle: String,
+        newArtist: String?,
+        saveImmediately: Bool = true,
         genre: String? = nil
     ) {
-        let trimmedArtist = rawArtist.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedArtist.isEmpty else { return }
-        let canonical = ArtistDatabase.canonicalizeSingle(trimmedArtist, customAliases: db.customArtistAliases)
-        let newKey = ArtistDatabase.normalizeLookupKey(canonical)
-        guard !newKey.isEmpty else { return }
+        let trimmedPath = relativePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanPath = (trimmedPath?.isEmpty == false) ? trimmedPath : nil
+        let trimmedNewArtist = newArtist?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonicalNewArtist: String? = {
+            guard let trimmed = trimmedNewArtist, !trimmed.isEmpty else { return nil }
+            let primary = ArtistDatabase.splitAndCanonicalize(trimmed, customAliases: db.customArtistAliases).first
+                ?? ArtistDatabase.canonicalizeSingle(trimmed, customAliases: db.customArtistAliases)
+            return primary.isEmpty ? nil : primary
+        }()
+        let targetArtistKey: String? = canonicalNewArtist.map { Self.safeArtistKey($0) }
 
-        let resolvedGenre = genre ?? ArtistDatabase.genre(forArtist: canonical)
-        let normOldTitle = oldTrackTitle.map { ArtistDatabase.normalizeLookupKey($0) }
-        let normNewTitle = newTrackTitle.map { ArtistDatabase.normalizeLookupKey($0) }
-        let preferredTitle = newTrackTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedGenre = ArtistDatabase.normalizeGenreLabel(genre)
+            ?? canonicalNewArtist.flatMap { ArtistDatabase.genre(forArtist: $0) }
+        let normOldTitle = ArtistDatabase.normalizeLookupKey(oldTitle)
+        let preferredTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normNewTitle = ArtistDatabase.normalizeLookupKey(preferredTitle)
+
+        // Build candidate old artist keys so title-based fallback NEVER hijacks another artist's song
+        var allowedOldArtistKeys = Set<String>()
+        if let rawOld = oldArtist?.trimmingCharacters(in: .whitespacesAndNewlines), !rawOld.isEmpty {
+            let direct = ArtistDatabase.normalizeLookupKey(rawOld)
+            if !direct.isEmpty { allowedOldArtistKeys.insert(direct) }
+            if let splitFirst = ArtistDatabase.splitAndCanonicalize(rawOld, customAliases: db.customArtistAliases).first {
+                let splitKey = ArtistDatabase.normalizeLookupKey(splitFirst)
+                if !splitKey.isEmpty { allowedOldArtistKeys.insert(splitKey) }
+            }
+            let canonKey = ArtistDatabase.normalizeLookupKey(
+                ArtistDatabase.canonicalizeSingle(rawOld, customAliases: db.customArtistAliases)
+            )
+            if !canonKey.isEmpty { allowedOldArtistKeys.insert(canonKey) }
+        }
+
+        // Must have either a path or a non-empty old title to match against
+        guard cleanPath != nil || !normOldTitle.isEmpty else { return }
 
         var didModify = false
         for year in Array(db.years.keys) {
             guard var stats = db.years[year] else { continue }
 
+            let hasExactPathMatchInArtists: Bool = {
+                guard let cleanPath else { return false }
+                return stats.artists.values.contains { rec in
+                    rec.trackPaths.values.contains(cleanPath)
+                }
+            }()
+
             for oldArtistKey in Array(stats.artists.keys) {
                 guard var oldRec = stats.artists[oldArtistKey] else { continue }
                 let matchingTitles = oldRec.tracksSeconds.keys.filter { tTitle in
-                    if let relativePath, oldRec.trackPaths[tTitle] == relativePath {
-                        return true
+                    if let cleanPath {
+                        if oldRec.trackPaths[tTitle] == cleanPath {
+                            return true
+                        }
+                        if let existingPath = oldRec.trackPaths[tTitle], existingPath != cleanPath {
+                            return false
+                        }
                     }
+                    let artistMatches: Bool = {
+                        if !allowedOldArtistKeys.isEmpty {
+                            return allowedOldArtistKeys.contains(oldArtistKey)
+                        }
+                        return !hasExactPathMatchInArtists
+                    }()
+                    guard artistMatches else { return false }
                     let tNorm = ArtistDatabase.normalizeLookupKey(tTitle)
-                    if let normOldTitle, !normOldTitle.isEmpty, tNorm == normOldTitle {
+                    if !normOldTitle.isEmpty && tNorm == normOldTitle {
                         return true
                     }
-                    if let normNewTitle, !normNewTitle.isEmpty, tNorm == normNewTitle {
+                    if cleanPath != nil && !normNewTitle.isEmpty && tNorm == normNewTitle && !allowedOldArtistKeys.isEmpty {
                         return true
                     }
                     return false
                 }
                 guard !matchingTitles.isEmpty else { continue }
 
-                if oldArtistKey == newKey {
-                    // Same canonical artist: still consolidate noisy track titles & ensure genre/path stay current
+                let destArtistKey = targetArtistKey ?? oldArtistKey
+                if destArtistKey == oldArtistKey {
                     var changedInsideSameArtist = false
                     for oldT in matchingTitles {
-                        let destTitle = (preferredTitle?.isEmpty == false ? preferredTitle! : oldT)
-                        if let relativePath, oldRec.trackPaths[destTitle] != relativePath {
-                            oldRec.trackPaths[destTitle] = relativePath
+                        let destTitle = preferredTitle.isEmpty ? oldT : preferredTitle
+                        if let cleanPath, oldRec.trackPaths[destTitle] != cleanPath {
+                            oldRec.trackPaths[destTitle] = cleanPath
                             changedInsideSameArtist = true
                         }
                         if oldT != destTitle {
                             let secs = oldRec.tracksSeconds.removeValue(forKey: oldT) ?? 0
                             let plays = oldRec.tracksPlayCount.removeValue(forKey: oldT) ?? 0
-                            let savedPath = oldRec.trackPaths.removeValue(forKey: oldT) ?? relativePath
+                            let savedPath = oldRec.trackPaths.removeValue(forKey: oldT) ?? cleanPath
                             oldRec.tracksSeconds[destTitle, default: 0] += secs
                             oldRec.tracksPlayCount[destTitle, default: 0] += plays
                             if let savedPath {
@@ -591,14 +1153,15 @@ final class ListeningWrappedService {
                         changedInsideSameArtist = true
                     }
                     if changedInsideSameArtist {
-                        stats.artists[newKey] = oldRec
+                        stats.artists[oldArtistKey] = oldRec
                         didModify = true
                     }
                     continue
                 }
 
-                var target = stats.artists[newKey] ?? WrappedArtistRecord(
-                    canonicalName: canonical,
+                guard let canonicalNewArtist else { continue }
+                var target = stats.artists[destArtistKey] ?? WrappedArtistRecord(
+                    canonicalName: canonicalNewArtist,
                     genre: resolvedGenre
                 )
                 if target.genre == nil { target.genre = resolvedGenre }
@@ -608,8 +1171,8 @@ final class ListeningWrappedService {
                 for oldT in matchingTitles {
                     let secs = oldRec.tracksSeconds.removeValue(forKey: oldT) ?? 0
                     let plays = oldRec.tracksPlayCount.removeValue(forKey: oldT) ?? 0
-                    let savedPath = oldRec.trackPaths.removeValue(forKey: oldT) ?? relativePath
-                    let destTitle = (preferredTitle?.isEmpty == false ? preferredTitle! : oldT)
+                    let savedPath = oldRec.trackPaths.removeValue(forKey: oldT) ?? cleanPath
+                    let destTitle = preferredTitle.isEmpty ? oldT : preferredTitle
 
                     target.totalSeconds += secs
                     target.playCount += plays
@@ -624,61 +1187,118 @@ final class ListeningWrappedService {
 
                 oldRec.totalSeconds = max(0, oldRec.totalSeconds - movedSecs)
                 oldRec.playCount = max(0, oldRec.playCount - movedPlays)
-                if oldRec.tracksSeconds.isEmpty || oldRec.totalSeconds < 0.05 {
+                if oldRec.tracksSeconds.isEmpty || oldRec.totalSeconds < Self.minCommitDeltaSeconds {
                     stats.artists.removeValue(forKey: oldArtistKey)
                 } else {
                     stats.artists[oldArtistKey] = oldRec
                 }
-                stats.artists[newKey] = target
+                stats.artists[destArtistKey] = target
                 didModify = true
             }
 
-            // Merge/update global top songs entry when title or artist changed
-            var mergedTrackSecs = 0.0
-            var mergedTrackPlays = 0
-            var destGlobalKey: String?
-            if let preferredTitle, !preferredTitle.isEmpty {
-                let normPref = ArtistDatabase.normalizeLookupKey(preferredTitle)
-                destGlobalKey = normPref.isEmpty ? preferredTitle.lowercased() : normPref
-            }
+            // Update global top songs using compound artist::title keys; match by relativePath first, then (oldArtist, oldTitle)
+            let hasExactPathMatchInGlobal: Bool = {
+                guard let cleanPath else { return false }
+                return stats.tracksMeta.values.contains { $0.relativePath == cleanPath }
+            }()
 
             for trackKey in Array(stats.tracksMeta.keys) {
                 guard let meta = stats.tracksMeta[trackKey] else { continue }
-                let matchesPath = relativePath != nil && meta.relativePath == relativePath
-                let matchesOld = normOldTitle != nil && !normOldTitle!.isEmpty && ArtistDatabase.normalizeLookupKey(meta.title) == normOldTitle
-                guard matchesPath || matchesOld else { continue }
-
-                if let destGlobalKey, destGlobalKey != trackKey {
-                    mergedTrackSecs += stats.tracksGlobalSeconds.removeValue(forKey: trackKey) ?? 0
-                    mergedTrackPlays += stats.tracksGlobalPlays.removeValue(forKey: trackKey) ?? 0
-                    stats.tracksMeta.removeValue(forKey: trackKey)
-                } else {
-                    stats.tracksMeta[trackKey]?.primaryArtist = canonical
-                    if let preferredTitle, !preferredTitle.isEmpty {
-                        stats.tracksMeta[trackKey]?.title = preferredTitle
-                    }
+                if let cleanPath, let metaPath = meta.relativePath, metaPath != cleanPath {
+                    continue
                 }
-                didModify = true
-            }
+                let matchesPath = cleanPath != nil && meta.relativePath == cleanPath
+                let keyArtistPrefix = trackKey.components(separatedBy: "::").first ?? ""
+                let metaArtistKey = Self.safeArtistKey(meta.primaryArtist)
+                let artistMatchesOld: Bool = {
+                    if !allowedOldArtistKeys.isEmpty {
+                        return allowedOldArtistKeys.contains(metaArtistKey) || allowedOldArtistKeys.contains(keyArtistPrefix)
+                    }
+                    return !hasExactPathMatchInGlobal
+                }()
+                let titleMatchesOld = !normOldTitle.isEmpty && ArtistDatabase.normalizeLookupKey(meta.title) == normOldTitle
+                guard matchesPath || (artistMatchesOld && titleMatchesOld) else { continue }
 
-            if let destGlobalKey, mergedTrackSecs > 0 || mergedTrackPlays > 0 {
-                stats.tracksGlobalSeconds[destGlobalKey, default: 0] += mergedTrackSecs
-                stats.tracksGlobalPlays[destGlobalKey, default: 0] += mergedTrackPlays
-                stats.tracksMeta[destGlobalKey] = WrappedTrackSummary(
-                    title: preferredTitle!,
-                    primaryArtist: canonical,
-                    relativePath: relativePath ?? stats.tracksMeta[destGlobalKey]?.relativePath
-                )
+                let destArtistName = canonicalNewArtist ?? meta.primaryArtist
+                let destTitle = preferredTitle.isEmpty ? meta.title : preferredTitle
+                let destGlobalKey = Self.makeGlobalTrackKey(artist: destArtistName, title: destTitle)
+                let preservedPath = cleanPath ?? meta.relativePath
+
+                if destGlobalKey == trackKey {
+                    if meta.title != destTitle || meta.primaryArtist != destArtistName || meta.relativePath != preservedPath {
+                        stats.tracksMeta[trackKey] = WrappedTrackSummary(
+                            title: destTitle,
+                            primaryArtist: destArtistName,
+                            relativePath: preservedPath
+                        )
+                        didModify = true
+                    }
+                } else {
+                    let secs = stats.tracksGlobalSeconds.removeValue(forKey: trackKey) ?? 0
+                    let plays = stats.tracksGlobalPlays.removeValue(forKey: trackKey) ?? 0
+                    stats.tracksMeta.removeValue(forKey: trackKey)
+
+                    stats.tracksGlobalSeconds[destGlobalKey, default: 0] += secs
+                    stats.tracksGlobalPlays[destGlobalKey, default: 0] += plays
+                    let existing = stats.tracksMeta[destGlobalKey]
+                    stats.tracksMeta[destGlobalKey] = WrappedTrackSummary(
+                        title: destTitle,
+                        primaryArtist: destArtistName,
+                        relativePath: preservedPath ?? existing?.relativePath
+                    )
+                    didModify = true
+                }
             }
 
             db.years[year] = stats
         }
 
+        // Keep active session labels aligned if the currently playing track was reattributed
+        if let cleanPath, activeRelativePath == cleanPath {
+            if !preferredTitle.isEmpty {
+                activeTrackTitle = preferredTitle
+            }
+            if let canonicalNewArtist {
+                activeArtistName = canonicalNewArtist
+            }
+            if let resolvedGenre {
+                activeArtistGenre = resolvedGenre
+            }
+        }
+
         if didModify {
             lastUpdatedTick = .now
-            scheduleDiskSave(immediate: true)
-            refreshDecemberNotificationIfDue()
+            if saveImmediately {
+                scheduleDiskSave(immediate: true)
+                refreshDecemberNotificationIfDue()
+            } else {
+                markDirty()
+            }
         }
+    }
+
+    /// Backwards-compatible overload for callers using the legacy parameter labels.
+    func reattributeTrack(
+        relativePath: String?,
+        oldTrackTitle: String?,
+        newTrackTitle: String? = nil,
+        toVerifiedArtist rawArtist: String,
+        genre: String? = nil,
+        saveImmediately: Bool = true
+    ) {
+        let trimmedOld = oldTrackTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedNew = newTrackTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effectiveOld = trimmedOld.isEmpty ? trimmedNew : trimmedOld
+        let effectiveNew = trimmedNew.isEmpty ? effectiveOld : trimmedNew
+        reattributeTrack(
+            relativePath: relativePath,
+            oldTitle: effectiveOld,
+            oldArtist: nil,
+            newTitle: effectiveNew,
+            newArtist: rawArtist,
+            saveImmediately: saveImmediately,
+            genre: genre
+        )
     }
 
     @discardableResult
@@ -694,6 +1314,7 @@ final class ListeningWrappedService {
         if !existing.contains(channelKey) {
             existing.append(channelKey)
             db.ignoredChannelNames = existing
+            syncIgnoredChannelsCache()
         }
 
         var reassignedCount = 0
@@ -720,10 +1341,12 @@ final class ListeningWrappedService {
                 )
                 reattributeTrack(
                     relativePath: relPath,
-                    oldTrackTitle: tTitle,
-                    newTrackTitle: nil,
-                    toVerifiedArtist: extracted.primaryArtist,
-                    genre: extracted.genre
+                    oldTitle: tTitle,
+                    oldArtist: channelRec.canonicalName,
+                    newTitle: tTitle,
+                    newArtist: extracted.primaryArtist,
+                    saveImmediately: false,
+                    genre: custom?.genre ?? extracted.genre
                 )
                 reassignedCount += 1
             }
@@ -731,20 +1354,32 @@ final class ListeningWrappedService {
 
         lastUpdatedTick = .now
         scheduleDiskSave(immediate: true)
+        refreshDecemberNotificationIfDue()
         return reassignedCount
     }
 
     func rekeyPath(from oldPath: String, to newPath: String) {
         guard oldPath != newPath else { return }
-        var didModify = false
 
         if activeRelativePath == oldPath {
             activeRelativePath = newPath
+        }
+        if activeSourcePath == oldPath {
+            activeSourcePath = newPath
         }
         if let activeKey = activeTrackKey, activeKey.hasPrefix("\(oldPath)|") {
             activeTrackKey = "\(newPath)\(activeKey.dropFirst(oldPath.count))"
         }
 
+        if rekeyPathInDatabase(from: oldPath, to: newPath) {
+            lastUpdatedTick = .now
+            scheduleDiskSave(immediate: true)
+        }
+    }
+
+    @discardableResult
+    private func rekeyPathInDatabase(from oldPath: String, to newPath: String) -> Bool {
+        var didModify = false
         for year in Array(db.years.keys) {
             guard var stats = db.years[year] else { continue }
             var yearChanged = false
@@ -774,11 +1409,7 @@ final class ListeningWrappedService {
                 didModify = true
             }
         }
-
-        if didModify {
-            lastUpdatedTick = .now
-            scheduleDiskSave(immediate: true)
-        }
+        return didModify
     }
 
     func removeIgnoredChannel(_ key: String) {
@@ -786,6 +1417,7 @@ final class ListeningWrappedService {
         guard var list = db.ignoredChannelNames else { return }
         list.removeAll { $0 == norm }
         db.ignoredChannelNames = list
+        syncIgnoredChannelsCache()
         lastUpdatedTick = .now
         scheduleDiskSave(immediate: true)
     }
@@ -797,8 +1429,10 @@ final class ListeningWrappedService {
         for yearStats in db.years.values {
             for rec in yearStats.artists.values {
                 for (tTitle, secs) in rec.tracksSeconds {
-                    if rec.trackPaths[tTitle] == relativePath ||
-                        (!normTitle.isEmpty && ArtistDatabase.normalizeLookupKey(tTitle) == normTitle) {
+                    let storedPath = rec.trackPaths[tTitle]
+                    let matchesPath = storedPath == relativePath
+                    let matchesTitleOnly = storedPath == nil && !normTitle.isEmpty && ArtistDatabase.normalizeLookupKey(tTitle) == normTitle
+                    if matchesPath || matchesTitleOnly {
                         totalSecs += secs
                         totalPlays += rec.tracksPlayCount[tTitle] ?? 0
                     }
@@ -825,9 +1459,10 @@ final class ListeningWrappedService {
             ignoredChannels: ignoredChannels,
             isArtistVerified: isVerified
         )
+        let customGenre = ArtistDatabase.normalizeGenreLabel(custom?.genre)
 
         if isVerified {
-            return (extracted.primaryArtist, custom?.genre ?? extracted.genre, nil, true)
+            return (extracted.primaryArtist, customGenre ?? extracted.genre, nil, true)
         }
         let norm = ArtistDatabase.normalizeLookupKey(extracted.primaryArtist)
         if norm.isEmpty || norm == "unknown artist" {
@@ -837,9 +1472,9 @@ final class ListeningWrappedService {
             return (extracted.primaryArtist, nil, .suspectedChannel, false)
         }
         if !extracted.matchedFromCatalog {
-            return (extracted.primaryArtist, extracted.genre, .uncataloguedArtist, false)
+            return (extracted.primaryArtist, customGenre ?? extracted.genre, .uncataloguedArtist, false)
         }
-        return (extracted.primaryArtist, extracted.genre, nil, false)
+        return (extracted.primaryArtist, customGenre ?? extracted.genre, nil, false)
     }
 
     func auditItems(
@@ -885,10 +1520,26 @@ final class ListeningWrappedService {
     // MARK: - Wrapped Reporting
 
     var availableYears: [Int] {
-        let currentYear = Calendar.current.component(.year, from: .now)
+        let currentYear = Self.gregorianLocalCalendar.component(.year, from: .now)
         var all = Set(db.years.keys)
         all.insert(currentYear)
         return all.sorted(by: >)
+    }
+
+    /// Defaults to the current Gregorian year when it has listening history, or falls back to the most recent
+    /// year with data (so Jan 1st opens cleanly on the year that just wrapped instead of an empty screen).
+    var defaultSelectedYear: Int {
+        let currentYear = Self.gregorianLocalCalendar.component(.year, from: .now)
+        if (db.years[currentYear]?.totalSeconds ?? 0) > 0 {
+            return currentYear
+        }
+        if let latestWithData = db.years
+            .filter({ $0.value.totalSeconds > 0 })
+            .map(\.key)
+            .max() {
+            return latestWithData
+        }
+        return currentYear
     }
 
     func report(
@@ -905,7 +1556,8 @@ final class ListeningWrappedService {
         } else {
             scopeLabel = "All-Time Wrapped"
             var combined = WrappedYearStats(year: 0)
-            for y in db.years.values {
+            for yr in db.years.keys.sorted() {
+                guard let y = db.years[yr] else { continue }
                 combined.totalSeconds += y.totalSeconds
                 combined.totalPlays += y.totalPlays
                 for (m, s) in y.secondsByMonth { combined.secondsByMonth[m, default: 0] += s }
@@ -913,9 +1565,18 @@ final class ListeningWrappedService {
                 combined.activeDayStrings.formUnion(y.activeDayStrings)
                 for (tk, s) in y.tracksGlobalSeconds { combined.tracksGlobalSeconds[tk, default: 0] += s }
                 for (tk, p) in y.tracksGlobalPlays { combined.tracksGlobalPlays[tk, default: 0] += p }
-                for (tk, meta) in y.tracksMeta { combined.tracksMeta[tk] = meta }
+                for (tk, meta) in y.tracksMeta {
+                    let preservedPath = meta.relativePath ?? combined.tracksMeta[tk]?.relativePath
+                    combined.tracksMeta[tk] = WrappedTrackSummary(
+                        title: meta.title,
+                        primaryArtist: meta.primaryArtist,
+                        relativePath: preservedPath
+                    )
+                }
                 for (ak, rec) in y.artists {
                     var target = combined.artists[ak] ?? WrappedArtistRecord(canonicalName: rec.canonicalName, genre: rec.genre)
+                    target.canonicalName = rec.canonicalName
+                    target.genre = rec.genre ?? target.genre
                     target.totalSeconds += rec.totalSeconds
                     target.playCount += rec.playCount
                     for (t, s) in rec.tracksSeconds { target.tracksSeconds[t, default: 0] += s }
@@ -949,7 +1610,11 @@ final class ListeningWrappedService {
                 }
                 return (title: tTitle, seconds: secs, plays: plays, relativePath: relPath)
             }
-            .sorted { $0.seconds > $1.seconds }
+            .sorted { lhs, rhs in
+                if lhs.seconds != rhs.seconds { return lhs.seconds > rhs.seconds }
+                if lhs.plays != rhs.plays { return lhs.plays > rhs.plays }
+                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+            }
 
             if strictMode && tracks.isEmpty {
                 continue
@@ -970,7 +1635,10 @@ final class ListeningWrappedService {
             if lhs.totalSecs != rhs.totalSecs {
                 return lhs.totalSecs > rhs.totalSecs
             }
-            return lhs.totalPlays > rhs.totalPlays
+            if lhs.totalPlays != rhs.totalPlays {
+                return lhs.totalPlays > rhs.totalPlays
+            }
+            return lhs.rec.canonicalName.localizedCaseInsensitiveCompare(rhs.rec.canonicalName) == .orderedAscending
         }
 
         let allRankings: [WrappedArtistRanking] = sortedArtistEntries.map { entry in
@@ -996,7 +1664,7 @@ final class ListeningWrappedService {
             }
             return WrappedTrackRanking(
                 normalizedKey: tk,
-                title: meta?.title ?? tk,
+                title: meta?.title ?? tk.components(separatedBy: "::").last ?? tk,
                 primaryArtist: meta?.primaryArtist ?? "Unknown Artist",
                 relativePath: meta?.relativePath,
                 totalSeconds: secs,
@@ -1005,7 +1673,8 @@ final class ListeningWrappedService {
         }
         .sorted { lhs, rhs in
             if lhs.totalSeconds != rhs.totalSeconds { return lhs.totalSeconds > rhs.totalSeconds }
-            return lhs.playCount > rhs.playCount
+            if lhs.playCount != rhs.playCount { return lhs.playCount > rhs.playCount }
+            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
         }
 
         var genreBuckets: [String: Double] = [:]
@@ -1016,11 +1685,15 @@ final class ListeningWrappedService {
             categorizedTotal += artist.totalSeconds
         }
         let topGenres = genreBuckets
-            .sorted { $0.value > $1.value }
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }
             .map { (genre: $0.key, seconds: $0.value, percentage: categorizedTotal > 0 ? ($0.value / categorizedTotal) * 100.0 : 0) }
 
-        let monthSymbols = Calendar.current.shortMonthSymbols
-        let fullMonthSymbols = Calendar.current.monthSymbols
+        let cal = Self.gregorianLocalCalendar
+        let monthSymbols = cal.shortMonthSymbols
+        let fullMonthSymbols = cal.monthSymbols
         let monthlyBreakdown: [(month: Int, label: String, seconds: Double)] = (1...12).map { m in
             let label = (m - 1) < monthSymbols.count ? monthSymbols[m - 1] : "\(m)"
             return (m, label, scopeStats.secondsByMonth[m] ?? 0)
@@ -1050,7 +1723,8 @@ final class ListeningWrappedService {
             genreCount: topGenres.count,
             peakHour: peakHour,
             streak: streak,
-            totalMinutes: Int((totalSec / 60.0).rounded())
+            totalMinutes: Int((totalSec / 60.0).rounded()),
+            scopeYear: year
         )
 
         return WrappedSummaryReport(
@@ -1088,6 +1762,150 @@ final class ListeningWrappedService {
         return "\(max(0, Int(seconds.rounded())))s"
     }
 
+    // MARK: - Backup Merge & Reload
+
+    /// Merges Wrapped stats from a backup archive into the live database without double-counting
+    /// backups from the same device (using per-year/per-track max + set unions for days and aliases).
+    @discardableResult
+    func merge(fromBackupData data: Data) -> Bool {
+        guard var incoming = try? JSONDecoder().decode(WrappedPersistedDatabase.self, from: data) else {
+            return false
+        }
+
+        commitPendingDelta(isFinal: false, saveOnPauseOrFinal: false)
+        _ = Self.migrateLegacyGlobalTrackKeys(in: &incoming)
+        _ = Self.migrateLegacyGlobalTrackKeys(in: &db)
+
+        for (year, incYear) in incoming.years {
+            if var cur = db.years[year] {
+                cur.activeDayStrings.formUnion(incYear.activeDayStrings)
+                for (m, s) in incYear.secondsByMonth {
+                    cur.secondsByMonth[m] = max(cur.secondsByMonth[m] ?? 0, s)
+                }
+                for (h, s) in incYear.secondsByHour {
+                    cur.secondsByHour[h] = max(cur.secondsByHour[h] ?? 0, s)
+                }
+
+                for (ak, incRec) in incYear.artists {
+                    if var curRec = cur.artists[ak] {
+                        if curRec.genre == nil { curRec.genre = incRec.genre }
+                        for (t, s) in incRec.tracksSeconds {
+                            curRec.tracksSeconds[t] = max(curRec.tracksSeconds[t] ?? 0, s)
+                        }
+                        for (t, p) in incRec.tracksPlayCount {
+                            curRec.tracksPlayCount[t] = max(curRec.tracksPlayCount[t] ?? 0, p)
+                        }
+                        for (t, path) in incRec.trackPaths where curRec.trackPaths[t] == nil {
+                            curRec.trackPaths[t] = path
+                        }
+                        let sumTrackSecs = curRec.tracksSeconds.values.reduce(0, +)
+                        let sumTrackPlays = curRec.tracksPlayCount.values.reduce(0, +)
+                        curRec.totalSeconds = max(max(curRec.totalSeconds, incRec.totalSeconds), sumTrackSecs)
+                        curRec.playCount = max(max(curRec.playCount, incRec.playCount), sumTrackPlays)
+                        cur.artists[ak] = curRec
+                    } else {
+                        cur.artists[ak] = incRec
+                    }
+                }
+
+                for (tk, s) in incYear.tracksGlobalSeconds {
+                    cur.tracksGlobalSeconds[tk] = max(cur.tracksGlobalSeconds[tk] ?? 0, s)
+                }
+                for (tk, p) in incYear.tracksGlobalPlays {
+                    cur.tracksGlobalPlays[tk] = max(cur.tracksGlobalPlays[tk] ?? 0, p)
+                }
+                for (tk, incMeta) in incYear.tracksMeta {
+                    if let existing = cur.tracksMeta[tk] {
+                        cur.tracksMeta[tk] = WrappedTrackSummary(
+                            title: existing.title.isEmpty ? incMeta.title : existing.title,
+                            primaryArtist: existing.primaryArtist == "Unknown Artist" ? incMeta.primaryArtist : existing.primaryArtist,
+                            relativePath: existing.relativePath ?? incMeta.relativePath
+                        )
+                    } else {
+                        cur.tracksMeta[tk] = incMeta
+                    }
+                }
+
+                let sumArtistSecs = cur.artists.values.reduce(0.0) { $0 + $1.totalSeconds }
+                let sumArtistPlays = cur.artists.values.reduce(0) { $0 + $1.playCount }
+                cur.totalSeconds = max(max(cur.totalSeconds, incYear.totalSeconds), sumArtistSecs)
+                cur.totalPlays = max(max(cur.totalPlays, incYear.totalPlays), sumArtistPlays)
+                db.years[year] = cur
+            } else {
+                db.years[year] = incYear
+            }
+        }
+
+        for (aliasKey, aliasValue) in incoming.customArtistAliases where db.customArtistAliases[aliasKey] == nil {
+            db.customArtistAliases[aliasKey] = aliasValue
+        }
+
+        if let incomingIgnored = incoming.ignoredChannelNames, !incomingIgnored.isEmpty {
+            var mergedIgnored = db.ignoredChannelNames ?? []
+            var seen = Set(mergedIgnored)
+            for name in incomingIgnored where seen.insert(name).inserted {
+                mergedIgnored.append(name)
+            }
+            db.ignoredChannelNames = mergedIgnored
+        }
+
+        db.revealedYears.formUnion(incoming.revealedYears)
+        syncIgnoredChannelsCache()
+        lastUpdatedTick = .now
+        markDirty()
+        flushDiskSave()
+        evaluateDecemberPremiereIfNeeded()
+        return true
+    }
+
+    /// Additive merge for listening stats collected in-memory before first unlock once protected disk data opens.
+    private static func mergeAdditive(_ delta: WrappedPersistedDatabase, into base: inout WrappedPersistedDatabase) {
+        for (year, incYear) in delta.years {
+            if var cur = base.years[year] {
+                cur.totalSeconds += incYear.totalSeconds
+                cur.totalPlays += incYear.totalPlays
+                cur.activeDayStrings.formUnion(incYear.activeDayStrings)
+                for (m, s) in incYear.secondsByMonth { cur.secondsByMonth[m, default: 0] += s }
+                for (h, s) in incYear.secondsByHour { cur.secondsByHour[h, default: 0] += s }
+                for (tk, s) in incYear.tracksGlobalSeconds { cur.tracksGlobalSeconds[tk, default: 0] += s }
+                for (tk, p) in incYear.tracksGlobalPlays { cur.tracksGlobalPlays[tk, default: 0] += p }
+                for (tk, incMeta) in incYear.tracksMeta {
+                    let existing = cur.tracksMeta[tk]
+                    cur.tracksMeta[tk] = WrappedTrackSummary(
+                        title: incMeta.title.isEmpty ? (existing?.title ?? "") : incMeta.title,
+                        primaryArtist: incMeta.primaryArtist == "Unknown Artist" ? (existing?.primaryArtist ?? "Unknown Artist") : incMeta.primaryArtist,
+                        relativePath: incMeta.relativePath ?? existing?.relativePath
+                    )
+                }
+                for (ak, incRec) in incYear.artists {
+                    var target = cur.artists[ak] ?? WrappedArtistRecord(canonicalName: incRec.canonicalName, genre: incRec.genre)
+                    if target.genre == nil { target.genre = incRec.genre }
+                    target.totalSeconds += incRec.totalSeconds
+                    target.playCount += incRec.playCount
+                    for (t, s) in incRec.tracksSeconds { target.tracksSeconds[t, default: 0] += s }
+                    for (t, p) in incRec.tracksPlayCount { target.tracksPlayCount[t, default: 0] += p }
+                    for (t, path) in incRec.trackPaths { target.trackPaths[t] = path }
+                    cur.artists[ak] = target
+                }
+                base.years[year] = cur
+            } else {
+                base.years[year] = incYear
+            }
+        }
+        for (k, v) in delta.customArtistAliases {
+            base.customArtistAliases[k] = v
+        }
+        if let incomingIgnored = delta.ignoredChannelNames, !incomingIgnored.isEmpty {
+            var merged = base.ignoredChannelNames ?? []
+            var seen = Set(merged)
+            for name in incomingIgnored where seen.insert(name).inserted {
+                merged.append(name)
+            }
+            base.ignoredChannelNames = merged
+        }
+        base.revealedYears.formUnion(delta.revealedYears)
+    }
+
     // MARK: - Helpers & Persistence
 
     private func computePersona(
@@ -1096,7 +1914,8 @@ final class ListeningWrappedService {
         genreCount: Int,
         peakHour: Int?,
         streak: Int,
-        totalMinutes: Int
+        totalMinutes: Int,
+        scopeYear: Int?
     ) -> (title: String, subtitle: String, icon: String) {
         if let hero, hero.sharePercentage >= 45, totalMinutes >= 5 {
             return (
@@ -1129,26 +1948,31 @@ final class ListeningWrappedService {
         if hero != nil {
             return (
                 "The Focused Listener",
-                "Keep pressing play — your year-end story grows with every track.",
+                "Keep pressing play — your listening story grows with every track.",
                 "headphones"
             )
         }
+        let label = scopeYear.map { "\($0) Wrapped" } ?? "All-Time Wrapped"
         return (
             "Ready to Press Play",
-            "Play your songs or videos offline to build your \(Calendar.current.component(.year, from: .now)) Wrapped.",
+            "Play your songs or videos offline to build your \(label).",
             "waveform"
         )
     }
 
     private func computeLongestStreak(from dayStrings: Set<String>) -> Int {
         guard !dayStrings.isEmpty else { return 0 }
-        let dates = dayStrings.compactMap { Self.dayKeyFormatter.date(from: $0) }.sorted()
+        let utcCal = Self.utcGregorianCalendar
+        let dates: [Date] = {
+            Self.dayFormatterLock.lock()
+            defer { Self.dayFormatterLock.unlock() }
+            return dayStrings.compactMap { Self.utcGregorianDayFormatter.date(from: $0) }.sorted()
+        }()
         guard !dates.isEmpty else { return 0 }
-        let cal = Calendar.current
         var best = 1
         var current = 1
         for idx in 1..<dates.count {
-            let diff = cal.dateComponents([.day], from: dates[idx - 1], to: dates[idx]).day ?? 0
+            let diff = utcCal.dateComponents([.day], from: dates[idx - 1], to: dates[idx]).day ?? 0
             if diff == 1 {
                 current += 1
                 best = max(best, current)
@@ -1165,69 +1989,213 @@ final class ListeningWrappedService {
         return "\(h12) \(ampm)"
     }
 
+    private func markDirty() {
+        isDirty = true
+        if dirtySinceUptime == nil {
+            dirtySinceUptime = ProcessInfo.processInfo.systemUptime
+        }
+    }
+
     private func scheduleDiskSave(immediate: Bool) {
-        pendingDiskSaveTask?.cancel()
-        if immediate {
-            writeToDisk()
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        isDirty = true
+        if dirtySinceUptime == nil {
+            dirtySinceUptime = nowUptime
+        }
+        guard recordFile.isLoaded else { return }
+
+        let dirtyAge = dirtySinceUptime.map { nowUptime - $0 } ?? 0
+        if immediate || dirtyAge >= Self.maxDirtyAgeBeforeForcedSave {
+            pendingDiskSaveTask?.cancel()
+            pendingDiskSaveTask = nil
+            dispatchAsyncSnapshotSave()
             return
         }
+
+        // Max-dirty-age throttle: do NOT cancel an already-scheduled save on every heartbeat!
+        guard pendingDiskSaveTask == nil else { return }
+        let delay = max(1.0, min(Self.normalSaveThrottleInterval, Self.maxDirtyAgeBeforeForcedSave - dirtyAge))
         pendingDiskSaveTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled else { return }
-            self?.writeToDisk()
+            try? await Task.sleep(for: .seconds(delay))
+            guard let self, !Task.isCancelled else { return }
+            self.pendingDiskSaveTask = nil
+            guard self.isDirty else { return }
+            self.dispatchAsyncSnapshotSave()
+        }
+    }
+
+    private func dispatchAsyncSnapshotSave() {
+        guard recordFile.isLoaded else { return }
+        let snapshot = db
+        isDirty = false
+        dirtySinceUptime = nil
+        let recordFile = self.recordFile
+        persistenceQueue.async {
+            Self.persistSnapshot(snapshot, using: recordFile)
         }
     }
 
     func flushDiskSave() {
+        commitPendingDelta(isFinal: false, saveOnPauseOrFinal: false)
         pendingDiskSaveTask?.cancel()
         pendingDiskSaveTask = nil
-        writeToDisk()
+
+        let shouldWrite = isDirty && recordFile.isLoaded
+        let snapshot = db
+        if shouldWrite {
+            isDirty = false
+            dirtySinceUptime = nil
+        }
+        let recordFile = self.recordFile
+        persistenceQueue.sync {
+            if shouldWrite {
+                Self.persistSnapshot(snapshot, using: recordFile)
+            }
+        }
     }
 
-    private func writeToDisk() {
-        guard mayOverwriteDisk else { return }
-        let isEffectivelyEmpty = db.years.isEmpty
-            && db.customArtistAliases.isEmpty
-            && (db.ignoredChannelNames?.isEmpty ?? true)
-            && db.revealedYears.isEmpty
-        if isEffectivelyEmpty,
-           let attrs = try? FileManager.default.attributesOfItem(atPath: storageFileURL.path),
-           let size = attrs[.size] as? NSNumber,
-           size.int64Value > 0 {
+    private final class BackgroundTaskGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var taskID: UIBackgroundTaskIdentifier = .invalid
+
+        func set(_ id: UIBackgroundTaskIdentifier) {
+            lock.lock()
+            taskID = id
+            lock.unlock()
+        }
+
+        func endOnce() {
+            lock.lock()
+            let id = taskID
+            taskID = .invalid
+            lock.unlock()
+            guard id != .invalid else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        UIApplication.shared.endBackgroundTask(id)
+                    }
+                }
+            }
+        }
+    }
+
+    private func flushDiskSaveInBackgroundTask() {
+        commitPendingDelta(isFinal: false, saveOnPauseOrFinal: false)
+        pendingDiskSaveTask?.cancel()
+        pendingDiskSaveTask = nil
+
+        let shouldWrite = isDirty && recordFile.isLoaded
+        let snapshot = db
+        if shouldWrite {
+            isDirty = false
+            dirtySinceUptime = nil
+        }
+
+        let gate = BackgroundTaskGate()
+        let startedID: UIBackgroundTaskIdentifier = MainActor.assumeIsolated {
+            UIApplication.shared.beginBackgroundTask(withName: "ListeningWrappedFlush") {
+                gate.endOnce()
+            }
+        }
+        gate.set(startedID)
+
+        let recordFile = self.recordFile
+        persistenceQueue.async {
+            if shouldWrite {
+                Self.persistSnapshot(snapshot, using: recordFile)
+            }
+            gate.endOnce()
+        }
+    }
+
+    private static func persistSnapshot(
+        _ snapshot: WrappedPersistedDatabase,
+        using recordFile: RecordFile<WrappedPersistedDatabase>
+    ) {
+        guard recordFile.isLoaded else { return }
+        let isEffectivelyEmpty = snapshot.years.isEmpty
+            && snapshot.customArtistAliases.isEmpty
+            && (snapshot.ignoredChannelNames?.isEmpty ?? true)
+            && snapshot.revealedYears.isEmpty
+        if isEffectivelyEmpty && recordFile.sizeOnDisk > 0 {
             return
         }
-        let encoder = JSONEncoder()
-        guard let data = try? encoder.encode(db) else { return }
-        try? data.write(to: storageFileURL, options: [.atomic])
+        _ = recordFile.save(snapshot)
     }
 
-    /// Used after a backup was restored.
+    /// Used after a backup was restored (Replace Restore).
     func reloadFromDisk() {
         pendingDiskSaveTask?.cancel()
         pendingDiskSaveTask = nil
-        loadFromDisk()
+        persistenceQueue.sync {}
+        isDirty = false
+        dirtySinceUptime = nil
+        loadFromDisk(mergePreUnlockDelta: false)
         lastUpdatedTick = .now
+        evaluateDecemberPremiereIfNeeded()
     }
 
-    private func loadFromDisk() {
-        guard FileManager.default.fileExists(atPath: storageFileURL.path) else {
-            mayOverwriteDisk = true
-            return
-        }
-        do {
-            let data = try Data(contentsOf: storageFileURL)
-            if let decoded = try? JSONDecoder().decode(WrappedPersistedDatabase.self, from: data) {
-                db = decoded
-                mayOverwriteDisk = true
-            } else {
-                mayOverwriteDisk = data.isEmpty
+    private func loadFromDisk(mergePreUnlockDelta: Bool) {
+        let preUnlockDB = mergePreUnlockDelta ? db : WrappedPersistedDatabase()
+        let hadPreUnlockData = mergePreUnlockDelta && (
+            !preUnlockDB.years.isEmpty
+                || !preUnlockDB.customArtistAliases.isEmpty
+                || !(preUnlockDB.ignoredChannelNames?.isEmpty ?? true)
+                || !preUnlockDB.revealedYears.isEmpty
+        )
+
+        switch recordFile.load() {
+        case .value(var loaded), .spareCopy(var loaded):
+            let migratedDisk = Self.migrateLegacyGlobalTrackKeys(in: &loaded)
+            if hadPreUnlockData {
+                var preUnlockMigrated = preUnlockDB
+                _ = Self.migrateLegacyGlobalTrackKeys(in: &preUnlockMigrated)
+                Self.mergeAdditive(preUnlockMigrated, into: &loaded)
             }
-        } catch {
-            // Protected data unavailable before first unlock (e.g. NSFileReadNoPermissionError):
-            // refuse to overwrite listening_wrapped.json until unlock + reload succeeds.
-            mayOverwriteDisk = false
+            db = loaded
+            syncIgnoredChannelsCache()
+            if hadPreUnlockData || isDirty {
+                scheduleDiskSave(immediate: true)
+            } else if migratedDisk {
+                scheduleDiskSave(immediate: false)
+            }
+        case .none, .lost:
+            if hadPreUnlockData {
+                db = preUnlockDB
+                syncIgnoredChannelsCache()
+                scheduleDiskSave(immediate: true)
+            } else {
+                db = WrappedPersistedDatabase()
+                syncIgnoredChannelsCache()
+            }
+        case .unavailable:
+            // Protected data unavailable before first unlock: refuse to overwrite until unlock + merge succeeds.
             observeProtectedDataAvailabilityIfNeeded()
         }
+    }
+
+    private func registerLifecycleObservers() {
+        let center = NotificationCenter.default
+        let bgObs = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.flushDiskSaveInBackgroundTask()
+        }
+        let termObs = center.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.flushDiskSave()
+        }
+        lifecycleObservers = [bgObs, termObs]
     }
 
     private func observeProtectedDataAvailabilityIfNeeded() {
@@ -1242,16 +2210,159 @@ final class ListeningWrappedService {
                 NotificationCenter.default.removeObserver(obs)
                 self.protectedDataObserver = nil
             }
-            if !self.mayOverwriteDisk {
-                self.reloadFromDisk()
+            if !self.recordFile.isLoaded {
+                self.commitPendingDelta(isFinal: false, saveOnPauseOrFinal: false)
+                self.loadFromDisk(mergePreUnlockDelta: true)
+                self.lastUpdatedTick = .now
+                self.evaluateDecemberPremiereIfNeeded()
             }
         }
     }
 
+    @discardableResult
+    private static func migrateLegacyGlobalTrackKeys(in database: inout WrappedPersistedDatabase) -> Bool {
+        var didMigrate = false
+        for year in Array(database.years.keys) {
+            guard var stats = database.years[year] else { continue }
+            let allKeys = Set(stats.tracksGlobalSeconds.keys)
+                .union(stats.tracksGlobalPlays.keys)
+                .union(stats.tracksMeta.keys)
+            guard allKeys.contains(where: { !$0.contains("::") }) else { continue }
+
+            var newSeconds: [String: Double] = [:]
+            var newPlays: [String: Int] = [:]
+            var newMeta: [String: WrappedTrackSummary] = [:]
+
+            for oldKey in allKeys.sorted() {
+                let secs = stats.tracksGlobalSeconds[oldKey] ?? 0
+                let plays = stats.tracksGlobalPlays[oldKey] ?? 0
+                let meta = stats.tracksMeta[oldKey]
+
+                let targetKey: String
+                if oldKey.contains("::") {
+                    targetKey = oldKey
+                } else {
+                    let artist = meta?.primaryArtist ?? "Unknown Artist"
+                    let title = meta?.title ?? oldKey
+                    targetKey = makeGlobalTrackKey(artist: artist, title: title)
+                    didMigrate = true
+                }
+
+                if secs > 0 || stats.tracksGlobalSeconds[oldKey] != nil {
+                    newSeconds[targetKey, default: 0] += secs
+                }
+                if plays > 0 || stats.tracksGlobalPlays[oldKey] != nil {
+                    newPlays[targetKey, default: 0] += plays
+                }
+                if let meta {
+                    if let existing = newMeta[targetKey] {
+                        newMeta[targetKey] = WrappedTrackSummary(
+                            title: existing.title.isEmpty ? meta.title : existing.title,
+                            primaryArtist: existing.primaryArtist == "Unknown Artist" ? meta.primaryArtist : existing.primaryArtist,
+                            relativePath: existing.relativePath ?? meta.relativePath
+                        )
+                    } else {
+                        newMeta[targetKey] = meta
+                    }
+                }
+            }
+
+            stats.tracksGlobalSeconds = newSeconds
+            stats.tracksGlobalPlays = newPlays
+            stats.tracksMeta = newMeta
+            database.years[year] = stats
+        }
+        return didMigrate
+    }
+
+    private static func safeArtistKey(_ artistName: String) -> String {
+        let key = ArtistDatabase.normalizeLookupKey(artistName)
+        return key.isEmpty ? "unknown artist" : key
+    }
+
+    private static func makeGlobalTrackKey(artist: String, title: String) -> String {
+        let artistKey = safeArtistKey(artist)
+        let trackNorm = ArtistDatabase.normalizeLookupKey(title)
+        let safeTrackKey = trackNorm.isEmpty ? title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : trackNorm
+        return "\(artistKey)::\(safeTrackKey)"
+    }
+
+    private static func resolvedDisplayTitle(_ raw: String?, fallback: String) -> String {
+        if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            return trimmed
+        }
+        return fallback
+    }
+
+    private static func makeFallbackSessionKey(
+        path: String,
+        title: String,
+        artistTag: String?,
+        isArtistVerified: Bool
+    ) -> String {
+        "\(path)|\(title)|\(artistTag ?? "")|\(isArtistVerified ? "1" : "0")"
+    }
+
+    private static func makeMetadataSignature(
+        path: String,
+        title: String,
+        artistTag: String?,
+        isArtistVerified: Bool,
+        customGenre: String?
+    ) -> String {
+        "\(path)|\(title)|\(artistTag ?? "")|\(isArtistVerified ? "1" : "0")|\(customGenre ?? "")"
+    }
+
+    private static func normalizedRate(_ rate: Double) -> Double {
+        guard rate.isFinite, rate > 0 else { return 1.0 }
+        return max(0.25, min(rate, 4.0))
+    }
+
+    private static func normalizedMediaTime(_ mediaTime: Double?) -> Double? {
+        guard let mediaTime, mediaTime.isFinite, mediaTime >= 0 else { return nil }
+        return mediaTime
+    }
+
+    private static func normalizedDuration(_ duration: Double?) -> Double? {
+        guard let duration, duration.isFinite, duration > 0 else { return nil }
+        return duration
+    }
+
+    private static var gregorianLocalCalendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .autoupdatingCurrent
+        return cal
+    }
+
+    private static let utcGregorianCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        return cal
+    }()
+
+    private static let dayFormatterLock = NSLock()
+
     private static let dayKeyFormatter: DateFormatter = {
         let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
         f.dateFormat = "yyyy-MM-dd"
         f.locale = Locale(identifier: "en_US_POSIX")
         return f
     }()
+
+    private static let utcGregorianDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "yyyy-MM-dd"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    private static func dayString(for date: Date) -> String {
+        dayFormatterLock.lock()
+        defer { dayFormatterLock.unlock() }
+        dayKeyFormatter.timeZone = .autoupdatingCurrent
+        return dayKeyFormatter.string(from: date)
+    }
 }

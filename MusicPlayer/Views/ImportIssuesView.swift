@@ -358,7 +358,10 @@ struct ImportIssuesView: View {
         var parts: [String] = []
         if job.failedCount > 0 { parts.append("\(job.failedCount) failed") }
         if job.cancelledCount > 0 { parts.append("\(job.cancelledCount) stopped") }
-        return parts.isEmpty ? "Restart Import" : "Retry \(parts.joined(separator: " + "))"
+        if parts.isEmpty {
+            return job.discoveryError != nil ? "Retry Playlist Load" : "Restart Import"
+        }
+        return "Retry \(parts.joined(separator: " + "))"
     }
 
     private func report(for job: PlaylistImportJob) -> String {
@@ -506,7 +509,8 @@ struct ImportJobActiveTracksView: View {
             }
             if isDownloading {
                 if let progress {
-                    ProgressView(value: progress)
+                    let clamped = min(1.0, max(0.0, progress))
+                    ProgressView(value: clamped)
                         .progressViewStyle(.linear)
                 } else {
                     ProgressView()
@@ -521,7 +525,10 @@ struct ImportJobActiveTracksView: View {
         case .resolving:
             return track.retryCount > 0 ? "Retrying…" : "Finding…"
         case .downloading:
-            if let progress { return "\(Int((progress * 100).rounded()))%" }
+            if let progress {
+                let clamped = min(1.0, max(0.0, progress))
+                return "\(Int((clamped * 100).rounded()))%"
+            }
             return "Downloading…"
         default:
             return ""

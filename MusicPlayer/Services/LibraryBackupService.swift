@@ -262,14 +262,15 @@ final class LibraryBackupService {
     private func install(_ prepared: LibraryRestore.Prepared, with restore: LibraryRestore, replacing: Bool) throws {
         let groups = GroupPlaylistService.shared
         let timeMachine = PlaylistTimeMachineService.shared
-        timeMachine.flushDiskSave()
-        let wrappedURL = restore.appSupport.appendingPathComponent("listening_wrapped.json")
-        if replacing || FileManager.default.fileExists(atPath: wrappedURL.path) {
-            ListeningWrappedService.shared.flushDiskSave()
-        }
+        let wrapped = ListeningWrappedService.shared
         if replacing {
             MediaManager.shared.stop()
             MediaManager.shared.activePlaylistID = nil
+        }
+        timeMachine.flushDiskSave()
+        let wrappedURL = restore.appSupport.appendingPathComponent("listening_wrapped.json")
+        if replacing || FileManager.default.fileExists(atPath: wrappedURL.path) {
+            wrapped.flushDiskSave()
         }
         try MediaManager.shared.installRestoredLibrary(replacing: replacing, records: prepared.recordsToMerge) {
             try restore.install(prepared)
@@ -277,13 +278,14 @@ final class LibraryBackupService {
         if replacing {
             groups.reloadFromDisk()
             timeMachine.reloadFromDisk()
+            wrapped.reloadFromDisk()
         } else {
             if let data = prepared.recordsToMerge["group_playlists.json"] { groups.addMissing(fromBackup: data) }
             if let data = prepared.recordsToMerge["playlist_snapshots.json"] { timeMachine.addMissing(fromBackup: data) }
+            if let data = prepared.recordsToMerge["listening_wrapped.json"] { _ = wrapped.merge(fromBackupData: data) }
         }
         if prepared.installs("shazam_fingerprints.json") { ShazamFingerprintEngine.shared.reloadFromDisk() }
         if prepared.installs("whole_song_ai_state.json") { WholeSongAIService.shared.reloadFromDisk() }
-        if prepared.installs("listening_wrapped.json") { ListeningWrappedService.shared.reloadFromDisk() }
     }
 
     /// Whether the app can load one of the backup's record files, so a restore never puts an unusable one in place.
@@ -292,6 +294,7 @@ final class LibraryBackupService {
         case "playlists.json", "library_state.json": return MediaManager.canLoadRecord(name: name, data: data)
         case "group_playlists.json": return (try? JSONDecoder().decode([GroupPlaylist].self, from: data)) != nil
         case "playlist_snapshots.json": return PlaylistTimeMachineService.decodeSnapshots(data) != nil
+        case "listening_wrapped.json": return (try? JSONDecoder().decode(WrappedPersistedDatabase.self, from: data)) != nil
         default: return (try? JSONSerialization.jsonObject(with: data)) != nil
         }
     }

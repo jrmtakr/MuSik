@@ -1,10 +1,20 @@
 import AVFoundation
+import Darwin
 import ImageIO
 import KSPlayer
 import MediaPlayer
 import Observation
 import SwiftUI
 import UIKit
+
+@Observable
+final class MediaThumbnailSlot {
+    var image: UIImage?
+
+    init(image: UIImage? = nil) {
+        self.image = image
+    }
+}
 
 struct RemoteStreamCandidate: Sendable, Equatable {
     let url: URL
@@ -141,17 +151,48 @@ final class MediaManager {
         }
     }
 
-    var items: [MediaItem] = []
-    var otherFiles: [LocalFile] = []
-    var folders: [LocalFolder] = []
-    var playlists: [Playlist] = []
+    var libraryRevision: Int = 0
+    var items: [MediaItem] = [] {
+        didSet {
+            itemsByPathValid = false
+            fileNameIndexValid = false
+            videoIDIndexValid = false
+            playlistMembershipCacheValid = false
+            libraryRevision &+= 1
+        }
+    }
+    var otherFiles: [LocalFile] = [] {
+        didSet {
+            rebuildFolderHasImages()
+            libraryRevision &+= 1
+        }
+    }
+    var folders: [LocalFolder] = [] {
+        didSet {
+            libraryRevision &+= 1
+        }
+    }
+    var playlists: [Playlist] = [] {
+        didSet {
+            playlistMembershipCacheValid = false
+            libraryRevision &+= 1
+        }
+    }
     var activePlaylistID: UUID?
     var lastPlaylistID: UUID?
     var activeOfflineScope: OfflinePlaybackScope?
 
-    var likedPaths: Set<String> = []
+    var likedPaths: Set<String> = [] {
+        didSet {
+            libraryRevision &+= 1
+        }
+    }
     /// Likes given to songs that aren't saved on the phone, newest first.
-    var likedStreams: [LikedStream] = []
+    var likedStreams: [LikedStream] = [] {
+        didSet {
+            libraryRevision &+= 1
+        }
+    }
     var recentPaths: [String] = []
     var upNextPaths: [String] = []
     var manualQueuePaths: [String] = []
@@ -160,7 +201,11 @@ final class MediaManager {
     @ObservationIgnored private var queuedRemoteResolveTask: Task<Void, Never>?
     @ObservationIgnored private var consecutiveQueuedRemoteFailures: Int = 0
     private static let maxConsecutiveQueuedRemoteFailures = 5
-    var customMetadataByPath: [String: CustomTrackMetadata] = [:]
+    var customMetadataByPath: [String: CustomTrackMetadata] = [:] {
+        didSet {
+            libraryRevision &+= 1
+        }
+    }
     @ObservationIgnored private var lastPlayedAtByPath: [String: Date] = [:]
     @ObservationIgnored private var didUserClearQueueThisSession = false
     /// Second copies of a recording that Shuffle All left out, each with the copy it queued instead.
@@ -196,8 +241,22 @@ final class MediaManager {
             }
         }
     }
-    var isPlaying = false
-    var currentTime: Double = 0
+    var isPlaying = false {
+        didSet {
+            if oldValue && !isPlaying {
+                pauseWrappedSession()
+            }
+        }
+    }
+    var currentTime: Double = 0 {
+        didSet {
+            let sec = (currentTime.isFinite && currentTime >= 0) ? Int(currentTime) : 0
+            if sec != currentTimeSecond {
+                currentTimeSecond = sec
+            }
+        }
+    }
+    var currentTimeSecond: Int = 0
     var duration: Double = 0
     var playbackRate: Float = 1.0
     var repeatMode: RepeatMode = .off
@@ -314,7 +373,10 @@ final class MediaManager {
     }
     var statusMessageNonce: Int = 0
     var errorMessage: String?
-    var thumbnails: [String: UIImage] = [:]
+    @ObservationIgnored var thumbnails: [String: UIImage] = [:]
+    @ObservationIgnored private var thumbnailSlots: [String: MediaThumbnailSlot] = [:]
+    @ObservationIgnored private var thumbnailAccessTick: [String: UInt64] = [:]
+    @ObservationIgnored private var thumbnailAccessCounter: UInt64 = 0
     var playlistCovers: [UUID: UIImage] = [:]
 
     let equalizerPlayer = EqualizerAudioPlayer()
@@ -416,7 +478,13 @@ final class MediaManager {
         didSet { isPlayingJam = false }
     }
     /// The song belongs to a Jam, which keeps its own history. It stays out of the app's history, stats and suggestions.
-    @ObservationIgnored var isPlayingJam = false
+    @ObservationIgnored var isPlayingJam = false {
+        didSet {
+            if isPlayingJam && !oldValue {
+                endWrappedSession(didFinishTrack: false)
+            }
+        }
+    }
     /// Asked first when a song ends. True means somebody else picks the next song: the host of a Jam.
     @ObservationIgnored var songEndedHandler: (() -> Bool)?
     /// A Jam may have to start the music while the phone is locked. iOS allows that only for sound that can mix.
@@ -490,10 +558,11 @@ final class MediaManager {
     @ObservationIgnored private var seekStartedAt: Date?
     @ObservationIgnored private var queuedSeekTarget: Double?
     @ObservationIgnored private var lastWrappedHeartbeatUptime: TimeInterval = 0
+    @ObservationIgnored private var currentPlaybackInstanceID: UInt64 = 0
+    @ObservationIgnored private var hasActiveWrappedSession = false
     @ObservationIgnored private var lastFFmpegObservedTime: Double = 0
     @ObservationIgnored private var lastFFmpegAdvanceUptime: TimeInterval = 0
     @ObservationIgnored private var ffmpegStallRecoveryAttempts: Int = 0
-    @ObservationIgnored private var thumbnailAccessOrder: [String] = []
     @ObservationIgnored private var thumbnailLoadInFlight: Set<String> = []
     @ObservationIgnored private var thumbnailLoadTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeNowPlayingThumbnailPath: String?
@@ -558,11 +627,17 @@ final class MediaManager {
     @ObservationIgnored private var needsProtectionRepairRetry = false
     @ObservationIgnored private var protectedDataObserver: NSObjectProtocol?
     @ObservationIgnored private var itemsByPath: [String: MediaItem] = [:]
+    @ObservationIgnored private var itemsByPathValid = false
     @ObservationIgnored private var duplicateFileNamesCache: Set<String> = []
     @ObservationIgnored private var uniqueItemsByFileName: [String: MediaItem] = [:]
     @ObservationIgnored private var fileNameIndexValid = false
     @ObservationIgnored private var videoIDToRelativePath: [String: String] = [:]
     @ObservationIgnored private var videoIDIndexValid = false
+    @ObservationIgnored private var playlistMembershipByID: [UUID: (count: Int, first: String?, last: String?, resolvedPaths: Set<String>, bareKeys: Set<String>)] = [:]
+    @ObservationIgnored private var playlistMembershipCacheValid = false
+    @ObservationIgnored private var playabilityCache: [String: (fileSize: Int64, mtimeSec: Int, mtimeNsec: Int, isPlayable: Bool)] = [:]
+    @ObservationIgnored private let playabilityCacheLock = NSLock()
+    @ObservationIgnored private(set) var folderHasImages: Set<String> = []
     @ObservationIgnored private var pendingPlaylistsSaveTask: Task<Void, Never>?
     @ObservationIgnored private var lastSiriPlaylistSignature: String = ""
     @ObservationIgnored private var capturedImportPlaylistBaselines: Set<UUID> = []
@@ -651,6 +726,9 @@ final class MediaManager {
         if let resignActiveObserver {
             NotificationCenter.default.removeObserver(resignActiveObserver)
         }
+        if let willTerminateObserver {
+            NotificationCenter.default.removeObserver(willTerminateObserver)
+        }
         if let didBecomeActiveObserver {
             NotificationCenter.default.removeObserver(didBecomeActiveObserver)
         }
@@ -716,13 +794,17 @@ final class MediaManager {
             self.externalVideoPauseDebounceTask?.cancel()
             self.externalVideoPauseDebounceTask = nil
             self.flushLibraryStateInBackground()
+            ListeningWrappedService.shared.flushDiskSave()
             self.trimThumbnailsIfNeeded(maxEntries: 60)
             MainThreadHangWatchdog.shared.setPaused(true)
-            // Immediately release idle ML models on background entry so Siri / lock-screen audio
-            // playback stays well below iOS's strict background Jetsam memory ceiling.
-            Task(priority: .utility) {
-                await ForcedAligner.shared.releaseModelKeepingReadyStatus()
-                await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
+            // Immediately release idle ML models on background entry (unless an overnight BGProcessing
+            // allowance is active) so Siri / lock-screen audio stays below iOS's background Jetsam ceiling
+            // while preserving ForcedAligner's `.ready` status.
+            if !BGProcessingMLAllowance.isActive {
+                Task(priority: .utility) {
+                    await ForcedAligner.shared.releaseModelKeepingReadyStatus()
+                    await WhisperTranscriptionEngine.shared.releaseModelIfIdleKeepingStatus()
+                }
             }
             if !self.isPlaying, let item = self.currentItem {
                 // Guarantee Lock Screen / Control Center shows the Play triangle (▶), never the two pause lines (||),
@@ -756,6 +838,7 @@ final class MediaManager {
     }
 
     @ObservationIgnored private var resignActiveObserver: NSObjectProtocol?
+    @ObservationIgnored private var willTerminateObserver: NSObjectProtocol?
 
     private func setupForegroundTracking() {
         // The video window when leaving the app follows the setting (off unless turned on).
@@ -770,9 +853,19 @@ final class MediaManager {
             self.externalVideoPauseDebounceTask = nil
             self.ffmpegPlayer?.pipController?.canStartPictureInPictureAutomaticallyFromInline =
                 AppSettings.showsVideoWindowWhenLeavingApp
+            ListeningWrappedService.shared.flushDiskSave()
             if !self.isPlaying, let item = self.currentItem {
                 self.updateNowPlayingInfo(for: item)
             }
+        }
+        willTerminateObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.flushStateBeforeTermination()
+            ListeningWrappedService.shared.flushDiskSave()
         }
         didBecomeActiveObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
@@ -798,6 +891,9 @@ final class MediaManager {
             self.lockScreenGuardTask = nil
             SongIdentificationService.shared.notifyImportStateChanged()
             self.retryUnreadableRecords()
+            if self.hasLoadedLibraryRecords {
+                self.runAutoStorageCleanupIfNeeded()
+            }
             if self.needsProtectionRepairRetry {
                 self.repairLibraryFileProtectionIfNeeded(urls: self.items.filter { !$0.relativePath.hasPrefix("__remote__/") }.map(\.fileURL))
             }
@@ -935,6 +1031,9 @@ final class MediaManager {
     private func markPlaybackObservedAdvance() {
         hasObservedPlaybackAdvance = true
         stopTransitionSilenceBridge()
+        if let item = currentItem, !hasActiveWrappedSession, isConfirmedPlayingForWrapped() {
+            syncWrappedSessionStart(for: item)
+        }
         if Thread.isMainThread {
             MainActor.assumeIsolated { endLockScreenTransitionTask() }
         } else {
@@ -954,6 +1053,7 @@ final class MediaManager {
 
     @MainActor
     private func startTransitionSilenceBridgeOnMain() {
+        pauseWrappedSession()
         guard isInBackground, !isAudioInterrupted, !userDidPause else { return }
         let session = AVAudioSession.sharedInstance()
         do {
@@ -1117,6 +1217,11 @@ final class MediaManager {
                 self.stopTransitionSilenceBridge()
                 let reason = (info[AVAudioSessionInterruptionReasonKey] as? UInt)
                     .flatMap(AVAudioSession.InterruptionReason.init(rawValue:))
+                if reason == .builtInMicMuted {
+                    // Playback-only app has no active microphone input.
+                    return
+                }
+                self.pauseWrappedSession()
                 let wasSuspended = (reason == .appWasSuspended)
                     || ((info["AVAudioSessionInterruptionWasSuspendedKey"] as? Bool) == true)
                 if wasSuspended {
@@ -1127,10 +1232,6 @@ final class MediaManager {
                     if self.isPlaying || (self.playerIsRunning == true) {
                         self.pausePlayback(clearInterruptionIntent: false)
                     }
-                    return
-                }
-                if reason == .builtInMicMuted {
-                    // Playback-only app has no active microphone input.
                     return
                 }
                 if #available(iOS 17.0, *), reason == .routeDisconnected {
@@ -1500,8 +1601,76 @@ final class MediaManager {
         return started
     }
 
+    func thumbnailSlot(for relativePath: String) -> MediaThumbnailSlot {
+        if let existing = thumbnailSlots[relativePath] {
+            if let img = thumbnails[relativePath], existing.image !== img {
+                existing.image = img
+            }
+            return existing
+        }
+        let slot = MediaThumbnailSlot(image: thumbnails[relativePath])
+        thumbnailSlots[relativePath] = slot
+        return slot
+    }
+
+    private func setThumbnail(_ image: UIImage, forPath path: String) {
+        thumbnails[path] = image
+        thumbnailAccessCounter &+= 1
+        thumbnailAccessTick[path] = thumbnailAccessCounter
+        thumbnailSlots[path]?.image = image
+    }
+
+    private func removeThumbnail(forPath path: String) {
+        thumbnails.removeValue(forKey: path)
+        thumbnailAccessTick.removeValue(forKey: path)
+        thumbnailSlots[path]?.image = nil
+    }
+
+    private func removeThumbnails(where predicate: (String) -> Bool) {
+        let matchingKeys = thumbnails.keys.filter(predicate)
+        for key in matchingKeys {
+            thumbnails.removeValue(forKey: key)
+            thumbnailAccessTick.removeValue(forKey: key)
+        }
+        for (key, slot) in thumbnailSlots where predicate(key) {
+            if slot.image != nil {
+                slot.image = nil
+            }
+        }
+    }
+
+    private func clearAllThumbnails() {
+        thumbnails.removeAll()
+        thumbnailAccessTick.removeAll()
+        for slot in thumbnailSlots.values where slot.image != nil {
+            slot.image = nil
+        }
+    }
+
+    private func invalidatePlayabilityCache(forPath path: String? = nil) {
+        playabilityCacheLock.lock()
+        if let path {
+            playabilityCache.removeValue(forKey: path)
+        } else {
+            playabilityCache.removeAll(keepingCapacity: true)
+        }
+        playabilityCacheLock.unlock()
+    }
+
+    private func invalidatePlayabilityCache(where predicate: (String) -> Bool) {
+        playabilityCacheLock.lock()
+        for key in playabilityCache.keys where predicate(key) {
+            playabilityCache.removeValue(forKey: key)
+        }
+        playabilityCacheLock.unlock()
+    }
+
     private func handleMemoryWarning() {
         trimThumbnailsIfNeeded(maxEntries: 60)
+        let pinned = pinnedThumbnailPaths()
+        thumbnailSlots = thumbnailSlots.filter { key, slot in
+            slot.image != nil || pinned.contains(key) || thumbnailLoadInFlight.contains(key)
+        }
         thumbnailLoadInFlight.removeAll()
         failedYouTubeThumbnailIDs.removeAll()
         let prevMem = URLCache.shared.memoryCapacity
@@ -1517,35 +1686,29 @@ final class MediaManager {
     }
 
     private func trimThumbnailsIfNeeded(maxEntries: Int = 300) {
-        thumbnailAccessOrder.removeAll { thumbnails[$0] == nil }
         guard thumbnails.count > maxEntries else { return }
         let pinned = pinnedThumbnailPaths()
-        var removeIdx: [Int] = []
-        var currentCount = thumbnails.count
-        for (idx, path) in thumbnailAccessOrder.enumerated() where currentCount > maxEntries {
-            guard !pinned.contains(path) else { continue }
-            if thumbnails.removeValue(forKey: path) != nil {
-                currentCount -= 1
-            }
-            removeIdx.append(idx)
+        let excess = thumbnails.count - maxEntries
+        guard excess > 0 else { return }
+        var candidates: [(path: String, tick: UInt64)] = []
+        candidates.reserveCapacity(thumbnails.count)
+        for key in thumbnails.keys where !pinned.contains(key) {
+            candidates.append((key, thumbnailAccessTick[key] ?? 0))
         }
-        for idx in removeIdx.reversed() {
-            thumbnailAccessOrder.remove(at: idx)
-        }
-        // Fallback if keys existed outside thumbnailAccessOrder
-        if thumbnails.count > maxEntries {
-            for key in Array(thumbnails.keys) where thumbnails.count > maxEntries && !pinned.contains(key) {
-                thumbnails.removeValue(forKey: key)
-            }
+        candidates.sort { $0.tick < $1.tick }
+        var removed = 0
+        for candidate in candidates where removed < excess {
+            removeThumbnail(forPath: candidate.path)
+            removed += 1
         }
     }
 
     private func cacheThumbnail(_ image: UIImage, forPath path: String, maxDimension: CGFloat = 320, alreadyScaled: Bool = false) {
         let scaled = alreadyScaled ? image : Self.scaledCoverImage(image, maxDimension: maxDimension)
-        thumbnails[path] = scaled
-        thumbnailAccessOrder.removeAll { $0 == path }
-        thumbnailAccessOrder.append(path)
-        trimThumbnailsIfNeeded(maxEntries: 300)
+        setThumbnail(scaled, forPath: path)
+        if thumbnails.count > 300 {
+            trimThumbnailsIfNeeded(maxEntries: 270)
+        }
     }
 
     private func persistCoverImage(
@@ -1781,6 +1944,7 @@ final class MediaManager {
         loadedFolders.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
 
         let previousPathSet = Set(items.map(\.relativePath))
+        invalidatePlayabilityCache()
         items = loadedItems
         rebuildMediaLookupIndexes()
         for like in likedStreams {
@@ -2164,9 +2328,10 @@ final class MediaManager {
             if effectiveConflictAction == .overwrite {
                 durationsByPath.removeValue(forKey: rel)
                 metadataLoadedPaths.remove(rel)
-                thumbnails.removeValue(forKey: rel)
+                removeThumbnail(forPath: rel)
                 customMetadataByPath[rel]?.aiAnalysisCompleted = nil
             }
+            invalidatePlayabilityCache(forPath: rel)
             let alreadyEnqueued = reloadLocalFiles()
             statusMessage = "Saved \(destURL.lastPathComponent)"
             let outcome = outcomeForRelativePath(rel)
@@ -2188,9 +2353,8 @@ final class MediaManager {
         for key in metadataLoadedPaths where key == relativePrefix || key.hasPrefix(prefixWithSlash) {
             metadataLoadedPaths.remove(key)
         }
-        for key in Array(thumbnails.keys) where key == relativePrefix || key.hasPrefix(prefixWithSlash) {
-            thumbnails.removeValue(forKey: key)
-        }
+        removeThumbnails { $0 == relativePrefix || $0.hasPrefix(prefixWithSlash) }
+        invalidatePlayabilityCache { $0 == relativePrefix || $0.hasPrefix(prefixWithSlash) }
     }
 
     private func copyDirectoryContents(from sourceFolderURL: URL, to destFolderURL: URL) throws -> Int {
@@ -2306,9 +2470,10 @@ final class MediaManager {
             if effectiveConflictAction == .overwrite {
                 durationsByPath.removeValue(forKey: rel)
                 metadataLoadedPaths.remove(rel)
-                thumbnails.removeValue(forKey: rel)
+                removeThumbnail(forPath: rel)
                 customMetadataByPath[rel]?.aiAnalysisCompleted = nil
             }
+            invalidatePlayabilityCache(forPath: rel)
             let alreadyEnqueued = reloadLocalFiles()
             statusMessage = "Saved \(destURL.lastPathComponent)"
             let saved = items.first(where: { $0.relativePath == rel })
@@ -2541,8 +2706,7 @@ final class MediaManager {
             healed.durationSeconds = repairedDur
             durationsByPath[item.relativePath] = repairedDur
             if let idx = items.firstIndex(where: { $0.relativePath == item.relativePath }) {
-                items[idx].durationSeconds = repairedDur
-                itemsByPath[item.relativePath] = items[idx]
+                mutateItemInPlace(at: idx) { $0.durationSeconds = repairedDur }
             }
             return healed
         }()
@@ -2567,6 +2731,9 @@ final class MediaManager {
         let wasInterruptedBeforeStart = isAudioInterrupted
         restoredPausedOnLaunch = false
         stopCurrentEngines(preserveAutoDiscoverTask: fromDiscoverQueue)
+        if !keepIntentGeneration || currentPlaybackInstanceID == 0 {
+            mintPlaybackInstanceID()
+        }
         lastEndedItemID = nil
         didTriggerNearEndPrewarmForItemID = nil
         pausedByOutputDisconnect = false
@@ -2716,8 +2883,7 @@ final class MediaManager {
                     avFallbackDuration = probed
                     durationsByPath[item.relativePath] = probed
                     if let idx = items.firstIndex(where: { $0.relativePath == item.relativePath }) {
-                        items[idx].durationSeconds = probed
-                        itemsByPath[item.relativePath] = items[idx]
+                        mutateItemInPlace(at: idx) { $0.durationSeconds = probed }
                     }
                 }
             }
@@ -2753,7 +2919,9 @@ final class MediaManager {
             resumeAfterInterruptionWithRetries()
         }
         updateNowPlayingInfo(for: item)
-        syncWrappedSessionStart(for: item)
+        if newPlayer.timeControlStatus == .playing {
+            syncWrappedSessionStart(for: item)
+        }
         Task { @MainActor in WholeSongAIService.shared.handlePlaybackStarted(for: item) }
         DiscoverQueueService.syncModeForNewTrack(fromDiscoverQueue: fromDiscoverQueue)
         Task { @MainActor in DiscoverQueueService.shared.handleNowPlayingChanged(to: item, fromDiscoverQueue: fromDiscoverQueue) }
@@ -3003,9 +3171,13 @@ final class MediaManager {
         }
 
         let wasInterruptedBeforeStart = isAudioInterrupted
+        let previousPathForAdoption = keepIntentGeneration ? currentItem?.relativePath : nil
         restoredPausedOnLaunch = false
         startTransitionSilenceBridge()
         stopCurrentEngines(preserveAutoDiscoverTask: fromDiscoverQueue)
+        if !keepIntentGeneration || currentPlaybackInstanceID == 0 {
+            mintPlaybackInstanceID()
+        }
         lastEndedItemID = nil
         didTriggerNearEndPrewarmForItemID = nil
         pausedByOutputDisconnect = false
@@ -3083,6 +3255,9 @@ final class MediaManager {
             sourceVideoID: sourceVideoID,
             durationSeconds: durationSeconds
         )
+        if let previousPathForAdoption {
+            adoptWrappedActiveTrack(fromOldPath: previousPathForAdoption, to: virtualItem)
+        }
         if let artworkURL, thumbnails[virtualItem.relativePath] == nil {
             let capturedPath = virtualItem.relativePath
             Task { @MainActor [weak self] in
@@ -3179,6 +3354,7 @@ final class MediaManager {
                         guard let self,
                               self.remoteAttemptToken == token,
                               self.player?.currentItem === itemObj else { return }
+                        self.pauseWrappedSession()
                         self.remoteLoadWatchdogTask?.cancel()
                         self.remoteLoadWatchdogTask = nil
                         if self.userDidPause {
@@ -3305,7 +3481,9 @@ final class MediaManager {
             newPlayer.playImmediately(atRate: rate)
             scheduleAutoPlayStartupGuard()
             updateNowPlayingInfo(for: virtualItem)
-            syncWrappedSessionStart(for: virtualItem)
+            if newPlayer.timeControlStatus == .playing && hasObservedPlaybackAdvance {
+                syncWrappedSessionStart(for: virtualItem)
+            }
         } else {
             if !keepIntentGeneration { playbackIntentGeneration &+= 1 }
             userDidPause = false
@@ -3384,9 +3562,10 @@ final class MediaManager {
             if changedMeta {
                 customMetadataByPath[saved.relativePath] = entry
                 if let idx = items.firstIndex(where: { $0.relativePath == saved.relativePath }) {
-                    items[idx] = adoptedItem
+                    mutateItemInPlace(at: idx) { $0 = adoptedItem }
+                } else {
+                    itemsByPath[saved.relativePath] = adoptedItem
                 }
-                itemsByPath[saved.relativePath] = adoptedItem
                 saveLibraryState()
             }
         }
@@ -3413,6 +3592,7 @@ final class MediaManager {
             SyncedLyricsService.shared.migrateCachedLyrics(from: oldRemoteItem, to: adoptedItem)
         }
         currentItem = adoptedItem
+        adoptWrappedActiveTrack(fromOldPath: activePath, to: adoptedItem)
         // It's playing now, so it shouldn't also be waiting in Playing Next, unless it was put there by hand.
         if upNextPaths.contains(adoptedItem.relativePath), !manualQueuePaths.contains(adoptedItem.relativePath) {
             upNextPaths.removeAll { $0 == adoptedItem.relativePath }
@@ -3556,6 +3736,9 @@ final class MediaManager {
                 durationSeconds: remoteTrackDurationSeconds ?? currentItem?.durationSeconds,
                 previousArtworkPath: previousPath
             )
+            if let previousPath {
+                adoptWrappedActiveTrack(fromOldPath: previousPath, to: nextVirtualItem)
+            }
             startRemoteCandidate(
                 next,
                 virtualItem: nextVirtualItem,
@@ -3613,7 +3796,7 @@ final class MediaManager {
                             DebugLogBuffer.shared.append("MJRM still offline after 45s; pausing cleanly without skipping track")
                             self.isPlaying = false
                             self.currentTime = savedResumeAt
-                            ListeningWrappedService.shared.pauseSession()
+                            self.pauseWrappedSession()
                             if let cur = self.currentItem {
                                 self.updateNowPlayingInfo(for: cur)
                             }
@@ -3660,6 +3843,9 @@ final class MediaManager {
                             durationSeconds: self.remoteTrackDurationSeconds ?? self.currentItem?.durationSeconds,
                             previousArtworkPath: previousPath
                         )
+                        if let previousPath {
+                            self.adoptWrappedActiveTrack(fromOldPath: previousPath, to: nextVirtualItem)
+                        }
                         self.startRemoteCandidate(
                             firstFresh,
                             virtualItem: nextVirtualItem,
@@ -3677,7 +3863,7 @@ final class MediaManager {
                 if !NetworkStatus.shared.isConnected {
                     self.isPlaying = false
                     self.currentTime = savedResumeAt
-                    ListeningWrappedService.shared.pauseSession()
+                    self.pauseWrappedSession()
                     if let cur = self.currentItem {
                         self.updateNowPlayingInfo(for: cur)
                     }
@@ -3694,7 +3880,7 @@ final class MediaManager {
             stopCurrentEngines()
             isPlaying = false
             currentTime = savedResumeAt
-            ListeningWrappedService.shared.pauseSession()
+            pauseWrappedSession()
             if let cur = currentItem {
                 updateNowPlayingInfo(for: cur)
             }
@@ -3712,7 +3898,7 @@ final class MediaManager {
         clearRemoteFallbackChain()
         stopCurrentEngines()
         isPlaying = false
-        ListeningWrappedService.shared.pauseSession()
+        pauseWrappedSession()
         let handledSilently = terminalHandler?() ?? false
         if !handledSilently {
             currentItem = nil
@@ -3724,6 +3910,7 @@ final class MediaManager {
     }
 
     private func stopCurrentEngines(preserveAutoDiscoverTask: Bool = false) {
+        pauseWrappedSession()
         isScrubbing = false
         seekGeneration &+= 1
         pendingInitialSeekTime = nil
@@ -3784,6 +3971,7 @@ final class MediaManager {
                     guard let self,
                           self.player?.currentItem === itemObj,
                           self.currentItem?.relativePath == item.relativePath else { return }
+                    self.pauseWrappedSession()
                     if self.userDidPause {
                         self.isPlaying = false
                         return
@@ -3796,7 +3984,7 @@ final class MediaManager {
                     if !FileManager.default.isReadableFile(atPath: item.fileURL.path) {
                         self.needsProtectionRepairRetry = true
                         self.isPlaying = false
-                        ListeningWrappedService.shared.pauseSession()
+                        self.pauseWrappedSession()
                         self.updateNowPlayingInfo(for: item)
                         self.errorMessage = "File is locked while screen is off. Unlock your iPhone once with MuseJRM open to finish updating file permissions."
                         return
@@ -3952,6 +4140,7 @@ final class MediaManager {
               isPlaying,
               !userDidPause,
               !isAudioInterrupted else { return }
+        pauseWrappedSession()
         let resumeAt = livePlaybackTimeNow()
         ffmpegStallRecoveryAttempts += 1
         if ffmpegStallRecoveryAttempts == 1 {
@@ -4014,7 +4203,9 @@ final class MediaManager {
                         ks.play()
                         if let currentItem = self.currentItem {
                             self.updateNowPlayingInfo(for: currentItem)
-                            self.syncWrappedSessionStart(for: currentItem)
+                            if self.isConfirmedPlayingForWrapped() {
+                                self.syncWrappedSessionStart(for: currentItem)
+                            }
                         }
                     }
                 }
@@ -4024,7 +4215,9 @@ final class MediaManager {
                 isPlaying = true
                 if let currentItem {
                     updateNowPlayingInfo(for: currentItem)
-                    syncWrappedSessionStart(for: currentItem)
+                    if isConfirmedPlayingForWrapped() {
+                        syncWrappedSessionStart(for: currentItem)
+                    }
                 }
             }
         } else {
@@ -4066,6 +4259,7 @@ final class MediaManager {
             return
         }
         if let error {
+            pauseWrappedSession()
             let resumePos = livePlaybackTimeNow()
             DebugLogBuffer.shared.append("MJRM FFmpeg finished with error for \(currentItem?.fileName ?? "-"): \(error.localizedDescription)")
             if isActivePlayerRemote {
@@ -4082,20 +4276,20 @@ final class MediaManager {
                 }
                 if !FileManager.default.fileExists(atPath: item.fileURL.path) {
                     isPlaying = false
-                    ListeningWrappedService.shared.pauseSession()
+                    pauseWrappedSession()
                     errorMessage = "File not found: \(item.fileName)"
                     return
                 }
                 if !FileManager.default.isReadableFile(atPath: item.fileURL.path) {
                     needsProtectionRepairRetry = true
                     isPlaying = false
-                    ListeningWrappedService.shared.pauseSession()
+                    pauseWrappedSession()
                     errorMessage = "File is locked while screen is off. Unlock your iPhone once with MuseJRM open to finish updating file permissions."
                     return
                 }
             }
             isPlaying = false
-            ListeningWrappedService.shared.pauseSession()
+            pauseWrappedSession()
             errorMessage = "Playback error: \(error.localizedDescription)"
             return
         }
@@ -4263,8 +4457,13 @@ final class MediaManager {
                     }
                     if let item = self.currentItem {
                         self.updateNowPlayingInfo(for: item)
+                        if self.isConfirmedPlayingForWrapped() {
+                            self.syncWrappedSessionStart(for: item)
+                        }
                     }
                 case .waitingToPlayAtSpecifiedRate:
+                    // Pause Wrapped session while AVPlayer is buffering/stalled.
+                    self.pauseWrappedSession()
                     // When the user finishes dragging AVPlayerViewController's native scrubber on a remote video,
                     // AVKit sets rate > 0 and enters `.waitingToPlayAtSpecifiedRate` while buffering.
                     self.externalVideoPauseDebounceTask?.cancel()
@@ -4280,6 +4479,7 @@ final class MediaManager {
                         }
                     }
                 case .paused:
+                    self.pauseWrappedSession()
                     let elapsed = Date().timeIntervalSince(self.lastPlaybackStartAt)
                     let atEOF = self.duration > 1 && self.livePlaybackTimeNow() >= self.duration - 0.35
                     if Self.shouldEnforceStartupAutoPlay(
@@ -4332,7 +4532,7 @@ final class MediaManager {
                             self.isPlaying = false
                             self.userDidPause = true
                             self.pausedByOutputDisconnect = false
-                            ListeningWrappedService.shared.pauseSession()
+                            self.pauseWrappedSession()
                             if let item = self.currentItem {
                                 self.updateNowPlayingInfo(for: item)
                             }
@@ -4430,7 +4630,7 @@ final class MediaManager {
             let started = sessionActive && ks.isPlaying
             isPlaying = started
             updateNowPlayingInfo(for: currentItem)
-            if started {
+            if started && hasObservedPlaybackAdvance {
                 syncWrappedSessionStart(for: currentItem)
             }
             if !started && triggerRecoveryIfInactive {
@@ -4516,7 +4716,7 @@ final class MediaManager {
             : (sessionActive && player.timeControlStatus != .paused)
         isPlaying = sessionActive && (player.timeControlStatus != .paused)
         updateNowPlayingInfo(for: currentItem)
-        if isPlaying {
+        if sessionActive && player.timeControlStatus == .playing {
             syncWrappedSessionStart(for: currentItem)
         }
         // If user explicitly tapped Play on a remote track whose HTTP socket quietly died while paused,
@@ -4869,7 +5069,7 @@ final class MediaManager {
             bluetoothTakeoverTask?.cancel()
             bluetoothTakeoverTask = nil
         }
-        ListeningWrappedService.shared.pauseSession()
+        pauseWrappedSession()
         if isUsingFFmpegBackend, let ks = ffmpegPlayer {
             ks.pause()
             let t = ks.currentPlaybackTime
@@ -4959,7 +5159,7 @@ final class MediaManager {
         didTriggerNearEndPrewarmForItemID = nil
         bluetoothTakeoverTask?.cancel()
         bluetoothTakeoverTask = nil
-        ListeningWrappedService.shared.endSession(didFinishTrack: false)
+        endWrappedSession(didFinishTrack: false)
         stopCurrentEngines()
         clearRemoteFallbackChain()
         crossfadeTriggeredForCurrentTrack = false
@@ -4986,10 +5186,18 @@ final class MediaManager {
 
     func beginScrubbing() {
         isScrubbing = true
+        pauseWrappedSession()
     }
 
     func cancelScrubbing() {
         isScrubbing = false
+        if !isPlayingJam, let item = currentItem, isConfirmedPlayingForWrapped() {
+            ListeningWrappedService.shared.noteSeekOrRateChange(
+                mediaTime: wrappedMediaTimeNow(),
+                playbackRate: effectiveWrappedPlaybackRate
+            )
+            syncWrappedSessionStart(for: item)
+        }
     }
 
     func endScrubbing(at seconds: Double) {
@@ -5059,6 +5267,12 @@ final class MediaManager {
         crossfadeTriggeredForCurrentTrack = false
         let upperBound = max(duration, 0)
         let clamped = min(max(seconds, 0), upperBound > 0 ? upperBound : max(seconds, 0))
+        if !isPlayingJam {
+            ListeningWrappedService.shared.noteSeekOrRateChange(
+                mediaTime: clamped,
+                playbackRate: effectiveWrappedPlaybackRate
+            )
+        }
         lastCleanProgressAdvanceAnchor = clamped
         lastPrematureEOFResetAnchor = clamped
         if upperBound <= 0 || clamped < upperBound - 0.5 {
@@ -5116,6 +5330,15 @@ final class MediaManager {
                     }
                     if let currentItem = self.currentItem {
                         self.updateNowPlayingInfo(for: currentItem)
+                        if !self.isPlayingJam {
+                            ListeningWrappedService.shared.noteSeekOrRateChange(
+                                mediaTime: self.wrappedMediaTimeNow(),
+                                playbackRate: self.effectiveWrappedPlaybackRate
+                            )
+                            if !self.hasActiveWrappedSession && self.isConfirmedPlayingForWrapped() {
+                                self.syncWrappedSessionStart(for: currentItem)
+                            }
+                        }
                     }
                     self.finishSeek()
                 }
@@ -5144,6 +5367,15 @@ final class MediaManager {
             }
             if let currentItem {
                 updateNowPlayingInfo(for: currentItem)
+                if !isPlayingJam {
+                    ListeningWrappedService.shared.noteSeekOrRateChange(
+                        mediaTime: wrappedMediaTimeNow(),
+                        playbackRate: effectiveWrappedPlaybackRate
+                    )
+                    if !hasActiveWrappedSession && isConfirmedPlayingForWrapped() {
+                        syncWrappedSessionStart(for: currentItem)
+                    }
+                }
             }
             return
         }
@@ -5191,6 +5423,15 @@ final class MediaManager {
                 } else {
                     self.seekStartedAt = nil
                 }
+                if !self.isPlayingJam, let item = self.currentItem {
+                    ListeningWrappedService.shared.noteSeekOrRateChange(
+                        mediaTime: self.wrappedMediaTimeNow(),
+                        playbackRate: self.effectiveWrappedPlaybackRate
+                    )
+                    if !self.hasActiveWrappedSession && self.isConfirmedPlayingForWrapped() {
+                        self.syncWrappedSessionStart(for: item)
+                    }
+                }
             }
         }
     }
@@ -5219,6 +5460,12 @@ final class MediaManager {
 
     func setPlaybackRate(_ rate: Float) {
         let clamped = Self.effectivePlaybackRate(rate)
+        if !isPlayingJam {
+            ListeningWrappedService.shared.noteSeekOrRateChange(
+                mediaTime: wrappedMediaTimeNow(),
+                playbackRate: Double(clamped)
+            )
+        }
         playbackRate = clamped
         if isUsingFFmpegBackend {
             ffmpegPlayer?.playbackRate = clamped
@@ -5254,8 +5501,8 @@ final class MediaManager {
         case .lastPlayed:
             return recentItems
         case .customPaths(_, let paths):
-            let byPath = Dictionary(items.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
-            return paths.compactMap { byPath[$0] }
+            ensureItemsByPath()
+            return paths.compactMap { itemsByPath[$0] }
         }
     }
 
@@ -5274,6 +5521,7 @@ final class MediaManager {
             }
         }
         guard !shuffleAllSkippedCopies.isEmpty else { return items }
+        ensureItemsByPath()
         let currentPath = currentItem?.relativePath
         return items.filter { item in
             guard item.relativePath != currentPath, let kept = shuffleAllSkippedCopies[item.relativePath] else { return true }
@@ -5282,15 +5530,10 @@ final class MediaManager {
     }
 
     var upNextItems: [MediaItem] {
-        // Read on every queue redraw: skip the library scan when nothing is queued, and only index queued songs.
         guard !upNextPaths.isEmpty else { return [] }
-        let wanted = Set(upNextPaths)
-        var byPath: [String: MediaItem] = [:]
-        for item in items where wanted.contains(item.relativePath) && byPath[item.relativePath] == nil {
-            byPath[item.relativePath] = item
-        }
+        ensureItemsByPath()
         return upNextPaths.compactMap { path in
-            if let local = byPath[path] { return local }
+            if let local = itemsByPath[path] { return local }
             if let remote = queuedRemoteTracksByPath[path] { return makeQueuedRemoteMediaItem(for: remote) }
             return nil
         }
@@ -5309,8 +5552,9 @@ final class MediaManager {
     }
 
     var recentItems: [MediaItem] {
-        let byPath = Dictionary(items.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
-        return recentPaths.compactMap { byPath[$0] }
+        guard !recentPaths.isEmpty else { return [] }
+        ensureItemsByPath()
+        return recentPaths.compactMap { itemsByPath[$0] }
     }
 
     var lastPlaylist: Playlist? {
@@ -6050,6 +6294,16 @@ final class MediaManager {
         keepExternalQueue: Bool,
         fromDiscoverQueue: Bool
     ) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.playQueuedRemoteTrack(
+                    track,
+                    keepExternalQueue: keepExternalQueue,
+                    fromDiscoverQueue: fromDiscoverQueue
+                )
+            }
+            return
+        }
         if let vid = track.videoID, !vid.isEmpty,
            let local = existingMediaItem(forVideoID: vid),
            !track.otherSavedVersions.contains(local.relativePath) {
@@ -6090,22 +6344,15 @@ final class MediaManager {
         }
 
         let artworkURL = track.artworkURLString.flatMap(URL.init(string:))
-        let stagePending = {
-            MainActor.assumeIsolated {
-                self.preparePendingRemoteTrack(
-                    title: track.title,
-                    artist: track.artist.isEmpty ? nil : track.artist,
-                    artworkURL: artworkURL,
-                    durationSeconds: track.durationSeconds,
-                    keepExternalQueue: keepExternalQueue,
-                    preservePlaylistContext: true
-                )
-            }
-        }
-        if Thread.isMainThread {
-            stagePending()
-        } else {
-            DispatchQueue.main.sync(execute: stagePending)
+        MainActor.assumeIsolated {
+            self.preparePendingRemoteTrack(
+                title: track.title,
+                artist: track.artist.isEmpty ? nil : track.artist,
+                artworkURL: artworkURL,
+                durationSeconds: track.durationSeconds,
+                keepExternalQueue: keepExternalQueue,
+                preservePlaylistContext: true
+            )
         }
         let intentGen = playbackIntentGeneration
         queuedRemoteResolveTask?.cancel()
@@ -6795,7 +7042,7 @@ final class MediaManager {
                 try? FileManager.default.removeItem(at: coversDirectoryURL.appendingPathComponent(oldCover))
             }
             entry.coverFileName = nil
-            thumbnails.removeValue(forKey: item.relativePath)
+            removeThumbnail(forPath: item.relativePath)
             metadataLoadedPaths.remove(item.relativePath)
         } else if let coverImage, let jpeg = coverImage.jpegData(compressionQuality: 0.85) {
             if let oldCover = entry.coverFileName {
@@ -6819,13 +7066,16 @@ final class MediaManager {
         saveLibraryState()
         loadLocalFiles()
 
-        if let verified = entry.artist, !verified.isEmpty {
+        let newTitleForWrapped = entry.title ?? previousMeta.title
+        let newArtistForWrapped = (entry.artist?.isEmpty == false) ? entry.artist : nil
+        if newArtistForWrapped != nil || newTitleForWrapped != previousMeta.title {
             ListeningWrappedService.shared.reattributeTrack(
                 relativePath: item.relativePath,
-                oldTrackTitle: previousMeta.title,
-                newTrackTitle: entry.title ?? previousMeta.title,
-                toVerifiedArtist: verified,
-                genre: entry.genre
+                oldTitle: previousMeta.title,
+                oldArtist: previousMeta.rawArtist,
+                newTitle: newTitleForWrapped,
+                newArtist: newArtistForWrapped,
+                saveImmediately: true
             )
         }
 
@@ -6833,9 +7083,7 @@ final class MediaManager {
            let updated = items.first(where: { $0.relativePath == item.relativePath }) {
             currentItem = updated
             updateNowPlayingInfo(for: updated)
-            if isPlaying {
-                syncWrappedSessionStart(for: updated)
-            }
+            adoptWrappedActiveTrack(fromOldPath: item.relativePath, to: updated)
         }
         statusMessage = "Updated track info"
     }
@@ -6949,29 +7197,31 @@ final class MediaManager {
         }
         customMetadataByPath[relativePath] = entry
 
-        if let cleanArtist, !cleanArtist.isEmpty {
+        let oldTitleForWrapped = previousMeta?.title ?? cleanTitle
+        let oldArtistForWrapped = previousMeta?.rawArtist
+        if cleanArtist != nil || oldTitleForWrapped != cleanTitle {
             ListeningWrappedService.shared.reattributeTrack(
                 relativePath: relativePath,
-                oldTrackTitle: previousMeta?.title ?? cleanTitle,
-                newTrackTitle: cleanTitle,
-                toVerifiedArtist: cleanArtist,
-                genre: entry.genre
+                oldTitle: oldTitleForWrapped,
+                oldArtist: oldArtistForWrapped,
+                newTitle: cleanTitle,
+                newArtist: cleanArtist,
+                saveImmediately: true
             )
         }
 
         if let idx = items.firstIndex(where: { $0.relativePath == relativePath }) {
-            items[idx].metadataTitle = cleanTitle
-            items[idx].artist = cleanArtist
-            if let album, !album.isEmpty { items[idx].album = album }
-            items[idx].uploaderName = entry.uploaderName
-            items[idx].releaseTags = entry.releaseTags
-            itemsByPath[relativePath] = items[idx]
+            mutateItemInPlace(at: idx) { item in
+                item.metadataTitle = cleanTitle
+                item.artist = cleanArtist
+                if let album, !album.isEmpty { item.album = album }
+                item.uploaderName = entry.uploaderName
+                item.releaseTags = entry.releaseTags
+            }
             if currentItem?.relativePath == relativePath {
                 currentItem = items[idx]
                 updateNowPlayingInfo(for: items[idx])
-                if isPlaying {
-                    syncWrappedSessionStart(for: items[idx])
-                }
+                adoptWrappedActiveTrack(fromOldPath: relativePath, to: items[idx])
             }
         }
         saveLibraryState()
@@ -7237,6 +7487,36 @@ final class MediaManager {
         }
     }
 
+    func moveItems(_ targetItems: [MediaItem], toFolder targetFolder: String) {
+        let movable = targetItems.filter { $0.folderRelativePath != targetFolder }
+        guard !movable.isEmpty else { return }
+        var movedCount = 0
+        var lastError: String?
+        for item in movable {
+            let destURL = uniqueDestinationURL(for: item.fileName, inFolder: targetFolder)
+            let newRelPath = targetFolder.isEmpty ? destURL.lastPathComponent : "\(targetFolder)/\(destURL.lastPathComponent)"
+            do {
+                try FileManager.default.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: item.fileURL, to: destURL)
+                rekeyTrackedPath(from: item.relativePath, to: newRelPath)
+                if currentItem?.relativePath == item.relativePath {
+                    pendingRekeyedCurrentPath = newRelPath
+                }
+                movedCount += 1
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+        if movedCount > 0 {
+            loadLocalFiles()
+            let destLabel = targetFolder.isEmpty ? "Root" : targetFolder
+            statusMessage = movedCount == 1 ? "Moved to \(destLabel)" : "Moved \(movedCount) items to \(destLabel)"
+        }
+        if let lastError {
+            errorMessage = "Move failed: \(lastError)"
+        }
+    }
+
     func moveOtherFile(_ file: LocalFile, toFolder targetFolderPath: String) {
         guard file.folderRelativePath != targetFolderPath else { return }
         let destURL = uniqueDestinationURL(for: file.fileName, inFolder: targetFolderPath)
@@ -7263,8 +7543,36 @@ final class MediaManager {
         case notFound
     }
 
+    private func ensureItemsByPath() {
+        if itemsByPathValid && itemsByPath.count == items.count { return }
+        var byPath: [String: MediaItem] = [:]
+        byPath.reserveCapacity(items.count)
+        for item in items where byPath[item.relativePath] == nil {
+            byPath[item.relativePath] = item
+        }
+        itemsByPath = byPath
+        itemsByPathValid = true
+    }
+
+    private func mutateItemInPlace(at index: Int, _ body: (inout MediaItem) -> Void) {
+        let wasByPathValid = itemsByPathValid
+        let wasFileNameValid = fileNameIndexValid
+        let wasVideoIDValid = videoIDIndexValid
+        let wasPlaylistValid = playlistMembershipCacheValid
+        body(&items[index])
+        let updated = items[index]
+        itemsByPath[updated.relativePath] = updated
+        if wasFileNameValid && !duplicateFileNamesCache.contains(updated.fileName) {
+            uniqueItemsByFileName[updated.fileName] = updated
+        }
+        itemsByPathValid = wasByPathValid
+        fileNameIndexValid = wasFileNameValid
+        videoIDIndexValid = wasVideoIDValid
+        playlistMembershipCacheValid = wasPlaylistValid
+    }
+
     private func ensureFileNameLookupIndex() {
-        if fileNameIndexValid && itemsByPath.count == items.count { return }
+        if fileNameIndexValid && itemsByPathValid && itemsByPath.count == items.count { return }
         var byPath: [String: MediaItem] = [:]
         byPath.reserveCapacity(items.count)
         var counts: [String: Int] = [:]
@@ -7284,6 +7592,7 @@ final class MediaManager {
             }
         }
         itemsByPath = byPath
+        itemsByPathValid = true
         duplicateFileNamesCache = dupes
         uniqueItemsByFileName = uniqueByName
         fileNameIndexValid = true
@@ -7369,6 +7678,20 @@ final class MediaManager {
         playlistCovers.removeValue(forKey: playlist.id)
         playlists.removeAll { $0.id == playlist.id }
         savePlaylists()
+        let deletedPlaylistID = playlist.id
+        let cancelActiveImportsForDeletedPlaylist: @MainActor () -> Void = {
+            let matchingJobIDs = PlaylistImportManager.shared.jobs
+                .filter { $0.targetPlaylistID == deletedPlaylistID && !$0.isFinished }
+                .map(\.id)
+            for jobID in matchingJobIDs {
+                PlaylistImportManager.shared.cancelJob(id: jobID)
+            }
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { cancelActiveImportsForDeletedPlaylist() }
+        } else {
+            Task { @MainActor in cancelActiveImportsForDeletedPlaylist() }
+        }
         statusMessage = "Deleted playlist \"\(playlist.name)\""
     }
 
@@ -7455,12 +7778,50 @@ final class MediaManager {
         savePlaylists()
     }
 
-    func playlistContains(_ item: MediaItem, in playlist: Playlist) -> Bool {
-        if !playlist.itemFileNames.contains(item.relativePath) && !playlist.itemFileNames.contains(item.fileName) {
-            return false
+    private func cachedPlaylistMembership(for playlist: Playlist) -> (resolvedPaths: Set<String>, bareKeys: Set<String>) {
+        if !playlistMembershipCacheValid {
+            playlistMembershipByID.removeAll(keepingCapacity: true)
+            playlistMembershipCacheValid = true
         }
-        let duplicateNames = duplicateLibraryFileNames()
-        return playlist.itemFileNames.contains { playlistKeyMatches($0, item: item, duplicateNames: duplicateNames) }
+        let count = playlist.itemFileNames.count
+        let first = playlist.itemFileNames.first
+        let last = playlist.itemFileNames.last
+        if let cached = playlistMembershipByID[playlist.id],
+           cached.count == count,
+           cached.first == first,
+           cached.last == last {
+            return (cached.resolvedPaths, cached.bareKeys)
+        }
+        ensureFileNameLookupIndex()
+        var resolvedPaths = Set<String>()
+        resolvedPaths.reserveCapacity(count)
+        var bareKeys = Set<String>()
+        for key in playlist.itemFileNames {
+            resolvedPaths.insert(key)
+            if !key.contains("/") {
+                bareKeys.insert(key)
+                if let match = uniqueItemsByFileName[key] {
+                    resolvedPaths.insert(match.relativePath)
+                }
+            } else if let match = itemsByPath[key] {
+                resolvedPaths.insert(match.relativePath)
+            }
+        }
+        playlistMembershipByID[playlist.id] = (count, first, last, resolvedPaths, bareKeys)
+        return (resolvedPaths, bareKeys)
+    }
+
+    func playlistContains(_ item: MediaItem, in playlist: Playlist) -> Bool {
+        guard !playlist.itemFileNames.isEmpty else { return false }
+        let membership = cachedPlaylistMembership(for: playlist)
+        if membership.resolvedPaths.contains(item.relativePath) {
+            return true
+        }
+        if !membership.bareKeys.isEmpty && membership.bareKeys.contains(item.fileName) {
+            ensureFileNameLookupIndex()
+            return !duplicateFileNamesCache.contains(item.fileName)
+        }
+        return false
     }
 
     func add(_ item: MediaItem, to playlist: Playlist) {
@@ -7484,6 +7845,47 @@ final class MediaManager {
         } else {
             statusMessage = "Already in \"\(playlist.name)\""
         }
+    }
+
+    func add(_ newItems: [MediaItem], to playlist: Playlist) {
+        guard !newItems.isEmpty,
+              let index = playlists.firstIndex(where: { $0.id == playlist.id }) else { return }
+        let duplicateNames = duplicateLibraryFileNames()
+        var existingKeys = Set(playlists[index].itemFileNames)
+        var toAppend: [MediaItem] = []
+        toAppend.reserveCapacity(newItems.count)
+        for item in newItems {
+            if existingKeys.contains(item.relativePath) { continue }
+            if !duplicateNames.contains(item.fileName), existingKeys.contains(item.fileName) {
+                continue
+            }
+            existingKeys.insert(item.relativePath)
+            toAppend.append(item)
+        }
+        guard !toAppend.isEmpty else {
+            statusMessage = "Already in \"\(playlist.name)\""
+            return
+        }
+        PlaylistTimeMachineService.shared.ensurePreChangeCaptured(
+            for: playlists[index],
+            items: items,
+            metadataByPath: customMetadataByPath
+        )
+        playlists[index].itemFileNames.append(contentsOf: toAppend.map(\.relativePath))
+        savePlaylists()
+        let summary = toAppend.count == 1
+            ? "Added \"\(toAppend[0].displayTitle)\""
+            : "Added \(toAppend.count) tracks"
+        PlaylistTimeMachineService.shared.recordSnapshot(
+            for: playlists[index],
+            items: items,
+            metadataByPath: customMetadataByPath,
+            trigger: .tracksAdded,
+            summary: summary
+        )
+        statusMessage = toAppend.count == 1
+            ? "Added to \"\(playlist.name)\""
+            : "Added \(toAppend.count) tracks to \"\(playlist.name)\""
     }
 
     func remove(_ item: MediaItem, from playlist: Playlist) {
@@ -7539,14 +7941,37 @@ final class MediaManager {
 
     func moveItems(from source: IndexSet, to destination: Int, in playlist: Playlist) {
         guard let index = playlists.firstIndex(where: { $0.id == playlist.id }) else { return }
+        ensureFileNameLookupIndex()
+        let existingKeys = playlists[index].itemFileNames
+        var resolvedIndices: [Int] = []
+        var resolvedPaths: [String] = []
+        var seenResolved = Set<String>()
+        var duplicateEntryIndices = Set<Int>()
+        for (entryIdx, key) in existingKeys.enumerated() {
+            if let match = itemsByPath[key] ?? (!key.contains("/") ? uniqueItemsByFileName[key] : nil) {
+                if seenResolved.insert(match.relativePath).inserted {
+                    resolvedIndices.append(entryIdx)
+                    resolvedPaths.append(match.relativePath)
+                } else {
+                    duplicateEntryIndices.insert(entryIdx)
+                }
+            }
+        }
+        guard !resolvedPaths.isEmpty else { return }
         PlaylistTimeMachineService.shared.ensurePreChangeCaptured(
             for: playlists[index],
             items: items,
             metadataByPath: customMetadataByPath
         )
-        var resolvedPaths = items(in: playlists[index]).map(\.relativePath)
         resolvedPaths.move(fromOffsets: source, toOffset: destination)
-        playlists[index].itemFileNames = resolvedPaths
+        var updatedEntries = existingKeys
+        for (slot, entryIdx) in resolvedIndices.enumerated() {
+            updatedEntries[entryIdx] = resolvedPaths[slot]
+        }
+        if !duplicateEntryIndices.isEmpty {
+            updatedEntries = updatedEntries.enumerated().compactMap { duplicateEntryIndices.contains($0.offset) ? nil : $0.element }
+        }
+        playlists[index].itemFileNames = updatedEntries
         savePlaylists()
         PlaylistTimeMachineService.shared.recordSnapshot(
             for: playlists[index],
@@ -7579,7 +8004,9 @@ final class MediaManager {
 
     private func rebuildMediaLookupIndexes() {
         fileNameIndexValid = false
+        playlistMembershipCacheValid = false
         itemsByPath = Dictionary(items.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+        itemsByPathValid = true
         var vidIndex: [String: String] = [:]
         vidIndex.reserveCapacity(customMetadataByPath.count)
         for (relPath, meta) in customMetadataByPath {
@@ -7597,30 +8024,60 @@ final class MediaManager {
 
     func isPlayableCachedMediaItem(_ match: MediaItem) -> Bool {
         let ext = match.fileExtension.lowercased()
+        let url = match.fileURL
+        let path = url.path
+        var st = stat()
+        guard Darwin.stat(path, &st) == 0 else {
+            invalidatePlayabilityCache(forPath: match.relativePath)
+            return false
+        }
         if ext == "movpkg" {
-            return FileManager.default.fileExists(atPath: match.fileURL.path)
+            return true
         }
-        guard FileManager.default.fileExists(atPath: match.fileURL.path) else { return false }
-        let size = (try? FileManager.default.attributesOfItem(atPath: match.fileURL.path)[.size] as? NSNumber)?.int64Value ?? match.fileSize
-        guard size > 0 else { return false }
-        guard let fh = try? FileHandle(forReadingFrom: match.fileURL) else {
+        let diskSize = Int64(st.st_size)
+        let mtimeSec = st.st_mtimespec.tv_sec
+        let mtimeNsec = st.st_mtimespec.tv_nsec
+        guard diskSize > 0 else {
+            playabilityCacheLock.lock()
+            playabilityCache[match.relativePath] = (fileSize: 0, mtimeSec: mtimeSec, mtimeNsec: mtimeNsec, isPlayable: false)
+            playabilityCacheLock.unlock()
             return false
         }
-        defer { try? fh.close() }
-        guard let head = try? fh.read(upToCount: 512),
-              !head.isEmpty else {
-            return false
+        playabilityCacheLock.lock()
+        if let cached = playabilityCache[match.relativePath],
+           cached.fileSize == diskSize,
+           cached.mtimeSec == mtimeSec,
+           cached.mtimeNsec == mtimeNsec {
+            playabilityCacheLock.unlock()
+            return cached.isPlayable
         }
-        if WebMediaDownloader.isInvalidMediaPayloadHeader(head) {
-            return false
-        }
-        // For real ISO-BMFF containers (beginning with an `ftyp` atom), verify top-level MP4 boxes aren't truncated.
-        if ["m4a", "m4b", "mp4", "m4v", "mov"].contains(ext),
-           head.count >= 8,
-           head[4] == 0x66, head[5] == 0x74, head[6] == 0x79, head[7] == 0x70 {
-            return FFmpegMediaService.isMP4BoxStructureComplete(at: match.fileURL)
-        }
-        return true
+        playabilityCacheLock.unlock()
+
+        let playable: Bool = {
+            guard let fh = try? FileHandle(forReadingFrom: url) else {
+                return false
+            }
+            defer { try? fh.close() }
+            guard let head = try? fh.read(upToCount: 512),
+                  !head.isEmpty else {
+                return false
+            }
+            if WebMediaDownloader.isInvalidMediaPayloadHeader(head) {
+                return false
+            }
+            // For real ISO-BMFF containers (beginning with an `ftyp` atom), verify top-level MP4 boxes aren't truncated.
+            if ["m4a", "m4b", "mp4", "m4v", "mov"].contains(ext),
+               head.count >= 8,
+               head[4] == 0x66, head[5] == 0x74, head[6] == 0x79, head[7] == 0x70 {
+                return FFmpegMediaService.isMP4BoxStructureComplete(at: url)
+            }
+            return true
+        }()
+
+        playabilityCacheLock.lock()
+        playabilityCache[match.relativePath] = (fileSize: diskSize, mtimeSec: mtimeSec, mtimeNsec: mtimeNsec, isPlayable: playable)
+        playabilityCacheLock.unlock()
+        return playable
     }
 
     /// Strict offline library lookup matching by verified `videoID` first, then exact core title + compatible artist
@@ -7883,13 +8340,22 @@ final class MediaManager {
         existingIDsByPath[relPath] = newItem.id
         if let cleanTitle, !cleanTitle.isEmpty { titlesByPath[relPath] = cleanTitle }
         if let cleanArtist, !cleanArtist.isEmpty { artistsByPath[relPath] = cleanArtist }
+        let wasItemsByPathValid = itemsByPathValid
+        let wasVideoIDValid = videoIDIndexValid
         items.insert(newItem, at: 0)
         itemsByPath[relPath] = newItem
+        if wasItemsByPathValid && itemsByPath.count == items.count {
+            itemsByPathValid = true
+        }
+        invalidatePlayabilityCache(forPath: relPath)
         moveStreamLike(to: newItem)
         fileNameIndexValid = false
-        if videoIDIndexValid, let cleanVID, !cleanVID.isEmpty,
-           videoIDToRelativePath[cleanVID].map({ confirmedVideoID(forPath: $0) == nil }) ?? true {
-            videoIDToRelativePath[cleanVID] = relPath
+        if wasVideoIDValid {
+            if let cleanVID, !cleanVID.isEmpty,
+               videoIDToRelativePath[cleanVID].map({ confirmedVideoID(forPath: $0) == nil }) ?? true {
+                videoIDToRelativePath[cleanVID] = relPath
+            }
+            videoIDIndexValid = true
         }
 
         if !folderPath.isEmpty {
@@ -8571,7 +9037,24 @@ final class MediaManager {
         loadLocalFiles()
     }
 
+    func deleteOtherFiles(_ files: [LocalFile]) {
+        guard !files.isEmpty else { return }
+        var removedCount = 0
+        var lastRemovedName = ""
+        for file in files {
+            if removeFileAtURL(file.fileURL, displayName: file.name) {
+                existingOtherIDsByPath.removeValue(forKey: file.relativePath)
+                removedCount += 1
+                lastRemovedName = file.name
+            }
+        }
+        guard removedCount > 0 else { return }
+        loadLocalFiles()
+        statusMessage = removedCount == 1 ? "Deleted \(lastRemovedName)" : "Deleted \(removedCount) files"
+    }
+
     func rename(_ item: MediaItem, to rawName: String) {
+        let previousMeta = resolvedTitleAndRawArtist(for: item)
         guard let result = moveRenamedFile(
             from: item.fileURL,
             folderPath: item.folderRelativePath,
@@ -8581,12 +9064,24 @@ final class MediaManager {
         ) else { return }
 
         rekeyTrackedPath(from: item.relativePath, to: result.newRelativePath)
-        // Update stored display title metadata so the renamed song title immediately reflects in UI.
+        // Persist the renamed display title even when customMetadataByPath[path] was previously nil
+        // so embedded ID3 tags never revert the rename on relaunch.
         titlesByPath[result.newRelativePath] = result.displayName
-        if var custom = customMetadataByPath[result.newRelativePath] {
-            custom.title = result.displayName
-            customMetadataByPath[result.newRelativePath] = custom
-            saveLibraryState()
+        var custom = customMetadataByPath[result.newRelativePath] ?? CustomTrackMetadata()
+        custom.title = result.displayName
+        custom.userEditedAt = Date()
+        customMetadataByPath[result.newRelativePath] = custom
+        saveLibraryState()
+
+        if result.displayName != previousMeta.title {
+            ListeningWrappedService.shared.reattributeTrack(
+                relativePath: result.newRelativePath,
+                oldTitle: previousMeta.title,
+                oldArtist: previousMeta.rawArtist,
+                newTitle: result.displayName,
+                newArtist: nil,
+                saveImmediately: true
+            )
         }
 
         if currentItem?.relativePath == item.relativePath {
@@ -8718,16 +9213,39 @@ final class MediaManager {
                 for localPath in DiscoverQueueService.shared.items.compactMap(\.localRelativePath) {
                     protected.insert(localPath)
                 }
-                let groupVideoIDs = Set(
+                var protectedVideoIDs = Set(
                     GroupPlaylistService.shared.groups
                         .flatMap(\.tracks)
                         .compactMap(\.youtubeVideoID)
                         .filter { !$0.isEmpty }
                 )
-                if !groupVideoIDs.isEmpty {
+                var partyTitleKeys = Set<String>()
+                for party in PartyQueueService.shared.parties where party.isEnded != true {
+                    if let np = party.nowPlayingEntry {
+                        if let vid = np.youtubeVideoID, !vid.isEmpty { protectedVideoIDs.insert(vid) }
+                        let key = ArtistDatabase.normalizeLookupKey(np.title)
+                        if !key.isEmpty { partyTitleKeys.insert(key) }
+                    }
+                    if let live = party.livePlayback {
+                        if let vid = live.youtubeVideoID, !vid.isEmpty { protectedVideoIDs.insert(vid) }
+                        let key = ArtistDatabase.normalizeLookupKey(live.title)
+                        if !key.isEmpty { partyTitleKeys.insert(key) }
+                    }
+                    for entry in party.upNext {
+                        if let vid = entry.youtubeVideoID, !vid.isEmpty { protectedVideoIDs.insert(vid) }
+                        let key = ArtistDatabase.normalizeLookupKey(entry.title)
+                        if !key.isEmpty { partyTitleKeys.insert(key) }
+                    }
+                }
+                if !protectedVideoIDs.isEmpty || !partyTitleKeys.isEmpty {
                     for item in items {
-                        if let vid = sourceVideoID(for: item), groupVideoIDs.contains(vid) {
+                        if let vid = sourceVideoID(for: item), protectedVideoIDs.contains(vid) {
                             protected.insert(item.relativePath)
+                        } else if !partyTitleKeys.isEmpty {
+                            let itemKey = ArtistDatabase.normalizeLookupKey(item.displayTitle)
+                            if !itemKey.isEmpty && partyTitleKeys.contains(itemKey) {
+                                protected.insert(item.relativePath)
+                            }
                         }
                     }
                 }
@@ -8740,6 +9258,8 @@ final class MediaManager {
 
     func storageBreakdown() -> StorageBreakdown {
         let playlistSet = allPlaylistMemberPaths
+        let protectedSet = activeProtectedStoragePaths
+        let recordsLoaded = hasLoadedLibraryRecords
         var likedCount = 0
         var likedBytes: Int64 = 0
         var plOnlyCount = 0
@@ -8763,7 +9283,9 @@ final class MediaManager {
             } else if playlistSet.contains(item.relativePath) {
                 plOnlyCount += 1
                 plOnlyBytes += sz
-            } else {
+            } else if recordsLoaded
+                        && !protectedSet.contains(item.relativePath)
+                        && confirmedVideoID(forPath: item.relativePath) != nil {
                 cleanableCount += 1
                 cleanableBytes += sz
             }
@@ -8877,12 +9399,47 @@ final class MediaManager {
         }
     }
 
+    /// Returns offline video tracks eligible for audio-only shrinking.
+    /// Defaults to downloaded videos only (`confirmedVideoID != nil`), protecting personal/imported videos
+    /// unless `includePersonalImports` is explicitly opted into.
+    func shrinkableVideos(includePersonalImports: Bool = false) -> [MediaItem] {
+        guard hasLoadedLibraryRecords else { return [] }
+        let protectedSet = activeProtectedStoragePaths
+        return items.filter { item in
+            item.isVideo
+                && !item.isHLS
+                && !protectedSet.contains(item.relativePath)
+                && (includePersonalImports || confirmedVideoID(forPath: item.relativePath) != nil)
+        }
+    }
+
+    func shrinkableVideoCount(includePersonalImports: Bool = false) -> Int {
+        shrinkableVideos(includePersonalImports: includePersonalImports).count
+    }
+
+    func shrinkableVideoBytes(includePersonalImports: Bool = false) -> Int64 {
+        shrinkableVideos(includePersonalImports: includePersonalImports).reduce(0) { $0 + $1.fileSize }
+    }
+
+    @MainActor
+    @discardableResult
+    func shrinkAllVideos(includePersonalImports: Bool = false) async -> Int {
+        let candidates = shrinkableVideos(includePersonalImports: includePersonalImports)
+        var converted = 0
+        for video in candidates {
+            if await shrinkVideoToAudioOnly(video) != nil {
+                converted += 1
+            }
+        }
+        return converted
+    }
+
     /// Converts a cached video track to `.m4a` audio-only in place to free ~85-90% storage
     /// while preserving Likes, Playlists, Artwork, Custom Metadata, and sourceVideoID.
     @MainActor
     @discardableResult
     func shrinkVideoToAudioOnly(_ item: MediaItem) async -> MediaItem? {
-        guard item.isVideo, !activeProtectedStoragePaths.contains(item.relativePath) else { return nil }
+        guard item.isVideo, !item.isHLS, !activeProtectedStoragePaths.contains(item.relativePath) else { return nil }
         let tempM4A = FileManager.default.temporaryDirectory
             .appendingPathComponent("shrink_\(UUID().uuidString).m4a")
         let sourceURL = item.fileURL
@@ -9229,13 +9786,33 @@ final class MediaManager {
         }
     }
 
+    private func rebuildFolderHasImages() {
+        var imgFolders = Set<String>()
+        for file in otherFiles where file.isImage {
+            imgFolders.insert("")
+            var path = file.folderRelativePath
+            while !path.isEmpty {
+                if !imgFolders.insert(path).inserted { break }
+                let parent = (path as NSString).deletingLastPathComponent
+                path = (parent == "." ? "" : parent)
+            }
+        }
+        folderHasImages = imgFolders
+    }
+
+    func hasImages(inFolder folderPath: String) -> Bool {
+        folderHasImages.contains(folderPath)
+    }
+
     func images(inFolder folderPath: String) -> [LocalFile] {
-        otherFiles
+        guard folderHasImages.contains(folderPath) else { return [] }
+        return otherFiles
             .filter { $0.isImage && $0.folderRelativePath == folderPath }
             .sorted { $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending }
     }
 
     func imagesRecursive(inFolder folderPath: String) -> [LocalFile] {
+        guard folderHasImages.contains(folderPath) else { return [] }
         let prefix = folderPath + "/"
         return otherFiles
             .filter { file in
@@ -9383,6 +9960,7 @@ final class MediaManager {
         loadLocalFiles()
         savePlaylists()
         saveLibraryState()
+        runAutoStorageCleanupIfNeeded()
     }
 
     private func savePlaylists(updateSiriShortcuts: Bool = true, synchronous: Bool = false) {
@@ -9479,7 +10057,8 @@ final class MediaManager {
         artistsByPath.removeAll()
         albumsByPath.removeAll()
         metadataLoadedPaths.removeAll()
-        thumbnails.removeAll()
+        clearAllThumbnails()
+        invalidatePlayabilityCache()
         playlistCovers.removeAll()
         loadPlaylists()
         loadPlaylistCovers()
@@ -9725,15 +10304,22 @@ final class MediaManager {
         if metadataLoadedPaths.remove(oldPath) != nil {
             metadataLoadedPaths.insert(newPath)
         }
-        if let thumb = thumbnails.removeValue(forKey: oldPath) {
-            thumbnails[newPath] = thumb
+        if let thumb = thumbnails[oldPath] {
+            removeThumbnail(forPath: oldPath)
+            setThumbnail(thumb, forPath: newPath)
+        } else {
+            removeThumbnail(forPath: oldPath)
         }
+        invalidatePlayabilityCache(forPath: oldPath)
+        invalidatePlayabilityCache(forPath: newPath)
         if let custom = customMetadataByPath.removeValue(forKey: oldPath) {
             customMetadataByPath[newPath] = custom
         }
         itemsByPath.removeValue(forKey: oldPath)
+        itemsByPathValid = false
         fileNameIndexValid = false
         videoIDIndexValid = false
+        playlistMembershipCacheValid = false
         if likedPaths.remove(oldPath) != nil {
             likedPaths.insert(newPath)
         }
@@ -9784,7 +10370,8 @@ final class MediaManager {
         for key in titlesByPath.keys where predicate(key) { titlesByPath.removeValue(forKey: key) }
         for key in artistsByPath.keys where predicate(key) { artistsByPath.removeValue(forKey: key) }
         for key in albumsByPath.keys where predicate(key) { albumsByPath.removeValue(forKey: key) }
-        for key in thumbnails.keys where predicate(key) { thumbnails.removeValue(forKey: key) }
+        removeThumbnails(where: predicate)
+        invalidatePlayabilityCache(where: predicate)
         for key in lastPlayedAtByPath.keys where predicate(key) { lastPlayedAtByPath.removeValue(forKey: key) }
         metadataLoadedPaths = metadataLoadedPaths.filter { !predicate($0) }
 
@@ -9795,8 +10382,10 @@ final class MediaManager {
             }
         }
         for key in itemsByPath.keys where predicate(key) { itemsByPath.removeValue(forKey: key) }
+        itemsByPathValid = false
         fileNameIndexValid = false
         videoIDIndexValid = false
+        playlistMembershipCacheValid = false
 
         let matchedPaths = Set(items.map(\.relativePath).filter(predicate))
         likedPaths = likedPaths.filter { !predicate($0) }
@@ -10029,8 +10618,7 @@ final class MediaManager {
                     if !path.hasPrefix("__remote__/"),
                        let idx = self.items.firstIndex(where: { $0.relativePath == path }),
                        abs((self.items[idx].durationSeconds ?? 0) - itemDuration) > 0.5 {
-                        self.items[idx].durationSeconds = itemDuration
-                        self.itemsByPath[path] = self.items[idx]
+                        self.mutateItemInPlace(at: idx) { $0.durationSeconds = itemDuration }
                     }
                 }
                 if let currentItem = self.currentItem {
@@ -10088,6 +10676,7 @@ final class MediaManager {
                   !self.userDidPause,
                   !self.isAudioInterrupted,
                   !self.isScrubbing else { return }
+            self.pauseWrappedSession()
             self.triggerPlaybackStallRecovery(reason: "AVPlayerItemPlaybackStalled")
         }
         failedToPlayToEndObserver = NotificationCenter.default.addObserver(
@@ -10097,6 +10686,7 @@ final class MediaManager {
         ) { [weak self] note in
             guard let self,
                   self.player?.currentItem === playerItem else { return }
+            self.pauseWrappedSession()
             if self.userDidPause {
                 self.isPlaying = false
                 return
@@ -10113,7 +10703,7 @@ final class MediaManager {
                 if !FileManager.default.isReadableFile(atPath: item.fileURL.path) {
                     self.needsProtectionRepairRetry = true
                     self.isPlaying = false
-                    ListeningWrappedService.shared.pauseSession()
+                    self.pauseWrappedSession()
                     self.updateNowPlayingInfo(for: item)
                     self.errorMessage = "File is locked while screen is off. Unlock your iPhone once with MuseJRM open to finish updating file permissions."
                     return
@@ -10135,7 +10725,7 @@ final class MediaManager {
                     self.consecutiveQuickLocalFailures += 1
                     if self.consecutiveQuickLocalFailures >= 2 {
                         self.isPlaying = false
-                        ListeningWrappedService.shared.pauseSession()
+                        self.pauseWrappedSession()
                         self.updateNowPlayingInfo(for: item)
                         self.errorMessage = "Playback paused after repeated track errors: \(err)"
                         return
@@ -10143,7 +10733,7 @@ final class MediaManager {
                     self.handlePlaybackEnded()
                 } else {
                     self.isPlaying = false
-                    ListeningWrappedService.shared.pauseSession()
+                    self.pauseWrappedSession()
                     self.updateNowPlayingInfo(for: item)
                     self.errorMessage = "Playback error: \(err)"
                 }
@@ -10169,7 +10759,7 @@ final class MediaManager {
                 self.handlePlaybackEnded()
             } else {
                 self.isPlaying = false
-                ListeningWrappedService.shared.pauseSession()
+                self.pauseWrappedSession()
                 if let item = self.currentItem {
                     self.updateNowPlayingInfo(for: item)
                 }
@@ -10189,6 +10779,7 @@ final class MediaManager {
               !isUsingFFmpegBackend,
               let activePlayer = player,
               let activeItem = currentItem else { return }
+        pauseWrappedSession()
         if playbackStallRecoveryTask != nil { return }
 
         let gen = playbackIntentGeneration
@@ -10293,6 +10884,7 @@ final class MediaManager {
 
     private func restartCurrentTrackFromZero() {
         lastEndedItemID = nil
+        mintPlaybackInstanceID()
         seek(to: 0, resumeAfterSeek: true)
     }
 
@@ -10319,7 +10911,7 @@ final class MediaManager {
                !FileManager.default.isReadableFile(atPath: item.fileURL.path) {
                 needsProtectionRepairRetry = true
                 isPlaying = false
-                ListeningWrappedService.shared.pauseSession()
+                pauseWrappedSession()
                 updateNowPlayingInfo(for: item)
                 errorMessage = "File is locked while screen is off. Unlock your iPhone once with MuseJRM open to finish updating file permissions."
                 return
@@ -10328,7 +10920,7 @@ final class MediaManager {
             DebugLogBuffer.shared.append("MJRM suspicious local end <2s for \(currentItem?.displayTitle ?? "-") (count=\(consecutiveQuickLocalFailures))")
             if consecutiveQuickLocalFailures >= 2 {
                 isPlaying = false
-                ListeningWrappedService.shared.pauseSession()
+                pauseWrappedSession()
                 if let currentItem { updateNowPlayingInfo(for: currentItem) }
                 errorMessage = "Playback paused after repeated track errors. Tap play to retry."
                 return
@@ -10346,7 +10938,9 @@ final class MediaManager {
                                             currentItem?.displayTitle ?? "-", currentTime, duration,
                                             DiscoverQueueService.isPlayingFromDiscoverQueueSync ? "yes" : "no",
                                             upNextPaths.count))
-        ListeningWrappedService.shared.endSession(didFinishTrack: true)
+        if !isPlayingJam {
+            endWrappedSession(didFinishTrack: true)
+        }
         if isPlayingJam, let songEndedHandler, songEndedHandler() {
             isPlaying = false
             if let currentItem { updateNowPlayingInfo(for: currentItem) }
@@ -10577,13 +11171,14 @@ final class MediaManager {
                   !self.userDidPause,
                   !self.isAudioInterrupted,
                   self.interruptionResumeTask == nil else { return }
+            self.pauseWrappedSession()
             DebugLogBuffer.shared.append("MJRM EqualizerAudioPlayer render clock stalled; triggering bounded recovery")
             self.resumeAfterInterruptionWithRetries()
         }
 
         equalizerPlayer.onConfigurationPause = { [weak self] in
             guard let self, self.isUsingEqualizerBackend else { return }
-            ListeningWrappedService.shared.pauseSession()
+            self.pauseWrappedSession()
             self.currentTime = self.equalizerPlayer.currentTime
             self.isPlaying = false
             if let currentItem = self.currentItem {
@@ -10660,9 +11255,12 @@ final class MediaManager {
             if candidate.fromUserQueue {
                 _ = popNextQueuedItem()
             }
-            ListeningWrappedService.shared.endSession(didFinishTrack: true)
+            if !isPlayingJam {
+                endWrappedSession(didFinishTrack: true)
+            }
             cancelScrubbing()
             playbackIntentGeneration &+= 1
+            mintPlaybackInstanceID()
             isUsingEqualizerBackend = true
             remoteStreamSourceURL = nil
             remoteStreamProxiedPort = nil
@@ -10703,29 +11301,142 @@ final class MediaManager {
         return (title, artist)
     }
 
-    private func syncWrappedSessionStart(for item: MediaItem) {
+    private var effectiveWrappedPlaybackRate: Double {
+        Double(Self.effectivePlaybackRate(playbackRate))
+    }
+
+    private func wrappedMediaTimeNow() -> Double? {
+        let t = livePlaybackTimeNow()
+        return (t.isFinite && t >= 0) ? t : nil
+    }
+
+    private func wrappedTrackDuration(for item: MediaItem) -> Double? {
+        if duration.isFinite && duration > 0 {
+            return duration
+        }
+        if let itemDur = item.durationSeconds, itemDur.isFinite, itemDur > 0 {
+            return itemDur
+        }
+        return nil
+    }
+
+    private func mintPlaybackInstanceID() {
+        currentPlaybackInstanceID &+= 1
+        if currentPlaybackInstanceID == 0 {
+            currentPlaybackInstanceID = 1
+        }
+    }
+
+    private func isConfirmedPlayingForWrapped(nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard isPlaying,
+              !isPlayingJam,
+              !isAudioInterrupted,
+              !userDidPause,
+              !isScrubbing,
+              seekStartedAt == nil,
+              transitionSilencePlayer?.isPlaying != true,
+              let item = currentItem,
+              !item.relativePath.contains("/pending/"),
+              isPlayerConfirmedPlaying else {
+            return false
+        }
+        let isRemote = isActivePlayerRemote || item.relativePath.hasPrefix("__remote__/")
+        if isUsingFFmpegBackend {
+            guard hasObservedPlaybackAdvance, (nowUptime - lastFFmpegAdvanceUptime) < 1.5 else {
+                return false
+            }
+        } else if isRemote {
+            guard hasObservedPlaybackAdvance else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func pauseWrappedSession() {
+        hasActiveWrappedSession = false
+        ListeningWrappedService.shared.pauseSession(
+            mediaTime: wrappedMediaTimeNow(),
+            playbackRate: effectiveWrappedPlaybackRate
+        )
+    }
+
+    private func endWrappedSession(didFinishTrack: Bool) {
+        hasActiveWrappedSession = false
+        ListeningWrappedService.shared.endSession(
+            didFinishTrack: didFinishTrack,
+            mediaTime: wrappedMediaTimeNow(),
+            playbackRate: effectiveWrappedPlaybackRate,
+            trackDuration: currentItem.flatMap { wrappedTrackDuration(for: $0) }
+        )
+    }
+
+    private func adoptWrappedActiveTrack(fromOldPath oldPath: String, to newItem: MediaItem) {
         guard !isPlayingJam else { return }
+        let meta = resolvedTitleAndRawArtist(for: newItem)
+        ListeningWrappedService.shared.adoptActiveTrack(
+            fromOldPath: oldPath,
+            to: newItem,
+            resolvedTitle: meta.title,
+            resolvedArtistTag: meta.rawArtist,
+            isArtistVerified: isArtistVerified(for: newItem),
+            customGenre: customMetadataByPath[newItem.relativePath]?.genre
+        )
+    }
+
+    private func syncWrappedSessionStart(for item: MediaItem) {
+        guard !isPlayingJam,
+              !isAudioInterrupted,
+              !userDidPause,
+              !isScrubbing,
+              !item.relativePath.contains("/pending/"),
+              transitionSilencePlayer?.isPlaying != true else { return }
+        if currentPlaybackInstanceID == 0 {
+            mintPlaybackInstanceID()
+        }
         let meta = resolvedTitleAndRawArtist(for: item)
+        hasActiveWrappedSession = true
+        lastWrappedHeartbeatUptime = ProcessInfo.processInfo.systemUptime
         ListeningWrappedService.shared.beginOrResumeSession(
             for: item,
             resolvedTitle: meta.title,
             resolvedArtistTag: meta.rawArtist,
-            isArtistVerified: isArtistVerified(for: item)
+            isArtistVerified: isArtistVerified(for: item),
+            customGenre: customMetadataByPath[item.relativePath]?.genre,
+            playbackInstanceID: currentPlaybackInstanceID,
+            mediaTime: wrappedMediaTimeNow(),
+            playbackRate: effectiveWrappedPlaybackRate,
+            trackDuration: wrappedTrackDuration(for: item)
         )
     }
 
     private func syncWrappedHeartbeat() {
-        guard isPlaying, !isPlayingJam, let item = currentItem else { return }
+        guard !isPlayingJam else { return }
         let nowUptime = ProcessInfo.processInfo.systemUptime
+        guard let item = currentItem, isConfirmedPlayingForWrapped(nowUptime: nowUptime) else {
+            if hasActiveWrappedSession {
+                pauseWrappedSession()
+            }
+            return
+        }
         guard nowUptime - lastWrappedHeartbeatUptime >= 0.50 else { return }
         lastWrappedHeartbeatUptime = nowUptime
+        if currentPlaybackInstanceID == 0 {
+            mintPlaybackInstanceID()
+        }
         let meta = resolvedTitleAndRawArtist(for: item)
+        hasActiveWrappedSession = true
         ListeningWrappedService.shared.recordPlaybackHeartbeat(
             for: item,
             resolvedTitle: meta.title,
             resolvedArtistTag: meta.rawArtist,
             isArtistVerified: isArtistVerified(for: item),
-            isPlaying: true
+            customGenre: customMetadataByPath[item.relativePath]?.genre,
+            isPlaying: true,
+            playbackInstanceID: currentPlaybackInstanceID,
+            mediaTime: wrappedMediaTimeNow(),
+            playbackRate: effectiveWrappedPlaybackRate,
+            trackDuration: wrappedTrackDuration(for: item)
         )
     }
 
@@ -10833,8 +11544,7 @@ final class MediaManager {
                     persistedDurationCount += 1
                     if persistedDurationCount % 25 == 0 { saveLibraryState() }
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {
-                        items[idx].durationSeconds = seconds
-                        itemsByPath[path] = items[idx]
+                        mutateItemInPlace(at: idx) { $0.durationSeconds = seconds }
                     }
                     if currentItem?.relativePath == path {
                         currentItem?.durationSeconds = seconds
@@ -10913,8 +11623,7 @@ final class MediaManager {
                    effectiveMetaTitle != item.name {
                     titlesByPath[path] = effectiveMetaTitle
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {
-                        items[idx].metadataTitle = effectiveMetaTitle
-                        itemsByPath[path] = items[idx]
+                        mutateItemInPlace(at: idx) { $0.metadataTitle = effectiveMetaTitle }
                     }
                     if currentItem?.relativePath == path {
                         currentItem?.metadataTitle = effectiveMetaTitle
@@ -10939,8 +11648,7 @@ final class MediaManager {
                    artistsByPath[path] == nil {
                     artistsByPath[path] = cleanMetaArtist
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {
-                        items[idx].artist = cleanMetaArtist
-                        itemsByPath[path] = items[idx]
+                        mutateItemInPlace(at: idx) { $0.artist = cleanMetaArtist }
                     }
                     if currentItem?.relativePath == path {
                         currentItem?.artist = cleanMetaArtist
@@ -10954,8 +11662,7 @@ final class MediaManager {
                    albumsByPath[path] == nil {
                     albumsByPath[path] = metaAlbum
                     if let idx = items.firstIndex(where: { $0.relativePath == path }) {
-                        items[idx].album = metaAlbum
-                        itemsByPath[path] = items[idx]
+                        mutateItemInPlace(at: idx) { $0.album = metaAlbum }
                     }
                     if currentItem?.relativePath == path {
                         currentItem?.album = metaAlbum
@@ -11006,23 +11713,33 @@ private final class KSMEPlayerBridge: MediaPlayerDelegate {
         self.managerBox = WeakManagerBox(manager)
     }
 
-    func readyToPlay(player: some MediaPlayerProtocol) {
-        managerBox.value?.handleFFmpegReady(player: player)
+    nonisolated func readyToPlay(player: some MediaPlayerProtocol) {
+        let box = managerBox
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                box.value?.handleFFmpegReady(player: player)
+            }
+        }
     }
 
-    func changeLoadState(player: some MediaPlayerProtocol) {
+    nonisolated func changeLoadState(player: some MediaPlayerProtocol) {
         _ = player
     }
 
-    func changeBuffering(player _: some MediaPlayerProtocol, progress: Int) {
+    nonisolated func changeBuffering(player _: some MediaPlayerProtocol, progress: Int) {
         _ = progress
     }
 
-    func playBack(player _: some MediaPlayerProtocol, loopCount: Int) {
+    nonisolated func playBack(player _: some MediaPlayerProtocol, loopCount: Int) {
         _ = loopCount
     }
 
-    func finish(player: some MediaPlayerProtocol, error: Error?) {
-        managerBox.value?.handleFFmpegFinish(player: player, error: error)
+    nonisolated func finish(player: some MediaPlayerProtocol, error: Error?) {
+        let box = managerBox
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                box.value?.handleFFmpegFinish(player: player, error: error)
+            }
+        }
     }
 }

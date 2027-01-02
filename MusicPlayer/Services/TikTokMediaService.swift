@@ -42,6 +42,9 @@ final class TikTokMediaService {
     private var searchStickers: [TikTokMediaAsset] = []
     private var searchGifs: [TikTokMediaAsset] = []
 
+    var defaultCatalogStickers: [TikTokMediaAsset] { defaultStickers }
+    var defaultCatalogGifs: [TikTokMediaAsset] { defaultGifs }
+
     var stickers: [TikTokMediaAsset] {
         activeSearchQuery.isEmpty ? defaultStickers : searchStickers
     }
@@ -76,6 +79,37 @@ final class TikTokMediaService {
             return
         }
         refreshCatalog(query: "", force: false)
+    }
+
+    func clearSearch() {
+        guard !activeSearchQuery.isEmpty || !searchStickers.isEmpty || !searchGifs.isEmpty else { return }
+        if !activeSearchQuery.isEmpty {
+            refreshTask?.cancel()
+            isRefreshing = false
+        }
+        activeSearchQuery = ""
+        searchStickers = []
+        searchGifs = []
+        statusText = nil
+    }
+
+    /// Runs a view-scoped search without mutating the shared singleton's `activeSearchQuery`,
+    /// preventing search results in one sheet/composer from leaking into another view.
+    func searchCatalog(query: String) async -> (stickers: [TikTokMediaAsset], gifs: [TikTokMediaAsset], statusText: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return (defaultStickers, defaultGifs, statusText ?? "")
+        }
+        let fetched = await Self.fetchLiveFeeds(query: trimmed)
+        let mergedStickers = Self.mergeUnique(incoming: fetched.stickers, existing: Self.seededStickers)
+        let mergedGifs = Self.mergeUnique(incoming: fetched.gifs, existing: Self.seededGifs)
+        let status: String
+        if !fetched.stickers.isEmpty || !fetched.gifs.isEmpty {
+            status = "Found \(fetched.stickers.count) stickers, \(fetched.gifs.count) GIFs"
+        } else {
+            status = "No results for \"\(trimmed)\""
+        }
+        return (mergedStickers, mergedGifs, status)
     }
 
     func refreshCatalog(query: String? = nil, force: Bool = true) {

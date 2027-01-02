@@ -209,12 +209,8 @@ final class BackgroundWorkCoordinator {
         return PlaylistImportManager.shared.hasActiveBackgroundWork
             || WebMediaDownloader.shared.hasPendingWork
             || SongIdentificationService.shared.hasBackgroundRunnableWork
-            || WholeSongAIService.shared.activeTrackPath != nil
             || MediaManager.shared.convertingItemID != nil
             || LibraryBackupService.shared.isWorking
-            // Downloading or preparing the speech model: keep the app awake so preparing (about 2 minutes) can
-            // finish on the home screen instead of waiting for the app to be opened again.
-            || SpeechModelStatus.shared.isBusy
             // The Jam is playing and this phone's song is still loading. Going quiet here would put the app to sleep.
             || PartyQueueService.shared.isWaitingForSong
     }
@@ -346,17 +342,21 @@ final class BackgroundWorkCoordinator {
         hasScheduledBGProcessingThisBackgroundSession = true
         let request = BGProcessingTaskRequest(identifier: Self.cacheAnalysisBGTaskIdentifier)
         request.requiresNetworkConnectivity = true
-        request.requiresExternalPower = false
+        request.requiresExternalPower = true
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15)
         try? BGTaskScheduler.shared.submit(request)
     }
 
     private var isWarmingSpeechModelInBG = false
+    private var bgWarmUpTask: Task<Void, Never>?
 
     private func handleBGProcessingTask(_ task: BGProcessingTask) {
         activeBGProcessingTask = task
         task.expirationHandler = { [weak self] in
+            BGProcessingMLAllowance.isActive = false
             Task { @MainActor in
+                self?.bgWarmUpTask?.cancel()
+                self?.bgWarmUpTask = nil
                 MediaManager.shared.flushStateBeforeTermination()
                 self?.isWarmingSpeechModelInBG = false
                 self?.activeBGProcessingTask?.setTaskCompleted(success: false)
@@ -366,7 +366,11 @@ final class BackgroundWorkCoordinator {
         SongIdentificationService.shared.resumePendingIfNeeded()
         // Skip Whisper warm-up while a playlist import is actively running in the background so CPU/RAM
         // and thermal headroom stay dedicated to downloads.
-        guard !PlaylistImportManager.shared.hasActiveBackgroundWork else {
+        let thermalState = ProcessInfo.processInfo.thermalState
+        guard !PlaylistImportManager.shared.hasActiveBackgroundWork,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              thermalState != .serious,
+              thermalState != .critical else {
             if !hasActiveCacheOrAnalysis {
                 completeBGProcessingTaskIfIdle()
             }
@@ -375,9 +379,13 @@ final class BackgroundWorkCoordinator {
         // Use background time iOS grants (often while charging) to finish setting up the speech model.
         // Also moves the model onto the Neural Engine if it's still on a slower chip.
         isWarmingSpeechModelInBG = true
-        Task { @MainActor [weak self] in
+        bgWarmUpTask?.cancel()
+        bgWarmUpTask = Task { @MainActor [weak self] in
+            BGProcessingMLAllowance.isActive = true
+            defer { BGProcessingMLAllowance.isActive = false }
             await WhisperTranscriptionEngine.shared.warmUpInBackground()
             guard let self else { return }
+            self.bgWarmUpTask = nil
             self.isWarmingSpeechModelInBG = false
             if !self.hasActiveCacheOrAnalysis {
                 self.completeBGProcessingTaskIfIdle()

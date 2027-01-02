@@ -52,6 +52,65 @@ private struct MoveTarget: Identifiable {
     let otherFiles: [LocalFile]
 }
 
+private enum SingleDeleteTarget: Identifiable {
+    case media(MediaItem)
+    case file(LocalFile)
+
+    var id: String {
+        switch self {
+        case .media(let item): return "media-\(item.relativePath)"
+        case .file(let file): return "file-\(file.relativePath)"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .media(let item): return item.displayTitle
+        case .file(let file): return file.name
+        }
+    }
+}
+
+private enum LibrarySheet: Identifiable {
+    case wifi
+    case equalizer
+    case mangaLibrary
+    case editInfo(MediaItem)
+    case move(MoveTarget)
+    case batchPlaylist([MediaItem])
+
+    var id: String {
+        switch self {
+        case .wifi: return "wifi"
+        case .equalizer: return "equalizer"
+        case .mangaLibrary: return "manga"
+        case .editInfo(let item): return "edit-\(item.relativePath)"
+        case .move(let target): return "move-\(target.id.uuidString)"
+        case .batchPlaylist: return "batch-playlist"
+        }
+    }
+}
+
+private enum LibraryFullScreenCover: Identifiable {
+    case imageReader(ImageReaderTarget)
+    case textReader(LocalFile)
+
+    var id: String {
+        switch self {
+        case .imageReader(let target): return "img-\(target.id.uuidString)"
+        case .textReader(let file): return "txt-\(file.relativePath)"
+        }
+    }
+}
+
+private struct LibraryFilterKey: Equatable {
+    let libraryRevision: Int
+    let currentFolderPath: String
+    let filter: MediaFilter
+    let sortOrder: MediaSortOrder
+    let searchText: String
+}
+
 private struct PendingImportItem: Identifiable, Sendable {
     let id = UUID()
     let url: URL
@@ -59,10 +118,59 @@ private struct PendingImportItem: Identifiable, Sendable {
     let didAccessSecurityScope: Bool
 }
 
+private struct BackgroundImportBatchResult: Sendable {
+    let importedRelativePaths: [String]
+    let importedFolderPrefixes: [String]
+    let savedNames: [String]
+    let copiedFileCount: Int
+    let firstError: String?
+}
+
+private struct LibraryActiveDownloadsBanner: View {
+    @Environment(WebMediaDownloader.self) private var downloader
+
+    var body: some View {
+        if !downloader.activeDownloads.isEmpty {
+            VStack(spacing: 6) {
+                ForEach(downloader.activeDownloads) { dl in
+                    HStack(spacing: 10) {
+                        ProgressView(value: dl.progress)
+                            .progressViewStyle(.linear)
+                            .frame(maxWidth: .infinity)
+                        Text("\(dl.title) (\(Int(dl.progress * 100))%)")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Button {
+                            downloader.cancelDownload(id: dl.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color.accentColor.opacity(0.12))
+        }
+    }
+}
+
+private struct LibraryWiFiToolbarButton: View {
+    @Environment(WiFiTransferServer.self) private var wifiServer
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: wifiServer.isRunning ? "wifi.circle.fill" : "wifi")
+                .foregroundStyle(wifiServer.isRunning ? .green : .accentColor)
+        }
+    }
+}
+
 struct LibraryView: View {
     @Environment(MediaManager.self) private var mediaManager
-    @Environment(WiFiTransferServer.self) private var wifiServer
-    @Environment(WebMediaDownloader.self) private var downloader
     @Binding var showPlayerSheet: Bool
     @Binding var quickLookTarget: QuickLookTarget?
 
@@ -71,11 +179,17 @@ struct LibraryView: View {
     @State private var searchText = ""
     @State private var currentFolderPath = ""
 
+    @State private var cachedVisibleFolders: [LocalFolder] = []
+    @State private var cachedFilteredMediaItems: [MediaItem] = []
+    @State private var cachedFilteredOtherFiles: [LocalFile] = []
+    @State private var cachedCurrentFolderImages: [LocalFile] = []
+    @State private var cachedFoldersWithImages: Set<String> = []
+    @State private var cachedHasAnyStoredItems = false
+    @State private var hasComputedCache = false
+
     @State private var showFileImporter = false
     @State private var showFolderImporter = false
     @State private var showPhotosPicker = false
-    @State private var showWiFiSheet = false
-    @State private var showEqualizerSheet = false
     @State private var showNewFolderAlert = false
     @State private var newFolderName = ""
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
@@ -83,20 +197,19 @@ struct LibraryView: View {
     @State private var renameTarget: RenameTarget?
     @State private var renameText = ""
     @State private var folderToDelete: LocalFolder?
-    @State private var editingInfoItem: MediaItem?
-    @State private var moveTarget: MoveTarget?
+    @State private var singleDeleteTarget: SingleDeleteTarget?
+    @State private var activeSheet: LibrarySheet?
+    @State private var activeFullScreenCover: LibraryFullScreenCover?
 
-    @State private var imageReaderTarget: ImageReaderTarget?
-    @State private var textReaderFile: LocalFile?
-    @State private var showMangaLibrarySheet = false
     @State private var activeConflict: PendingImportItem?
     @State private var pendingConflicts: [PendingImportItem] = []
     @State private var handledConflictIDs: Set<UUID> = []
+    @State private var conflictAdvanceTask: Task<Void, Never>?
 
     @State private var isSelecting = false
     @State private var selectedMediaPaths: Set<String> = []
     @State private var selectedOtherPaths: Set<String> = []
-    @State private var showBatchPlaylistSheet = false
+    @State private var showBatchDeleteConfirm = false
 
     private var trimmedSearch: String {
         searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -106,85 +219,40 @@ struct LibraryView: View {
         (filter == .all || filter == .pictures || filter == .documents) && trimmedSearch.isEmpty
     }
 
-    private var visibleFolders: [LocalFolder] {
-        guard showsFolderHierarchy else { return [] }
-        return mediaManager.folders
-            .filter { $0.parentRelativePath == currentFolderPath }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    private var libraryFilterKey: LibraryFilterKey {
+        LibraryFilterKey(
+            libraryRevision: mediaManager.libraryRevision,
+            currentFolderPath: currentFolderPath,
+            filter: filter,
+            sortOrder: sortOrder,
+            searchText: searchText
+        )
     }
 
-    private var filteredMediaItems: [MediaItem] {
-        guard filter == .all || filter == .songs || filter == .videos else { return [] }
-
-        let sourceItems: [MediaItem]
+    private var navigationTitleText: String {
+        if !currentFolderPath.isEmpty && showsFolderHierarchy {
+            return (currentFolderPath as NSString).lastPathComponent
+        }
         switch filter {
-        case .songs:
-            sourceItems = mediaManager.items.filter { !$0.isVideo }
-        case .videos:
-            sourceItems = mediaManager.items.filter { $0.isVideo }
-        case .all:
-            if trimmedSearch.isEmpty {
-                sourceItems = mediaManager.items.filter { $0.folderRelativePath == currentFolderPath }
-            } else {
-                sourceItems = mediaManager.items
-            }
-        case .pictures, .documents:
-            sourceItems = []
+        case .songs: return "Songs"
+        case .videos: return "Videos"
+        case .all, .pictures, .documents: return "This iPhone"
         }
-
-        let matched = sourceItems.filter { item in
-            trimmedSearch.isEmpty ||
-                item.displayTitle.localizedCaseInsensitiveContains(trimmedSearch) ||
-                item.name.localizedCaseInsensitiveContains(trimmedSearch) ||
-                (item.artist?.localizedCaseInsensitiveContains(trimmedSearch) ?? false) ||
-                item.fileExtension.localizedCaseInsensitiveContains(trimmedSearch)
-        }
-
-        return sortMedia(matched)
     }
 
     private var activePlaybackScope: MediaManager.OfflinePlaybackScope {
-        if !trimmedSearch.isEmpty || !currentFolderPath.isEmpty {
-            let folderTitle = currentFolderPath.isEmpty
-                ? "Library"
-                : (currentFolderPath as NSString).lastPathComponent
-            return .customPaths(title: folderTitle, paths: filteredMediaItems.map(\.relativePath))
+        if !trimmedSearch.isEmpty {
+            return .customPaths(title: "Search", paths: cachedFilteredMediaItems.map(\.relativePath))
+        }
+        if !currentFolderPath.isEmpty && showsFolderHierarchy {
+            let folderTitle = (currentFolderPath as NSString).lastPathComponent
+            return .customPaths(title: folderTitle, paths: cachedFilteredMediaItems.map(\.relativePath))
         }
         switch filter {
         case .songs: return .offlineSongs
         case .videos: return .offlineVideos
         case .all, .pictures, .documents: return .allOfflineMedia
         }
-    }
-
-    private var filteredOtherFiles: [LocalFile] {
-        guard filter == .all || filter == .pictures || filter == .documents else { return [] }
-
-        let base = mediaManager.otherFiles.filter { file in
-            let matchesCategory: Bool
-            switch filter {
-            case .pictures: matchesCategory = file.isImage
-            case .documents: matchesCategory = !file.isImage
-            case .all: matchesCategory = true
-            case .songs, .videos: matchesCategory = false
-            }
-
-            let matchesFolder = !trimmedSearch.isEmpty || !showsFolderHierarchy || file.folderRelativePath == currentFolderPath
-            let matchesSearch = trimmedSearch.isEmpty ||
-                file.name.localizedCaseInsensitiveContains(trimmedSearch) ||
-                file.fileExtension.localizedCaseInsensitiveContains(trimmedSearch)
-            return matchesCategory && matchesFolder && matchesSearch
-        }
-
-        return sortOtherFiles(base)
-    }
-
-    private var currentFolderImages: [LocalFile] {
-        mediaManager.images(inFolder: currentFolderPath)
-    }
-
-    private var hasAnyStoredItems: Bool {
-        !mediaManager.items.isEmpty || !mediaManager.otherFiles.isEmpty || !mediaManager.folders.isEmpty
     }
 
     private var breadcrumbSegments: [(label: String, path: String)] {
@@ -199,14 +267,104 @@ struct LibraryView: View {
         return result
     }
 
+    private func recomputeLibraryLists() {
+        let search = trimmedSearch
+        let hierarchyVisible = (filter == .all || filter == .pictures || filter == .documents) && search.isEmpty
+
+        let nextFolders: [LocalFolder]
+        if hierarchyVisible {
+            nextFolders = mediaManager.folders
+                .filter { $0.parentRelativePath == currentFolderPath }
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        } else {
+            nextFolders = []
+        }
+
+        let nextMedia: [MediaItem]
+        if filter == .all || filter == .songs || filter == .videos {
+            let sourceItems: [MediaItem]
+            switch filter {
+            case .songs:
+                sourceItems = mediaManager.items.filter { !$0.isVideo }
+            case .videos:
+                sourceItems = mediaManager.items.filter { $0.isVideo }
+            case .all:
+                if search.isEmpty {
+                    sourceItems = mediaManager.items.filter { $0.folderRelativePath == currentFolderPath }
+                } else {
+                    sourceItems = mediaManager.items
+                }
+            case .pictures, .documents:
+                sourceItems = []
+            }
+
+            let matched = search.isEmpty ? sourceItems : sourceItems.filter { item in
+                item.displayTitle.localizedCaseInsensitiveContains(search) ||
+                    item.name.localizedCaseInsensitiveContains(search) ||
+                    (item.artist?.localizedCaseInsensitiveContains(search) ?? false) ||
+                    item.fileExtension.localizedCaseInsensitiveContains(search)
+            }
+            nextMedia = sortMedia(matched)
+        } else {
+            nextMedia = []
+        }
+
+        let nextOther: [LocalFile]
+        if filter == .all || filter == .pictures || filter == .documents {
+            let base = mediaManager.otherFiles.filter { file in
+                let matchesCategory: Bool
+                switch filter {
+                case .pictures: matchesCategory = file.isImage
+                case .documents: matchesCategory = !file.isImage
+                case .all: matchesCategory = true
+                case .songs, .videos: matchesCategory = false
+                }
+
+                let matchesFolder = !search.isEmpty || !hierarchyVisible || file.folderRelativePath == currentFolderPath
+                let matchesSearch = search.isEmpty ||
+                    file.name.localizedCaseInsensitiveContains(search) ||
+                    file.fileExtension.localizedCaseInsensitiveContains(search)
+                return matchesCategory && matchesFolder && matchesSearch
+            }
+            nextOther = sortOtherFiles(base)
+        } else {
+            nextOther = []
+        }
+
+        var nextFoldersWithImages = Set<String>()
+        for file in mediaManager.otherFiles where file.isImage {
+            var dir = file.folderRelativePath
+            while !dir.isEmpty {
+                if !nextFoldersWithImages.insert(dir).inserted {
+                    break
+                }
+                let parent = (dir as NSString).deletingLastPathComponent
+                dir = (parent == "." ? "" : parent)
+            }
+        }
+
+        cachedHasAnyStoredItems = !mediaManager.items.isEmpty || !mediaManager.otherFiles.isEmpty || !mediaManager.folders.isEmpty
+        cachedVisibleFolders = nextFolders
+        cachedFilteredMediaItems = nextMedia
+        cachedFilteredOtherFiles = nextOther
+        cachedCurrentFolderImages = hierarchyVisible ? mediaManager.images(inFolder: currentFolderPath) : []
+        cachedFoldersWithImages = nextFoldersWithImages
+        hasComputedCache = true
+
+        if isSelecting {
+            let visibleMediaSet = Set(nextMedia.map(\.relativePath))
+            let visibleOtherSet = Set(nextOther.map(\.relativePath))
+            selectedMediaPaths.formIntersection(visibleMediaSet)
+            selectedOtherPaths.formIntersection(visibleOtherSet)
+        }
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if !downloader.activeDownloads.isEmpty {
-                    activeDownloadsBanner
-                }
+                LibraryActiveDownloadsBanner()
 
-                if hasAnyStoredItems {
+                if cachedHasAnyStoredItems {
                     filterStrip
                 }
 
@@ -220,8 +378,25 @@ struct LibraryView: View {
                     batchSelectionBar
                 }
             }
-            .navigationTitle(currentFolderPath.isEmpty ? "This iPhone" : (currentFolderPath as NSString).lastPathComponent)
+            .navigationTitle(navigationTitleText)
             .searchable(text: $searchText, prompt: "Search on Library")
+            .onAppear {
+                recomputeLibraryLists()
+            }
+            .onChange(of: filter) { _, newFilter in
+                if (newFilter == .songs || newFilter == .videos) && !currentFolderPath.isEmpty {
+                    currentFolderPath = ""
+                }
+            }
+            .onChange(of: libraryFilterKey) { oldKey, newKey in
+                if oldKey.currentFolderPath != newKey.currentFolderPath
+                    || oldKey.filter != newKey.filter
+                    || oldKey.searchText != newKey.searchText {
+                    selectedMediaPaths.removeAll()
+                    selectedOtherPaths.removeAll()
+                }
+                recomputeLibraryLists()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     HStack(spacing: 12) {
@@ -246,7 +421,7 @@ struct LibraryView: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if hasAnyStoredItems {
+                    if cachedHasAnyStoredItems {
                         Button(isSelecting ? "Done" : "Select") {
                             isSelecting.toggle()
                             if !isSelecting {
@@ -256,11 +431,8 @@ struct LibraryView: View {
                         }
                     }
 
-                    Button {
-                        showWiFiSheet = true
-                    } label: {
-                        Image(systemName: wifiServer.isRunning ? "wifi.circle.fill" : "wifi")
-                            .foregroundStyle(wifiServer.isRunning ? .green : .accentColor)
+                    LibraryWiFiToolbarButton {
+                        activeSheet = .wifi
                     }
 
                     Menu {
@@ -290,19 +462,19 @@ struct LibraryView: View {
                         }
 
                         Button {
-                            showMangaLibrarySheet = true
+                            activeSheet = .mangaLibrary
                         } label: {
                             Label("Manga & Story Reader", systemImage: "book.pages")
                         }
 
                         Button {
-                            showWiFiSheet = true
+                            activeSheet = .wifi
                         } label: {
                             Label("Wi-Fi Transfer", systemImage: "antenna.radiowaves.left.and.right")
                         }
 
                         Button {
-                            showEqualizerSheet = true
+                            activeSheet = .equalizer
                         } label: {
                             Label("Audio Equalizer", systemImage: "slider.vertical.3")
                         }
@@ -320,45 +492,45 @@ struct LibraryView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showWiFiSheet) {
-                WiFiTransferView()
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .wifi:
+                    WiFiTransferView()
+                case .equalizer:
+                    EqualizerView()
+                case .mangaLibrary:
+                    MangaLibrarySheetView()
+                case .editInfo(let item):
+                    EditTrackInfoSheet(item: item)
+                case .move(let target):
+                    MoveToFolderSheet(
+                        target: target,
+                        onComplete: {
+                            isSelecting = false
+                            selectedMediaPaths.removeAll()
+                            selectedOtherPaths.removeAll()
+                        }
+                    )
+                case .batchPlaylist(let items):
+                    BatchAddToPlaylistSheet(
+                        items: items,
+                        onDone: {
+                            isSelecting = false
+                            selectedMediaPaths.removeAll()
+                            selectedOtherPaths.removeAll()
+                        }
+                    )
+                }
             }
-            .sheet(isPresented: $showEqualizerSheet) {
-                EqualizerView()
+            .fullScreenCover(item: $activeFullScreenCover) { cover in
+                switch cover {
+                case .imageReader(let target):
+                    ImageReaderView(target: target)
+                case .textReader(let file):
+                    TextStoryReaderView(file: file)
+                }
             }
-            .sheet(isPresented: $showMangaLibrarySheet) {
-                MangaLibrarySheetView()
-            }
-            .sheet(item: $editingInfoItem) { item in
-                EditTrackInfoSheet(item: item)
-            }
-            .sheet(item: $moveTarget) { target in
-                MoveToFolderSheet(
-                    target: target,
-                    onComplete: {
-                        isSelecting = false
-                        selectedMediaPaths.removeAll()
-                        selectedOtherPaths.removeAll()
-                    }
-                )
-            }
-            .sheet(isPresented: $showBatchPlaylistSheet) {
-                BatchAddToPlaylistSheet(
-                    items: mediaManager.items.filter { selectedMediaPaths.contains($0.relativePath) },
-                    onDone: {
-                        isSelecting = false
-                        selectedMediaPaths.removeAll()
-                        selectedOtherPaths.removeAll()
-                    }
-                )
-            }
-            .fullScreenCover(item: $imageReaderTarget) { target in
-                ImageReaderView(target: target)
-            }
-            .fullScreenCover(item: $textReaderFile) { file in
-                TextStoryReaderView(file: file)
-            }
-            .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
+            .miniPlayerInset(showPlayerSheet: $showPlayerSheet, isHidden: isSelecting)
             .songMenuHost(showPlayerSheet: $showPlayerSheet)
             .fileImporter(
                 isPresented: $showFileImporter,
@@ -464,27 +636,6 @@ struct LibraryView: View {
                     Text("Enter a new name for \"\(renameTarget.label)\".")
                 }
             }
-            .confirmationDialog(
-                "Delete Folder \"\(folderToDelete?.name ?? "")\"?",
-                isPresented: Binding(
-                    get: { folderToDelete != nil },
-                    set: { if !$0 { folderToDelete = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let folder = folderToDelete {
-                    Button("Delete Folder & Contents", role: .destructive) {
-                        if currentFolderPath == folder.relativePath || currentFolderPath.hasPrefix("\(folder.relativePath)/") {
-                            currentFolderPath = folder.parentRelativePath
-                        }
-                        mediaManager.deleteFolder(folder)
-                        folderToDelete = nil
-                    }
-                }
-                Button("Cancel", role: .cancel) { folderToDelete = nil }
-            } message: {
-                Text("All files inside this folder will be permanently deleted.")
-            }
         }
         .fileImporter(
             isPresented: $showFolderImporter,
@@ -501,9 +652,11 @@ struct LibraryView: View {
     @ViewBuilder
     private var libraryListContent: some View {
         Group {
-            if !hasAnyStoredItems {
+            if !hasComputedCache {
+                Color.clear
+            } else if !cachedHasAnyStoredItems {
                 emptyLibraryView
-            } else if visibleFolders.isEmpty && filteredMediaItems.isEmpty && filteredOtherFiles.isEmpty {
+            } else if cachedVisibleFolders.isEmpty && cachedFilteredMediaItems.isEmpty && cachedFilteredOtherFiles.isEmpty {
                 if !trimmedSearch.isEmpty {
                     ContentUnavailableView.search(text: searchText)
                 } else {
@@ -515,49 +668,51 @@ struct LibraryView: View {
                 }
             } else {
                 List {
-                    if showsFolderHierarchy && currentFolderImages.count > 1 {
+                    if showsFolderHierarchy && cachedCurrentFolderImages.count > 1 {
                         Section {
                             Button {
                                 let title = currentFolderPath.isEmpty ? "Pictures" : (currentFolderPath as NSString).lastPathComponent
-                                imageReaderTarget = ImageReaderTarget(
-                                    title: title,
-                                    files: currentFolderImages,
-                                    initialIndex: 0
+                                activeFullScreenCover = .imageReader(
+                                    ImageReaderTarget(
+                                        title: title,
+                                        files: cachedCurrentFolderImages,
+                                        initialIndex: 0
+                                    )
                                 )
                             } label: {
-                                Label("Read Gallery / Comic (\(currentFolderImages.count) images)", systemImage: "book.pages")
+                                Label("Read Gallery / Comic (\(cachedCurrentFolderImages.count) images)", systemImage: "book.pages")
                                     .font(.subheadline.weight(.semibold))
                             }
                         }
                     }
 
-                    if !visibleFolders.isEmpty {
+                    if !cachedVisibleFolders.isEmpty {
                         Section("Folders") {
-                            ForEach(visibleFolders) { folder in
+                            ForEach(cachedVisibleFolders) { folder in
                                 folderRow(folder)
                             }
                         }
                     }
 
-                    if !filteredMediaItems.isEmpty {
+                    if !cachedFilteredMediaItems.isEmpty {
                         Section {
-                            ForEach(filteredMediaItems) { item in
+                            ForEach(cachedFilteredMediaItems) { item in
                                 mediaRowItem(item)
                             }
                         } header: {
-                            if !visibleFolders.isEmpty || !filteredOtherFiles.isEmpty {
+                            if !cachedVisibleFolders.isEmpty || !cachedFilteredOtherFiles.isEmpty {
                                 Text("Media")
                             }
                         }
                     }
 
-                    if !filteredOtherFiles.isEmpty {
+                    if !cachedFilteredOtherFiles.isEmpty {
                         Section {
-                            ForEach(filteredOtherFiles) { file in
+                            ForEach(cachedFilteredOtherFiles) { file in
                                 otherFileRowItem(file)
                             }
                         } header: {
-                            if !visibleFolders.isEmpty || !filteredMediaItems.isEmpty {
+                            if !cachedVisibleFolders.isEmpty || !cachedFilteredMediaItems.isEmpty {
                                 Text("Documents & Files")
                             }
                         }
@@ -568,6 +723,55 @@ struct LibraryView: View {
                 .refreshable {
                     mediaManager.loadLocalFiles()
                 }
+            }
+        }
+        .confirmationDialog(
+            "Delete Folder \"\(folderToDelete?.name ?? "")\"?",
+            isPresented: Binding(
+                get: { folderToDelete != nil },
+                set: { if !$0 { folderToDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let folder = folderToDelete {
+                Button("Delete Folder & Contents", role: .destructive) {
+                    if currentFolderPath == folder.relativePath || currentFolderPath.hasPrefix("\(folder.relativePath)/") {
+                        currentFolderPath = folder.parentRelativePath
+                    }
+                    mediaManager.deleteFolder(folder)
+                    folderToDelete = nil
+                }
+            }
+            Button("Cancel", role: .cancel) { folderToDelete = nil }
+        } message: {
+            Text("All files inside this folder will be permanently deleted.")
+        }
+        .alert(
+            singleDeleteTarget.map { "Delete \"\($0.title)\" from device?" } ?? "Delete File?",
+            isPresented: Binding(
+                get: { singleDeleteTarget != nil },
+                set: { if !$0 { singleDeleteTarget = nil } }
+            ),
+            presenting: singleDeleteTarget
+        ) { target in
+            Button("Delete Permanently", role: .destructive) {
+                switch target {
+                case .media(let item):
+                    mediaManager.delete(item)
+                case .file(let file):
+                    mediaManager.deleteOtherFile(file)
+                }
+                singleDeleteTarget = nil
+            }
+            Button("Cancel", role: .cancel) {
+                singleDeleteTarget = nil
+            }
+        } message: { target in
+            switch target {
+            case .media:
+                Text("This removes the file from your library and all playlists.")
+            case .file:
+                Text("This permanently removes the file from your device.")
             }
         }
     }
@@ -620,37 +824,15 @@ struct LibraryView: View {
         }
     }
 
-    private var activeDownloadsBanner: some View {
-        VStack(spacing: 6) {
-            ForEach(downloader.activeDownloads) { dl in
-                HStack(spacing: 10) {
-                    ProgressView(value: dl.progress)
-                        .progressViewStyle(.linear)
-                        .frame(maxWidth: .infinity)
-                    Text("\(dl.title) (\(Int(dl.progress * 100))%)")
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                    Button {
-                        downloader.cancelDownload(id: dl.id)
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.accentColor.opacity(0.12))
-    }
-
     private var filterStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(MediaFilter.allCases) { option in
                     let isSelected = filter == option
                     Button {
+                        if option == .songs || option == .videos {
+                            currentFolderPath = ""
+                        }
                         filter = option
                     } label: {
                         Text(option.rawValue)
@@ -696,7 +878,7 @@ struct LibraryView: View {
     }
 
     private func folderRow(_ folder: LocalFolder) -> some View {
-        let folderImages = mediaManager.imagesRecursive(inFolder: folder.relativePath)
+        let hasImages = cachedFoldersWithImages.contains(folder.relativePath)
         return HStack(spacing: 12) {
             Button {
                 currentFolderPath = folder.relativePath
@@ -726,12 +908,16 @@ struct LibraryView: View {
             }
             .buttonStyle(.plain)
 
-            if !folderImages.isEmpty {
+            if hasImages {
                 Button {
-                    imageReaderTarget = ImageReaderTarget(
-                        title: folder.name,
-                        files: folderImages,
-                        initialIndex: 0
+                    let folderImages = mediaManager.imagesRecursive(inFolder: folder.relativePath)
+                    guard !folderImages.isEmpty else { return }
+                    activeFullScreenCover = .imageReader(
+                        ImageReaderTarget(
+                            title: folder.name,
+                            files: folderImages,
+                            initialIndex: 0
+                        )
                     )
                 } label: {
                     Label("Read", systemImage: "book.pages")
@@ -751,13 +937,16 @@ struct LibraryView: View {
         .padding(.vertical, 4)
         .contextMenu {
             Button {
+                let folderImages = mediaManager.imagesRecursive(inFolder: folder.relativePath)
                 if !folderImages.isEmpty {
-                    imageReaderTarget = ImageReaderTarget(title: folder.name, files: folderImages, initialIndex: 0)
+                    activeFullScreenCover = .imageReader(
+                        ImageReaderTarget(title: folder.name, files: folderImages, initialIndex: 0)
+                    )
                 }
             } label: {
                 Label("Read in Manga / Comic Reader", systemImage: "book.pages")
             }
-            .disabled(folderImages.isEmpty)
+            .disabled(!hasImages)
 
             Button {
                 renameText = folder.name
@@ -811,17 +1000,9 @@ struct LibraryView: View {
                         }
                         return
                     }
-                    if mediaManager.currentItem?.relativePath == item.relativePath {
-                        UIApplication.shared.dismissKeyboard()
-                        showPlayerSheet = true
-                        if !mediaManager.isPlaying {
-                            mediaManager.resume()
-                        }
-                    } else {
-                        UIApplication.shared.dismissKeyboard()
-                        if mediaManager.play(item, offlineScope: activePlaybackScope) {
-                            showPlayerSheet = true
-                        }
+                    UIApplication.shared.dismissKeyboard()
+                    mediaManager.playFromRow(item, showPlayerSheet: $showPlayerSheet) {
+                        mediaManager.play(item, offlineScope: activePlaybackScope)
                     }
                 },
                 onQuickLook: {
@@ -832,11 +1013,12 @@ struct LibraryView: View {
                     renameTarget = .media(item)
                 },
                 onEditInfo: {
-                    editingInfoItem = item
+                    activeSheet = .editInfo(item)
                 },
                 onMove: {
-                    moveTarget = MoveTarget(mediaItems: [item], otherFiles: [])
-                }
+                    activeSheet = .move(MoveTarget(mediaItems: [item], otherFiles: []))
+                },
+                showMenu: !isSelecting
             )
         }
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
@@ -868,7 +1050,7 @@ struct LibraryView: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
-                mediaManager.delete(item)
+                singleDeleteTarget = .media(item)
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -912,8 +1094,12 @@ struct LibraryView: View {
                     renameTarget = .file(file)
                 },
                 onMove: {
-                    moveTarget = MoveTarget(mediaItems: [], otherFiles: [file])
-                }
+                    activeSheet = .move(MoveTarget(mediaItems: [], otherFiles: [file]))
+                },
+                onDelete: {
+                    singleDeleteTarget = .file(file)
+                },
+                showMenu: !isSelecting
             )
             .contextMenu {
                 if file.isArchive {
@@ -927,10 +1113,12 @@ struct LibraryView: View {
                     Button {
                         let imgs = mediaManager.images(inFolder: file.folderRelativePath)
                         let idx = imgs.firstIndex(where: { $0.relativePath == file.relativePath }) ?? 0
-                        imageReaderTarget = ImageReaderTarget(
-                            title: file.folderRelativePath.isEmpty ? "Pictures" : (file.folderRelativePath as NSString).lastPathComponent,
-                            files: imgs.isEmpty ? [file] : imgs,
-                            initialIndex: idx
+                        activeFullScreenCover = .imageReader(
+                            ImageReaderTarget(
+                                title: file.folderRelativePath.isEmpty ? "Pictures" : (file.folderRelativePath as NSString).lastPathComponent,
+                                files: imgs.isEmpty ? [file] : imgs,
+                                initialIndex: idx
+                            )
                         )
                     } label: {
                         Label("Open in Image Reader", systemImage: "book.pages")
@@ -938,7 +1126,7 @@ struct LibraryView: View {
                 }
                 if file.isReadableText {
                     Button {
-                        textReaderFile = file
+                        activeFullScreenCover = .textReader(file)
                     } label: {
                         Label("Open in Story Reader", systemImage: "doc.text")
                     }
@@ -960,9 +1148,9 @@ struct LibraryView: View {
                 .tint(.orange)
             }
         }
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
-                mediaManager.deleteOtherFile(file)
+                singleDeleteTarget = .file(file)
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -978,33 +1166,43 @@ struct LibraryView: View {
             if let extractedFolder = mediaManager.extractArchive(file) {
                 let imgs = mediaManager.imagesRecursive(inFolder: extractedFolder)
                 if !imgs.isEmpty {
-                    imageReaderTarget = ImageReaderTarget(
-                        title: file.name,
-                        files: imgs,
-                        initialIndex: 0
+                    activeFullScreenCover = .imageReader(
+                        ImageReaderTarget(
+                            title: file.name,
+                            files: imgs,
+                            initialIndex: 0
+                        )
                     )
                 }
             }
         } else if file.isImage {
             let imgs = mediaManager.images(inFolder: file.folderRelativePath)
             let idx = imgs.firstIndex(where: { $0.relativePath == file.relativePath }) ?? 0
-            imageReaderTarget = ImageReaderTarget(
-                title: file.folderRelativePath.isEmpty ? "Pictures" : (file.folderRelativePath as NSString).lastPathComponent,
-                files: imgs.isEmpty ? [file] : imgs,
-                initialIndex: idx
+            activeFullScreenCover = .imageReader(
+                ImageReaderTarget(
+                    title: file.folderRelativePath.isEmpty ? "Pictures" : (file.folderRelativePath as NSString).lastPathComponent,
+                    files: imgs.isEmpty ? [file] : imgs,
+                    initialIndex: idx
+                )
             )
         } else if file.isReadableText {
-            textReaderFile = file
+            activeFullScreenCover = .textReader(file)
         } else {
             quickLookTarget = QuickLookTarget(title: file.name, fileURL: file.fileURL)
         }
     }
 
     private var batchSelectionBar: some View {
-        let totalSelected = selectedMediaPaths.count + selectedOtherPaths.count
-        let allSelected = selectedMediaPaths.count == filteredMediaItems.count &&
-            selectedOtherPaths.count == filteredOtherFiles.count &&
-            totalSelected > 0
+        let visibleMediaPathSet = Set(cachedFilteredMediaItems.map(\.relativePath))
+        let visibleOtherPathSet = Set(cachedFilteredOtherFiles.map(\.relativePath))
+        let selectedVisibleMedia = selectedMediaPaths.intersection(visibleMediaPathSet)
+        let selectedVisibleOther = selectedOtherPaths.intersection(visibleOtherPathSet)
+        let totalSelected = selectedVisibleMedia.count + selectedVisibleOther.count
+        let totalVisible = cachedFilteredMediaItems.count + cachedFilteredOtherFiles.count
+        let allSelected = totalVisible > 0 &&
+            selectedVisibleMedia.count == cachedFilteredMediaItems.count &&
+            selectedVisibleOther.count == cachedFilteredOtherFiles.count
+        let deleteCountLabel = totalSelected == 1 ? "1 item" : "\(totalSelected) items"
 
         return HStack(spacing: 12) {
             Button(allSelected ? "Deselect" : "Select All") {
@@ -1012,18 +1210,19 @@ struct LibraryView: View {
                     selectedMediaPaths.removeAll()
                     selectedOtherPaths.removeAll()
                 } else {
-                    selectedMediaPaths = Set(filteredMediaItems.map(\.relativePath))
-                    selectedOtherPaths = Set(filteredOtherFiles.map(\.relativePath))
+                    selectedMediaPaths = visibleMediaPathSet
+                    selectedOtherPaths = visibleOtherPathSet
                 }
             }
             .font(.subheadline.weight(.medium))
+            .disabled(totalVisible == 0)
 
             Spacer()
 
             Button {
-                let items = mediaManager.items.filter { selectedMediaPaths.contains($0.relativePath) }
-                let files = mediaManager.otherFiles.filter { selectedOtherPaths.contains($0.relativePath) }
-                moveTarget = MoveTarget(mediaItems: items, otherFiles: files)
+                let items = cachedFilteredMediaItems.filter { selectedVisibleMedia.contains($0.relativePath) }
+                let files = cachedFilteredOtherFiles.filter { selectedVisibleOther.contains($0.relativePath) }
+                activeSheet = .move(MoveTarget(mediaItems: items, otherFiles: files))
             } label: {
                 Label("Move", systemImage: "folder")
                     .font(.subheadline.weight(.medium))
@@ -1032,7 +1231,7 @@ struct LibraryView: View {
 
             Menu {
                 Button {
-                    let selected = mediaManager.items.filter { selectedMediaPaths.contains($0.relativePath) }
+                    let selected = cachedFilteredMediaItems.filter { selectedVisibleMedia.contains($0.relativePath) }
                     mediaManager.addMultipleToQueue(selected, playNext: true)
                     selectedMediaPaths.removeAll()
                     selectedOtherPaths.removeAll()
@@ -1041,7 +1240,7 @@ struct LibraryView: View {
                     Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward")
                 }
                 Button {
-                    let selected = mediaManager.items.filter { selectedMediaPaths.contains($0.relativePath) }
+                    let selected = cachedFilteredMediaItems.filter { selectedVisibleMedia.contains($0.relativePath) }
                     mediaManager.addMultipleToQueue(selected, playNext: false)
                     selectedMediaPaths.removeAll()
                     selectedOtherPaths.removeAll()
@@ -1053,31 +1252,46 @@ struct LibraryView: View {
                 Label("Queue", systemImage: "list.bullet")
                     .font(.subheadline.weight(.medium))
             }
-            .disabled(selectedMediaPaths.isEmpty)
+            .disabled(selectedVisibleMedia.isEmpty)
 
             Button {
-                showBatchPlaylistSheet = true
+                let selected = cachedFilteredMediaItems.filter { selectedVisibleMedia.contains($0.relativePath) }
+                activeSheet = .batchPlaylist(selected)
             } label: {
                 Label("Playlist", systemImage: "text.badge.plus")
                     .font(.subheadline.weight(.medium))
             }
-            .disabled(selectedMediaPaths.isEmpty)
+            .disabled(selectedVisibleMedia.isEmpty)
 
             Button(role: .destructive) {
-                for item in mediaManager.items where selectedMediaPaths.contains(item.relativePath) {
-                    mediaManager.delete(item)
-                }
-                for file in mediaManager.otherFiles where selectedOtherPaths.contains(file.relativePath) {
-                    mediaManager.deleteOtherFile(file)
-                }
-                selectedMediaPaths.removeAll()
-                selectedOtherPaths.removeAll()
-                isSelecting = false
+                showBatchDeleteConfirm = true
             } label: {
                 Label("Delete", systemImage: "trash")
                     .font(.subheadline.weight(.medium))
             }
             .disabled(totalSelected == 0)
+            .confirmationDialog(
+                "Delete \(deleteCountLabel) permanently?",
+                isPresented: $showBatchDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Delete \(deleteCountLabel)", role: .destructive) {
+                    let selectedItems = cachedFilteredMediaItems.filter { selectedVisibleMedia.contains($0.relativePath) }
+                    let selectedOthers = cachedFilteredOtherFiles.filter { selectedVisibleOther.contains($0.relativePath) }
+                    if !selectedItems.isEmpty {
+                        mediaManager.deleteItems(selectedItems)
+                    }
+                    if !selectedOthers.isEmpty {
+                        mediaManager.deleteOtherFiles(selectedOthers)
+                    }
+                    selectedMediaPaths.removeAll()
+                    selectedOtherPaths.removeAll()
+                    isSelecting = false
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Selected files will be permanently removed from your device and all playlists.")
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -1134,6 +1348,7 @@ struct LibraryView: View {
         switch result {
         case .success(let urls):
             let folder = showsFolderHierarchy ? currentFolderPath : ""
+            var directImports: [PendingImportItem] = []
             for url in urls {
                 if url.pathExtension.lowercased() == "musegroup" {
                     importGroupSyncFile(at: url)
@@ -1141,13 +1356,249 @@ struct LibraryView: View {
                     let didAccess = url.startAccessingSecurityScopedResource()
                     pendingConflicts.append(PendingImportItem(url: url, folderPath: folder, didAccessSecurityScope: didAccess))
                 } else {
-                    mediaManager.importAnyFile(from: url, inFolder: folder)
+                    let didAccess = url.startAccessingSecurityScopedResource()
+                    directImports.append(PendingImportItem(url: url, folderPath: folder, didAccessSecurityScope: didAccess))
+                }
+            }
+            if !directImports.isEmpty {
+                let docsURL = MediaItem.documentsDirectory
+                let hadPriorItems = !mediaManager.items.isEmpty
+                Task { @MainActor in
+                    await performBackgroundImports(directImports, docsURL: docsURL, hadPriorItems: hadPriorItems)
                 }
             }
             advanceNextConflict()
         case .failure(let error):
             mediaManager.errorMessage = "File picker failed: \(error.localizedDescription)"
         }
+    }
+
+    @MainActor
+    private func performBackgroundImports(
+        _ entries: [PendingImportItem],
+        docsURL: URL,
+        hadPriorItems: Bool
+    ) async {
+        let batchResult = await Task.detached(priority: .userInitiated) {
+            Self.copyImportBatchOffMain(entries: entries, docsURL: docsURL)
+        }.value
+
+        let importedAnything = !batchResult.importedRelativePaths.isEmpty || !batchResult.importedFolderPrefixes.isEmpty
+        if importedAnything {
+            mediaManager.loadLocalFiles()
+
+            if !hadPriorItems {
+                let exactPaths = Set(batchResult.importedRelativePaths)
+                let folderPrefixes = batchResult.importedFolderPrefixes
+                let newlyAddedMedia = mediaManager.items.filter { item in
+                    guard !item.isHLS else { return false }
+                    if exactPaths.contains(item.relativePath) { return true }
+                    return folderPrefixes.contains { item.relativePath.hasPrefix($0) }
+                }
+                for (index, item) in newlyAddedMedia.enumerated() {
+                    if !mediaManager.isAIAnalysisPending(for: item) {
+                        mediaManager.markAIAnalysisPendingIfNeeded(
+                            for: item,
+                            flushState: index == newlyAddedMedia.count - 1
+                        )
+                    }
+                }
+            }
+
+            if batchResult.savedNames.count == 1, let onlyName = batchResult.savedNames.first {
+                if !batchResult.importedFolderPrefixes.isEmpty {
+                    let count = batchResult.copiedFileCount
+                    mediaManager.statusMessage = "Saved folder \"\(onlyName)\" (\(count) \(count == 1 ? "file" : "files"))"
+                } else {
+                    mediaManager.statusMessage = "Saved \(onlyName)"
+                }
+            } else if batchResult.savedNames.count > 1 {
+                mediaManager.statusMessage = "Saved \(batchResult.savedNames.count) items"
+            }
+        } else if let firstError = batchResult.firstError {
+            mediaManager.errorMessage = firstError
+        }
+    }
+
+    private nonisolated static func uniqueDestinationURL(for fileName: String, inDirectory baseFolder: URL) -> URL {
+        let nsName = fileName as NSString
+        let baseName = nsName.deletingPathExtension
+        let ext = nsName.pathExtension
+
+        var candidate = baseFolder.appendingPathComponent(fileName)
+        var counter = 1
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            let nextName = ext.isEmpty ? "\(baseName) (\(counter))" : "\(baseName) (\(counter)).\(ext)"
+            candidate = baseFolder.appendingPathComponent(nextName)
+            counter += 1
+        }
+        return candidate
+    }
+
+    private nonisolated static func copyDirectoryContentsOffMain(
+        from sourceFolderURL: URL,
+        to destFolderURL: URL
+    ) throws -> Int {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destFolderURL, withIntermediateDirectories: true)
+
+        let baseComponents = sourceFolderURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        guard let enumerator = fm.enumerator(
+            at: sourceFolderURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+
+        var copiedCount = 0
+        while let childURL = enumerator.nextObject() as? URL {
+            if childURL.lastPathComponent == "__MACOSX" {
+                enumerator.skipDescendants()
+                continue
+            }
+
+            let childComponents = childURL.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+            guard childComponents.count > baseComponents.count,
+                  Array(childComponents.prefix(baseComponents.count)) == baseComponents else {
+                continue
+            }
+
+            let relComponents = childComponents.dropFirst(baseComponents.count)
+            let targetChildURL = relComponents.reduce(destFolderURL) { $0.appendingPathComponent($1) }
+            let values = try? childURL.resourceValues(forKeys: [.isDirectoryKey])
+            let isChildDir = values?.isDirectory == true
+
+            if isChildDir && childURL.pathExtension.lowercased() != "movpkg" {
+                try fm.createDirectory(at: targetChildURL, withIntermediateDirectories: true)
+            } else {
+                let childDidAccess = childURL.startAccessingSecurityScopedResource()
+                defer {
+                    if childDidAccess {
+                        childURL.stopAccessingSecurityScopedResource()
+                    }
+                }
+                try fm.createDirectory(
+                    at: targetChildURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                if fm.fileExists(atPath: targetChildURL.path) {
+                    try fm.removeItem(at: targetChildURL)
+                }
+                try fm.copyItem(at: childURL, to: targetChildURL)
+                _ = MediaManager.ensureLockScreenReadableProtection(at: targetChildURL)
+                copiedCount += 1
+                if childURL.pathExtension.lowercased() == "movpkg" {
+                    enumerator.skipDescendants()
+                }
+            }
+        }
+
+        return copiedCount
+    }
+
+    private nonisolated static func copyImportBatchOffMain(
+        entries: [PendingImportItem],
+        docsURL: URL
+    ) -> BackgroundImportBatchResult {
+        let fm = FileManager.default
+        var importedRelativePaths: [String] = []
+        var importedFolderPrefixes: [String] = []
+        var savedNames: [String] = []
+        var copiedFileCount = 0
+        var firstError: String?
+
+        for entry in entries {
+            defer {
+                if entry.didAccessSecurityScope {
+                    entry.url.stopAccessingSecurityScopedResource()
+                }
+            }
+
+            let sourceURL = entry.url
+            let folderPath = entry.folderPath
+            let targetDir = folderPath.isEmpty
+                ? docsURL
+                : docsURL.appendingPathComponent(folderPath, isDirectory: true)
+            let resourceValues = try? sourceURL.resourceValues(forKeys: [.isDirectoryKey])
+            let isDirectory = (resourceValues?.isDirectory == true) && sourceURL.pathExtension.lowercased() != "movpkg"
+
+            if sourceURL.standardizedFileURL.deletingLastPathComponent() == targetDir.standardizedFileURL {
+                let rel = folderPath.isEmpty ? sourceURL.lastPathComponent : "\(folderPath)/\(sourceURL.lastPathComponent)"
+                if isDirectory {
+                    importedFolderPrefixes.append(rel + "/")
+                } else {
+                    importedRelativePaths.append(rel)
+                }
+                savedNames.append(sourceURL.lastPathComponent)
+                continue
+            }
+
+            let destURL = uniqueDestinationURL(for: sourceURL.lastPathComponent, inDirectory: targetDir)
+
+            do {
+                try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+                if isDirectory {
+                    let sourceBase = sourceURL.resolvingSymlinksInPath().standardizedFileURL
+                    let destBase = destURL.resolvingSymlinksInPath().standardizedFileURL
+                    guard destBase != sourceBase,
+                          !destBase.path.hasPrefix(sourceBase.path + "/") else {
+                        if firstError == nil {
+                            firstError = "Cannot import a folder into itself."
+                        }
+                        continue
+                    }
+
+                    let copied = try copyDirectoryContentsOffMain(from: sourceURL, to: destURL)
+                    let relFolder = folderPath.isEmpty ? destURL.lastPathComponent : "\(folderPath)/\(destURL.lastPathComponent)"
+                    importedFolderPrefixes.append(relFolder + "/")
+                    savedNames.append(destURL.lastPathComponent)
+                    copiedFileCount += copied
+                    continue
+                }
+
+                let srcExt = sourceURL.pathExtension.lowercased()
+                if MediaItem.allSupportedExtensions.contains(srcExt) && !["m3u8", "movpkg"].contains(srcExt) {
+                    let srcSize = (try? fm.attributesOfItem(atPath: sourceURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                    guard srcSize > 0 else {
+                        if firstError == nil {
+                            firstError = "Cannot import an empty media file."
+                        }
+                        continue
+                    }
+                    if let fh = try? FileHandle(forReadingFrom: sourceURL) {
+                        defer { try? fh.close() }
+                        if let head = try? fh.read(upToCount: 512),
+                           WebMediaDownloader.isInvalidMediaPayloadHeader(head) {
+                            if firstError == nil {
+                                firstError = "File appears to be corrupted or not valid media."
+                            }
+                            continue
+                        }
+                    }
+                }
+
+                try fm.copyItem(at: sourceURL, to: destURL)
+                _ = MediaManager.ensureLockScreenReadableProtection(at: destURL)
+                let rel = folderPath.isEmpty ? destURL.lastPathComponent : "\(folderPath)/\(destURL.lastPathComponent)"
+                importedRelativePaths.append(rel)
+                savedNames.append(destURL.lastPathComponent)
+                copiedFileCount += 1
+            } catch {
+                if firstError == nil {
+                    firstError = "Import failed: \(error.localizedDescription)"
+                }
+            }
+        }
+
+        return BackgroundImportBatchResult(
+            importedRelativePaths: importedRelativePaths,
+            importedFolderPrefixes: importedFolderPrefixes,
+            savedNames: savedNames,
+            copiedFileCount: copiedFileCount,
+            firstError: firstError
+        )
     }
 
     private func releaseSecurityScope(for item: PendingImportItem) {
@@ -1166,32 +1617,61 @@ struct LibraryView: View {
         if activeConflict?.id == conflict.id {
             activeConflict = nil
         }
-        if let action {
-            mediaManager.importAnyFile(from: conflict.url, inFolder: conflict.folderPath, conflictAction: action)
-        }
-        releaseSecurityScope(for: conflict)
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                handledConflictIDs.remove(conflict.id)
-                advanceNextConflict()
+        conflictAdvanceTask?.cancel()
+        let dismissedAt = DispatchTime.now().uptimeNanoseconds
+        let docsURL = MediaItem.documentsDirectory
+        let hadPriorItems = !mediaManager.items.isEmpty
+        conflictAdvanceTask = Task { @MainActor in
+            if let action {
+                switch action {
+                case .keepBoth:
+                    // Pass ownership of security scope to the background batch copy helper (releases in defer).
+                    await performBackgroundImports([conflict], docsURL: docsURL, hadPriorItems: hadPriorItems)
+                case .overwrite:
+                    mediaManager.importAnyFile(from: conflict.url, inFolder: conflict.folderPath, conflictAction: .overwrite)
+                    releaseSecurityScope(for: conflict)
+                }
+            } else {
+                releaseSecurityScope(for: conflict)
             }
+
+            let elapsed = DispatchTime.now().uptimeNanoseconds &- dismissedAt
+            let minDismissDelay: UInt64 = 380_000_000
+            if elapsed < minDismissDelay {
+                try? await Task.sleep(nanoseconds: minDismissDelay - elapsed)
+            }
+            handledConflictIDs.remove(conflict.id)
+            guard !Task.isCancelled else { return }
+            advanceNextConflict()
         }
     }
 
     private func dismissActiveConflictAndAdvance() {
         guard let current = activeConflict else { return }
         activeConflict = nil
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated {
-                if handledConflictIDs.remove(current.id) == nil {
-                    releaseSecurityScope(for: current)
-                    advanceNextConflict()
-                }
+        let dismissedAt = DispatchTime.now().uptimeNanoseconds
+        conflictAdvanceTask?.cancel()
+        conflictAdvanceTask = Task { @MainActor in
+            // Wait briefly so any button action on the same tap can claim `current.id` in `handledConflictIDs`.
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            guard !handledConflictIDs.contains(current.id) else { return }
+            guard handledConflictIDs.insert(current.id).inserted else { return }
+            releaseSecurityScope(for: current)
+
+            let elapsed = DispatchTime.now().uptimeNanoseconds &- dismissedAt
+            let minDismissDelay: UInt64 = 380_000_000
+            if elapsed < minDismissDelay {
+                try? await Task.sleep(nanoseconds: minDismissDelay - elapsed)
             }
+            handledConflictIDs.remove(current.id)
+            guard !Task.isCancelled else { return }
+            advanceNextConflict()
         }
     }
 
     private func clearPendingConflicts(activeItem: PendingImportItem? = nil) {
+        conflictAdvanceTask?.cancel()
+        conflictAdvanceTask = nil
         if let activeItem, handledConflictIDs.insert(activeItem.id).inserted {
             releaseSecurityScope(for: activeItem)
         }
@@ -1279,8 +1759,8 @@ private struct MoveToFolderSheet: View {
     }
 
     private func moveAll(to destinationFolder: String) {
-        for item in target.mediaItems {
-            mediaManager.moveItem(item, toFolder: destinationFolder)
+        if !target.mediaItems.isEmpty {
+            mediaManager.moveItems(target.mediaItems, toFolder: destinationFolder)
         }
         for file in target.otherFiles {
             mediaManager.moveOtherFile(file, toFolder: destinationFolder)
@@ -1309,9 +1789,7 @@ private struct BatchAddToPlaylistSheet: View {
                 } else {
                     ForEach(mediaManager.playlists) { playlist in
                         Button {
-                            for item in items {
-                                mediaManager.add(item, to: playlist)
-                            }
+                            mediaManager.add(items, to: playlist)
                             onDone()
                             dismiss()
                         } label: {

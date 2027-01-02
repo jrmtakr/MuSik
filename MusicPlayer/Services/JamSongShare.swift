@@ -8,6 +8,7 @@ import Foundation
 /// so even a large track never spikes app RAM in the background.
 final class JamIncomingSong: @unchecked Sendable {
     static let piece = 1000
+    static let maxBytes = 80_000_000
 
     let id: UUID
     let size: Int
@@ -24,27 +25,38 @@ final class JamIncomingSong: @unchecked Sendable {
     private var isClosed = false
 
     init(id: UUID, size: Int, fileExtension: String) {
+        let sanitizedExt = String(fileExtension.filter { $0.isASCII && ($0.isLetter || $0.isNumber) })
+        let safeExt = sanitizedExt.isEmpty ? "m4a" : sanitizedExt
+        let validSize = (size > 0 && size <= Self.maxBytes) ? size : 0
+
         self.id = id
-        self.size = size
-        self.fileExtension = fileExtension
-        let safeExt = fileExtension.isEmpty ? "tmp" : fileExtension
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("jamsong_\(id.uuidString)_\(UUID().uuidString.prefix(8)).\(safeExt)")
-        if FileManager.default.createFile(atPath: url.path, contents: nil),
-           let handle = try? FileHandle(forUpdating: url) {
-            if size > 0 {
-                try? handle.truncate(atOffset: UInt64(size))
+        self.size = validSize
+        self.fileExtension = safeExt
+
+        if validSize > 0 {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("jamsong_\(id.uuidString)_\(UUID().uuidString.prefix(8)).\(safeExt)")
+            if FileManager.default.createFile(atPath: url.path, contents: nil),
+               let handle = try? FileHandle(forUpdating: url) {
+                try? handle.truncate(atOffset: UInt64(validSize))
+                self.tempURL = url
+                self.fileHandle = handle
+                self.fallbackBytes = nil
+            } else {
+                self.tempURL = nil
+                self.fileHandle = nil
+                self.fallbackBytes = Data(count: validSize)
             }
-            self.tempURL = url
-            self.fileHandle = handle
-            self.fallbackBytes = nil
+            self.has = Array(repeating: false, count: (validSize + Self.piece - 1) / Self.piece)
+            self.missing = self.has.count
         } else {
             self.tempURL = nil
             self.fileHandle = nil
-            self.fallbackBytes = Data(count: size)
+            self.fallbackBytes = nil
+            self.has = []
+            self.missing = 0
+            self.isClosed = true
         }
-        has = Array(repeating: false, count: (size + Self.piece - 1) / Self.piece)
-        missing = has.count
     }
 
     deinit {
@@ -53,7 +65,16 @@ final class JamIncomingSong: @unchecked Sendable {
     }
 
     /// The address the player uses. LocalMediaCacheProxy answers it.
-    var url: URL { URL(string: "jamsong://\(id.uuidString)/song.\(fileExtension)")! }
+    var url: URL {
+        var components = URLComponents()
+        components.scheme = "jamsong"
+        components.host = id.uuidString
+        components.path = "/song.\(fileExtension)"
+        if let built = components.url {
+            return built
+        }
+        return URL(fileURLWithPath: "/song.\(fileExtension)")
+    }
     var isComplete: Bool { lock.withLock { missing == 0 } }
 
     /// Hands over the bytes from `offset` as soon as the first of them are here. Nil when the song is gone.

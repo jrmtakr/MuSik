@@ -1629,16 +1629,33 @@ final class DiscoverQueueService {
         prefetchGeneration &+= 1
         let gen = prefetchGeneration
         if MediaManager.shared.isInBackground || UIApplication.shared.applicationState != .active {
-            prefetchBackgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.DiscoverPrefetch") { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.prefetchGeneration == gen {
-                        self.prefetchTask?.cancel()
-                        self.prefetchTask = nil
-                        self.endPrefetchBackgroundTask()
+            var bgID: UIBackgroundTaskIdentifier = .invalid
+            bgID = UIApplication.shared.beginBackgroundTask(withName: "MuseJRM.DiscoverPrefetch") { [weak self] in
+                let expiredID = bgID
+                bgID = .invalid
+                let finish: @MainActor () -> Void = {
+                    if let self {
+                        if self.prefetchBackgroundTaskID == expiredID {
+                            self.prefetchBackgroundTaskID = .invalid
+                        }
+                        if self.prefetchGeneration == gen {
+                            self.prefetchTask?.cancel()
+                            self.prefetchTask = nil
+                        }
+                    }
+                    if expiredID != .invalid {
+                        UIApplication.shared.endBackgroundTask(expiredID)
+                    }
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated(finish)
+                } else {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated(finish)
                     }
                 }
             }
+            prefetchBackgroundTaskID = bgID
         }
         prefetchTask = Task { @MainActor [weak self] in
             defer {

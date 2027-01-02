@@ -5,23 +5,28 @@ struct DiscoveryView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(BrowserStore.self) private var browserStore
     @Environment(WebMediaDownloader.self) private var downloader
-    @Environment(ListeningWrappedService.self) private var wrapped
     @Environment(TrendingArtistsService.self) private var trendingService
 
     @Binding var showPlayerSheet: Bool
     @Binding var selectedTab: AppTab
 
+    private enum DiscoverySheet: Identifiable {
+        case mangaReaderHub
+        case onlineManga(OnlineMangaSeries)
+        case wrapped
+
+        var id: String {
+            switch self {
+            case .mangaReaderHub: return "manga-reader-hub"
+            case .onlineManga(let manga): return "online-manga-\(manga.id)"
+            case .wrapped: return "wrapped"
+            }
+        }
+    }
+
     @State private var searchInput = ""
     @FocusState private var isSearchFocused: Bool
-    @State private var showSaveLinkAlert = false
-    @State private var saveLinkText = ""
-    @State private var showWebsiteEditor = false
-    @State private var editingSite: SpeedDialSite?
-    @State private var siteTitle = ""
-    @State private var siteURL = ""
-    @State private var showMangaReaderHub = false
-    @State private var selectedOnlineManga: OnlineMangaSeries?
-    @State private var showWrappedSheet = false
+    @State private var activeSheet: DiscoverySheet?
     @State private var mangaService = MangaDexService.shared
 
     enum TrendingFilterOption: String, CaseIterable, Identifiable {
@@ -33,55 +38,34 @@ struct DiscoveryView: View {
     @State private var trendingFilter: TrendingFilterOption = .all
     @State private var showAllTrendingSongs = false
 
-    private var filteredTrendingSongs: [TrendingSongItem] {
-        switch trendingFilter {
-        case .all:
-            return trendingService.trendingSongs
-        case .youtube:
-            return trendingService.trendingSongs.filter { $0.platform == .youtube || $0.platform == .combined }
-        case .tiktok:
-            return trendingService.trendingSongs.filter { $0.platform == .tiktok || $0.platform == .combined }
-        }
-    }
-
-    private let columns = [
-        GridItem(.adaptive(minimum: 74, maximum: 92), spacing: 12)
-    ]
-
-    private var offlineSongs: [MediaItem] {
-        Array(mediaManager.items.filter { !$0.isVideo }.prefix(8))
-    }
-
-    private var recentItems: [MediaItem] {
-        Array(mediaManager.recentItems.prefix(8))
-    }
-
-    private var mangaChapterCount: Int {
-        mediaManager.mangaImageChapters().count + mediaManager.otherFiles.filter { $0.isArchive || $0.isReadableText }.count
-    }
+    // Cached derived arrays so body never filters/slices repeatedly on every redraw.
+    @State private var cachedFilteredTrendingSongs: [TrendingSongItem] = []
+    @State private var cachedOfflineSongs: [MediaItem] = []
+    @State private var cachedRecentItems: [MediaItem] = []
+    @State private var cachedMangaChapterCount: Int = 0
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                LazyVStack(alignment: .leading, spacing: 22) {
                     searchBarSection
 
-                    if !offlineSongs.isEmpty {
+                    if !cachedOfflineSongs.isEmpty {
                         shelfSection(
                             title: "Offline Songs",
-                            items: offlineSongs,
+                            items: cachedOfflineSongs,
                             actionTitle: "More",
                             offlineScope: .offlineSongs
                         ) {
                             dismissKeyboard()
-                            mediaManager.playOfflineCollection(.offlineSongs, shuffled: false)
+                            selectedTab = .files
                         }
                     }
 
-                    if !recentItems.isEmpty {
+                    if !cachedRecentItems.isEmpty {
                         shelfSection(
                             title: "Last Played",
-                            items: recentItems,
+                            items: cachedRecentItems,
                             actionTitle: "More",
                             offlineScope: .lastPlayed
                         ) {
@@ -96,7 +80,10 @@ struct DiscoveryView: View {
 
                     buzzingAlbumsSection
 
-                    wrappedBannerCard
+                    DiscoveryWrappedBannerCard {
+                        dismissKeyboard()
+                        activeSheet = .wrapped
+                    }
 
                     trendingArtistsShelfSection
 
@@ -113,7 +100,25 @@ struct DiscoveryView: View {
                 await refreshDiscoveryFeeds(force: true)
             }
             .task {
+                refreshCachedLibraryDerivedState()
+                refreshCachedTrendingSongs()
                 await refreshDiscoveryFeeds(force: false)
+            }
+            .onAppear {
+                refreshCachedLibraryDerivedState()
+                refreshCachedTrendingSongs()
+            }
+            .onChange(of: trendingFilter) { _, _ in
+                refreshCachedTrendingSongs()
+            }
+            .onChange(of: trendingService.trendingSongs) { _, _ in
+                refreshCachedTrendingSongs()
+            }
+            .onChange(of: mediaManager.libraryRevision) { _, _ in
+                refreshCachedLibraryDerivedState()
+            }
+            .onChange(of: mediaManager.recentPaths) { _, _ in
+                cachedRecentItems = Array(mediaManager.recentItems.prefix(8))
             }
             .onChange(of: showPlayerSheet) { _, _ in
                 dismissKeyboard()
@@ -128,14 +133,14 @@ struct DiscoveryView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         dismissKeyboard()
-                        showWrappedSheet = true
+                        activeSheet = .wrapped
                     } label: {
                         Label("Wrapped", systemImage: "sparkles")
                     }
 
                     Button {
                         dismissKeyboard()
-                        showMangaReaderHub = true
+                        activeSheet = .mangaReaderHub
                     } label: {
                         Label("Manga Reader", systemImage: "book.pages")
                     }
@@ -157,57 +162,37 @@ struct DiscoveryView: View {
             }
             .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
             .songMenuHost(showPlayerSheet: $showPlayerSheet)
-            .sheet(isPresented: $showMangaReaderHub) {
-                MangaLibrarySheetView()
-            }
-            .sheet(item: $selectedOnlineManga) { manga in
-                OnlineMangaDetailView(manga: manga)
-            }
-            .sheet(isPresented: $showWrappedSheet) {
-                WrappedDashboardSheet()
-            }
-            .alert("Save Media Link", isPresented: $showSaveLinkAlert) {
-                TextField("https://... (.mp4, .mp3, .m3u8, or page)", text: $saveLinkText)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                Button("Cancel", role: .cancel) { saveLinkText = "" }
-                Button("Download") {
-                    let raw = saveLinkText
-                    saveLinkText = ""
-                    Task {
-                        await downloader.resolveAndDownload(
-                            inputURLString: raw,
-                            maxDurationMinutes: settings.maxCacheDurationMinutes
-                        )
-                    }
-                }
-            } message: {
-                Text("Paste a direct media URL or webpage link to download for offline playback.")
-            }
-            .alert(editingSite == nil ? "New website" : "Modify website", isPresented: $showWebsiteEditor) {
-                TextField("Website title", text: $siteTitle)
-                TextField("Website address", text: $siteURL)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                Button("Cancel", role: .cancel) {
-                    editingSite = nil
-                }
-                Button("Save") {
-                    let cleanTitle = siteTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let cleanURL = siteURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !cleanURL.isEmpty else {
-                        mediaManager.errorMessage = "Please enter a valid website address"
-                        return
-                    }
-                    browserStore.addOrUpdateSpeedDial(
-                        id: editingSite?.id,
-                        title: cleanTitle,
-                        urlString: cleanURL
-                    )
-                    editingSite = nil
+            .catalogNewPlaylistHost()
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .mangaReaderHub:
+                    MangaLibrarySheetView()
+                case .onlineManga(let manga):
+                    OnlineMangaDetailView(manga: manga)
+                case .wrapped:
+                    WrappedDashboardSheet()
                 }
             }
         }
+    }
+
+    private func refreshCachedTrendingSongs() {
+        let all = trendingService.trendingSongs
+        switch trendingFilter {
+        case .all:
+            cachedFilteredTrendingSongs = all
+        case .youtube:
+            cachedFilteredTrendingSongs = all.filter { $0.platform == .youtube || $0.platform == .combined }
+        case .tiktok:
+            cachedFilteredTrendingSongs = all.filter { $0.platform == .tiktok || $0.platform == .combined }
+        }
+    }
+
+    private func refreshCachedLibraryDerivedState() {
+        cachedOfflineSongs = Array(mediaManager.items.filter { !$0.isVideo }.prefix(8))
+        cachedRecentItems = Array(mediaManager.recentItems.prefix(8))
+        cachedMangaChapterCount = mediaManager.mangaImageChapters().count
+            + mediaManager.otherFiles.filter { $0.isArchive || $0.isReadableText }.count
     }
 
     private func engineAccentColor(_ engine: SearchEngineOption) -> Color {
@@ -310,63 +295,6 @@ struct DiscoveryView: View {
         }
     }
 
-    private var wrappedBannerCard: some View {
-        let _ = wrapped.lastUpdatedTick
-        let year = Calendar.current.component(.year, from: .now)
-        let report = wrapped.report(forYear: year)
-        let isDec = ListeningWrappedService.isDecemberRevealActive()
-        let daysLeft = ListeningWrappedService.daysUntilDecemberFirst()
-
-        return Button {
-            showWrappedSheet = true
-        } label: {
-            HStack(spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(red: 0.45, green: 0.14, blue: 0.85), Color.pink],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 48, height: 48)
-                    Image(systemName: isDec ? "crown.fill" : "sparkles")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(isDec ? .yellow : .white)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(isDec ? "\(String(year)) Wrapped Drop Is Ready!" : "\(String(year)) Listening Wrapped")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.primary)
-                    Text(
-                        report.heroTopArtist.map { hero in
-                            isDec
-                                ? "#1 Artist of the Year: \(hero.canonicalName) • \(ListeningWrappedService.formatHoursMinutes(hero.totalSeconds))"
-                                : "Dec 1 Drop in \(daysLeft)d • Leading: \(hero.canonicalName)"
-                        } ?? "Tracks your top artists for the Dec 1st Year-End Reveal"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                }
-
-                Spacer()
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(12)
-            .background(
-                settings.hasCustomBackground ? settings.themedRowBackgroundColor : Color(.secondarySystemBackground),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
     private var trendingArtistsShelfSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -396,10 +324,14 @@ struct DiscoveryView: View {
                         if trendingService.isRefreshing {
                             ProgressView()
                         } else {
-                            Image(systemName: "flame.fill")
-                                .foregroundStyle(.pink)
+                            Image(systemName: NetworkStatus.shared.isConnected ? "flame.fill" : "wifi.slash")
+                                .foregroundStyle(NetworkStatus.shared.isConnected ? .pink : .secondary)
                         }
-                        Text(trendingService.isRefreshing ? "Discovering viral artists..." : "Load Trending Artists from TikTok & Reels")
+                        Text(trendingService.isRefreshing
+                             ? "Discovering viral artists..."
+                             : (NetworkStatus.shared.isConnected
+                                ? "Load Trending Artists from TikTok & Reels"
+                                : "You're offline — tap to retry loading artists"))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.primary)
                         Spacer()
@@ -414,7 +346,7 @@ struct DiscoveryView: View {
                 .disabled(trendingService.isRefreshing)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 14) {
+                    LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(Array(trendingService.artists.prefix(15))) { rec in
                             NavigationLink {
                                 ArtistProfileView(
@@ -427,9 +359,10 @@ struct DiscoveryView: View {
                             } label: {
                                 VStack(spacing: 6) {
                                     ZStack(alignment: .topTrailing) {
-                                        AsyncImage(url: rec.imageURL) { img in
-                                            img.resizable().scaledToFill()
-                                        } placeholder: {
+                                        RemoteArtworkImage(
+                                            url: rec.imageURL,
+                                            targetSize: CGSize(width: 72, height: 72)
+                                        ) {
                                             Circle()
                                                 .fill(Color.pink.opacity(0.16))
                                                 .overlay {
@@ -480,14 +413,16 @@ struct DiscoveryView: View {
                     .font(.headline)
                 Spacer()
                 Button("More") {
-                    showMangaReaderHub = true
+                    dismissKeyboard()
+                    activeSheet = .mangaReaderHub
                 }
                 .font(.subheadline.weight(.medium))
             }
 
             if mangaService.popularManga.isEmpty {
                 Button {
-                    showMangaReaderHub = true
+                    dismissKeyboard()
+                    activeSheet = .mangaReaderHub
                 } label: {
                     HStack(spacing: 14) {
                         ZStack {
@@ -510,8 +445,8 @@ struct DiscoveryView: View {
                                 .font(.subheadline.weight(.bold))
                                 .foregroundStyle(.primary)
                             Text(
-                                mangaChapterCount > 0
-                                    ? "\(mangaChapterCount) \(mangaChapterCount == 1 ? "item" : "items") ready • Browse Free Manga Server & Offline Reader"
+                                cachedMangaChapterCount > 0
+                                    ? "\(cachedMangaChapterCount) \(cachedMangaChapterCount == 1 ? "item" : "items") ready • Browse Free Manga Server & Offline Reader"
                                     : "Read popular manga free in-app or import .CBZ/.ZIP offline"
                             )
                             .font(.caption)
@@ -538,16 +473,18 @@ struct DiscoveryView: View {
                 .buttonStyle(.plain)
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 12) {
+                    LazyHStack(alignment: .top, spacing: 12) {
                         ForEach(mangaService.popularManga.prefix(18)) { manga in
                             Button {
-                                selectedOnlineManga = manga
+                                dismissKeyboard()
+                                activeSheet = .onlineManga(manga)
                             } label: {
                                 VStack(alignment: .leading, spacing: 6) {
                                     ZStack(alignment: .bottomLeading) {
-                                        AsyncImage(url: manga.thumbnailURL) { img in
-                                            img.resizable().scaledToFill()
-                                        } placeholder: {
+                                        RemoteArtworkImage(
+                                            url: manga.thumbnailURL,
+                                            targetSize: CGSize(width: 112, height: 158)
+                                        ) {
                                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                                 .fill(Color.orange.opacity(0.16))
                                                 .overlay {
@@ -588,7 +525,8 @@ struct DiscoveryView: View {
     }
 
     private var trendingSongsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let filteredSongs = cachedFilteredTrendingSongs
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Text("Trending")
                     .font(.headline)
@@ -629,7 +567,7 @@ struct DiscoveryView: View {
                 }
             }
 
-            if filteredTrendingSongs.isEmpty {
+            if filteredSongs.isEmpty {
                 VStack(spacing: 10) {
                     if trendingService.isLoadingSongs {
                         ProgressView()
@@ -637,10 +575,16 @@ struct DiscoveryView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Tap to load trending songs from TikTok & YouTube")
+                        Image(systemName: NetworkStatus.shared.isConnected ? "music.note.list" : "wifi.slash")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                        Text(NetworkStatus.shared.isConnected
+                             ? "Tap to load trending songs from TikTok & YouTube"
+                             : "You're offline — connect to load trending songs")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Button("Load Trending Songs") {
+                            .multilineTextAlignment(.center)
+                        Button(NetworkStatus.shared.isConnected ? "Load Trending Songs" : "Retry") {
                             Task { await trendingService.refreshTrendingSongsIfNeeded(force: true) }
                         }
                         .font(.caption.weight(.semibold))
@@ -652,14 +596,14 @@ struct DiscoveryView: View {
                 .padding(.vertical, 24)
             } else {
                 let visibleSongs = showAllTrendingSongs
-                    ? filteredTrendingSongs
-                    : Array(filteredTrendingSongs.prefix(4))
+                    ? filteredSongs
+                    : Array(filteredSongs.prefix(4))
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(visibleSongs) { song in
                         trendingSongRow(song)
                     }
                 }
-                if filteredTrendingSongs.count > 4 {
+                if filteredSongs.count > 4 {
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             showAllTrendingSongs.toggle()
@@ -668,7 +612,7 @@ struct DiscoveryView: View {
                         HStack(spacing: 6) {
                             Text(showAllTrendingSongs
                                  ? "Show Less"
-                                 : "Load More (\(filteredTrendingSongs.count - 4) more)")
+                                 : "Load More (\(filteredSongs.count - 4) more)")
                                 .font(.caption.weight(.semibold))
                             Image(systemName: showAllTrendingSongs ? "chevron.up" : "chevron.down")
                                 .font(.caption2.weight(.bold))
@@ -698,35 +642,64 @@ struct DiscoveryView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button {
-                    Task { await trendingService.refreshBuzzingAlbumsIfNeeded(force: true) }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.subheadline.weight(.medium))
+                if trendingService.isLoadingBuzzingAlbums {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Button {
+                        Task { await trendingService.refreshBuzzingAlbumsIfNeeded(force: true) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.subheadline.weight(.medium))
+                    }
                 }
             }
 
             if trendingService.buzzingAlbums.isEmpty {
-                if trendingService.isLoadingBuzzingAlbums {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("Loading buzzing albums…")
+                VStack(spacing: 8) {
+                    if trendingService.isLoadingBuzzingAlbums {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Loading buzzing albums…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Image(systemName: NetworkStatus.shared.isConnected ? "square.stack" : "wifi.slash")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                        Text(NetworkStatus.shared.isConnected
+                             ? "Couldn't load new & buzzing albums"
+                             : "You're offline — connect to load buzzing albums")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                        Button("Retry") {
+                            Task { await trendingService.refreshBuzzingAlbumsIfNeeded(force: true) }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                     }
-                    .padding(.vertical, 12)
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
+                .background(
+                    settings.hasCustomBackground ? settings.themedRowBackgroundColor : Color(.secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 14) {
+                    LazyHStack(spacing: 14) {
                         ForEach(trendingService.buzzingAlbums) { album in
                             NavigationLink {
                                 ArtistReleaseDetailView(release: album, showPlayerSheet: $showPlayerSheet)
                             } label: {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    AsyncImage(url: album.artworkURL) { img in
-                                        img.resizable().scaledToFill()
-                                    } placeholder: {
+                                    RemoteArtworkImage(
+                                        url: album.artworkURL,
+                                        targetSize: CGSize(width: 132, height: 132)
+                                    ) {
                                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                                             .fill(Color.secondary.opacity(0.2))
                                             .overlay {
@@ -763,7 +736,7 @@ struct DiscoveryView: View {
                 dismissKeyboard()
                 Task {
                     let played = await trendingService.playTrendingSong(song, isVideo: song.videoID != nil)
-                    if played && song.videoID != nil {
+                    if played {
                         dismissKeyboard()
                         showPlayerSheet = true
                     }
@@ -771,9 +744,10 @@ struct DiscoveryView: View {
             } label: {
                 HStack(spacing: 12) {
                     ZStack {
-                        AsyncImage(url: song.artworkURL) { img in
-                            img.resizable().scaledToFill()
-                        } placeholder: {
+                        RemoteArtworkImage(
+                            url: song.artworkURL,
+                            targetSize: CGSize(width: 124, height: 70)
+                        ) {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(song.platform.badgeColor.opacity(0.16))
                                 .overlay {
@@ -825,9 +799,11 @@ struct DiscoveryView: View {
         }
         .contextMenu {
             Button {
+                dismissKeyboard()
                 Task {
                     let played = await trendingService.playTrendingSong(song, isVideo: song.videoID != nil)
-                    if played && song.videoID != nil {
+                    if played {
+                        dismissKeyboard()
                         showPlayerSheet = true
                     }
                 }
@@ -836,8 +812,13 @@ struct DiscoveryView: View {
             }
 
             Button {
+                dismissKeyboard()
                 Task {
-                    _ = await trendingService.playTrendingSong(song, isVideo: false)
+                    let played = await trendingService.playTrendingSong(song, isVideo: false)
+                    if played {
+                        dismissKeyboard()
+                        showPlayerSheet = true
+                    }
                 }
             } label: {
                 Label("Play Audio Only", systemImage: "headphones")
@@ -862,92 +843,6 @@ struct DiscoveryView: View {
         }
     }
 
-    private var speedDialSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Websites")
-                    .font(.headline)
-                Spacer()
-                Button {
-                    editingSite = nil
-                    siteTitle = ""
-                    siteURL = ""
-                    showWebsiteEditor = true
-                } label: {
-                    Label("Add", systemImage: "plus")
-                        .font(.caption.weight(.semibold))
-                }
-            }
-
-            LazyVGrid(columns: columns, spacing: 16) {
-                ForEach(browserStore.speedDialSites) { site in
-                    Button {
-                        openURLInBrowser(site.urlString, title: site.title)
-                    } label: {
-                        VStack(spacing: 6) {
-                            ZStack {
-                                Circle()
-                                    .fill(Color(hex: site.hexColor).opacity(0.18))
-                                    .frame(width: 54, height: 54)
-                                Text(site.shortLabel)
-                                    .font(.headline.weight(.bold))
-                                    .foregroundStyle(Color(hex: site.hexColor))
-                            }
-                            Text(site.title)
-                                .font(.caption)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button {
-                            openURLInBrowser(site.urlString, title: site.title)
-                        } label: {
-                            Label("Open", systemImage: "safari")
-                        }
-
-                        Button {
-                            editingSite = site
-                            siteTitle = site.title
-                            siteURL = site.urlString
-                            showWebsiteEditor = true
-                        } label: {
-                            Label("Modify website", systemImage: "pencil")
-                        }
-
-                        Button(role: .destructive) {
-                            browserStore.deleteSpeedDial(site)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
-                }
-
-                Button {
-                    saveLinkText = UIPasteboard.general.string?.hasPrefix("http") == true ? (UIPasteboard.general.string ?? "") : ""
-                    showSaveLinkAlert = true
-                } label: {
-                    VStack(spacing: 6) {
-                        ZStack {
-                            Circle()
-                                .fill(Color.accentColor.opacity(0.16))
-                                .frame(width: 54, height: 54)
-                            Image(systemName: "arrow.down.circle.fill")
-                                .font(.title2)
-                                .foregroundStyle(Color.accentColor)
-                        }
-                        Text("Save Link")
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
     private func shelfSection(
         title: String,
         items: [MediaItem],
@@ -964,7 +859,7 @@ struct DiscoveryView: View {
                     .font(.subheadline.weight(.medium))
             }
 
-            VStack(spacing: 8) {
+            LazyVStack(spacing: 8) {
                 ForEach(items) { item in
                     shelfRow(item, offlineScope: offlineScope)
                 }
@@ -985,7 +880,6 @@ struct DiscoveryView: View {
                 HStack(spacing: 12) {
                     MediaArtworkView(
                         item: item,
-                        image: mediaManager.thumbnails[item.relativePath],
                         cornerRadius: 8,
                         iconSize: 16
                     )
@@ -1029,7 +923,7 @@ struct DiscoveryView: View {
             Text("Bookmarks")
                 .font(.headline)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 10) {
+                LazyHStack(spacing: 10) {
                     ForEach(browserStore.bookmarks.prefix(10)) { bm in
                         Button {
                             openURLInBrowser(bm.urlString, title: bm.title)
@@ -1065,16 +959,84 @@ struct DiscoveryView: View {
         searchInput = ""
     }
 
+    private static let knownWebTLDs: Set<String> = [
+        // Generic & common web TLDs
+        "com", "org", "net", "edu", "gov", "mil", "int", "io", "co", "me", "tv", "fm",
+        "ai", "app", "dev", "gg", "ly", "to", "cc", "sh", "so", "xyz", "info", "biz",
+        "site", "online", "store", "tech", "music", "audio", "video", "stream", "media",
+        "news", "blog", "wiki", "cloud", "live", "club", "pro", "page", "link", "top",
+        "art", "band", "radio", "sound", "world", "today", "space", "fun", "one", "mobi",
+        "name", "tel", "jobs", "travel", "museum", "aero", "coop", "watch", "play",
+        // Country-code TLDs
+        "us", "uk", "ca", "au", "de", "fr", "jp", "kr", "cn", "br", "in", "ru", "es",
+        "it", "nl", "se", "no", "fi", "dk", "pl", "ch", "at", "be", "ie", "nz", "mx",
+        "ar", "cl", "za", "ng", "sg", "hk", "tw", "id", "ph", "th", "vn", "my", "tr",
+        "sa", "ae", "il", "eg", "ua", "cz", "ro", "hu", "gr", "pt", "eu", "is", "la",
+        "im", "vc", "st", "ms", "sc", "ws", "nu", "ag", "bz", "mn", "cx", "gs", "tc",
+        "vg", "ac", "am", "as", "dj", "ec", "ee", "gl", "hn", "ht", "kz", "lc", "li",
+        "lt", "lu", "lv", "md", "mk", "mu", "pe", "pk", "pr", "pw", "rs", "si", "sk",
+        "su", "sx", "tk", "tl", "tm", "uy", "uz", "ve", "vu", "wf", "yt"
+    ]
+
+    private static func isValidWebHost(_ host: String) -> Bool {
+        guard !host.isEmpty,
+              !host.hasPrefix("."),
+              !host.hasSuffix("."),
+              !host.contains("..") else {
+            return false
+        }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count >= 2 else { return false }
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63 else { return false }
+            guard !label.hasPrefix("-"), !label.hasSuffix("-") else { return false }
+            let validChars = label.allSatisfy { ch in
+                ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-")
+            }
+            guard validChars else { return false }
+        }
+        let tld = String(labels.last ?? "").lowercased()
+        if tld.hasPrefix("xn--"), tld.count >= 6 {
+            return true
+        }
+        guard tld.count >= 2, tld.allSatisfy({ $0.isASCII && $0.isLetter }) else {
+            return false
+        }
+        return knownWebTLDs.contains(tld)
+    }
+
     private func resolvedInputURL(_ raw: String) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
-            return URL(string: trimmed)
+
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            if let direct = URL(string: trimmed), let host = direct.host, !host.isEmpty {
+                return direct
+            }
+            if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+               let encodedURL = URL(string: encoded),
+               let host = encodedURL.host, !host.isEmpty {
+                return encodedURL
+            }
+        } else if !trimmed.contains(where: \.isWhitespace), trimmed.contains(".") {
+            let candidateString = "https://\(trimmed)"
+            let parsedURL: URL? = URL(string: candidateString)
+                ?? candidateString.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:))
+            if let parsedURL,
+               let host = parsedURL.host,
+               Self.isValidWebHost(host) {
+                return parsedURL
+            }
         }
-        if trimmed.contains("."), !trimmed.contains(" ") {
-            return URL(string: "https://\(trimmed)")
+
+        if let searchURL = settings.searchEngine.searchURL(for: trimmed) {
+            return searchURL
         }
-        return settings.searchEngine.searchURL(for: trimmed)
+        if let fallbackQuery = LookupOtherResultsService.queryEncoded(trimmed) {
+            return URL(string: "https://www.google.com/search?q=\(fallbackQuery)")
+        }
+        return nil
     }
 
     private func openURLInBrowser(_ urlString: String, title: String? = nil) {
@@ -1094,6 +1056,13 @@ struct DiscoveryView: View {
             group.addTask {
                 await TrendingArtistsService.shared.refreshBuzzingAlbumsIfNeeded(force: force)
             }
+            group.addTask {
+                if force {
+                    _ = await TrendingArtistsService.shared.refreshTrendingArtists(force: true)
+                } else {
+                    await TrendingArtistsService.shared.refreshIfDue()
+                }
+            }
         }
     }
 
@@ -1112,14 +1081,66 @@ struct DiscoveryView: View {
     }
 }
 
-private extension Color {
-    init(hex: String) {
-        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        var value: UInt64 = 0
-        Scanner(string: cleaned).scanHexInt64(&value)
-        let r = Double((value >> 16) & 0xFF) / 255.0
-        let g = Double((value >> 8) & 0xFF) / 255.0
-        let b = Double(value & 0xFF) / 255.0
-        self.init(red: r, green: g, blue: b)
+/// Isolated child view so `wrapped.lastUpdatedTick` playback heartbeats only redraw this card
+/// rather than re-evaluating the entire `DiscoveryView` scroll tree.
+private struct DiscoveryWrappedBannerCard: View {
+    @Environment(ListeningWrappedService.self) private var wrapped
+    @Environment(AppSettings.self) private var settings
+
+    let onTap: () -> Void
+
+    var body: some View {
+        let _ = wrapped.lastUpdatedTick
+        let year = Calendar.current.component(.year, from: .now)
+        let report = wrapped.report(forYear: year)
+        let isDec = ListeningWrappedService.isDecemberRevealActive()
+        let daysLeft = ListeningWrappedService.daysUntilDecemberFirst()
+
+        Button(action: onTap) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [Color(red: 0.45, green: 0.14, blue: 0.85), Color.pink],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 48, height: 48)
+                    Image(systemName: isDec ? "crown.fill" : "sparkles")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(isDec ? .yellow : .white)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(isDec ? "\(String(year)) Wrapped Drop Is Ready!" : "\(String(year)) Listening Wrapped")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                    Text(
+                        report.heroTopArtist.map { hero in
+                            isDec
+                                ? "#1 Artist of the Year: \(hero.canonicalName) • \(ListeningWrappedService.formatHoursMinutes(hero.totalSeconds))"
+                                : "Dec 1 Drop in \(daysLeft)d • Leading: \(hero.canonicalName)"
+                        } ?? "Tracks your top artists for the Dec 1st Year-End Reveal"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(12)
+            .background(
+                settings.hasCustomBackground ? settings.themedRowBackgroundColor : Color(.secondarySystemBackground),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+        }
+        .buttonStyle(.plain)
     }
 }

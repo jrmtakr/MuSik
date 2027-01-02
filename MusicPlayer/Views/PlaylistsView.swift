@@ -49,146 +49,155 @@ private enum SmartPlaylistKind: String, Identifiable {
     }
 }
 
+private enum PlaylistsActiveSheet: Identifiable {
+    case editSearchItem(MediaItem)
+    case importURL
+    case importIssues(UUID)
+    case createGroup
+    case joinGroup
+    case createParty
+    case joinParty
+    case timeMachine(UUID?)
+
+    var id: String {
+        switch self {
+        case .editSearchItem(let item): return "edit-\(item.relativePath)"
+        case .importURL: return "import-url"
+        case .importIssues(let jobID): return "import-issues-\(jobID.uuidString)"
+        case .createGroup: return "create-group"
+        case .joinGroup: return "join-group"
+        case .createParty: return "create-party"
+        case .joinParty: return "join-party"
+        case .timeMachine(let pid): return "time-machine-\(pid?.uuidString ?? "all")"
+        }
+    }
+}
+
 struct PlaylistsView: View {
     @Environment(MediaManager.self) private var mediaManager
     @Environment(AppSettings.self) private var settings
     @Environment(GroupPlaylistService.self) private var groupService
     @Environment(PartyQueueService.self) private var partyService
     @Environment(PlaylistTimeMachineService.self) private var timeMachine
-    @Environment(PlaylistImportManager.self) private var playlistImportManager
     @Binding var showPlayerSheet: Bool
     @Binding var quickLookTarget: QuickLookTarget?
 
     @State private var searchText = ""
     @State private var sortOrder: PlaylistSortOrder = .date
+    @State private var activeSheet: PlaylistsActiveSheet?
     @State private var showCreateAlert = false
-    @State private var showImportURLSheet = false
-    @State private var importIssuesJobID: IdentifiedUUID?
-    @State private var showCreateGroupSheet = false
-    @State private var showJoinGroupSheet = false
     @State private var selectedGroupID: UUID?
-    @State private var showCreatePartySheet = false
-    @State private var showJoinPartySheet = false
     @State private var selectedPartyID: UUID?
-    @State private var showTimeMachineSheet = false
-    @State private var timeMachineTargetPlaylistID: UUID?
     @State private var newPlaylistName = ""
     @State private var createdPlaylistID: UUID?
     @State private var playlistToRename: Playlist?
     @State private var renameText = ""
     @State private var searchItemToRename: MediaItem?
     @State private var searchRenameText = ""
-    @State private var searchEditingInfoItem: MediaItem?
 
     @State private var coverTargetPlaylist: Playlist?
     @State private var showCoverPicker = false
     @State private var selectedCoverPhoto: PhotosPickerItem?
+    @State private var cachedData = PlaylistsCachedData()
+
+    private struct PlaylistsCacheKey: Equatable {
+        let libraryRevision: Int
+        let sortOrder: PlaylistSortOrder
+        let trimmedSearch: String
+        let recentCount: Int
+        let recentHeadPath: String?
+        let likedStreamsCount: Int
+        let playlistCount: Int
+    }
+
+    private struct PlaylistsCachedData {
+        var sortedPlaylists: [Playlist] = []
+        var trackCountByPlaylistID: [UUID: Int] = [:]
+        var matchingTracks: [MediaItem] = []
+        var personalMixes: [PersonalMix] = []
+        var lastPlayedCount: Int = 0
+        var likedCount: Int = 0
+        var audioCount: Int = 0
+        var videoCount: Int = 0
+    }
 
     private var trimmedSearch: String {
         searchText.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var sortedPlaylists: [Playlist] {
-        let base = mediaManager.playlists.filter {
-            trimmedSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(trimmedSearch)
-        }
-        switch sortOrder {
-        case .date:
-            return base.sorted { $0.dateCreated > $1.dateCreated }
-        case .name:
-            return base.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        case .count:
-            return base.sorted { mediaManager.items(in: $0).count > mediaManager.items(in: $1).count }
-        }
+    private var cacheKey: PlaylistsCacheKey {
+        PlaylistsCacheKey(
+            libraryRevision: mediaManager.libraryRevision,
+            sortOrder: sortOrder,
+            trimmedSearch: trimmedSearch,
+            recentCount: mediaManager.recentPaths.count,
+            recentHeadPath: mediaManager.recentPaths.first,
+            likedStreamsCount: mediaManager.likedStreams.count,
+            playlistCount: mediaManager.playlists.count
+        )
     }
 
-    private var matchingTracks: [MediaItem] {
-        guard !trimmedSearch.isEmpty else { return [] }
-        return mediaManager.items.filter {
-            $0.displayTitle.localizedCaseInsensitiveContains(trimmedSearch) ||
-                ($0.artist?.localizedCaseInsensitiveContains(trimmedSearch) ?? false)
+    private func rebuildCachedData() {
+        let q = trimmedSearch
+        var counts: [UUID: Int] = [:]
+        counts.reserveCapacity(mediaManager.playlists.count)
+        for pl in mediaManager.playlists {
+            counts[pl.id] = mediaManager.items(in: pl).count
         }
+
+        let base = mediaManager.playlists.filter {
+            q.isEmpty || $0.name.localizedCaseInsensitiveContains(q)
+        }
+        let sorted: [Playlist]
+        switch sortOrder {
+        case .date:
+            sorted = base.sorted { $0.dateCreated > $1.dateCreated }
+        case .name:
+            sorted = base.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .count:
+            sorted = base.sorted { (counts[$0.id] ?? 0) > (counts[$1.id] ?? 0) }
+        }
+
+        let matched: [MediaItem]
+        if q.isEmpty {
+            matched = []
+        } else {
+            matched = mediaManager.items.filter {
+                $0.displayTitle.localizedCaseInsensitiveContains(q) ||
+                    ($0.artist?.localizedCaseInsensitiveContains(q) ?? false)
+            }
+        }
+
+        let audio = mediaManager.audioItems
+        let videos = mediaManager.videoItems
+        let recent = mediaManager.recentItems
+        let favorites = mediaManager.favoriteItems
+        let unsaved = mediaManager.unsavedLikes
+
+        cachedData = PlaylistsCachedData(
+            sortedPlaylists: sorted,
+            trackCountByPlaylistID: counts,
+            matchingTracks: matched,
+            personalMixes: computePersonalMixes(audioItems: audio, recentItems: recent, favoriteItems: favorites),
+            lastPlayedCount: recent.count,
+            likedCount: favorites.count + unsaved.count,
+            audioCount: audio.count,
+            videoCount: videos.count
+        )
     }
 
     var body: some View {
         NavigationStack {
             List {
-                if trimmedSearch.isEmpty && !playlistImportManager.jobs.isEmpty {
-                    Section("Background Playlist Imports") {
-                        ForEach(playlistImportManager.jobs.prefix(4)) { job in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 8) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(job.playlistName)
-                                            .font(.subheadline.weight(.semibold))
-                                            .lineLimit(1)
-                                        Text(importJobSubtitle(job))
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if !job.isFinished {
-                                        Button(job.isPaused ? "Resume" : "Pause") {
-                                            if job.isPaused {
-                                                playlistImportManager.resumeJob(id: job.id)
-                                            } else {
-                                                playlistImportManager.pauseJob(id: job.id)
-                                            }
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
-
-                                        Button(role: .destructive) {
-                                            playlistImportManager.cancelJob(id: job.id)
-                                        } label: {
-                                            Image(systemName: "xmark.circle.fill")
-                                        }
-                                        .buttonStyle(.plain)
-                                    } else {
-                                        if job.canRetry {
-                                            Button(job.failedCount > 0 ? "Retry (\(job.failedCount))" : "Restart") {
-                                                playlistImportManager.retryFailedTracks(inJobID: job.id)
-                                            }
-                                            .font(.caption.weight(.semibold))
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-                                        }
-                                        Button("Clear") {
-                                            playlistImportManager.clearFinishedJob(id: job.id)
-                                        }
-                                        .font(.caption)
-                                        .buttonStyle(.borderless)
-                                    }
-                                }
-
-                                ProgressView(value: job.progressFraction)
-                                    .progressViewStyle(.linear)
-                                    .tint(job.isFinished && job.failedCount == 0 ? .green : .accentColor)
-
-                                HStack {
-                                    Text("\(job.processedCount) / \(job.totalCount)")
-                                        .font(.caption2.monospacedDigit().weight(.semibold))
-                                    Spacer()
-                                    Text("\(job.completedCount) downloaded • \(job.skippedCount) already cached\(job.failedCount > 0 ? " • \(job.failedCount) failed" : "")")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                ImportJobActiveTracksView(job: job)
-
-                                ImportJobIssuesBar(job: job) {
-                                    importIssuesJobID = IdentifiedUUID(id: job.id)
-                                }
-                            }
-                            .padding(.vertical, 3)
-                        }
+                if trimmedSearch.isEmpty {
+                    PlaylistsBackgroundImportsSection { jobID in
+                        activeSheet = .importIssues(jobID)
                     }
                 }
 
                 if trimmedSearch.isEmpty && settings.quickAccessLastPlaylist, let last = mediaManager.lastPlaylist {
                     Section("Quick Access") {
-                        let count = mediaManager.items(in: last).count
+                        let count = cachedData.trackCountByPlaylistID[last.id] ?? mediaManager.items(in: last).count
                         HStack(spacing: 12) {
                             playlistArtwork(for: last, size: 46)
 
@@ -205,6 +214,7 @@ struct PlaylistsView: View {
 
                             Button {
                                 UIApplication.shared.dismissKeyboard()
+                                mediaManager.isShuffleEnabled = false
                                 mediaManager.playPlaylist(last)
                                 if mediaManager.currentItem?.isVideo == true {
                                     showPlayerSheet = true
@@ -222,11 +232,11 @@ struct PlaylistsView: View {
 
                 if trimmedSearch.isEmpty {
                     Section("Library Collections") {
-                        smartPlaylistRow(.lastPlayed, count: mediaManager.recentItems.count)
-                        smartPlaylistRow(.liked, count: mediaManager.favoriteItems.count + mediaManager.unsavedLikes.count)
-                        smartPlaylistRow(.offline, count: mediaManager.audioItems.count)
-                        if !mediaManager.videoItems.isEmpty {
-                            smartPlaylistRow(.offlineVideos, count: mediaManager.videoItems.count)
+                        smartPlaylistRow(.lastPlayed, count: cachedData.lastPlayedCount)
+                        smartPlaylistRow(.liked, count: cachedData.likedCount)
+                        smartPlaylistRow(.offline, count: cachedData.audioCount)
+                        if cachedData.videoCount > 0 {
+                            smartPlaylistRow(.offlineVideos, count: cachedData.videoCount)
                         }
                     }
                 }
@@ -252,7 +262,7 @@ struct PlaylistsView: View {
                         }
 
                         Button {
-                            showImportURLSheet = true
+                            activeSheet = .importURL
                         } label: {
                             HStack(spacing: 14) {
                                 ZStack {
@@ -274,15 +284,16 @@ struct PlaylistsView: View {
                         }
                     }
 
-                    if sortedPlaylists.isEmpty && !trimmedSearch.isEmpty {
+                    if cachedData.sortedPlaylists.isEmpty && !trimmedSearch.isEmpty {
                         Text("No playlists matching \"\(searchText)\"")
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(sortedPlaylists) { playlist in
+                        ForEach(cachedData.sortedPlaylists) { playlist in
                             customPlaylistRow(playlist)
                         }
                         .onDelete { offsets in
-                            let victims = offsets.compactMap { sortedPlaylists.indices.contains($0) ? sortedPlaylists[$0] : nil }
+                            let current = cachedData.sortedPlaylists
+                            let victims = offsets.compactMap { current.indices.contains($0) ? current[$0] : nil }
                             for playlist in victims {
                                 mediaManager.deletePlaylist(playlist)
                             }
@@ -294,7 +305,7 @@ struct PlaylistsView: View {
                     Section("Group Playlists (Live)") {
                         HStack(spacing: 10) {
                             Button {
-                                showCreateGroupSheet = true
+                                activeSheet = .createGroup
                             } label: {
                                 Label("New Group", systemImage: "person.2.wave.2.fill")
                                     .font(.caption.weight(.semibold))
@@ -303,7 +314,7 @@ struct PlaylistsView: View {
                             .buttonStyle(.borderedProminent)
 
                             Button {
-                                showJoinGroupSheet = true
+                                activeSheet = .joinGroup
                             } label: {
                                 Label("Join Code / Link", systemImage: "link.badge.plus")
                                     .font(.caption.weight(.semibold))
@@ -351,7 +362,7 @@ struct PlaylistsView: View {
                                             Spacer(minLength: 4)
                                             Text("\(newCount) new")
                                                 .font(.caption2.weight(.bold))
-                                                .foregroundStyle(.white)
+                                                .foregroundStyle(JamStyle.onGreen)
                                                 .padding(.horizontal, 8)
                                                 .padding(.vertical, 3)
                                                 .background(Color.green, in: Capsule())
@@ -366,17 +377,18 @@ struct PlaylistsView: View {
                     Section("Jam") {
                         HStack(spacing: 10) {
                             Button {
-                                showCreatePartySheet = true
+                                activeSheet = .createParty
                             } label: {
                                 Label("Start a Jam", systemImage: "dot.radiowaves.left.and.right")
                                     .font(.caption.weight(.semibold))
+                                    .foregroundStyle(JamStyle.onGreen)
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(.green)
 
                             Button {
-                                showJoinPartySheet = true
+                                activeSheet = .joinParty
                             } label: {
                                 Label("Join a Jam", systemImage: "person.badge.plus")
                                     .font(.caption.weight(.semibold))
@@ -425,12 +437,11 @@ struct PlaylistsView: View {
                         }
                     }
 
-                    let mixes = personalMixes
-                    if !mixes.isEmpty {
+                    if !cachedData.personalMixes.isEmpty {
                         Section("Made For You") {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
-                                    ForEach(mixes) { mix in
+                                    ForEach(cachedData.personalMixes) { mix in
                                         personalMixCard(mix)
                                     }
                                 }
@@ -442,9 +453,9 @@ struct PlaylistsView: View {
                     }
                 }
 
-                if !matchingTracks.isEmpty {
+                if !cachedData.matchingTracks.isEmpty {
                     Section("Songs in Library") {
-                        ForEach(matchingTracks) { item in
+                        ForEach(cachedData.matchingTracks) { item in
                             MediaRowView(
                                 item: item,
                                 onPlay: {
@@ -461,7 +472,7 @@ struct PlaylistsView: View {
                                     searchItemToRename = item
                                 },
                                 onEditInfo: {
-                                    searchEditingInfoItem = item
+                                    activeSheet = .editSearchItem(item)
                                 }
                             )
                         }
@@ -472,6 +483,12 @@ struct PlaylistsView: View {
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Playlists")
             .searchable(text: $searchText, prompt: "Search on Library")
+            .onAppear {
+                rebuildCachedData()
+            }
+            .onChange(of: cacheKey) { _, _ in
+                rebuildCachedData()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Menu {
@@ -487,8 +504,7 @@ struct PlaylistsView: View {
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        timeMachineTargetPlaylistID = nil
-                        showTimeMachineSheet = true
+                        activeSheet = .timeMachine(nil)
                     } label: {
                         Image(systemName: "clock.arrow.circlepath")
                     }
@@ -502,14 +518,13 @@ struct PlaylistsView: View {
                         }
 
                         Button {
-                            showImportURLSheet = true
+                            activeSheet = .importURL
                         } label: {
                             Label("Import Playlist URL (Spotify / Apple / YT)", systemImage: "link.badge.plus")
                         }
 
                         Button {
-                            timeMachineTargetPlaylistID = nil
-                            showTimeMachineSheet = true
+                            activeSheet = .timeMachine(nil)
                         } label: {
                             Label("Playlist Time-Machine / Snapshots", systemImage: "clock.arrow.circlepath")
                         }
@@ -517,13 +532,13 @@ struct PlaylistsView: View {
                         Divider()
 
                         Button {
-                            showCreateGroupSheet = true
+                            activeSheet = .createGroup
                         } label: {
                             Label("New Group Playlist (Live)", systemImage: "person.2.wave.2.fill")
                         }
 
                         Button {
-                            showJoinGroupSheet = true
+                            activeSheet = .joinGroup
                         } label: {
                             Label("Join Group with Code / Link", systemImage: "person.badge.plus")
                         }
@@ -531,13 +546,13 @@ struct PlaylistsView: View {
                         Divider()
 
                         Button {
-                            showCreatePartySheet = true
+                            activeSheet = .createParty
                         } label: {
                             Label("Start Party Queue / Blend (FIFO)", systemImage: "radio.fill")
                         }
 
                         Button {
-                            showJoinPartySheet = true
+                            activeSheet = .joinParty
                         } label: {
                             Label("Join Party with Code / Link", systemImage: "link.badge.plus")
                         }
@@ -556,8 +571,7 @@ struct PlaylistsView: View {
                     createdPlaylistID: $createdPlaylistID,
                     selectedGroupID: $selectedGroupID,
                     selectedPartyID: $selectedPartyID,
-                    showTimeMachineSheet: $showTimeMachineSheet,
-                    timeMachineTargetPlaylistID: $timeMachineTargetPlaylistID,
+                    activeSheet: $activeSheet,
                     showCoverPicker: $showCoverPicker,
                     coverTargetPlaylist: $coverTargetPlaylist,
                     selectedCoverPhoto: $selectedCoverPhoto
@@ -566,14 +580,7 @@ struct PlaylistsView: View {
             .modifier(
                 PlaylistsSheetsAndAlertsModifier(
                     showPlayerSheet: $showPlayerSheet,
-                    searchEditingInfoItem: $searchEditingInfoItem,
-                    showImportURLSheet: $showImportURLSheet,
-                    showCreateGroupSheet: $showCreateGroupSheet,
-                    showJoinGroupSheet: $showJoinGroupSheet,
-                    showCreatePartySheet: $showCreatePartySheet,
-                    showJoinPartySheet: $showJoinPartySheet,
-                    showTimeMachineSheet: $showTimeMachineSheet,
-                    timeMachineTargetPlaylistID: $timeMachineTargetPlaylistID,
+                    activeSheet: $activeSheet,
                     createdPlaylistID: $createdPlaylistID,
                     selectedGroupID: $selectedGroupID,
                     selectedPartyID: $selectedPartyID,
@@ -585,18 +592,7 @@ struct PlaylistsView: View {
                     searchRenameText: $searchRenameText
                 )
             )
-            .sheet(item: $importIssuesJobID) { wrapped in
-                ImportIssuesView(jobID: wrapped.id)
-            }
         }
-    }
-
-    private func importJobSubtitle(_ job: PlaylistImportJob) -> String {
-        if job.isCancelled { return "Stopped • \(job.cancelledCount) not downloaded" }
-        if job.isFinished { return "Completed • \(job.completedCount + job.skippedCount) saved" }
-        if job.isPaused { return "Paused • \(job.remainingCount) remaining" }
-        if job.isDiscoveringPages { return "Discovering pages (\(job.totalCount)+) & caching..." }
-        return "Finding & caching via browser in background..."
     }
 
     private struct PersonalMix: Identifiable {
@@ -608,15 +604,19 @@ struct PlaylistsView: View {
         let tracks: [MediaItem]
     }
 
-    private var personalMixes: [PersonalMix] {
+    private func computePersonalMixes(
+        audioItems: [MediaItem],
+        recentItems: [MediaItem],
+        favoriteItems: [MediaItem]
+    ) -> [PersonalMix] {
         var mixes: [PersonalMix] = []
-        let audioPool = mediaManager.audioItems.isEmpty ? mediaManager.items : mediaManager.audioItems
+        let audioPool = audioItems.isEmpty ? mediaManager.items : audioItems
         guard !audioPool.isEmpty else { return [] }
 
         // 1. On Repeat: most recently replayed / liked audio tracks
         var onRepeat: [MediaItem] = []
         var seenRepeat = Set<String>()
-        for item in mediaManager.recentItems where !item.isVideo {
+        for item in recentItems where !item.isVideo {
             if seenRepeat.insert(item.relativePath).inserted {
                 onRepeat.append(item)
             }
@@ -634,8 +634,8 @@ struct PlaylistsView: View {
         }
 
         // 2. Forgotten Favorites: liked or older library tracks not in the last 12 played
-        let veryRecentSet = Set(mediaManager.recentItems.prefix(12).map(\.relativePath))
-        var forgotten = mediaManager.favoriteItems.filter { !veryRecentSet.contains($0.relativePath) }
+        let veryRecentSet = Set(recentItems.prefix(12).map(\.relativePath))
+        var forgotten = favoriteItems.filter { !veryRecentSet.contains($0.relativePath) }
         if forgotten.count < 5 {
             let forgottenPaths = Set(forgotten.map(\.relativePath))
             let extra = audioPool.filter { !veryRecentSet.contains($0.relativePath) && !forgottenPaths.contains($0.relativePath) }
@@ -685,11 +685,13 @@ struct PlaylistsView: View {
             let shuffled = mix.tracks.shuffled()
             guard let first = shuffled.first else { return }
             let paths = shuffled.map(\.relativePath)
-            _ = mediaManager.play(
+            if mediaManager.play(
                 first,
                 inPlaylist: nil,
                 offlineScope: .customPaths(title: mix.title, paths: paths)
-            )
+            ) {
+                showPlayerSheet = true
+            }
             mediaManager.statusMessage = "Playing \(mix.title)"
         } label: {
             VStack(alignment: .leading, spacing: 10) {
@@ -765,7 +767,7 @@ struct PlaylistsView: View {
     }
 
     private func customPlaylistRow(_ playlist: Playlist) -> some View {
-        let resolvedCount = mediaManager.items(in: playlist).count
+        let resolvedCount = cachedData.trackCountByPlaylistID[playlist.id] ?? mediaManager.items(in: playlist).count
         let isActive = mediaManager.activePlaylistID == playlist.id
 
         return NavigationLink {
@@ -792,6 +794,7 @@ struct PlaylistsView: View {
                 Spacer()
 
                 Button {
+                    mediaManager.isShuffleEnabled = false
                     mediaManager.playPlaylist(playlist)
                     if mediaManager.currentItem?.isVideo == true {
                         showPlayerSheet = true
@@ -808,6 +811,7 @@ struct PlaylistsView: View {
         }
         .contextMenu {
             Button {
+                mediaManager.isShuffleEnabled = false
                 mediaManager.playPlaylist(playlist)
                 if mediaManager.currentItem?.isVideo == true {
                     showPlayerSheet = true
@@ -833,8 +837,7 @@ struct PlaylistsView: View {
             }
 
             Button {
-                timeMachineTargetPlaylistID = playlist.id
-                showTimeMachineSheet = true
+                activeSheet = .timeMachine(playlist.id)
             } label: {
                 Label("Time-Machine / History", systemImage: "clock.arrow.circlepath")
             }
@@ -918,9 +921,7 @@ private struct SmartPlaylistDetailView: View {
                     play(like)
                 } label: {
                     HStack(spacing: 12) {
-                        AsyncImage(url: like.artworkURL) { image in
-                            image.resizable().scaledToFill()
-                        } placeholder: {
+                        RemoteArtworkImage(url: like.artworkURL, targetSize: CGSize(width: 88, height: 88)) {
                             Color.secondary.opacity(0.15)
                                 .overlay(Image(systemName: "music.note").foregroundStyle(.secondary))
                         }
@@ -1045,7 +1046,6 @@ private struct SmartPlaylistDetailView: View {
         }
         .navigationTitle(kind.rawValue)
         .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
-        .songMenuHost(showPlayerSheet: $showPlayerSheet)
         .sheet(item: $editingInfoItem) { item in
             EditTrackInfoSheet(item: item)
         }
@@ -1068,18 +1068,266 @@ private struct SmartPlaylistDetailView: View {
     }
 }
 
+private struct PlaylistsBackgroundImportsSection: View {
+    @Environment(PlaylistImportManager.self) private var playlistImportManager
+    let onShowIssues: (UUID) -> Void
+
+    var body: some View {
+        if !playlistImportManager.jobs.isEmpty {
+            Section("Background Playlist Imports") {
+                ForEach(playlistImportManager.jobs.prefix(4)) { job in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(job.playlistName)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(importJobSubtitle(job))
+                                    .font(.caption2)
+                                    .foregroundStyle(subtitleColor(for: job))
+                            }
+                            Spacer()
+                            if !job.isFinished {
+                                Button(job.isPaused ? "Resume" : "Pause") {
+                                    if job.isPaused {
+                                        playlistImportManager.resumeJob(id: job.id)
+                                    } else {
+                                        playlistImportManager.pauseJob(id: job.id)
+                                    }
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button(role: .destructive) {
+                                    playlistImportManager.cancelJob(id: job.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                if job.canRetry {
+                                    Button(
+                                        job.failedCount > 0
+                                            ? "Retry (\(job.failedCount))"
+                                            : (job.discoveryError != nil ? "Retry" : "Restart")
+                                    ) {
+                                        playlistImportManager.retryFailedTracks(inJobID: job.id)
+                                    }
+                                    .font(.caption.weight(.semibold))
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                Button("Clear") {
+                                    playlistImportManager.clearFinishedJob(id: job.id)
+                                }
+                                .font(.caption)
+                                .buttonStyle(.borderless)
+                            }
+                        }
+
+                        if job.isDiscoveringPages && job.totalCount == 0 {
+                            ProgressView()
+                                .progressViewStyle(.linear)
+                                .tint(.accentColor)
+                        } else {
+                            ProgressView(value: job.progressFraction)
+                                .progressViewStyle(.linear)
+                                .tint(progressTint(for: job))
+                        }
+
+                        if let discoveryError = job.discoveryError, !discoveryError.isEmpty {
+                            Text(discoveryError)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        }
+
+                        HStack {
+                            Text("\(job.processedCount) / \(job.totalCount)")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                            Spacer()
+                            Text("\(job.completedCount) downloaded • \(job.skippedCount) already cached\(job.failedCount > 0 ? " • \(job.failedCount) failed" : "")")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        ImportJobActiveTracksView(job: job)
+
+                        ImportJobIssuesBar(job: job) {
+                            onShowIssues(job.id)
+                        }
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+        }
+    }
+
+    private func progressTint(for job: PlaylistImportJob) -> Color {
+        if let err = job.discoveryError, !err.isEmpty {
+            return job.totalCount == 0 ? .red : .orange
+        }
+        if job.isCancelled { return .orange }
+        if job.isFinished && job.failedCount == 0 { return .green }
+        return .accentColor
+    }
+
+    private func subtitleColor(for job: PlaylistImportJob) -> Color {
+        if let err = job.discoveryError, !err.isEmpty {
+            return job.totalCount == 0 ? .red : .orange
+        }
+        if job.isCancelled { return .orange }
+        return .secondary
+    }
+
+    private func importJobSubtitle(_ job: PlaylistImportJob) -> String {
+        if job.isCancelled { return "Cancelled • \(job.cancelledCount) not downloaded" }
+        if let err = job.discoveryError, !err.isEmpty {
+            return job.totalCount == 0
+                ? "Discovery failed"
+                : "Discovery failed • \(job.completedCount + job.skippedCount) saved"
+        }
+        if job.isFinished { return "Completed • \(job.completedCount + job.skippedCount) saved" }
+        if job.isPaused { return "Paused • \(job.remainingCount) remaining" }
+        if job.isDiscoveringPages && job.totalCount == 0 { return "Discovering playlist tracks..." }
+        if job.isDiscoveringPages { return "Discovering pages (\(job.totalCount)+) & caching..." }
+        return "Finding & caching via browser in background..."
+    }
+}
+
+private struct PlaylistDetailEmptyImportStateView: View {
+    @Environment(PlaylistImportManager.self) private var playlistImportManager
+    let playlistID: UUID
+    let hasNonEmptySnapshots: Bool
+    let onAddMedia: () -> Void
+    let onOpenTimeMachine: () -> Void
+
+    var body: some View {
+        let activeImportJob = playlistImportManager.jobs.first(where: { $0.targetPlaylistID == playlistID && !$0.isFinished })
+        if let activeImportJob {
+            List {
+                Section("Downloading Playlist in Background") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(activeImportJob.isDiscoveringPages
+                             ? (activeImportJob.totalCount == 0
+                                ? "Discovering playlist tracks..."
+                                : "Finding videos (\(activeImportJob.totalCount)+ discovered, no limit)...")
+                             : "Resolving via browser & caching (\(activeImportJob.processedCount) / \(activeImportJob.totalCount))...")
+                            .font(.subheadline.weight(.semibold))
+                        if activeImportJob.isDiscoveringPages && activeImportJob.totalCount == 0 {
+                            ProgressView()
+                                .progressViewStyle(.linear)
+                        } else {
+                            ProgressView(value: activeImportJob.progressFraction)
+                                .progressViewStyle(.linear)
+                        }
+                        HStack {
+                            Text("\(activeImportJob.completedCount) saved • \(activeImportJob.skippedCount) cached")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(activeImportJob.isPaused ? "Resume" : "Pause") {
+                                if activeImportJob.isPaused {
+                                    playlistImportManager.resumeJob(id: activeImportJob.id)
+                                } else {
+                                    playlistImportManager.pauseJob(id: activeImportJob.id)
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+            .listStyle(.insetGrouped)
+        } else {
+            ContentUnavailableView {
+                Label("Playlist Empty", systemImage: "music.note")
+            } description: {
+                Text("Add audio or video files from your library to this playlist.")
+            } actions: {
+                Button(action: onAddMedia) {
+                    Label("Add Media", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+
+                if hasNonEmptySnapshots {
+                    Button(action: onOpenTimeMachine) {
+                        Label("Restore from Time-Machine", systemImage: "clock.arrow.circlepath")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+    }
+}
+
+private struct PlaylistDetailActiveImportBannerSection: View {
+    @Environment(PlaylistImportManager.self) private var playlistImportManager
+    let playlistID: UUID
+
+    var body: some View {
+        if let activeImportJob = playlistImportManager.jobs.first(where: { $0.targetPlaylistID == playlistID && !$0.isFinished }) {
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(activeImportJob.isPaused
+                             ? "Paused: \(activeImportJob.processedCount) / \(activeImportJob.totalCount)"
+                             : (activeImportJob.isDiscoveringPages && activeImportJob.totalCount == 0
+                                ? "Discovering playlist tracks..."
+                                : "Caching in background: \(activeImportJob.processedCount) / \(activeImportJob.totalCount)"))
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Button(activeImportJob.isPaused ? "Resume" : "Pause") {
+                            if activeImportJob.isPaused {
+                                playlistImportManager.resumeJob(id: activeImportJob.id)
+                            } else {
+                                playlistImportManager.pauseJob(id: activeImportJob.id)
+                            }
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    if activeImportJob.isDiscoveringPages && activeImportJob.totalCount == 0 {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                    } else {
+                        ProgressView(value: activeImportJob.progressFraction)
+                            .progressViewStyle(.linear)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+}
+
 struct PlaylistDetailView: View {
     @Environment(MediaManager.self) private var mediaManager
     @Environment(PlaylistTimeMachineService.self) private var timeMachine
-    @Environment(PlaylistImportManager.self) private var playlistImportManager
     let playlistID: UUID
     @Binding var showPlayerSheet: Bool
     @Binding var quickLookTarget: QuickLookTarget?
 
-    @State private var showAddTracksSheet = false
-    @State private var showTimeMachineSheet = false
+    private enum DetailSheet: Identifiable {
+        case addTracks(Playlist)
+        case editInfo(MediaItem)
+        case timeMachine
+
+        var id: String {
+            switch self {
+            case .addTracks(let pl): return "add-\(pl.id.uuidString)"
+            case .editInfo(let item): return "edit-\(item.relativePath)"
+            case .timeMachine: return "time-machine"
+            }
+        }
+    }
+
+    @State private var activeSheet: DetailSheet?
     @State private var itemToRename: MediaItem?
-    @State private var editingInfoItem: MediaItem?
     @State private var renameText = ""
     @State private var showCoverPicker = false
     @State private var selectedCoverPhoto: PhotosPickerItem?
@@ -1092,92 +1340,18 @@ struct PlaylistDetailView: View {
         Group {
             if let playlist {
                 let tracks = mediaManager.items(in: playlist)
-                let activeImportJob = playlistImportManager.jobs.first(where: { $0.targetPlaylistID == playlist.id && !$0.isFinished })
                 let hasNonEmptySnapshots = timeMachine.snapshots(for: playlist.id).contains { !$0.tracks.isEmpty }
                 Group {
                     if tracks.isEmpty {
-                        if let activeImportJob {
-                            List {
-                                Section("Downloading Playlist in Background") {
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        Text(activeImportJob.isDiscoveringPages
-                                             ? "Finding videos (\(activeImportJob.totalCount)+ discovered, no limit)..."
-                                             : "Resolving via browser & caching (\(activeImportJob.processedCount) / \(activeImportJob.totalCount))...")
-                                            .font(.subheadline.weight(.semibold))
-                                        ProgressView(value: activeImportJob.progressFraction)
-                                            .progressViewStyle(.linear)
-                                        HStack {
-                                            Text("\(activeImportJob.completedCount) saved • \(activeImportJob.skippedCount) cached")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                            Spacer()
-                                            Button(activeImportJob.isPaused ? "Resume" : "Pause") {
-                                                if activeImportJob.isPaused {
-                                                    playlistImportManager.resumeJob(id: activeImportJob.id)
-                                                } else {
-                                                    playlistImportManager.pauseJob(id: activeImportJob.id)
-                                                }
-                                            }
-                                            .font(.caption.weight(.semibold))
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.small)
-                                        }
-                                    }
-                                    .padding(.vertical, 4)
-                                }
-                            }
-                            .listStyle(.insetGrouped)
-                        } else {
-                            ContentUnavailableView {
-                                Label("Playlist Empty", systemImage: "music.note")
-                            } description: {
-                                Text("Add audio or video files from your library to this playlist.")
-                            } actions: {
-                                Button {
-                                    showAddTracksSheet = true
-                                } label: {
-                                    Label("Add Media", systemImage: "plus")
-                                }
-                                .buttonStyle(.borderedProminent)
-
-                                if hasNonEmptySnapshots {
-                                    Button {
-                                        showTimeMachineSheet = true
-                                    } label: {
-                                        Label("Restore from Time-Machine", systemImage: "clock.arrow.circlepath")
-                                    }
-                                    .buttonStyle(.bordered)
-                                }
-                            }
-                        }
+                        PlaylistDetailEmptyImportStateView(
+                            playlistID: playlist.id,
+                            hasNonEmptySnapshots: hasNonEmptySnapshots,
+                            onAddMedia: { activeSheet = .addTracks(playlist) },
+                            onOpenTimeMachine: { activeSheet = .timeMachine }
+                        )
                     } else {
                         List {
-                            if let activeImportJob {
-                                Section {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        HStack {
-                                            Text(activeImportJob.isPaused
-                                                 ? "Paused: \(activeImportJob.processedCount) / \(activeImportJob.totalCount)"
-                                                 : "Caching in background: \(activeImportJob.processedCount) / \(activeImportJob.totalCount)")
-                                                .font(.caption.weight(.semibold))
-                                            Spacer()
-                                            Button(activeImportJob.isPaused ? "Resume" : "Pause") {
-                                                if activeImportJob.isPaused {
-                                                    playlistImportManager.resumeJob(id: activeImportJob.id)
-                                                } else {
-                                                    playlistImportManager.pauseJob(id: activeImportJob.id)
-                                                }
-                                            }
-                                            .font(.caption2.weight(.semibold))
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.mini)
-                                        }
-                                        ProgressView(value: activeImportJob.progressFraction)
-                                            .progressViewStyle(.linear)
-                                    }
-                                    .padding(.vertical, 2)
-                                }
-                            }
+                            PlaylistDetailActiveImportBannerSection(playlistID: playlist.id)
                             Section {
                                 HStack(spacing: 12) {
                                     Button {
@@ -1248,7 +1422,7 @@ struct PlaylistDetailView: View {
                                             itemToRename = item
                                         },
                                         onEditInfo: {
-                                            editingInfoItem = item
+                                            activeSheet = .editInfo(item)
                                         },
                                         onRemoveFromPlaylist: {
                                             mediaManager.remove(item, from: playlist)
@@ -1270,7 +1444,7 @@ struct PlaylistDetailView: View {
                 .toolbar {
                     ToolbarItemGroup(placement: .topBarTrailing) {
                         Button {
-                            showTimeMachineSheet = true
+                            activeSheet = .timeMachine
                         } label: {
                             Image(systemName: "clock.arrow.circlepath")
                         }
@@ -1283,7 +1457,7 @@ struct PlaylistDetailView: View {
                             EditButton()
                         }
                         Button {
-                            showAddTracksSheet = true
+                            activeSheet = .addTracks(playlist)
                         } label: {
                             Image(systemName: "plus")
                         }
@@ -1301,12 +1475,6 @@ struct PlaylistDetailView: View {
                             }
                         }
                     }
-                }
-                .sheet(isPresented: $showAddTracksSheet) {
-                    AddToPlaylistSheet(playlist: playlist)
-                }
-                .sheet(item: $editingInfoItem) { item in
-                    EditTrackInfoSheet(item: item)
                 }
                 .alert(
                     "Rename Media",
@@ -1349,14 +1517,57 @@ struct PlaylistDetailView: View {
                 }
             }
         }
-        .sheet(isPresented: $showTimeMachineSheet) {
-            PlaylistTimeMachineSheet(
-                initialPlaylistID: playlistID,
-                showPlayerSheet: $showPlayerSheet
-            )
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .addTracks(let targetPlaylist):
+                AddToPlaylistSheet(playlist: targetPlaylist)
+            case .editInfo(let item):
+                EditTrackInfoSheet(item: item)
+            case .timeMachine:
+                PlaylistTimeMachineSheet(
+                    initialPlaylistID: playlistID,
+                    showPlayerSheet: $showPlayerSheet
+                )
+            }
         }
         .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
-        .songMenuHost(showPlayerSheet: $showPlayerSheet)
+    }
+}
+
+private struct AddToPlaylistItemRow: View {
+    let item: MediaItem
+    let isIncluded: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 12) {
+                MediaArtworkView(
+                    item: item,
+                    cornerRadius: 8,
+                    iconSize: 16
+                )
+                .frame(width: 44, height: 44)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.displayTitle)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("\(item.fileExtension.uppercased()) • \(item.formattedFileSize)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Image(systemName: isIncluded ? "checkmark.circle.fill" : "plus.circle")
+                    .font(.title3)
+                    .foregroundStyle(isIncluded ? Color.green : Color.accentColor)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -1403,45 +1614,15 @@ private struct AddToPlaylistSheet: View {
                 } else {
                     List(filteredItems) { item in
                         let isIncluded = mediaManager.playlistContains(item, in: currentPlaylist)
-                        Button {
+                        AddToPlaylistItemRow(item: item, isIncluded: isIncluded) {
                             if isIncluded {
                                 mediaManager.remove(item, from: currentPlaylist)
                             } else {
                                 mediaManager.add(item, to: currentPlaylist)
                             }
-                        } label: {
-                            HStack(spacing: 12) {
-                                MediaArtworkView(
-                                    item: item,
-                                    image: mediaManager.thumbnails[item.relativePath],
-                                    cornerRadius: 8,
-                                    iconSize: 16
-                                )
-                                .frame(width: 44, height: 44)
-                                .onAppear {
-                                    mediaManager.ensureThumbnailLoaded(for: item)
-                                }
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.displayTitle)
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text("\(item.fileExtension.uppercased()) • \(item.formattedFileSize)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                Spacer()
-
-                                Image(systemName: isIncluded ? "checkmark.circle.fill" : "plus.circle")
-                                    .font(.title3)
-                                    .foregroundStyle(isIncluded ? Color.green : Color.accentColor)
-                            }
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                     }
+                    .scrollDismissesKeyboard(.interactively)
                 }
             }
             .searchable(text: $searchText, prompt: "Search library")
@@ -1451,9 +1632,7 @@ private struct AddToPlaylistSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     if !unaddedFilteredItems.isEmpty {
                         Button("Add All (\(unaddedFilteredItems.count))") {
-                            for item in unaddedFilteredItems {
-                                mediaManager.add(item, to: currentPlaylist)
-                            }
+                            mediaManager.add(unaddedFilteredItems, to: currentPlaylist)
                         }
                     }
                 }
@@ -1472,15 +1651,13 @@ private struct PlaylistsRoutingModifier: ViewModifier {
     @Environment(GroupPlaylistService.self) private var groupService
     @Environment(PartyQueueService.self) private var partyService
     @Environment(PlaylistTimeMachineService.self) private var timeMachine
-    @Environment(PlaylistImportManager.self) private var playlistImportManager
 
     @Binding var showPlayerSheet: Bool
     @Binding var quickLookTarget: QuickLookTarget?
     @Binding var createdPlaylistID: UUID?
     @Binding var selectedGroupID: UUID?
     @Binding var selectedPartyID: UUID?
-    @Binding var showTimeMachineSheet: Bool
-    @Binding var timeMachineTargetPlaylistID: UUID?
+    @Binding var activeSheet: PlaylistsActiveSheet?
     @Binding var showCoverPicker: Bool
     @Binding var coverTargetPlaylist: Playlist?
     @Binding var selectedCoverPhoto: PhotosPickerItem?
@@ -1506,6 +1683,9 @@ private struct PlaylistsRoutingModifier: ViewModifier {
                     showPlayerSheet: $showPlayerSheet
                 )
             }
+            .onReceive(NotificationCenter.default.publisher(for: .dismissPresentedSheetsForDeepLink)) { _ in
+                activeSheet = nil
+            }
             .onAppear {
                 if let pending = groupService.pendingOpenGroupID {
                     groupService.pendingOpenGroupID = nil
@@ -1519,8 +1699,7 @@ private struct PlaylistsRoutingModifier: ViewModifier {
                 }
                 if timeMachine.pendingOpenGlobalSheet {
                     timeMachine.pendingOpenGlobalSheet = false
-                    timeMachineTargetPlaylistID = nil
-                    showTimeMachineSheet = true
+                    activeSheet = .timeMachine(nil)
                 }
             }
             .onChange(of: groupService.pendingOpenGroupID) { _, pending in
@@ -1540,8 +1719,7 @@ private struct PlaylistsRoutingModifier: ViewModifier {
             .onChange(of: timeMachine.pendingOpenGlobalSheet) { _, openSheet in
                 if openSheet {
                     timeMachine.pendingOpenGlobalSheet = false
-                    timeMachineTargetPlaylistID = nil
-                    showTimeMachineSheet = true
+                    activeSheet = .timeMachine(nil)
                 }
             }
             .photosPicker(isPresented: $showCoverPicker, selection: $selectedCoverPhoto, matching: .images)
@@ -1569,14 +1747,7 @@ private struct PlaylistsSheetsAndAlertsModifier: ViewModifier {
     @Environment(MediaManager.self) private var mediaManager
 
     @Binding var showPlayerSheet: Bool
-    @Binding var searchEditingInfoItem: MediaItem?
-    @Binding var showImportURLSheet: Bool
-    @Binding var showCreateGroupSheet: Bool
-    @Binding var showJoinGroupSheet: Bool
-    @Binding var showCreatePartySheet: Bool
-    @Binding var showJoinPartySheet: Bool
-    @Binding var showTimeMachineSheet: Bool
-    @Binding var timeMachineTargetPlaylistID: UUID?
+    @Binding var activeSheet: PlaylistsActiveSheet?
     @Binding var createdPlaylistID: UUID?
     @Binding var selectedGroupID: UUID?
     @Binding var selectedPartyID: UUID?
@@ -1589,40 +1760,39 @@ private struct PlaylistsSheetsAndAlertsModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .sheet(item: $searchEditingInfoItem) { item in
-                EditTrackInfoSheet(item: item)
-            }
-            .sheet(isPresented: $showImportURLSheet) {
-                ImportPlaylistSheetView { importedID in
-                    createdPlaylistID = importedID
-                }
-            }
-            .sheet(isPresented: $showCreateGroupSheet) {
-                CreateGroupPlaylistSheet { newGroupID in
-                    selectedGroupID = newGroupID
-                }
-            }
-            .sheet(isPresented: $showJoinGroupSheet) {
-                JoinGroupPlaylistSheet { joinedID in
-                    selectedGroupID = joinedID
-                }
-            }
-            .sheet(isPresented: $showCreatePartySheet) {
-                CreatePartyQueueSheet { newPartyID in
-                    selectedPartyID = newPartyID
-                }
-            }
-            .sheet(isPresented: $showJoinPartySheet) {
-                JoinPartyQueueSheet { joinedPartyID in
-                    selectedPartyID = joinedPartyID
-                }
-            }
-            .sheet(isPresented: $showTimeMachineSheet) {
-                PlaylistTimeMachineSheet(
-                    initialPlaylistID: timeMachineTargetPlaylistID,
-                    showPlayerSheet: $showPlayerSheet
-                ) { restoredPlaylistID in
-                    createdPlaylistID = restoredPlaylistID
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .editSearchItem(let item):
+                    EditTrackInfoSheet(item: item)
+                case .importURL:
+                    ImportPlaylistSheetView { importedID in
+                        createdPlaylistID = importedID
+                    }
+                case .importIssues(let jobID):
+                    ImportIssuesView(jobID: jobID)
+                case .createGroup:
+                    CreateGroupPlaylistSheet { newGroupID in
+                        selectedGroupID = newGroupID
+                    }
+                case .joinGroup:
+                    JoinGroupPlaylistSheet { joinedID in
+                        selectedGroupID = joinedID
+                    }
+                case .createParty:
+                    CreatePartyQueueSheet { newPartyID in
+                        selectedPartyID = newPartyID
+                    }
+                case .joinParty:
+                    JoinPartyQueueSheet { joinedPartyID in
+                        selectedPartyID = joinedPartyID
+                    }
+                case .timeMachine(let targetPlaylistID):
+                    PlaylistTimeMachineSheet(
+                        initialPlaylistID: targetPlaylistID,
+                        showPlayerSheet: $showPlayerSheet
+                    ) { restoredPlaylistID in
+                        createdPlaylistID = restoredPlaylistID
+                    }
                 }
             }
             .alert("New Playlist", isPresented: $showCreateAlert) {

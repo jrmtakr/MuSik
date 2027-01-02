@@ -751,22 +751,461 @@ enum LookupOtherResultsService {
         )
     }
 
+    @MainActor private static var cachedItemsByNormTitle: [String: [MediaItem]] = [:]
+    @MainActor private static var cachedTitleIndexRevision: Int = -1
+    @MainActor private static var cachedTitleIndexCount: Int = -1
+
+    @MainActor
+    private static func itemsMatchingNormalizedTitle(_ titleKey: String, mediaManager: MediaManager) -> [MediaItem] {
+        let revision = mediaManager.libraryRevision
+        let count = mediaManager.items.count
+        if cachedTitleIndexRevision != revision || cachedTitleIndexCount != count {
+            var map: [String: [MediaItem]] = [:]
+            map.reserveCapacity(count)
+            for item in mediaManager.items {
+                let key = ArtistDatabase.normalizeLookupKey(item.displayTitle)
+                if !key.isEmpty {
+                    map[key, default: []].append(item)
+                }
+            }
+            cachedItemsByNormTitle = map
+            cachedTitleIndexRevision = revision
+            cachedTitleIndexCount = count
+        }
+        return cachedItemsByNormTitle[titleKey] ?? []
+    }
+
     /// The saved copy of this exact upload, if there is one.
     @MainActor
     static func savedCopy(of upload: LookupOtherUpload) -> MediaItem? {
         let mediaManager = MediaManager.shared
         if let videoID = upload.youTubeVideoID {
-            return mediaManager.existingMediaItem(forVideoID: videoID)
+            if let existing = mediaManager.existingMediaItem(forVideoID: videoID),
+               mediaManager.isPlayableCachedMediaItem(existing) {
+                return existing
+            }
+            return nil
         }
         let labels = upload.trackLabels
         let titleKey = ArtistDatabase.normalizeLookupKey(labels.title)
         guard !titleKey.isEmpty, let expected = upload.durationSeconds else { return nil }
-        return mediaManager.items.first { item in
+        let candidates = itemsMatchingNormalizedTitle(titleKey, mediaManager: mediaManager)
+        return candidates.first { item in
             guard let duration = item.durationSeconds, abs(duration - expected) <= 3 else { return false }
             let artist = item.artist ?? ""
-            return ArtistDatabase.normalizeLookupKey(item.displayTitle) == titleKey
-                && (artist.isEmpty || ArtistDatabase.areArtistsCompatible(artist, labels.artist))
+            return (artist.isEmpty || ArtistDatabase.areArtistsCompatible(artist, labels.artist))
                 && mediaManager.isPlayableCachedMediaItem(item)
         }
+    }
+}
+
+// MARK: - Off-Main-Thread Local Library Matching
+
+struct LocalTrackIndexEntry: Sendable {
+    let relativePath: String
+    let displayTitle: String
+    let name: String
+    let artist: String?
+    let durationSeconds: Double?
+    let sourceVideoID: String?
+}
+
+struct CatalogTrackMatchQuery: Sendable {
+    let id: String
+    let title: String
+    let artist: String?
+    let expectedDuration: Double?
+    let videoID: String?
+    let excluding: Set<String>
+
+    init(
+        id: String,
+        title: String,
+        artist: String?,
+        expectedDuration: Double? = nil,
+        videoID: String? = nil,
+        excluding: Set<String> = []
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.expectedDuration = expectedDuration
+        self.videoID = videoID
+        self.excluding = excluding
+    }
+}
+
+struct LookupUploadLabels: Sendable, Hashable {
+    let title: String
+    let artist: String
+}
+
+struct LookupDerivedMatchBatch: Sendable {
+    let songCandidatePathsByID: [String: [String]]
+    let otherCandidatePathsByID: [String: [String]]
+    let otherLabelsByID: [String: LookupUploadLabels]
+    let savedCandidatePaths: [String]
+    let savedMatchesOfficialPaths: Set<String>
+    let savedSharesOfficialPaths: Set<String>
+    let isOtherQueryVersionSearch: Bool
+}
+
+/// Performs all catalog-to-local-library regex and normalization matching off the main thread,
+/// caching the normalized library index per `libraryRevision` so scrolling stays at 60-120 FPS.
+actor LocalLibraryMatchEngine {
+    static let shared = LocalLibraryMatchEngine()
+
+    private struct BuiltIndex {
+        let revision: Int
+        let entries: [LocalTrackIndexEntry]
+        let entryIndexByPath: [String: Int]
+        let indicesByCoreTitle: [String: [Int]]
+        let indicesByNormDisplayTitle: [String: [Int]]
+        let indicesByVideoID: [String: [Int]]
+    }
+
+    private var cachedIndex: BuiltIndex?
+
+    @MainActor
+    static func snapshotLibrary(from mediaManager: MediaManager) -> (
+        revision: Int,
+        entries: [LocalTrackIndexEntry],
+        itemsByPath: [String: MediaItem]
+    ) {
+        let items = mediaManager.items
+        let meta = mediaManager.customMetadataByPath
+        var entries: [LocalTrackIndexEntry] = []
+        entries.reserveCapacity(items.count)
+        var itemsByPath: [String: MediaItem] = [:]
+        itemsByPath.reserveCapacity(items.count)
+        for item in items {
+            itemsByPath[item.relativePath] = item
+            entries.append(LocalTrackIndexEntry(
+                relativePath: item.relativePath,
+                displayTitle: item.displayTitle,
+                name: item.name,
+                artist: item.artist,
+                durationSeconds: item.durationSeconds,
+                sourceVideoID: meta[item.relativePath]?.sourceVideoID
+            ))
+        }
+        return (mediaManager.libraryRevision, entries, itemsByPath)
+    }
+
+    @MainActor
+    static func resolvePlayableMatches(
+        candidatePathsByID: [String: [String]],
+        itemsByPath: [String: MediaItem],
+        mediaManager: MediaManager
+    ) -> [String: MediaItem] {
+        var resolved: [String: MediaItem] = [:]
+        resolved.reserveCapacity(candidatePathsByID.count)
+        for (id, paths) in candidatePathsByID {
+            for path in paths {
+                if let item = itemsByPath[path], mediaManager.isPlayableCachedMediaItem(item) {
+                    resolved[id] = item
+                    break
+                }
+            }
+        }
+        return resolved
+    }
+
+    private func buildOrReuseIndex(revision: Int, entries: [LocalTrackIndexEntry]) -> BuiltIndex {
+        if let cachedIndex, cachedIndex.revision == revision, cachedIndex.entries.count == entries.count {
+            return cachedIndex
+        }
+        var entryIndexByPath: [String: Int] = [:]
+        entryIndexByPath.reserveCapacity(entries.count)
+        var byCoreTitle: [String: [Int]] = [:]
+        var byNormDisplayTitle: [String: [Int]] = [:]
+        var byVideoID: [String: [Int]] = [:]
+
+        for (idx, entry) in entries.enumerated() {
+            entryIndexByPath[entry.relativePath] = idx
+            if let vid = entry.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+                byVideoID[vid, default: []].append(idx)
+            }
+            let normDisplay = ArtistDatabase.normalizeLookupKey(entry.displayTitle)
+            if !normDisplay.isEmpty {
+                byNormDisplayTitle[normDisplay, default: []].append(idx)
+            }
+
+            var coreKeys = Set<String>()
+            let titleCore = ArtistDatabase.normalizedMatchCoreTitle(entry.displayTitle)
+            if !titleCore.isEmpty { coreKeys.insert(titleCore) }
+            let fileCore = ArtistDatabase.normalizedMatchCoreTitle(entry.name)
+            if !fileCore.isEmpty { coreKeys.insert(fileCore) }
+
+            let cleanArtist = entry.artist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let parsed = ArtistDatabase.sanitizeLocalFileTrackDetails(
+                rawTitle: entry.name,
+                rawArtistTag: cleanArtist.isEmpty ? nil : cleanArtist,
+                fileName: entry.name
+            )
+            let parsedCore = ArtistDatabase.normalizedMatchCoreTitle(parsed.title)
+            if !parsedCore.isEmpty { coreKeys.insert(parsedCore) }
+
+            for key in coreKeys {
+                byCoreTitle[key, default: []].append(idx)
+            }
+        }
+
+        let built = BuiltIndex(
+            revision: revision,
+            entries: entries,
+            entryIndexByPath: entryIndexByPath,
+            indicesByCoreTitle: byCoreTitle,
+            indicesByNormDisplayTitle: byNormDisplayTitle,
+            indicesByVideoID: byVideoID
+        )
+        cachedIndex = built
+        return built
+    }
+
+    private func candidatePaths(
+        for query: CatalogTrackMatchQuery,
+        in index: BuiltIndex
+    ) -> [String] {
+        var paths: [String] = []
+        var seen = Set<String>()
+
+        if let vid = query.videoID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !vid.isEmpty,
+           let indices = index.indicesByVideoID[vid] {
+            for idx in indices {
+                let path = index.entries[idx].relativePath
+                if !query.excluding.contains(path), seen.insert(path).inserted {
+                    paths.append(path)
+                }
+            }
+        }
+
+        let cleanTitle = query.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return paths }
+        let wantedCore = ArtistDatabase.normalizedMatchCoreTitle(cleanTitle)
+        guard !wantedCore.isEmpty, let candidateIndices = index.indicesByCoreTitle[wantedCore] else {
+            return paths
+        }
+
+        let expected = TrendingArtistsService.trustworthyExpectedTrackDuration(query.expectedDuration)
+        for idx in candidateIndices {
+            let entry = index.entries[idx]
+            guard !query.excluding.contains(entry.relativePath), !seen.contains(entry.relativePath) else {
+                continue
+            }
+            guard ArtistDatabase.matchesOfflineCatalogTrack(
+                itemTitle: entry.displayTitle,
+                itemArtist: entry.artist,
+                itemFileName: entry.name,
+                targetTitle: cleanTitle,
+                targetArtist: query.artist
+            ) else {
+                continue
+            }
+            if !matchesDuration(localDuration: entry.durationSeconds, expected: expected) {
+                continue
+            }
+            if seen.insert(entry.relativePath).inserted {
+                paths.append(entry.relativePath)
+            }
+        }
+        return paths
+    }
+
+    private func candidatePaths(
+        for upload: LookupOtherUpload,
+        labels: (title: String, artist: String),
+        in index: BuiltIndex
+    ) -> [String] {
+        if let videoID = upload.youTubeVideoID, !videoID.isEmpty {
+            return (index.indicesByVideoID[videoID] ?? []).map { index.entries[$0].relativePath }
+        }
+        let titleKey = ArtistDatabase.normalizeLookupKey(labels.title)
+        guard !titleKey.isEmpty, let expected = upload.durationSeconds,
+              let candidateIndices = index.indicesByNormDisplayTitle[titleKey] else {
+            return []
+        }
+        var paths: [String] = []
+        for idx in candidateIndices {
+            let entry = index.entries[idx]
+            guard let duration = entry.durationSeconds, abs(duration - expected) <= 3 else { continue }
+            let artist = entry.artist ?? ""
+            if artist.isEmpty || ArtistDatabase.areArtistsCompatible(artist, labels.artist) {
+                paths.append(entry.relativePath)
+            }
+        }
+        return paths
+    }
+
+    private func matchesDuration(localDuration: Double?, expected: Double?) -> Bool {
+        guard let expected, expected > 45.0,
+              let localDur = localDuration, localDur > 0 else {
+            return true
+        }
+        if expected >= 60.0 && localDur <= 35.0 { return false }
+        if expected < 420.0 && localDur < expected * 0.65 { return false }
+        if localDur > expected * 1.50 && (localDur - expected) > 25.0 { return false }
+        return true
+    }
+
+    private func matchesSingleEntry(
+        _ entry: LocalTrackIndexEntry,
+        officialSong: LookupSongMatch,
+        excludedPaths: Set<String>
+    ) -> Bool {
+        if let upload = officialSong.exactUpload {
+            if let vid = upload.youTubeVideoID, !vid.isEmpty {
+                return entry.sourceVideoID?.trimmingCharacters(in: .whitespacesAndNewlines) == vid
+            }
+            let labels = upload.trackLabels
+            let titleKey = ArtistDatabase.normalizeLookupKey(labels.title)
+            guard !titleKey.isEmpty, let expected = upload.durationSeconds,
+                  let duration = entry.durationSeconds, abs(duration - expected) <= 3 else {
+                return false
+            }
+            let artist = entry.artist ?? ""
+            return ArtistDatabase.normalizeLookupKey(entry.displayTitle) == titleKey
+                && (artist.isEmpty || ArtistDatabase.areArtistsCompatible(artist, labels.artist))
+        }
+
+        guard !excludedPaths.contains(entry.relativePath) else { return false }
+        let cleanTitle = officialSong.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return false }
+        guard ArtistDatabase.matchesOfflineCatalogTrack(
+            itemTitle: entry.displayTitle,
+            itemArtist: entry.artist,
+            itemFileName: entry.name,
+            targetTitle: cleanTitle,
+            targetArtist: officialSong.artistName
+        ) else {
+            return false
+        }
+        let expected = TrendingArtistsService.trustworthyExpectedTrackDuration(officialSong.durationSeconds)
+        return matchesDuration(localDuration: entry.durationSeconds, expected: expected)
+    }
+
+    func matchCatalogQueries(
+        _ queries: [CatalogTrackMatchQuery],
+        revision: Int,
+        entries: [LocalTrackIndexEntry]
+    ) -> [String: [String]] {
+        guard !queries.isEmpty, !entries.isEmpty else { return [:] }
+        let index = buildOrReuseIndex(revision: revision, entries: entries)
+        var result: [String: [String]] = [:]
+        result.reserveCapacity(queries.count)
+        for query in queries {
+            if Task.isCancelled { return [:] }
+            let paths = candidatePaths(for: query, in: index)
+            if !paths.isEmpty {
+                result[query.id] = paths
+            }
+        }
+        return result
+    }
+
+    func computeLookupBatch(
+        officialSongs: [LookupSongMatch],
+        genreTracks: [LookupSongMatch],
+        otherSections: [LookupOtherSection],
+        savedMatches: [LookupSavedSongs.Match],
+        otherSavedVersions: [String: Set<String>],
+        otherQuery: String?,
+        resultsIsEmpty: Bool,
+        revision: Int,
+        entries: [LocalTrackIndexEntry]
+    ) -> LookupDerivedMatchBatch {
+        let index = buildOrReuseIndex(revision: revision, entries: entries)
+
+        var songCandidatePathsByID: [String: [String]] = [:]
+        for song in officialSongs {
+            if Task.isCancelled { break }
+            let excluded = otherSavedVersions[song.id] ?? []
+            var paths: [String] = []
+            var seen = Set<String>()
+            if let upload = song.exactUpload {
+                for p in candidatePaths(for: upload, labels: upload.trackLabels, in: index) {
+                    if seen.insert(p).inserted { paths.append(p) }
+                }
+            }
+            let query = CatalogTrackMatchQuery(
+                id: song.id,
+                title: song.title,
+                artist: song.artistName,
+                expectedDuration: song.durationSeconds,
+                videoID: nil,
+                excluding: excluded
+            )
+            for p in candidatePaths(for: query, in: index) {
+                if seen.insert(p).inserted { paths.append(p) }
+            }
+            if !paths.isEmpty {
+                songCandidatePathsByID[song.id] = paths
+            }
+        }
+
+        for song in genreTracks.prefix(20) {
+            if Task.isCancelled { break }
+            guard songCandidatePathsByID[song.id] == nil else { continue }
+            let query = CatalogTrackMatchQuery(
+                id: song.id,
+                title: song.title,
+                artist: song.artistName,
+                expectedDuration: song.durationSeconds
+            )
+            let paths = candidatePaths(for: query, in: index)
+            if !paths.isEmpty {
+                songCandidatePathsByID[song.id] = paths
+            }
+        }
+
+        var otherLabelsByID: [String: LookupUploadLabels] = [:]
+        var otherCandidatePathsByID: [String: [String]] = [:]
+        for section in otherSections {
+            for upload in section.uploads {
+                if Task.isCancelled { break }
+                let labels = upload.trackLabels
+                otherLabelsByID[upload.id] = LookupUploadLabels(title: labels.title, artist: labels.artist)
+                let paths = candidatePaths(for: upload, labels: labels, in: index)
+                if !paths.isEmpty {
+                    otherCandidatePathsByID[upload.id] = paths
+                }
+            }
+        }
+
+        var savedCandidatePaths: [String] = []
+        var savedMatchesOfficialPaths = Set<String>()
+        var savedSharesOfficialPaths = Set<String>()
+        if !savedMatches.isEmpty, genreTracks.isEmpty {
+            let filteredPaths = savedMatches.filter { $0.isNamedByTitle || resultsIsEmpty }.map(\.path)
+            for path in filteredPaths {
+                if Task.isCancelled { break }
+                guard let idx = index.entryIndexByPath[path] else { continue }
+                let entry = index.entries[idx]
+                savedCandidatePaths.append(path)
+                if officialSongs.contains(where: {
+                    matchesSingleEntry(entry, officialSong: $0, excludedPaths: otherSavedVersions[$0.id] ?? [])
+                }) {
+                    savedMatchesOfficialPaths.insert(path)
+                }
+                if officialSongs.contains(where: {
+                    LookupSavedSongs.sharesName(savedTitle: entry.displayTitle, savedArtist: entry.artist, with: $0)
+                }) {
+                    savedSharesOfficialPaths.insert(path)
+                }
+            }
+        }
+
+        let isVersion = otherQuery.map { LookupOtherResultsService.isVersionSearch($0) } ?? false
+
+        return LookupDerivedMatchBatch(
+            songCandidatePathsByID: songCandidatePathsByID,
+            otherCandidatePathsByID: otherCandidatePathsByID,
+            otherLabelsByID: otherLabelsByID,
+            savedCandidatePaths: savedCandidatePaths,
+            savedMatchesOfficialPaths: savedMatchesOfficialPaths,
+            savedSharesOfficialPaths: savedSharesOfficialPaths,
+            isOtherQueryVersionSearch: isVersion
+        )
     }
 }

@@ -31,16 +31,33 @@ struct PartyQueueDetailView: View {
     private var isHost: Bool { partyService.isHost(of: partyID) }
     private var canControl: Bool { partyService.canControlPlayback(in: partyID) }
     private var friends: Int { partyService.reachedFriends(in: partyID) }
+    private var isViewingInactiveJam: Bool {
+        partyService.activePartyID != nil && partyService.activePartyID != partyID
+    }
     /// A guest who was in before but reaches nobody now.
-    private var isCutOff: Bool { !isHost && friends == 0 }
+    private var isCutOff: Bool { !isHost && !isViewingInactiveJam && friends == 0 }
+    private var endedDescription: String {
+        if party?.kickedSenderIDs?.contains(partyService.localSenderID) == true {
+            return "You were removed from this Jam by the host."
+        }
+        return "The host ended this Jam session."
+    }
 
     var body: some View {
         Group {
             if let party, party.isEnded != true {
                 if partyService.isStillJoining(party) || isInlineComposerPresented {
-                    JamConnectView(party: party, isComposerPresented: $isInlineComposerPresented)
-                        .navigationTitle("Join \(party.name)")
-                        .toolbar { ToolbarItem(placement: .topBarTrailing) { menu(party) } }
+                    VStack(spacing: 0) {
+                        if isViewingInactiveJam {
+                            switchToJamRow(party)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 12)
+                        }
+                        JamConnectView(party: party, isComposerPresented: $isInlineComposerPresented)
+                    }
+                    .background(Color(.systemGroupedBackground))
+                    .navigationTitle("Join \(party.name)")
+                    .toolbar { ToolbarItem(placement: .topBarTrailing) { menu(party) } }
                 } else {
                     jam(party)
                 }
@@ -48,7 +65,7 @@ struct PartyQueueDetailView: View {
                 ContentUnavailableView(
                     "Jam Ended",
                     systemImage: "dot.radiowaves.left.and.right",
-                    description: Text(partyService.lastSyncError ?? "The host ended this Jam session.")
+                    description: Text(endedDescription)
                 )
             }
         }
@@ -143,7 +160,11 @@ struct PartyQueueDetailView: View {
 
         return List {
             Group {
-                if isCutOff { reconnectRow }
+                if isViewingInactiveJam {
+                    switchToJamRow(party)
+                } else if isCutOff {
+                    reconnectRow
+                }
                 playerSection(party, art: art)
                     .onGeometryChange(for: Bool.self) { $0.frame(in: .global).maxY > 220 } action: { isPlayerVisible = $0 }
                     .onDisappear { isPlayerVisible = false }
@@ -177,7 +198,7 @@ struct PartyQueueDetailView: View {
                         .lineLimit(1)
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(isCutOff ? Color.orange : .green)
+                            .fill(isViewingInactiveJam ? Color.secondary : (isCutOff ? Color.orange : .green))
                             .frame(width: 7, height: 7)
                         Text(statusText)
                     }
@@ -191,6 +212,7 @@ struct PartyQueueDetailView: View {
     }
 
     private var statusText: String {
+        if isViewingInactiveJam { return "Another Jam is active" }
         if isCutOff { return "Reconnecting..." }
         if friends == 0 { return "Live, just you so far" }
         return "Live with \(friends) \(friends == 1 ? "friend" : "friends")"
@@ -200,12 +222,16 @@ struct PartyQueueDetailView: View {
     private func backdrop(entry: PartyQueueEntry?, art: MediaItem?) -> some View {
         GeometryReader { proxy in
             if entry != nil {
-                JamArtwork(entry: entry, item: art, cornerRadius: 0)
-                    .frame(width: proxy.size.width, height: proxy.size.width)
-                    .scaleEffect(1.5)
-                    .blur(radius: 50)
-                    .opacity(isPlayerVisible ? 0.5 : 0.12)
-                    .mask { LinearGradient(colors: [.black, .black, .clear], startPoint: .top, endPoint: .bottom) }
+                ZStack {
+                    JamArtwork(entry: entry, item: art, cornerRadius: 0)
+                        .frame(width: proxy.size.width, height: proxy.size.width)
+                        .scaleEffect(1.5)
+                        .blur(radius: 50)
+                        .opacity(isPlayerVisible ? 0.5 : 0.12)
+                    Color(.systemBackground)
+                        .opacity(0.45)
+                }
+                .mask { LinearGradient(colors: [.black, .black, .clear], startPoint: .top, endPoint: .bottom) }
             }
         }
         .ignoresSafeArea()
@@ -237,12 +263,13 @@ struct PartyQueueDetailView: View {
 
     @ViewBuilder
     private func playerSection(_ party: PartyQueueSession, art: MediaItem?) -> some View {
+        let canOpenJamPlayer = mediaManager.isPlayingJam && mediaManager.currentItem != nil
         if hasSong(party) {
             VStack(spacing: 14) {
                 Button {
-                    if mediaManager.currentItem != nil { showPlayerSheet = true }
+                    if canOpenJamPlayer { showPlayerSheet = true }
                 } label: {
-                    JamArtwork(entry: party.nowPlayingEntry, item: art, cornerRadius: 18)
+                    JamArtwork(entry: party.nowPlayingEntry, item: art, cornerRadius: 18, targetSize: CGSize(width: 300, height: 300))
                         .frame(maxWidth: 272)
                         .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
                         .overlay {
@@ -251,6 +278,7 @@ struct PartyQueueDetailView: View {
                             }
                         }
                 }
+                .disabled(!canOpenJamPlayer)
                 .accessibilityLabel("Open the full player")
 
                 HStack(alignment: .center, spacing: 12) {
@@ -362,7 +390,8 @@ struct PartyQueueDetailView: View {
     }
 
     private func miniBar(_ party: PartyQueueSession, art: MediaItem?) -> some View {
-        JamMiniBar(
+        let canOpenJamPlayer = mediaManager.isPlayingJam && mediaManager.currentItem != nil
+        return JamMiniBar(
             entry: party.nowPlayingEntry,
             item: art,
             state: party.livePlayback,
@@ -374,11 +403,32 @@ struct PartyQueueDetailView: View {
             canSkip: !party.upNext.isEmpty,
             onTogglePlay: { Task { await partyService.toggleJamPlayPause(in: party.id, downloader: downloader) } },
             onSkip: { advance(party) },
-            onAdd: { showAddMusic = true }
+            onAdd: { showAddMusic = true },
+            onTap: canOpenJamPlayer ? { showPlayerSheet = true } : nil
         )
     }
 
     // MARK: - Sections
+
+    private func switchToJamRow(_ party: PartyQueueSession) -> some View {
+        HStack(spacing: 10) {
+            Text("Another Jam is currently active on this phone.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Button {
+                partyService.switchActiveParty(to: party.id)
+            } label: {
+                Text("Switch to this Jam")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(JamStyle.onGreen)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.green)
+        }
+        .padding(12)
+        .background(Color.green.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
 
     private var reconnectRow: some View {
         HStack(spacing: 10) {
@@ -480,7 +530,12 @@ struct PartyQueueDetailView: View {
 
         return HStack(spacing: 12) {
             Button {
-                if canControl { play(entry, in: party) }
+                if canControl {
+                    play(entry, in: party)
+                } else {
+                    AppHaptics.light()
+                    mediaManager.statusMessage = "Only the host can pick what plays right now"
+                }
             } label: {
                 HStack(spacing: 12) {
                     JamArtwork(entry: entry, item: localMatch)
@@ -518,9 +573,11 @@ struct PartyQueueDetailView: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Added by \(entry.queuedBy)")
                 }
+                .opacity(canControl ? 1 : 0.72)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityHint(canControl ? "Plays this song in the Jam" : "Only the host can pick what plays right now")
 
             SongEntryMenuButton(
                 title: entry.title,
@@ -597,7 +654,9 @@ struct PartyQueueDetailView: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                Button("Add again") { partyService.requeueHistoryEntry(old, in: party.id) }
+                Button("Add again") {
+                    addThenStart { partyService.requeueHistoryEntry(old, in: party.id) }
+                }
                     .font(.caption.weight(.semibold))
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -625,10 +684,12 @@ struct PartyQueueDetailView: View {
                 Toggle("Save Jam Songs Offline", isOn: $partyService.autoSavePartyTracks)
             }
             Section {
-                Button {
-                    renameText = party.name
-                    showRenameAlert = true
-                } label: { Label("Rename Jam", systemImage: "pencil") }
+                if isHost {
+                    Button {
+                        renameText = party.name
+                        showRenameAlert = true
+                    } label: { Label("Rename Jam", systemImage: "pencil") }
+                }
                 Button {
                     nicknameInput = groupService.userDisplayName
                     showEditNicknameAlert = true
@@ -644,6 +705,35 @@ struct PartyQueueDetailView: View {
     }
 
     // MARK: - Actions
+
+    private var existingQueueSignatures: Set<String> {
+        guard let party else { return [] }
+        let entries = [party.nowPlayingEntry].compactMap { $0 } + party.upNext
+        var signatures: Set<String> = []
+        for entry in entries {
+            let sig = Self.normalizedQueueSignature(title: entry.title, artist: entry.artist)
+            if !sig.isEmpty {
+                signatures.insert(sig)
+            }
+            if let vid = entry.youtubeVideoID?.trimmingCharacters(in: .whitespacesAndNewlines), !vid.isEmpty {
+                signatures.insert(vid)
+            }
+        }
+        return signatures
+    }
+
+    private static func normalizedQueueSignature(title: String, artist: String) -> String {
+        func clean(_ raw: String) -> String {
+            raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                .split(whereSeparator: \.isWhitespace)
+                .joined(separator: " ")
+        }
+        let cleanTitle = clean(title)
+        guard !cleanTitle.isEmpty else { return "" }
+        let cleanArtist = clean(artist)
+        return "\(cleanTitle)|\(cleanArtist)"
+    }
 
     private var addMusicSheet: some View {
         CollaborativeAddSongsSheet(
@@ -664,7 +754,8 @@ struct PartyQueueDetailView: View {
                     )
                 }
             },
-            jamStyle: true
+            jamStyle: true,
+            existingSignatures: existingQueueSignatures
         )
         .tint(.green)
     }

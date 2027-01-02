@@ -91,7 +91,10 @@ struct JoinPartyQueueSheet: View {
                             Button {
                                 isJoining = true
                                 Task {
-                                    let joined = await partyService.joinParty(input: nearby.code)
+                                    let joined = await partyService.joinParty(
+                                        input: nearby.link ?? nearby.code,
+                                        opensScreen: false
+                                    )
                                     isJoining = false
                                     if let joined {
                                         dismiss()
@@ -121,7 +124,7 @@ struct JoinPartyQueueSheet: View {
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 5)
                                         .background(Color.green, in: Capsule())
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(JamStyle.onGreen)
                                 }
                             }
                             .disabled(isJoining)
@@ -188,7 +191,7 @@ struct JoinPartyQueueSheet: View {
                     Button {
                         isJoining = true
                         Task {
-                            let joined = await partyService.joinParty(input: inviteInput)
+                            let joined = await partyService.joinParty(input: inviteInput, opensScreen: false)
                             isJoining = false
                             if let joined {
                                 dismiss()
@@ -221,7 +224,13 @@ struct JoinPartyQueueSheet: View {
                 }
             }
             .onAppear {
+                partyService.lastSyncError = nil
                 partyService.startBonjourDiscovery()
+            }
+            .onChange(of: inviteInput) { _, _ in
+                if partyService.lastSyncError != nil {
+                    partyService.lastSyncError = nil
+                }
             }
             .onDisappear {
                 partyService.stopBonjourDiscovery()
@@ -232,7 +241,7 @@ struct JoinPartyQueueSheet: View {
                 inviteInput = scanned
                 isJoining = true
                 Task {
-                    let joined = await partyService.joinParty(input: scanned)
+                    let joined = await partyService.joinParty(input: scanned, opensScreen: false)
                     isJoining = false
                     if let joined {
                         dismiss()
@@ -255,13 +264,24 @@ struct JamSessionSheet: View {
 
     @Binding var showPlayerSheet: Bool
 
-    @State private var showJoinSheet = false
-    @State private var showCreateSheet = false
+    private enum ActiveSheet: Identifiable {
+        case create
+        case join
+        var id: Int { hashValue }
+    }
+
+    @State private var activeSheet: ActiveSheet?
+    @State private var isJoining = false
 
     var body: some View {
         NavigationStack {
             if let active = partyService.activeJamSession ?? partyService.parties.first(where: { $0.isEnded != true }) {
                 PartyQueueDetailView(partyID: active.id, showPlayerSheet: $showPlayerSheet)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { dismiss() }
+                        }
+                    }
             } else {
                 List {
                     Section {
@@ -278,17 +298,18 @@ struct JamSessionSheet: View {
 
                             HStack(spacing: 10) {
                                 Button {
-                                    showCreateSheet = true
+                                    activeSheet = .create
                                 } label: {
                                     Label("Start a Jam", systemImage: "dot.radiowaves.left.and.right")
                                         .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(JamStyle.onGreen)
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(.green)
 
                                 Button {
-                                    showJoinSheet = true
+                                    activeSheet = .join
                                 } label: {
                                     Label("Join Jam", systemImage: "person.badge.plus")
                                         .font(.subheadline.weight(.semibold))
@@ -302,22 +323,45 @@ struct JamSessionSheet: View {
                         .padding(.vertical, 16)
                     }
 
+                    if let err = partyService.lastSyncError {
+                        Section {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+
                     if !partyService.nearbyJams.isEmpty {
                         Section("Jams near you") {
                             ForEach(partyService.nearbyJams) { nearby in
                                 Button {
+                                    guard !isJoining else { return }
+                                    isJoining = true
                                     Task {
-                                        _ = await partyService.joinParty(input: nearby.code)
+                                        _ = await partyService.joinParty(
+                                            input: nearby.link ?? nearby.code,
+                                            opensScreen: false
+                                        )
+                                        isJoining = false
                                     }
                                 } label: {
                                     HStack {
                                         Label(nearby.name, systemImage: "dot.radiowaves.left.and.right")
                                         Spacer()
-                                        Text("Join")
-                                            .font(.caption.weight(.bold))
-                                            .foregroundStyle(.green)
+                                        if isJoining {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                        } else {
+                                            Text("Join")
+                                                .font(.caption.weight(.bold))
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 5)
+                                                .background(Color.green, in: Capsule())
+                                                .foregroundStyle(JamStyle.onGreen)
+                                        }
                                     }
                                 }
+                                .disabled(isJoining)
                             }
                         }
                     }
@@ -331,15 +375,20 @@ struct JamSessionSheet: View {
                         Button("Close") { dismiss() }
                     }
                 }
-                .onAppear { partyService.startBonjourDiscovery() }
+                .onAppear {
+                    partyService.lastSyncError = nil
+                    partyService.startBonjourDiscovery()
+                }
                 .onDisappear { partyService.stopBonjourDiscovery() }
             }
         }
-        .sheet(isPresented: $showCreateSheet) {
-            CreatePartyQueueSheet()
-        }
-        .sheet(isPresented: $showJoinSheet) {
-            JoinPartyQueueSheet()
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .create:
+                CreatePartyQueueSheet()
+            case .join:
+                JoinPartyQueueSheet()
+            }
         }
     }
 }

@@ -1,5 +1,13 @@
 import SwiftUI
 
+struct VerifiedTrackSelection {
+    let artist: String
+    let title: String
+    let album: String?
+    let genre: String?
+    let artworkURL: URL?
+}
+
 struct VerifyTrackArtistSheet: View {
     @Environment(MediaManager.self) private var mediaManager
     @Environment(ListeningWrappedService.self) private var wrapped
@@ -7,6 +15,7 @@ struct VerifyTrackArtistSheet: View {
 
     let item: MediaItem
     var onConfirmed: ((String, String) -> Void)? = nil
+    var onConfirmedSelection: ((VerifiedTrackSelection) -> Void)? = nil
 
     @State private var wholeSongAI = WholeSongAIService.shared
     @State private var searchQuery: String
@@ -17,9 +26,14 @@ struct VerifyTrackArtistSheet: View {
     @State private var applyCleanTitle = true
     @State private var saveCoverArtIfMissing = true
 
-    init(item: MediaItem, onConfirmed: ((String, String) -> Void)? = nil) {
+    init(
+        item: MediaItem,
+        onConfirmed: ((String, String) -> Void)? = nil,
+        onConfirmedSelection: ((VerifiedTrackSelection) -> Void)? = nil
+    ) {
         self.item = item
         self.onConfirmed = onConfirmed
+        self.onConfirmedSelection = onConfirmedSelection
         let cleaned = ArtistDatabase.cleanSongTitleForSearch(
             rawTitle: item.displayTitle,
             rawArtistTag: item.artist,
@@ -74,7 +88,7 @@ struct VerifyTrackArtistSheet: View {
             HStack(spacing: 12) {
                 MediaArtworkView(
                     item: liveItem,
-                    image: mediaManager.thumbnails[liveItem.relativePath],
+                    image: nil,
                     cornerRadius: 10,
                     iconSize: 20
                 )
@@ -147,7 +161,7 @@ struct VerifyTrackArtistSheet: View {
             }
 
             Toggle("Also clean up Song Title when confirming", isOn: $applyCleanTitle)
-            if mediaManager.thumbnails[liveItem.relativePath] == nil {
+            if mediaManager.thumbnailSlot(for: liveItem.relativePath).image == nil {
                 Toggle("Save Album Art if missing", isOn: $saveCoverArtIfMissing)
             }
         } header: {
@@ -205,14 +219,34 @@ struct VerifyTrackArtistSheet: View {
             let normArtist = ArtistDatabase.normalizeLookupKey(assessment.artist)
             if !assessment.isVerified && !normArtist.isEmpty && normArtist != "unknown artist" {
                 Button {
-                    let cleanTitle = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleaned = ArtistDatabase.cleanSongTitleForSearch(
+                        rawTitle: liveItem.displayTitle,
+                        rawArtistTag: liveItem.artist,
+                        ignoredChannels: wrapped.ignoredChannels
+                    )
+                    let cleanedTitle = cleaned.songOnly.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let updatedTitle: String? = (applyCleanTitle && !cleanedTitle.isEmpty) ? cleanedTitle : nil
+                    let canonicalArtist = ArtistDatabase.canonicalizeSingle(assessment.artist)
+                    let finalTitle = updatedTitle ?? liveItem.displayTitle
+                    if let onConfirmedSelection {
+                        let selection = VerifiedTrackSelection(
+                            artist: canonicalArtist,
+                            title: finalTitle,
+                            album: liveItem.album,
+                            genre: assessment.genre,
+                            artworkURL: nil
+                        )
+                        onConfirmedSelection(selection)
+                        dismiss()
+                        return
+                    }
                     mediaManager.confirmVerifiedArtist(
                         for: liveItem,
                         artistName: assessment.artist,
-                        updatedTitle: (applyCleanTitle && !cleanTitle.isEmpty) ? cleanTitle : nil,
+                        updatedTitle: updatedTitle,
                         genre: assessment.genre
                     )
-                    onConfirmed?(ArtistDatabase.canonicalizeSingle(assessment.artist), liveItem.displayTitle)
+                    onConfirmed?(canonicalArtist, finalTitle)
                     dismiss()
                 } label: {
                     Label("Confirm \"\(assessment.artist)\" as Real Artist", systemImage: "checkmark.seal.fill")
@@ -245,8 +279,21 @@ struct VerifyTrackArtistSheet: View {
                 Button("Verify") {
                     let clean = customArtistInput.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !clean.isEmpty else { return }
+                    let canonicalArtist = ArtistDatabase.canonicalizeSingle(clean)
+                    if let onConfirmedSelection {
+                        let selection = VerifiedTrackSelection(
+                            artist: canonicalArtist,
+                            title: liveItem.displayTitle,
+                            album: liveItem.album,
+                            genre: nil,
+                            artworkURL: nil
+                        )
+                        onConfirmedSelection(selection)
+                        dismiss()
+                        return
+                    }
                     mediaManager.confirmVerifiedArtist(for: liveItem, artistName: clean)
-                    onConfirmed?(ArtistDatabase.canonicalizeSingle(clean), liveItem.displayTitle)
+                    onConfirmed?(canonicalArtist, liveItem.displayTitle)
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -273,6 +320,20 @@ struct VerifyTrackArtistSheet: View {
 
     private func confirmCandidate(_ cand: TrackVerificationCandidate) {
         let finalTitle = applyCleanTitle ? cand.trackTitle : liveItem.displayTitle
+        let missingExistingArt = mediaManager.thumbnailSlot(for: liveItem.relativePath).image == nil
+        if let onConfirmedSelection {
+            let selection = VerifiedTrackSelection(
+                artist: cand.artistName,
+                title: finalTitle,
+                album: cand.albumName,
+                genre: cand.genre,
+                artworkURL: (saveCoverArtIfMissing && missingExistingArt) ? cand.artworkURL : nil
+            )
+            onConfirmedSelection(selection)
+            dismiss()
+            return
+        }
+
         mediaManager.confirmVerifiedArtist(
             for: liveItem,
             artistName: cand.artistName,
@@ -282,7 +343,7 @@ struct VerifyTrackArtistSheet: View {
         )
 
         if saveCoverArtIfMissing,
-           mediaManager.thumbnails[liveItem.relativePath] == nil,
+           missingExistingArt,
            let artURL = cand.artworkURL {
             let capturedItem = liveItem
             Task {
@@ -316,9 +377,11 @@ private struct CandidateVerificationCardRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
-                AsyncImage(url: candidate.artworkURL) { img in
-                    img.resizable().scaledToFill()
-                } placeholder: {
+                RemoteArtworkImage(
+                    url: candidate.artworkURL,
+                    targetSize: CGSize(width: 120, height: 120),
+                    contentMode: .fill
+                ) {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.accentColor.opacity(0.14))
                         .overlay {

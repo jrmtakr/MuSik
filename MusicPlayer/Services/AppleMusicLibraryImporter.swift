@@ -25,6 +25,11 @@ enum AppleMusicLibraryImporter {
         case timedOut
     }
 
+    enum PlaylistTracksLoadResult: Sendable {
+        case loaded([ExternalPlaylistTrack])
+        case timedOut
+    }
+
     private final class OneShotContinuationGate<T: Sendable>: @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<T, Never>?
@@ -158,6 +163,42 @@ enum AppleMusicLibraryImporter {
         return results.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
+    /// Async wrapper around `loadTracks(forPlaylistPersistentID:)` with a timeout guard so a stalled
+    /// iOS MediaLibrary XPC call can never leave a playlist row spinning forever.
+    static func loadTracks(
+        forPlaylistPersistentID persistentID: MPMediaEntityPersistentID,
+        timeoutSeconds: Double = 25.0
+    ) async -> PlaylistTracksLoadResult {
+        guard MPMediaLibrary.authorizationStatus() == .authorized else {
+            return .loaded([])
+        }
+
+        let clampedTimeout = max(timeoutSeconds, 1.0)
+        let gate = OneShotContinuationGate<PlaylistTracksLoadResult>()
+        let timeoutWorkItem = DispatchWorkItem {
+            gate.resume(returning: .timedOut)
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.attach(continuation)
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                    deadline: .now() + clampedTimeout,
+                    execute: timeoutWorkItem
+                )
+                DispatchQueue.global(qos: .userInitiated).async {
+                    guard !gate.isResolved else { return }
+                    let tracks = loadTracks(forPlaylistPersistentID: persistentID)
+                    timeoutWorkItem.cancel()
+                    gate.resume(returning: .loaded(tracks))
+                }
+            }
+        } onCancel: {
+            timeoutWorkItem.cancel()
+            gate.resume(returning: .loaded([]))
+        }
+    }
+
     /// Extracts tracks only for the selected playlist.
     static func loadTracks(forPlaylistPersistentID persistentID: MPMediaEntityPersistentID) -> [ExternalPlaylistTrack] {
         guard MPMediaLibrary.authorizationStatus() == .authorized else { return [] }
@@ -233,6 +274,8 @@ struct AppleMusicLibraryPickerSheet: View {
     @State private var isRequestingPermission = false
     @State private var hasAttemptedPermissionRequest = false
     @State private var loadingPlaylistID: String?
+    @State private var selectionError: String?
+    @State private var selectPlaylistTask: Task<Void, Never>?
     @State private var searchText = ""
 
     private var filteredPlaylists: [AppleMusicLibraryImporter.DevicePlaylistSummary] {
@@ -269,31 +312,41 @@ struct AppleMusicLibraryPickerSheet: View {
                             description: Text("Add playlists to the Apple Music app on this iPhone to import them here.")
                         )
                     } else {
-                        List(filteredPlaylists) { pl in
-                            Button {
-                                selectPlaylist(pl)
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(pl.name)
-                                            .font(.body.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        Text("\(pl.trackCount) \(pl.trackCount == 1 ? "song" : "songs")")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if loadingPlaylistID == pl.id {
-                                        ProgressView()
-                                    } else {
-                                        Image(systemName: "arrow.down.circle")
-                                            .foregroundStyle(.tint)
-                                    }
+                        List {
+                            if let selectionError {
+                                Section {
+                                    Label(selectionError, systemImage: "exclamationmark.triangle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
                                 }
                             }
-                            .disabled(loadingPlaylistID != nil)
+                            ForEach(filteredPlaylists) { pl in
+                                Button {
+                                    selectPlaylist(pl)
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(pl.name)
+                                                .font(.body.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            Text("\(pl.trackCount) \(pl.trackCount == 1 ? "song" : "songs")")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if loadingPlaylistID == pl.id {
+                                            ProgressView()
+                                        } else {
+                                            Image(systemName: "arrow.down.circle")
+                                                .foregroundStyle(.tint)
+                                        }
+                                    }
+                                }
+                                .disabled(loadingPlaylistID != nil)
+                            }
                         }
+                        .scrollDismissesKeyboard(.interactively)
                         .searchable(text: $searchText, prompt: "Search playlists")
                     }
                 case .denied, .restricted:
@@ -344,6 +397,11 @@ struct AppleMusicLibraryPickerSheet: View {
             .task {
                 await loadIfAuthorized(isInitialAppearance: true)
             }
+            .onDisappear {
+                selectPlaylistTask?.cancel()
+                selectPlaylistTask = nil
+                loadingPlaylistID = nil
+            }
             .onChange(of: scenePhase) { _, newPhase in
                 guard newPhase == .active else { return }
                 let latest = AppleMusicLibraryImporter.authorizationStatus()
@@ -370,20 +428,31 @@ struct AppleMusicLibraryPickerSheet: View {
 
     private func selectPlaylist(_ summary: AppleMusicLibraryImporter.DevicePlaylistSummary) {
         guard loadingPlaylistID == nil else { return }
+        selectionError = nil
         loadingPlaylistID = summary.id
-        Task {
-            defer { loadingPlaylistID = nil }
-            let tracks = await Task.detached(priority: .userInitiated) {
-                AppleMusicLibraryImporter.loadTracks(forPlaylistPersistentID: summary.persistentID)
-            }.value
-            guard !Task.isCancelled else { return }
-            let devicePlaylist = AppleMusicLibraryImporter.DevicePlaylist(
-                id: summary.id,
-                name: summary.name,
-                tracks: tracks
+        selectPlaylistTask?.cancel()
+        selectPlaylistTask = Task {
+            defer {
+                loadingPlaylistID = nil
+                selectPlaylistTask = nil
+            }
+            let result = await AppleMusicLibraryImporter.loadTracks(
+                forPlaylistPersistentID: summary.persistentID,
+                timeoutSeconds: 25.0
             )
-            onSelect(devicePlaylist)
-            dismiss()
+            guard !Task.isCancelled else { return }
+            switch result {
+            case .timedOut:
+                selectionError = "\"\(summary.name)\" took too long to load from Apple Music. Tap again to retry."
+            case .loaded(let tracks):
+                let devicePlaylist = AppleMusicLibraryImporter.DevicePlaylist(
+                    id: summary.id,
+                    name: summary.name,
+                    tracks: tracks
+                )
+                onSelect(devicePlaylist)
+                dismiss()
+            }
         }
     }
 

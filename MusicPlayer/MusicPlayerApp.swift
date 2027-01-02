@@ -1,7 +1,4 @@
 import CoreSpotlight
-import Network
-import Photos
-import Speech
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -22,6 +19,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             MainThreadHangWatchdog.shared.start()
         }
         SpeechModelBackgroundDownloader.shared.reconnect()
+        ForcedAlignerBackgroundDownloader.shared.reconnect()
         SystemActionRouter.registerHomeQuickActions()
         PlaylistImportManager.shared.registerBackgroundTasks()
         // Lets Siri recognise playlist and song names in "JRM".
@@ -51,6 +49,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         } else if identifier == SpeechModelBackgroundDownloader.sessionIdentifier {
             SpeechModelBackgroundDownloader.shared.backgroundEventsCompletionHandler = completionHandler
             SpeechModelBackgroundDownloader.shared.reconnect()
+        } else if identifier == ForcedAlignerBackgroundDownloader.sessionIdentifier {
+            ForcedAlignerBackgroundDownloader.shared.handleBackgroundSessionEvents(completionHandler: completionHandler)
         } else {
             completionHandler()
         }
@@ -190,7 +190,7 @@ struct MusicPlayerApp: App {
                     wifiServer.onLibraryChanged = {
                         mediaManager.loadLocalFiles()
                     }
-                    await requestAllStartupPermissionsIfNeeded()
+                    await refreshAuthorizedStartupNotificationsIfNeeded()
                     await trendingService.refreshIfDue()
                     Task.detached(priority: .utility) {
                         SyncedLyricsService.sweepOrphanedTempAudioFiles()
@@ -229,9 +229,7 @@ struct MusicPlayerApp: App {
                 }
                 .onOpenURL { url in
                     if url.isFileURL, url.pathExtension.lowercased() == "musegroup" {
-                        showPlayerSheet = false
-                        quickLookTarget = nil
-                        NotificationCenter.default.post(name: .dismissPresentedSheetsForDeepLink, object: nil)
+                        dismissModalsForDeepLink()
                         if let imported = groupService.importSyncFile(at: url) {
                             mediaManager.statusMessage = "Updated \"\(imported.name)\""
                             actionRouter.requestedTab = .playlists
@@ -241,13 +239,17 @@ struct MusicPlayerApp: App {
                         return
                     }
                     let scheme = url.scheme?.lowercased() ?? ""
-                    let host = url.host?.lowercased() ?? ""
-                    if (scheme == "musejrm" || scheme == "musicplayer") && host == "group" {
-                        showPlayerSheet = false
-                        quickLookTarget = nil
-                        NotificationCenter.default.post(name: .dismissPresentedSheetsForDeepLink, object: nil)
-                    }
-                    if actionRouter.handleDeepLink(
+                    if scheme == "musejrm" || scheme == "musicplayer" {
+                        dismissModalsForDeepLink()
+                        if actionRouter.handleDeepLink(
+                            url,
+                            downloader: downloader,
+                            groupService: groupService,
+                            maxDurationMinutes: settings.maxCacheDurationMinutes
+                        ) {
+                            return
+                        }
+                    } else if actionRouter.handleDeepLink(
                         url,
                         downloader: downloader,
                         groupService: groupService,
@@ -257,13 +259,20 @@ struct MusicPlayerApp: App {
                     }
                     switch mediaManager.importAnyFile(from: url) {
                     case .media(let item):
+                        dismissModalsForDeepLink()
                         SongIdentificationService.shared.prioritize(item)
                         let refreshed = mediaManager.items.first(where: { $0.relativePath == item.relativePath }) ?? item
                         if mediaManager.play(refreshed) {
-                            showPlayerSheet = true
+                            DispatchQueue.main.async {
+                                showPlayerSheet = true
+                            }
                         }
                     case .document(let file):
-                        quickLookTarget = QuickLookTarget(title: file.name, fileURL: file.fileURL)
+                        dismissModalsForDeepLink()
+                        let target = QuickLookTarget(title: file.name, fileURL: file.fileURL)
+                        DispatchQueue.main.async {
+                            quickLookTarget = target
+                        }
                     case .folder:
                         break
                     case nil:
@@ -271,48 +280,53 @@ struct MusicPlayerApp: App {
                     }
                 }
                 .onContinueUserActivity(CSSearchableItemActionType) { activity in
-                    var nextTab: AppTab = .playlists
+                    // SpotlightIndexer only ever assigns .playlists or .files, so .setting acts as an untouched sentinel.
+                    let untouchedSentinel: AppTab = .setting
+                    var resolvedTab: AppTab = untouchedSentinel
+                    var nextShowPlayer = false
+                    var nextQuickLook: QuickLookTarget? = nil
                     SpotlightIndexer.handleSpotlightActivity(
                         activity,
-                        showPlayerSheet: &showPlayerSheet,
-                        quickLookTarget: &quickLookTarget,
-                        requestedTab: &nextTab
+                        showPlayerSheet: &nextShowPlayer,
+                        quickLookTarget: &nextQuickLook,
+                        requestedTab: &resolvedTab
                     )
-                    actionRouter.requestedTab = nextTab
+                    let nextTab: AppTab? = (resolvedTab == untouchedSentinel) ? nil : resolvedTab
+                    guard nextTab != nil || nextShowPlayer || nextQuickLook != nil else { return }
+
+                    dismissModalsForDeepLink()
+                    if let nextTab {
+                        actionRouter.requestedTab = nextTab
+                    }
+                    if nextShowPlayer || nextQuickLook != nil {
+                        DispatchQueue.main.async {
+                            if nextShowPlayer {
+                                showPlayerSheet = true
+                            } else if let nextQuickLook {
+                                quickLookTarget = nextQuickLook
+                            }
+                        }
+                    }
                 }
         }
     }
 
     @MainActor
-    private func requestAllStartupPermissionsIfNeeded() async {
-        // 1. Notifications (Wrapped Dec 1 reminder & background import completion)
-        await wrappedService.requestPermissionAndScheduleDecemberDrop()
+    private func dismissModalsForDeepLink() {
+        showPlayerSheet = false
+        quickLookTarget = nil
+        NotificationCenter.default.post(name: .dismissPresentedSheetsForDeepLink, object: nil)
+    }
 
-        // 2. Speech Recognition (on-device audio lyrics & track identification)
-        if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                SFSpeechRecognizer.requestAuthorization { _ in
-                    cont.resume()
-                }
-            }
-        }
-
-        // 3. Photo Library (video import & custom cover art selection)
-        let photoStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        if photoStatus == .notDetermined {
-            _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-        }
-
-        // 4. Local Network (Wi-Fi transfer & nearby MuseJRM Jam discovery) on first launch
-        let localNetKey = "musicplayer.didRequestLocalNetworkStartup"
-        if !UserDefaults.standard.bool(forKey: localNetKey) {
-            UserDefaults.standard.set(true, forKey: localNetKey)
-            let params = NWParameters()
-            params.includePeerToPeer = true
-            let browser = NWBrowser(for: .bonjour(type: "_musejrm-jam._tcp", domain: nil), using: params)
-            browser.start(queue: .global(qos: .utility))
-            try? await Task.sleep(for: .milliseconds(1200))
-            browser.cancel()
+    @MainActor
+    private func refreshAuthorizedStartupNotificationsIfNeeded() async {
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            wrappedService.scheduleDecemberFirstNotification()
+        default:
+            break
         }
     }
 }

@@ -484,15 +484,13 @@ final class GroupPlaylistService {
     var localSenderID: String { deviceSenderID }
 
     var needsDisplayNameSetup: Bool {
-        if !hasConfirmedDisplayName { return true }
         let trimmed = userDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return true }
         let lower = trimmed.lowercased()
         if lower == "iphone" || lower == "ipad" || lower == "guest" || lower == "me" {
             return true
         }
-        let deviceName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !deviceName.isEmpty && trimmed.caseInsensitiveCompare(deviceName) == .orderedSame {
+        if !hasConfirmedDisplayName {
             return true
         }
         return false
@@ -753,7 +751,7 @@ final class GroupPlaylistService {
     }
 
     @discardableResult
-    func joinGroupPlaylist(input: String) async -> GroupPlaylist? {
+    func joinGroupPlaylist(input: String, setPendingOpen: Bool = true) async -> GroupPlaylist? {
         lastSyncError = nil
         // If the input contains an embedded Messages sync token, ingest it immediately so the full playlist arrives!
         let tokens = GroupSyncCodec.extractTokens(from: input)
@@ -769,7 +767,9 @@ final class GroupPlaylistService {
             let ingest = ingestSyncText(input, allowRejoin: true)
             if let firstID = ingest.groupIDs.first,
                let joined = groups.first(where: { $0.id == firstID }) {
-                pendingOpenGroupID = joined.id
+                if setPendingOpen {
+                    pendingOpenGroupID = joined.id
+                }
                 return joined
             }
         }
@@ -784,7 +784,9 @@ final class GroupPlaylistService {
         }
 
         if let existing = groups.first(where: { Self.normalizeCode($0.code) == parsed.code }) {
-            pendingOpenGroupID = existing.id
+            if setPendingOpen {
+                pendingOpenGroupID = existing.id
+            }
             _ = drainPendingSyncTokens()
             return groups.first(where: { $0.id == existing.id }) ?? existing
         }
@@ -809,7 +811,9 @@ final class GroupPlaylistService {
         )
         groups.insert(newGroup, at: 0)
         saveGroups()
-        pendingOpenGroupID = newGroup.id
+        if setPendingOpen {
+            pendingOpenGroupID = newGroup.id
+        }
 
         let joinEvt = GroupPlaylistEventPayload(
             id: UUID(),

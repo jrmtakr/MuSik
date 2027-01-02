@@ -36,10 +36,13 @@ final class PlaylistWebScraper: NSObject, WKNavigationDelegate {
 
     private var webView: WKWebView?
     private var loadContinuation: CheckedContinuation<Void, Never>?
+    private var loadToken: UUID?
 
     deinit {
-        loadContinuation?.resume()
+        let cont = loadContinuation
         loadContinuation = nil
+        loadToken = nil
+        cont?.resume()
     }
 
     /// Loads a public playlist webpage offscreen, passively captures track JSON + scrolls through all rows,
@@ -193,9 +196,16 @@ final class PlaylistWebScraper: NSObject, WKNavigationDelegate {
         return wv
     }
 
-    private func teardown() {
-        loadContinuation?.resume()
+    private func resumeLoadContinuation(expectedToken: UUID? = nil) {
+        if let expectedToken, loadToken != expectedToken { return }
+        guard let cont = loadContinuation else { return }
         loadContinuation = nil
+        loadToken = nil
+        cont.resume()
+    }
+
+    private func teardown() {
+        resumeLoadContinuation()
         webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView?.configuration.userContentController.removeAllUserScripts()
@@ -212,6 +222,9 @@ final class PlaylistWebScraper: NSObject, WKNavigationDelegate {
                     continuation.resume()
                     return
                 }
+                self.resumeLoadContinuation()
+                let token = UUID()
+                self.loadToken = token
                 self.loadContinuation = continuation
                 var req = URLRequest(url: url)
                 req.timeoutInterval = timeoutSeconds
@@ -220,40 +233,32 @@ final class PlaylistWebScraper: NSObject, WKNavigationDelegate {
 
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                    guard let self, let pending = self.loadContinuation else { return }
-                    self.loadContinuation = nil
-                    pending.resume()
+                    self?.resumeLoadContinuation(expectedToken: token)
                 }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.webView?.stopLoading()
-                if let pending = self.loadContinuation {
-                    self.loadContinuation = nil
-                    pending.resume()
-                }
+                self.resumeLoadContinuation()
             }
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        loadContinuation?.resume()
-        loadContinuation = nil
+        resumeLoadContinuation()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
-        loadContinuation?.resume()
-        loadContinuation = nil
+        resumeLoadContinuation()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
-        loadContinuation?.resume()
-        loadContinuation = nil
+        resumeLoadContinuation()
     }
 
     private func evaluateJS(_ js: String, in wv: WKWebView, timeoutSeconds: Double) async -> Any? {

@@ -118,9 +118,15 @@ actor WhisperTranscriptionEngine {
     nonisolated static var currentModelVersion: String { primaryModelOnPhone ? primaryVariantName : stockVariantName }
     static let fallbackVariantNames = ["openai_whisper-small", "openai_whisper-base"]
     private static let savedFolderDefaultsKey = "musejrm.whisper.modelFolder.v3"
+    private static let verifiedReadyVersionKey = "musejrm.whisper.verifiedReadyVersion.v1"
+    private static let excludedBackupLock = OSAllocatedUnfairLock(initialState: false)
     /// Time cap for loading/compiling the model on device (the download itself is not capped). The first setup of
     /// the large model on the Neural Engine can take several minutes.
     static let downloadLoadTimeoutSeconds: Double = 900
+
+    nonisolated static var verifiedReadyVersion: String? {
+        UserDefaults.standard.string(forKey: verifiedReadyVersionKey)
+    }
 
     private var whisperKit: WhisperKit?
     private var initTask: Task<WhisperKit?, Never>?
@@ -132,8 +138,23 @@ actor WhisperTranscriptionEngine {
     private var memoryWarningObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
 
+    private var cachedFolderPath: String? {
+        guard let saved = UserDefaults.standard.string(forKey: Self.savedFolderDefaultsKey),
+              !saved.isEmpty,
+              FileManager.default.fileExists(atPath: saved) else {
+            return nil
+        }
+        return saved
+    }
+
+    private var isVerifiedReadyOnDisk: Bool {
+        guard let folder = cachedFolderPath else { return false }
+        let variantName = URL(fileURLWithPath: folder).lastPathComponent
+        return Self.verifiedReadyVersion == variantName || Self.neuralAlreadySetUp(folder: folder)
+    }
+
     var isModelReadyInMemory: Bool {
-        whisperKit != nil || (hasVerifiedReady && isModelCachedLocally)
+        whisperKit != nil || ((hasVerifiedReady || isVerifiedReadyOnDisk) && isModelCachedLocally)
     }
 
     /// The big model's largest file is on the phone (from a download or a restored copy).
@@ -143,9 +164,22 @@ actor WhisperTranscriptionEngine {
     }
 
     nonisolated private static var modelsBaseURL: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        var dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("WhisperModels", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let existed = FileManager.default.fileExists(atPath: dir.path)
+        if !existed {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let needsExclusion = !existed || excludedBackupLock.withLock { marked -> Bool in
+            if marked { return false }
+            marked = true
+            return true
+        }
+        if needsExclusion {
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? dir.setResourceValues(values)
+        }
         return dir
     }
 
@@ -213,16 +247,27 @@ actor WhisperTranscriptionEngine {
         await ModelKeeper.shared.skipRestore()
         await ModelCatalog.refresh()
         // All models download at the same time.
+        let alignerAlreadyReady = ForcedAligner.isWantedReadyOnDisk
         async let separator = VocalSeparator.shared.loadedModel()
-        async let alignerFiles: Void = ForcedAligner.shared.downloadOnly()
+        async let alignerFiles: Void = {
+            if !alignerAlreadyReady {
+                await ForcedAligner.shared.downloadOnly()
+            }
+        }()
         let loaded = await ensureLoaded(allowDownload: true) != nil
         _ = await separator
         await alignerFiles
         // Set up one big model at a time: two Neural Engine setups together can run out of memory.
-        await AnalysisGate.shared.acquire(path: "__download_aligner__")
-        _ = await ForcedAligner.shared.loadedModel()
-        await ForcedAligner.shared.releaseModelKeepingReadyStatus()
-        await AnalysisGate.shared.release()
+        if ForcedAligner.isWantedReadyOnDisk {
+            await ForcedAligner.shared.refreshStatus()
+        } else if await AnalysisGate.shared.acquire(path: "__download_aligner__") {
+            if !Self.canCoResideWhisperAndAligner() {
+                releaseModelIfIdleKeepingStatus()
+            }
+            _ = await ForcedAligner.shared.loadedModel()
+            await ForcedAligner.shared.releaseModelKeepingReadyStatus()
+            await AnalysisGate.shared.release()
+        }
         return loaded
     }
 
@@ -246,7 +291,9 @@ actor WhisperTranscriptionEngine {
 
     /// Re-publishes the current state for the Settings screen without starting any download.
     func refreshStatus() {
-        if whisperKit != nil || (hasVerifiedReady && isModelCachedLocally) {
+        let verifiedOnDisk = isVerifiedReadyOnDisk
+        if whisperKit != nil || ((hasVerifiedReady || verifiedOnDisk) && isModelCachedLocally) {
+            if verifiedOnDisk { hasVerifiedReady = true }
             Self.publish(.ready, fraction: 1)
         } else if initTask != nil {
             return
@@ -303,15 +350,27 @@ actor WhisperTranscriptionEngine {
         async let separator = VocalSeparator.shared.loadedModel()
         // The word timing model (about 630 MB) downloads at the same time too, and is set up once the speech model
         // is ready: two Neural Engine setups together can run out of memory.
-        async let alignerFiles: Void = ForcedAligner.shared.downloadOnly()
+        let alignerAlreadyReady = ForcedAligner.isWantedReadyOnDisk
+        async let alignerFiles: Void = {
+            if !alignerAlreadyReady {
+                await ForcedAligner.shared.downloadOnly()
+            }
+        }()
         _ = await ensureLoaded(allowDownload: true)
         _ = await separator
         await alignerFiles
-        await AnalysisGate.shared.acquire(path: "__warmup_aligner__")
-        _ = await ForcedAligner.shared.loadedModel()
-        // Release ForcedAligner's 631 MB RAM footprint once compiled & verified; alignWithFit reloads it in <0.3s on demand.
-        await ForcedAligner.shared.releaseModelKeepingReadyStatus()
-        await AnalysisGate.shared.release()
+        if ForcedAligner.isWantedReadyOnDisk {
+            // Already compiled & verified on disk: skip loading 631 MB into RAM only to immediately unload it.
+            await ForcedAligner.shared.refreshStatus()
+        } else if await AnalysisGate.shared.acquire(path: "__warmup_aligner__") {
+            if !Self.canCoResideWhisperAndAligner() {
+                releaseModelIfIdleKeepingStatus()
+            }
+            _ = await ForcedAligner.shared.loadedModel()
+            // Release ForcedAligner's 631 MB RAM footprint once compiled & verified; alignWithFit reloads it in <0.3s on demand.
+            await ForcedAligner.shared.releaseModelKeepingReadyStatus()
+            await AnalysisGate.shared.release()
+        }
         // Keep the saved copy up to date with what's now on the phone.
         await ModelKeeper.shared.refreshSavedCopy()
         // If the model ended up on a slower chip (or a stand-in loaded), keep working toward the Neural Engine.
@@ -326,9 +385,7 @@ actor WhisperTranscriptionEngine {
         let legacyHF = docsURL.appendingPathComponent("huggingface", isDirectory: true)
         guard fm.fileExists(atPath: legacyHF.path) else { return }
 
-        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
-        let modelsBase = appSupport.appendingPathComponent("WhisperModels", isDirectory: true)
-        try? fm.createDirectory(at: modelsBase, withIntermediateDirectories: true)
+        let modelsBase = Self.modelsBaseURL
         let destHF = modelsBase.appendingPathComponent("huggingface", isDirectory: true)
 
         if !fm.fileExists(atPath: destHF.path) {
@@ -988,6 +1045,7 @@ actor WhisperTranscriptionEngine {
             return nil
         }
 
+        let alreadyVerifiedInMem = hasVerifiedReady
         let task = Task<WhisperKit?, Never> {
             Self.relocateLegacyDocumentsHuggingFaceFolder()
             var loaded: (kit: WhisperKit, tier: ChipTier)?
@@ -995,18 +1053,33 @@ actor WhisperTranscriptionEngine {
 
             // 1. The big model, already on the phone: load it, trying each chip in turn so it always loads.
             if let cachedPath, cachedIsPrimary {
-                Self.publish(.preparing, fraction: 1)
+                let alreadyVerified = alreadyVerifiedInMem
+                    || Self.verifiedReadyVersion == Self.primaryVariantName
+                    || Self.neuralAlreadySetUp(folder: cachedPath)
+                if !alreadyVerified {
+                    Self.publish(.preparing, fraction: 1)
+                }
                 loaded = await Self.loadOnBestChip(folder: cachedPath)
             }
             // 2. Not on the phone yet: download it (files already there are kept), then load it the same way.
             if loaded == nil, allowDownload, !cachedIsPrimary, let folder = await Self.downloadVariant(Self.primaryVariantName) {
-                Self.publish(.preparing, fraction: 1)
+                let alreadyVerified = Self.verifiedReadyVersion == Self.primaryVariantName
+                    || Self.neuralAlreadySetUp(folder: folder.path)
+                if !alreadyVerified {
+                    Self.publish(.preparing, fraction: 1)
+                }
                 loaded = await Self.loadOnBestChip(folder: folder.path)
             }
             // 3. Only when the big model couldn't even be downloaded (no connection): use a smaller model already
             //    on the phone, or download one, as a stand-in. The big model is tried again on the next launch.
             if loaded == nil, let cachedPath, !cachedIsPrimary {
-                Self.publish(.preparing, fraction: 1)
+                let cachedVariant = URL(fileURLWithPath: cachedPath).lastPathComponent
+                let alreadyVerified = alreadyVerifiedInMem
+                    || Self.verifiedReadyVersion == cachedVariant
+                    || Self.neuralAlreadySetUp(folder: cachedPath)
+                if !alreadyVerified {
+                    Self.publish(.preparing, fraction: 1)
+                }
                 if let kit = await Self.loadKitWithTimeout(config: Self.config(folder: cachedPath, compute: ChipTier.neuralEngine.options), timeoutSeconds: 120) {
                     loaded = (kit, .neuralEngine)
                 }
@@ -1015,7 +1088,11 @@ actor WhisperTranscriptionEngine {
                 for variant in Self.fallbackVariantNames {
                     guard !Task.isCancelled else { break }
                     guard let folder = await Self.downloadVariant(variant) else { continue }
-                    Self.publish(.preparing, fraction: 1)
+                    let alreadyVerified = Self.verifiedReadyVersion == variant
+                        || Self.neuralAlreadySetUp(folder: folder.path)
+                    if !alreadyVerified {
+                        Self.publish(.preparing, fraction: 1)
+                    }
                     if let kit = await Self.loadKitWithTimeout(config: Self.config(folder: folder.path, compute: ChipTier.neuralEngine.options), timeoutSeconds: Self.downloadLoadTimeoutSeconds) {
                         loaded = (kit, .neuralEngine)
                         break
@@ -1031,6 +1108,9 @@ actor WhisperTranscriptionEngine {
                 return nil
             }
             let variantName = loaded.kit.modelFolder?.lastPathComponent ?? "-"
+            if variantName != "-" {
+                UserDefaults.standard.set(variantName, forKey: Self.verifiedReadyVersionKey)
+            }
             Self.publish(.ready, fraction: 1, detail: "model=\(variantName) chip=\(loaded.tier.name)")
             if let folderPath = loaded.kit.modelFolder?.path, !folderPath.isEmpty {
                 UserDefaults.standard.set(folderPath, forKey: Self.savedFolderDefaultsKey)
@@ -1202,12 +1282,19 @@ actor WhisperTranscriptionEngine {
     /// Sets up the model on one chip, unless that chip's setup closed the app before.
     private static func loadGuarded(folder: String, tier: ChipTier) async -> WhisperKit? {
         guard !crashedChips(folder: folder).contains(tier) else { return nil }
+        let variantName = URL(fileURLWithPath: folder).lastPathComponent
+        let isFastReload = (tier == .neuralEngine && neuralAlreadySetUp(folder: folder))
+            || (verifiedReadyVersion == variantName && tier == .processor)
         let defaults = UserDefaults.standard
-        defaults.set("\(tier.rawValue)|\(launchID)", forKey: pendingKey(folder))
-        defaults.synchronize()
-        DebugLogBuffer.shared.append("MJRM speechModel setup chip=\(tier.name)")
+        if !isFastReload {
+            defaults.set("\(tier.rawValue)|\(launchID)", forKey: pendingKey(folder))
+            defaults.synchronize()
+            DebugLogBuffer.shared.append("MJRM speechModel setup chip=\(tier.name)")
+        }
         let kit = await loadKitWithTimeout(config: config(folder: folder, compute: tier.options), timeoutSeconds: tier.setupTimeoutSeconds)
-        defaults.removeObject(forKey: pendingKey(folder))
+        if !isFastReload {
+            defaults.removeObject(forKey: pendingKey(folder))
+        }
         if kit != nil, tier == .neuralEngine { markNeuralSetUp(folder: folder) }
         return kit
     }
@@ -1302,6 +1389,7 @@ actor WhisperTranscriptionEngine {
         whisperKit = attempt.kit
         loadedTier = attempt.tier
         UserDefaults.standard.set(folder, forKey: Self.savedFolderDefaultsKey)
+        UserDefaults.standard.set(Self.primaryVariantName, forKey: Self.verifiedReadyVersionKey)
         if attempt.tier == .neuralEngine { Self.removeReplacedModels(keeping: attempt.kit.modelFolder) }
         Self.publish(.ready, fraction: 1, detail: "model=\(Self.primaryVariantName) chip=\(attempt.tier.name) upgraded")
         if attempt.tier != .neuralEngine {

@@ -276,8 +276,8 @@ enum ArtistSongSearch {
         target: ArtistSongSearchTarget
     ) async -> (songs: [ArtistCatalogSong], isComplete: Bool) {
         let iTunesBatches = iTunesReleaseBatches(from: iTunesReleases)
-        async let iTunesResult: (songs: [ArtistCatalogSong], isComplete: Bool) = {
-            guard !iTunesBatches.isEmpty else { return ([], true) }
+        async let iTunesResult: (songs: [ArtistCatalogSong], succeededBatches: Int) = {
+            guard !iTunesBatches.isEmpty else { return ([], 0) }
             return await withTaskGroup(of: (Int, [ArtistCatalogSong]?).self) { group in
                 let maxConcurrent = 4
                 var nextIndex = 0
@@ -298,13 +298,13 @@ enum ArtistSongSearch {
                     if let songs { byBatch[index] = songs }
                     enqueueNext()
                 }
-                return (iTunesBatches.indices.flatMap { byBatch[$0] ?? [] }, byBatch.count == iTunesBatches.count)
+                return (iTunesBatches.indices.flatMap { byBatch[$0] ?? [] }, byBatch.count)
             }
         }()
 
-        async let deezerSongs: [ArtistCatalogSong] = {
-            guard !deezerReleases.isEmpty else { return [] }
-            return await withTaskGroup(of: (Int, [ArtistCatalogSong]).self) { group in
+        async let deezerResult: (songs: [ArtistCatalogSong], succeededReleases: Int) = {
+            guard !deezerReleases.isEmpty else { return ([], 0) }
+            return await withTaskGroup(of: (Int, [ArtistCatalogSong], Bool).self) { group in
                 let maxConcurrent = 4
                 var nextIndex = 0
                 func enqueueNext() {
@@ -333,21 +333,25 @@ enum ArtistSongSearch {
                                 previewURL: nil
                             ))
                         }
-                        return (index, converted)
+                        return (index, converted, !tracks.isEmpty)
                     }
                 }
                 for _ in 0..<min(maxConcurrent, deezerReleases.count) { enqueueNext() }
                 var byIndex: [Int: [ArtistCatalogSong]] = [:]
-                for await (index, songs) in group {
+                var succeeded = 0
+                for await (index, songs, didFetch) in group {
                     byIndex[index] = songs
+                    if didFetch { succeeded += 1 }
                     enqueueNext()
                 }
-                return deezerReleases.indices.flatMap { byIndex[$0] ?? [] }
+                return (deezerReleases.indices.flatMap { byIndex[$0] ?? [] }, succeeded)
             }
         }()
 
-        let (iTunes, deezer) = await (iTunesResult, deezerSongs)
-        return (iTunes.songs + deezer, iTunes.isComplete)
+        let (iTunes, deezer) = await (iTunesResult, deezerResult)
+        let allITunesBatchesSucceeded = iTunes.succeededBatches == iTunesBatches.count
+        let hadNetworkSuccess = iTunes.succeededBatches > 0 || deezer.succeededReleases > 0
+        return (iTunes.songs + deezer.songs, allITunesBatchesSucceeded && hadNetworkSuccess)
     }
 
     /// Asks both stores for one song by this artist. Covers releases the artist page didn't load.
@@ -409,6 +413,9 @@ final class ArtistSongSearchModel {
         searchTask?.cancel()
         loadTask = nil
         searchTask = nil
+        if !(hasPopularSongs && hasReleaseSongs) {
+            lastLoadStart = nil
+        }
         isSearching = false
     }
 
@@ -425,29 +432,40 @@ final class ArtistSongSearchModel {
         }
         releases = profile.albums + profile.singlesAndEPs
         guard loadTask == nil, !(hasPopularSongs && hasReleaseSongs) else { return }
+        let needsPopularSongs = !hasPopularSongs
+        let iTunesReleases = !hasReleaseSongs ? releases.filter { $0.collectionId > 0 } : []
+        let deezerReleases = !hasReleaseSongs ? releases.filter { $0.collectionId < 0 } : []
+        let needsReleaseSongs = !iTunesReleases.isEmpty || !deezerReleases.isEmpty
+        guard needsPopularSongs || needsReleaseSongs else { return }
         // This runs on every keystroke, and Apple blocks apps that retry too eagerly.
         if let lastLoadStart, Date.now.timeIntervalSince(lastLoadStart) < 15 { return }
         lastLoadStart = .now
-        let needsPopularSongs = !hasPopularSongs
-        let iTunesReleases = releases.filter { $0.collectionId > 0 }
-        let deezerReleases = releases.filter { $0.collectionId < 0 }
         loadTask = Task { [weak self] in
             async let popularTask = needsPopularSongs ? ArtistSongSearch.fetchPopularSongs(target: newTarget) : nil
-            async let releasesTask = ArtistSongSearch.fetchReleaseSongs(
-                iTunesReleases: iTunesReleases,
-                deezerReleases: deezerReleases,
-                target: newTarget
-            )
+            async let releasesTask: (songs: [ArtistCatalogSong], isComplete: Bool)? = needsReleaseSongs
+                ? ArtistSongSearch.fetchReleaseSongs(
+                    iTunesReleases: iTunesReleases,
+                    deezerReleases: deezerReleases,
+                    target: newTarget
+                )
+                : nil
 
             let popular = await popularTask
             guard !Task.isCancelled else { return }
+            let popularSucceeded = popular != nil
             if let popular {
                 await self?.applyPopularSongs(popular, for: newTarget)
             }
 
-            let releases = await releasesTask
+            let releasesResult = await releasesTask
             guard !Task.isCancelled else { return }
-            await self?.applyReleaseSongs(releases, for: newTarget)
+            await self?.applyReleaseSongs(
+                releasesResult,
+                popularAttempted: needsPopularSongs,
+                popularSucceeded: popularSucceeded,
+                releaseAttempted: needsReleaseSongs,
+                for: newTarget
+            )
         }
     }
 
@@ -492,17 +510,29 @@ final class ArtistSongSearchModel {
     }
 
     private func applyReleaseSongs(
-        _ releases: (songs: [ArtistCatalogSong], isComplete: Bool),
+        _ releases: (songs: [ArtistCatalogSong], isComplete: Bool)?,
+        popularAttempted: Bool,
+        popularSucceeded: Bool,
+        releaseAttempted: Bool,
         for target: ArtistSongSearchTarget
     ) async {
         guard !Task.isCancelled, self.target == target else { return }
-        hasReleaseSongs = releases.isComplete
-        var seen = Set(catalog.map { "\($0.song.id)|\($0.song.albumTitle ?? "")" })
-        for entry in releases.songs {
-            let key = "\(entry.song.id)|\(entry.song.albumTitle ?? "")"
-            if seen.insert(key).inserted {
-                catalog.append(entry)
+        if let releases {
+            if releases.isComplete {
+                hasReleaseSongs = true
             }
+            var seen = Set(catalog.map { "\($0.song.id)|\($0.song.albumTitle ?? "")" })
+            for entry in releases.songs {
+                let key = "\(entry.song.id)|\(entry.song.albumTitle ?? "")"
+                if seen.insert(key).inserted {
+                    catalog.append(entry)
+                }
+            }
+        }
+        let popularFailed = popularAttempted && !popularSucceeded
+        let releaseFailed = releaseAttempted && !(releases?.isComplete ?? false)
+        if popularFailed || releaseFailed || (!hasPopularSongs && !hasReleaseSongs) {
+            lastLoadStart = nil
         }
         await showMatches()
         loadTask = nil

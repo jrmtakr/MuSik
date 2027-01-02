@@ -47,7 +47,7 @@ final class BrowserStore {
     }
 
     var activeTab: BrowserTabItem {
-        tabs.first(where: { $0.id == activeTabID }) ?? tabs[0]
+        tabs.first(where: { $0.id == activeTabID }) ?? tabs.first ?? BrowserTabItem()
     }
 
     func addTab(isPrivate: Bool = false, urlString: String = "https://www.google.com") {

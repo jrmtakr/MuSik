@@ -114,7 +114,7 @@ final class LyricsBackgroundPreprocessor {
                 return
             }
 
-            let queue = self.buildPriorityQueue()
+            let queue = await self.buildPriorityQueue()
             var processedCount = 0
             var tierBQueue: [(item: MediaItem, prefetchedCandidates: [ResolvedTrackLyrics]?)] = []
 
@@ -310,7 +310,7 @@ final class LyricsBackgroundPreprocessor {
             }
 
             await self.releaseModelsAndCleanup()
-            if !Task.isCancelled && self.hasEligibleUncachedTrack() {
+            if !Task.isCancelled && (await self.hasEligibleUncachedTrackAsync()) {
                 self.scheduleIfNeeded()
             }
             Self.logger.notice("MJRM lyricsBG finished processed=\(processedCount) tierB=\(tierBQueue.count) cancelled=\(Task.isCancelled)")
@@ -321,7 +321,10 @@ final class LyricsBackgroundPreprocessor {
 
     // MARK: - Priority Queue & Eligibility
 
-    private func buildPriorityQueue() -> [MediaItem] {
+    private func buildPriorityQueue() async -> [MediaItem] {
+        let (currentItem, upNextSnapshot, itemsSnapshot) = await MainActor.run {
+            (MediaManager.shared.currentItem, MediaManager.shared.upNextItems, MediaManager.shared.items)
+        }
         var result: [MediaItem] = []
         var seenPaths = Set<String>()
         let cooldownMap = loadCooldownMap()
@@ -335,17 +338,17 @@ final class LyricsBackgroundPreprocessor {
         }
 
         // 1. Current track + Up Next queue
-        if let current = MediaManager.shared.currentItem {
+        if let current = currentItem {
             appendIfEligible(current)
         }
-        for item in MediaManager.shared.upNextItems {
+        for item in upNextSnapshot {
             appendIfEligible(item)
         }
 
         // 2. Tracks explicitly waiting for the lyrics model
         let waitingKeys = SyncedLyricsService.shared.waitingForModelKeys
         if !waitingKeys.isEmpty {
-            for item in MediaManager.shared.items {
+            for item in itemsSnapshot {
                 let key = SyncedLyricsService.shared.cacheKey(for: item)
                 if waitingKeys.contains(key) {
                     appendIfEligible(item)
@@ -354,24 +357,42 @@ final class LyricsBackgroundPreprocessor {
         }
 
         // 3. Remaining local library tracks
-        for item in MediaManager.shared.items {
+        for item in itemsSnapshot {
             appendIfEligible(item)
         }
 
         return result
     }
 
+    private func hasEligibleUncachedTrackAsync() async -> Bool {
+        let (currentItem, upNextSnapshot, itemsSnapshot) = await MainActor.run {
+            (MediaManager.shared.currentItem, MediaManager.shared.upNextItems, MediaManager.shared.items)
+        }
+        return hasEligibleUncachedTrack(currentItem: currentItem, upNext: upNextSnapshot, items: itemsSnapshot)
+    }
+
     private func hasEligibleUncachedTrack() -> Bool {
+        let currentItem = MediaManager.shared.currentItem
+        let upNextSnapshot = MediaManager.shared.upNextItems
+        let itemsSnapshot = MediaManager.shared.items
+        return hasEligibleUncachedTrack(currentItem: currentItem, upNext: upNextSnapshot, items: itemsSnapshot)
+    }
+
+    private func hasEligibleUncachedTrack(
+        currentItem: MediaItem?,
+        upNext: [MediaItem],
+        items: [MediaItem]
+    ) -> Bool {
         let cooldownMap = loadCooldownMap()
         let now = Date().timeIntervalSince1970
-        if let current = MediaManager.shared.currentItem,
+        if let current = currentItem,
            isEligibleLocalTrack(current, cooldownMap: cooldownMap, now: now) {
             return true
         }
-        if MediaManager.shared.upNextItems.contains(where: { isEligibleLocalTrack($0, cooldownMap: cooldownMap, now: now) }) {
+        if upNext.contains(where: { isEligibleLocalTrack($0, cooldownMap: cooldownMap, now: now) }) {
             return true
         }
-        return MediaManager.shared.items.contains(where: { isEligibleLocalTrack($0, cooldownMap: cooldownMap, now: now) })
+        return items.contains(where: { isEligibleLocalTrack($0, cooldownMap: cooldownMap, now: now) })
     }
 
     private func isEligibleLocalTrack(

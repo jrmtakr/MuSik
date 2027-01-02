@@ -1454,10 +1454,8 @@ struct BrowserTabView: View {
     @Binding var showPlayerSheet: Bool
     var isModal: Bool = false
     @State private var showLocalPlayerSheet = false
-
-    private var effectivePlayerSheetBinding: Binding<Bool> {
-        isModal ? $showLocalPlayerSheet : $showPlayerSheet
-    }
+    @State private var showQueueSheet = false
+    @State private var pendingOpenPlayerAfterQueueDismiss = false
 
     private func openPlayerSheet() {
         if isModal {
@@ -1662,6 +1660,21 @@ struct BrowserTabView: View {
                         cachingOverlayView(title: cachingOverlayTitle ?? "Loading Video...")
                             .transition(.scale(scale: 0.95).combined(with: .opacity))
                     }
+                }
+
+                if mediaManager.currentItem != nil || !mediaManager.upNextPaths.isEmpty {
+                    MiniPlayerBar(
+                        onExpand: {
+                            UIApplication.shared.dismissKeyboard()
+                            openPlayerSheet()
+                        },
+                        onQueueTap: {
+                            UIApplication.shared.dismissKeyboard()
+                            showQueueSheet = true
+                        }
+                    )
+                    .padding(.top, 4)
+                    .background(.bar)
                 }
             }
             .onAppear {
@@ -1992,7 +2005,7 @@ struct BrowserTabView: View {
                     }
                 }
             }
-            .miniPlayerInset(showPlayerSheet: effectivePlayerSheetBinding)
+            .applyAppTheme()
             .fullScreenCover(item: $browserMangaReaderTarget) { target in
                 ImageReaderView(target: target)
             }
@@ -2174,6 +2187,17 @@ struct BrowserTabView: View {
             .sheet(isPresented: $showLocalPlayerSheet) {
                 NowPlayingView()
             }
+        }
+        .sheet(isPresented: $showQueueSheet, onDismiss: {
+            if pendingOpenPlayerAfterQueueDismiss {
+                pendingOpenPlayerAfterQueueDismiss = false
+                openPlayerSheet()
+            }
+        }) {
+            UserQueueSheetView(onOpenPlayer: {
+                pendingOpenPlayerAfterQueueDismiss = true
+                showQueueSheet = false
+            })
         }
         .actionFeedbackHUD()
     }

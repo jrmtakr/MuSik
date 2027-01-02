@@ -1,5 +1,6 @@
 import AVKit
 import CoreTransferable
+import ImageIO
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -315,37 +316,249 @@ struct FFmpegVideoPlayerView: UIViewRepresentable {
     }
 }
 
+final class RemoteArtworkCache: @unchecked Sendable {
+    static let shared = RemoteArtworkCache()
+
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 48 * 1024 * 1024
+        c.countLimit = 400
+        return c
+    }()
+
+    private let lock = NSLock()
+    private var inFlightTasks: [String: Task<UIImage?, Never>] = [:]
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.requestCachePolicy = .returnCacheDataElseLoad
+        config.urlCache = URLCache(
+            memoryCapacity: 16 * 1024 * 1024,
+            diskCapacity: 128 * 1024 * 1024,
+            diskPath: "RemoteArtworkURLCache"
+        )
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        return URLSession(configuration: config)
+    }()
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
+    }
+
+    static func quantizedPixelBucket(for targetSize: CGSize, scale: CGFloat = 3.0) -> Int {
+        let safeScale = max(1.0, scale)
+        let raw = max(targetSize.width, targetSize.height) * safeScale
+        let clamped = max(64, min(1200, Int(raw.rounded(.up))))
+        let buckets = [128, 192, 256, 384, 512, 768, 1024, 1200]
+        return buckets.first(where: { clamped <= $0 }) ?? 1200
+    }
+
+    func cacheKey(for url: URL, targetSize: CGSize, scale: CGFloat = 3.0) -> (key: String, maxPixel: Int) {
+        let bucket = Self.quantizedPixelBucket(for: targetSize, scale: scale)
+        return ("\(url.absoluteString)#\(bucket)", bucket)
+    }
+
+    func cachedImage(for url: URL, targetSize: CGSize, scale: CGFloat = 3.0) -> UIImage? {
+        let (key, _) = cacheKey(for: url, targetSize: targetSize, scale: scale)
+        return cache.object(forKey: key as NSString)
+    }
+
+    func image(for url: URL, targetSize: CGSize = CGSize(width: 120, height: 120), scale: CGFloat = 3.0) async -> UIImage? {
+        let (key, maxPixel) = cacheKey(for: url, targetSize: targetSize, scale: scale)
+        if let hit = cache.object(forKey: key as NSString) {
+            return hit
+        }
+
+        let task: Task<UIImage?, Never>
+        lock.lock()
+        if let existing = inFlightTasks[key] {
+            task = existing
+            lock.unlock()
+        } else {
+            let created = Task.detached(priority: .utility) { [weak self] () -> UIImage? in
+                guard let self else { return nil }
+                defer {
+                    self.lock.lock()
+                    self.inFlightTasks.removeValue(forKey: key)
+                    self.lock.unlock()
+                }
+                do {
+                    let (data, response) = try await self.session.data(from: url)
+                    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        return nil
+                    }
+                    guard !data.isEmpty else { return nil }
+                    guard let decoded = Self.downsample(data: data, maxPixelSize: maxPixel) ?? UIImage(data: data) else {
+                        return nil
+                    }
+                    self.cache.setObject(decoded, forKey: key as NSString, cost: Self.estimatedCost(of: decoded))
+                    return decoded
+                } catch {
+                    return nil
+                }
+            }
+            inFlightTasks[key] = created
+            task = created
+            lock.unlock()
+        }
+        return await task.value
+    }
+
+    static func downsample(data: Data, maxPixelSize: Int) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixelSize)
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+
+    private static func estimatedCost(of image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        let w = Int(image.size.width * image.scale)
+        let h = Int(image.size.height * image.scale)
+        return max(1, w * h * 4)
+    }
+}
+
+struct RemoteArtworkImage<Placeholder: View>: View {
+    @Environment(\.displayScale) private var displayScale
+
+    let url: URL?
+    var targetSize: CGSize = CGSize(width: 120, height: 120)
+    var contentMode: ContentMode = .fill
+    @ViewBuilder let placeholder: () -> Placeholder
+
+    @State private var fetchedImage: UIImage?
+    @State private var fetchedKey: String?
+
+    init(
+        url: URL?,
+        targetSize: CGSize = CGSize(width: 120, height: 120),
+        contentMode: ContentMode = .fill,
+        @ViewBuilder placeholder: @escaping () -> Placeholder
+    ) {
+        self.url = url
+        self.targetSize = targetSize
+        self.contentMode = contentMode
+        self.placeholder = placeholder
+    }
+
+    var body: some View {
+        let scale = max(1.0, displayScale)
+        let keyInfo = url.map { RemoteArtworkCache.shared.cacheKey(for: $0, targetSize: targetSize, scale: scale) }
+        let resolvedImage: UIImage? = {
+            guard let url else { return nil }
+            if let cached = RemoteArtworkCache.shared.cachedImage(for: url, targetSize: targetSize, scale: scale) {
+                return cached
+            }
+            if let key = keyInfo?.key, fetchedKey == key {
+                return fetchedImage
+            }
+            return nil
+        }()
+
+        Group {
+            if let resolvedImage {
+                Image(uiImage: resolvedImage)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: keyInfo?.key ?? "") {
+            guard let url, let key = keyInfo?.key else {
+                fetchedImage = nil
+                fetchedKey = nil
+                return
+            }
+            if let cached = RemoteArtworkCache.shared.cachedImage(for: url, targetSize: targetSize, scale: scale) {
+                if fetchedKey != key || fetchedImage !== cached {
+                    fetchedImage = cached
+                    fetchedKey = key
+                }
+                return
+            }
+            let decoded = await RemoteArtworkCache.shared.image(for: url, targetSize: targetSize, scale: scale)
+            guard !Task.isCancelled else { return }
+            if let decoded {
+                fetchedImage = decoded
+                fetchedKey = key
+            }
+        }
+    }
+}
+
 struct AirPlayRoutePickerView: UIViewRepresentable {
     var prioritizesVideoDevices: Bool = false
+    var tintColor: UIColor = .label
 
     func makeUIView(context: Context) -> AVRoutePickerView {
         let view = AVRoutePickerView()
         view.prioritizesVideoDevices = prioritizesVideoDevices
-        view.tintColor = UIColor.label
+        view.tintColor = tintColor
         view.activeTintColor = UIColor(Color.accentColor)
         return view
     }
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
         uiView.prioritizesVideoDevices = prioritizesVideoDevices
+        uiView.tintColor = tintColor
+        uiView.activeTintColor = UIColor(Color.accentColor)
     }
 }
 
 struct MediaArtworkView: View {
     @Environment(AppSettings.self) private var settings
+    @Environment(MediaManager.self) private var mediaManager
     let item: MediaItem
-    let image: UIImage?
+    var image: UIImage? = nil
+    var useSlotWhenImageNil: Bool = true
     var cornerRadius: CGFloat = 12
     var iconSize: CGFloat = 22
+
+    init(
+        item: MediaItem,
+        image: UIImage? = nil,
+        useSlotWhenImageNil: Bool = true,
+        cornerRadius: CGFloat = 12,
+        iconSize: CGFloat = 22
+    ) {
+        self.item = item
+        self.image = image
+        self.useSlotWhenImageNil = useSlotWhenImageNil
+        self.cornerRadius = cornerRadius
+        self.iconSize = iconSize
+    }
 
     private func shouldRequestThumbnail(for path: String) -> Bool {
         path.hasPrefix(MediaManager.queuedRemotePathPrefix) || !path.hasPrefix("__remote__/")
     }
 
     var body: some View {
+        let resolvedImage = image ?? (useSlotWhenImageNil ? mediaManager.thumbnailSlot(for: item.relativePath).image : nil)
         Group {
-            if let image {
-                Image(uiImage: image)
+            if let resolvedImage {
+                Image(uiImage: resolvedImage)
                     .resizable()
                     .scaledToFill()
             } else if settings.useCustomAppIcon, let customIcon = settings.customAppIconImage {
@@ -369,18 +582,19 @@ struct MediaArtworkView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .onAppear {
-            if image == nil && shouldRequestThumbnail(for: item.relativePath) {
-                MediaManager.shared.ensureThumbnailLoaded(for: item)
+            if resolvedImage == nil && useSlotWhenImageNil && shouldRequestThumbnail(for: item.relativePath) {
+                mediaManager.ensureThumbnailLoaded(for: item)
             }
         }
         .onChange(of: item.relativePath) { _, newPath in
-            if image == nil && shouldRequestThumbnail(for: newPath) {
-                MediaManager.shared.ensureThumbnailLoaded(for: item)
+            let hasImage = (image != nil) || (useSlotWhenImageNil && mediaManager.thumbnailSlot(for: newPath).image != nil)
+            if !hasImage && useSlotWhenImageNil && shouldRequestThumbnail(for: newPath) {
+                mediaManager.ensureThumbnailLoaded(for: item)
             }
         }
-        .onChange(of: image == nil) { _, isMissing in
-            if isMissing && shouldRequestThumbnail(for: item.relativePath) {
-                MediaManager.shared.ensureThumbnailLoaded(for: item)
+        .onChange(of: resolvedImage == nil) { _, isMissing in
+            if isMissing && useSlotWhenImageNil && shouldRequestThumbnail(for: item.relativePath) {
+                mediaManager.ensureThumbnailLoaded(for: item)
             }
         }
     }
@@ -399,6 +613,8 @@ struct EditTrackInfoSheet: View {
     @State private var pickedCover: UIImage?
     @State private var removeCustomCover = false
     @State private var showVerifySheet = false
+    @State private var pendingVerifiedSelection: VerifiedTrackSelection?
+    @State private var isSavingVerifiedSelection = false
 
     init(item: MediaItem) {
         self.item = item
@@ -409,7 +625,7 @@ struct EditTrackInfoSheet: View {
 
     private var previewImage: UIImage? {
         if removeCustomCover { return nil }
-        return pickedCover ?? mediaManager.thumbnails[item.relativePath]
+        return pickedCover ?? mediaManager.thumbnailSlot(for: item.relativePath).image
     }
 
     var body: some View {
@@ -420,6 +636,7 @@ struct EditTrackInfoSheet: View {
                         MediaArtworkView(
                             item: item,
                             image: previewImage,
+                            useSlotWhenImageNil: !removeCustomCover,
                             cornerRadius: 14,
                             iconSize: 28
                         )
@@ -430,6 +647,7 @@ struct EditTrackInfoSheet: View {
                                 Label("Change Cover", systemImage: "photo")
                             }
                             .buttonStyle(.bordered)
+                            .disabled(isSavingVerifiedSelection)
 
                             if previewImage != nil {
                                 Button(role: .destructive) {
@@ -439,6 +657,7 @@ struct EditTrackInfoSheet: View {
                                     Text("Reset Cover")
                                         .font(.caption)
                                 }
+                                .disabled(isSavingVerifiedSelection)
                             }
                         }
                     }
@@ -447,8 +666,11 @@ struct EditTrackInfoSheet: View {
 
                 Section("Track Info") {
                     TextField("Title", text: $titleText)
+                        .disabled(isSavingVerifiedSelection)
                     TextField("Artist", text: $artistText)
+                        .disabled(isSavingVerifiedSelection)
                     TextField("Album", text: $albumText)
+                        .disabled(isSavingVerifiedSelection)
 
                     Button {
                         showVerifySheet = true
@@ -456,42 +678,46 @@ struct EditTrackInfoSheet: View {
                         Label("Auto-Verify via Lyrics & Catalog", systemImage: "checkmark.seal")
                             .font(.subheadline.weight(.semibold))
                     }
+                    .disabled(isSavingVerifiedSelection)
                 }
             }
             .navigationTitle("Edit Info")
             .navigationBarTitleDisplayMode(.inline)
-            .sheet(isPresented: $showVerifySheet) {
-                VerifyTrackArtistSheet(item: item) { confirmedArtist, confirmedTitle in
-                    artistText = confirmedArtist
-                    titleText = confirmedTitle
-                    if pickedCover != nil || removeCustomCover || !albumText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        mediaManager.updateTrackInfo(
-                            for: item,
-                            title: confirmedTitle,
-                            artist: confirmedArtist,
-                            album: albumText,
-                            coverImage: pickedCover,
-                            removeCustomCover: removeCustomCover
-                        )
+            .sheet(isPresented: $showVerifySheet, onDismiss: {
+                guard let selection = pendingVerifiedSelection else { return }
+                pendingVerifiedSelection = nil
+                applyVerifiedSelectionAndDismiss(selection)
+            }) {
+                VerifyTrackArtistSheet(item: item, onConfirmedSelection: { selection in
+                    artistText = selection.artist
+                    titleText = selection.title
+                    if let album = selection.album?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !album.isEmpty {
+                        albumText = album
                     }
-                    dismiss()
-                }
+                    pendingVerifiedSelection = selection
+                })
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
+                        .disabled(isSavingVerifiedSelection)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        mediaManager.updateTrackInfo(
-                            for: item,
-                            title: titleText,
-                            artist: artistText,
-                            album: albumText,
-                            coverImage: pickedCover,
-                            removeCustomCover: removeCustomCover
-                        )
-                        dismiss()
+                    if isSavingVerifiedSelection {
+                        ProgressView()
+                    } else {
+                        Button("Save") {
+                            mediaManager.updateTrackInfo(
+                                for: item,
+                                title: titleText,
+                                artist: artistText,
+                                album: albumText,
+                                coverImage: pickedCover,
+                                removeCustomCover: removeCustomCover
+                            )
+                            dismiss()
+                        }
                     }
                 }
             }
@@ -506,6 +732,53 @@ struct EditTrackInfoSheet: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private func applyVerifiedSelectionAndDismiss(_ selection: VerifiedTrackSelection) {
+        let finalTitle = titleText
+        let finalArtist = artistText
+        let finalAlbum = albumText
+        let userPickedCover = pickedCover
+        let userRemovedCover = removeCustomCover
+        let shouldFetchArt = userPickedCover == nil && !userRemovedCover && selection.artworkURL != nil
+
+        guard shouldFetchArt, let artURL = selection.artworkURL else {
+            mediaManager.updateTrackInfo(
+                for: item,
+                title: finalTitle,
+                artist: finalArtist,
+                album: finalAlbum,
+                coverImage: userPickedCover,
+                removeCustomCover: userRemovedCover,
+                markArtistVerified: true,
+                genre: selection.genre
+            )
+            dismiss()
+            return
+        }
+
+        isSavingVerifiedSelection = true
+        Task {
+            let fetchedCover = await RemoteArtworkCache.shared.image(
+                for: artURL,
+                targetSize: CGSize(width: 300, height: 300),
+                scale: 2.0
+            )
+            await MainActor.run {
+                mediaManager.updateTrackInfo(
+                    for: item,
+                    title: finalTitle,
+                    artist: finalArtist,
+                    album: finalAlbum,
+                    coverImage: fetchedCover,
+                    removeCustomCover: false,
+                    markArtistVerified: true,
+                    genre: selection.genre
+                )
+                isSavingVerifiedSelection = false
+                dismiss()
             }
         }
     }
@@ -673,25 +946,37 @@ struct ActionFeedbackHUDModifier: ViewModifier {
 struct MiniPlayerInsetModifier: ViewModifier {
     @Environment(MediaManager.self) private var mediaManager
     @Binding var showPlayerSheet: Bool
+    var isHidden: Bool = false
     @State private var showQueueSheet = false
+    @State private var pendingOpenPlayerAfterQueueDismiss = false
 
     func body(content: Content) -> some View {
         content
             .modifier(AppThemeContainerModifier())
             .safeAreaInset(edge: .bottom) {
-                MiniPlayerBar(
-                    onExpand: {
-                        UIApplication.shared.dismissKeyboard()
-                        showPlayerSheet = true
-                    },
-                    onQueueTap: {
-                        UIApplication.shared.dismissKeyboard()
-                        showQueueSheet = true
-                    }
-                )
+                if !isHidden {
+                    MiniPlayerBar(
+                        onExpand: {
+                            UIApplication.shared.dismissKeyboard()
+                            showPlayerSheet = true
+                        },
+                        onQueueTap: {
+                            UIApplication.shared.dismissKeyboard()
+                            showQueueSheet = true
+                        }
+                    )
+                }
             }
-            .sheet(isPresented: $showQueueSheet) {
-                UserQueueSheetView()
+            .sheet(isPresented: $showQueueSheet, onDismiss: {
+                if pendingOpenPlayerAfterQueueDismiss {
+                    pendingOpenPlayerAfterQueueDismiss = false
+                    showPlayerSheet = true
+                }
+            }) {
+                UserQueueSheetView(onOpenPlayer: {
+                    pendingOpenPlayerAfterQueueDismiss = true
+                    showQueueSheet = false
+                })
             }
     }
 }
@@ -701,8 +986,8 @@ extension View {
         modifier(ActionFeedbackHUDModifier())
     }
 
-    func miniPlayerInset(showPlayerSheet: Binding<Bool>) -> some View {
-        modifier(MiniPlayerInsetModifier(showPlayerSheet: showPlayerSheet))
+    func miniPlayerInset(showPlayerSheet: Binding<Bool>, isHidden: Bool = false) -> some View {
+        modifier(MiniPlayerInsetModifier(showPlayerSheet: showPlayerSheet, isHidden: isHidden))
     }
 
     func applyAppTheme() -> some View {

@@ -88,7 +88,7 @@ final class RecordFile<Value: Codable>: @unchecked Sendable {
         defer { lock.unlock() }
         guard mayOverwrite, let data = try? encoder.encode(value) else { return false }
         if lastSpareAt.map({ Date().timeIntervalSince($0) >= spareInterval }) ?? true { updateSpare() }
-        return (try? data.write(to: url, options: [.atomic])) != nil
+        return (try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])) != nil
     }
 
     /// Copies the file as it is on disk, which is a version that was loaded or saved by the app.
@@ -103,6 +103,10 @@ final class RecordFile<Value: Codable>: @unchecked Sendable {
         } else {
             guard (try? fm.moveItem(at: fresh, to: spareURL)) != nil else { return }
         }
+        try? fm.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: spareURL.path
+        )
         lastSpareAt = Date()
     }
 }

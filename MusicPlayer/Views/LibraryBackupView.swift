@@ -108,6 +108,11 @@ struct LibraryBackupSheet: View {
         }
     }
 
+    private var clampedBackupProgress: Double {
+        let v = backupService.progress
+        return v.isFinite ? min(1.0, max(0.0, v)) : 0.0
+    }
+
     private var createBackupSection: some View {
         Section {
             if backupService.isBackingUp {
@@ -124,12 +129,12 @@ struct LibraryBackupSheet: View {
                         }
                         .font(.caption.weight(.semibold))
                     }
-                    ProgressView(value: backupService.progress)
+                    ProgressView(value: clampedBackupProgress)
                         .progressViewStyle(.linear)
                     HStack {
                         Text("\(backupService.completedFiles) / \(backupService.totalFiles) files")
                         Spacer()
-                        Text("\(Int((backupService.progress * 100).rounded()))%")
+                        Text("\(Int((clampedBackupProgress * 100).rounded()))%")
                             .monospacedDigit()
                     }
                     .font(.caption2)
@@ -172,7 +177,7 @@ struct LibraryBackupSheet: View {
         Section {
             if backupService.isRestoring {
                 VStack(alignment: .leading, spacing: 8) {
-                    ProgressView(value: backupService.progress)
+                    ProgressView(value: clampedBackupProgress)
                         .progressViewStyle(.linear)
                     HStack {
                         Text(backupService.statusText)

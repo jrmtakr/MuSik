@@ -29,6 +29,7 @@ final class SongMenuRouter {
     private(set) var renameTarget: MediaItem?
     var renameText = ""
     var deleteTarget: MediaItem?
+    var deleteFileTarget: LocalFile?
     var newPlaylistTarget: MediaItem?
 
     func startRename(_ item: MediaItem) {
@@ -43,6 +44,11 @@ final class SongMenuRouter {
 
 /// Picks the artist whose page "Go to Artist" opens for a song's artist label.
 enum SongMenuArtist {
+    private static let collaborationRegex = try? NSRegularExpression(
+        pattern: #"\s(?:feat\.?|ft\.?|featuring)\s"#,
+        options: [.caseInsensitive]
+    )
+
     /// Returns nil when the song has no real artist, so the menu can leave the option out.
     static func pageName(for rawArtist: String?) -> String? {
         guard let raw = rawArtist?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -57,8 +63,12 @@ enum SongMenuArtist {
 
         // "Drake, 21 Savage" and "X feat. Y" are collaborations. "Someone & The Somethings" may be one band, so only
         // split on weaker separators such as "&" when the first name is an artist we know.
-        let isClearCollaboration = raw.contains(",") || raw.contains(";")
-            || raw.range(of: #"(?i)\s(?:feat\.?|ft\.?|featuring)\s"#, options: .regularExpression) != nil
+        let isClearCollaboration: Bool = {
+            if raw.contains(",") || raw.contains(";") { return true }
+            guard let regex = Self.collaborationRegex else { return false }
+            let range = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+            return regex.firstMatch(in: raw, options: [], range: range) != nil
+        }()
         return isClearCollaboration || ArtistDatabase.lookup(first) != nil ? first : whole
     }
 }
@@ -75,13 +85,6 @@ private struct SongMenuHostModifier: ViewModifier {
     @State private var router = SongMenuRouter()
     @State private var playlistName = ""
 
-    private var pushedArtistName: Binding<String?> {
-        Binding(
-            get: { openArtistPage == nil ? router.artistPageName : nil },
-            set: { router.artistPageName = $0 }
-        )
-    }
-
     private var isRenaming: Binding<Bool> {
         Binding(
             get: { router.renameTarget != nil },
@@ -89,24 +92,32 @@ private struct SongMenuHostModifier: ViewModifier {
         )
     }
 
-    private func isPresent(_ path: ReferenceWritableKeyPath<SongMenuRouter, MediaItem?>) -> Binding<Bool> {
+    private func isPresent<T>(_ path: ReferenceWritableKeyPath<SongMenuRouter, T?>) -> Binding<Bool> {
         Binding(
             get: { router[keyPath: path] != nil },
             set: { if !$0 { router[keyPath: path] = nil } }
         )
     }
 
+    @ViewBuilder
+    private func attachArtistNavigation<V: View>(_ view: V) -> some View {
+        if let openArtistPage {
+            view
+                .onChange(of: router.artistPageName) { _, name in
+                    guard let name else { return }
+                    router.artistPageName = nil
+                    openArtistPage(name)
+                }
+        } else {
+            view
+                .navigationDestination(item: $router.artistPageName) { name in
+                    ArtistProfileView(artistName: name, showPlayerSheet: showPlayerSheet)
+                }
+        }
+    }
+
     func body(content: Content) -> some View {
-        content
-            .environment(router)
-            .navigationDestination(item: pushedArtistName) { name in
-                ArtistProfileView(artistName: name, showPlayerSheet: showPlayerSheet)
-            }
-            .onChange(of: router.artistPageName) { _, name in
-                guard let openArtistPage, let name else { return }
-                router.artistPageName = nil
-                openArtistPage(name)
-            }
+        attachArtistNavigation(content.environment(router))
             .sheet(item: $router.sheet) { sheet in
                 switch sheet {
                 case .editInfo(let item): EditTrackInfoSheet(item: item)
@@ -140,6 +151,16 @@ private struct SongMenuHostModifier: ViewModifier {
             } message: { _ in
                 Text("This removes the file from your library and all playlists.")
             }
+            .alert(
+                "Delete \"\(router.deleteFileTarget?.name ?? "")\" from device?",
+                isPresented: isPresent(\.deleteFileTarget),
+                presenting: router.deleteFileTarget
+            ) { file in
+                Button("Delete Permanently", role: .destructive) { mediaManager.deleteOtherFile(file) }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("This permanently removes the file from your device.")
+            }
     }
 }
 
@@ -162,13 +183,13 @@ extension MediaManager {
     /// Tapping a song row: starts the song and opens the player, or opens/resumes when it is already the current one.
     func playFromRow(_ item: MediaItem, showPlayerSheet: Binding<Bool>? = nil, start: () -> Bool) {
         if currentItem?.relativePath == item.relativePath {
-            // The second tap of an accidental double tap must not pause the song that just started.
-            guard Date().timeIntervalSince(lastPlaybackStartAt) >= 0.6 else { return }
             if let showPlayerSheet {
                 showPlayerSheet.wrappedValue = true
                 if !isPlaying { resume() }
                 return
             }
+            // The second tap of an accidental double tap must not pause the song that just started.
+            guard Date().timeIntervalSince(lastPlaybackStartAt) >= 0.6 else { return }
             togglePlayPause()
         } else if start() {
             showPlayerSheet?.wrappedValue = true
@@ -210,7 +231,7 @@ struct LocalSongMenuButton: View {
     @State private var songIDService = SongIdentificationService.shared
 
     private var isPlayingThis: Bool {
-        mediaManager.isPlaying && mediaManager.currentItem?.relativePath == item.relativePath
+        mediaManager.currentItem?.relativePath == item.relativePath && mediaManager.isPlaying
     }
 
     var body: some View {
@@ -557,40 +578,75 @@ struct TrendingSongMenuButton: View {
 
     let song: TrendingSongItem
     @Binding var showPlayerSheet: Bool
+    private let providedLocalMatch: MediaItem?
+    private let hasProvidedLocalMatch: Bool
+
+    @State private var resolvedLocalMatch: MediaItem?
+
+    init(song: TrendingSongItem, showPlayerSheet: Binding<Bool>) {
+        self.song = song
+        self._showPlayerSheet = showPlayerSheet
+        self.providedLocalMatch = nil
+        self.hasProvidedLocalMatch = false
+    }
+
+    init(song: TrendingSongItem, showPlayerSheet: Binding<Bool>, localMatch: MediaItem?) {
+        self.song = song
+        self._showPlayerSheet = showPlayerSheet
+        self.providedLocalMatch = localMatch
+        self.hasProvidedLocalMatch = true
+    }
+
+    private var effectiveLocalMatch: MediaItem? {
+        hasProvidedLocalMatch ? providedLocalMatch : resolvedLocalMatch
+    }
 
     private var goToArtist: (() -> Void)? {
         guard let router, let name = SongMenuArtist.pageName(for: song.artist) else { return nil }
         return { router.artistPageName = name }
     }
 
+    private func refreshLocalMatchIfNeeded() {
+        guard !hasProvidedLocalMatch else { return }
+        resolvedLocalMatch = mediaManager.findVerifiedLocalMatch(
+            title: song.title,
+            artist: song.artist,
+            expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(song.durationSeconds),
+            videoID: song.videoID
+        )
+    }
+
     var body: some View {
+        let exact = SongEntryMenuButton.exactYouTubeUpload(
+            videoID: song.videoID,
+            title: song.title,
+            artist: song.artist,
+            durationSeconds: song.durationSeconds,
+            artworkURLString: song.artworkURL?.absoluteString
+        )
         CatalogSongMenuButton(
             title: song.title,
             artist: song.artist,
             artworkURL: song.artworkURL,
             durationSeconds: song.durationSeconds,
-            localMatch: mediaManager.findVerifiedLocalMatch(
-                title: song.title,
-                artist: song.artist,
-                expectedDuration: TrendingArtistsService.trustworthyExpectedTrackDuration(song.durationSeconds),
-                videoID: song.videoID
-            ),
+            localMatch: effectiveLocalMatch,
             isBusy: trendingService.resolvingSongID == song.id,
-            exactUpload: SongEntryMenuButton.exactYouTubeUpload(
-                videoID: song.videoID,
-                title: song.title,
-                artist: song.artist,
-                durationSeconds: song.durationSeconds,
-                artworkURLString: song.artworkURL?.absoluteString
-            ),
+            exactUpload: exact,
             onStartRadio: {
                 showPlayerSheet = true
-                Task {
+                Task { @MainActor in
+                    trendingService.resolvingSongID = song.id
+                    defer {
+                        if trendingService.resolvingSongID == song.id {
+                            trendingService.resolvingSongID = nil
+                        }
+                    }
                     _ = await trendingService.startRadioFromCatalogTrack(
                         title: song.title,
                         artist: song.artist,
                         artworkURL: song.artworkURL,
-                        durationSeconds: song.durationSeconds
+                        durationSeconds: song.durationSeconds,
+                        exactUpload: exact
                     )
                 }
             },
@@ -599,6 +655,15 @@ struct TrendingSongMenuButton: View {
                 Task { _ = await trendingService.cacheTrendingSongOffline(song, downloader: downloader) }
             }
         )
+        .onAppear {
+            refreshLocalMatchIfNeeded()
+        }
+        .onChange(of: mediaManager.libraryRevision) { _, _ in
+            refreshLocalMatchIfNeeded()
+        }
+        .onChange(of: song.id) { _, _ in
+            refreshLocalMatchIfNeeded()
+        }
     }
 }
 

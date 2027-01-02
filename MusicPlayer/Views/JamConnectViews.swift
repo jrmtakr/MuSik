@@ -55,8 +55,27 @@ private struct JamMessageComposer: UIViewControllerRepresentable {
     }
 }
 
-private struct JamMessageDraft: Identifiable {
+private struct JamShareSheet: UIViewControllerRepresentable {
+    let text: String
+    let onDone: (_ completed: Bool) -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [text], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, completed, _, _ in
+            DispatchQueue.main.async {
+                onDone(completed)
+            }
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+private struct JamComposerDraft: Identifiable {
+    enum Mode { case message, share }
     let id = UUID()
+    let mode: Mode
     let text: String
 }
 
@@ -65,9 +84,10 @@ struct JamSendLinkButton: View {
     let title: String
     let text: String?
     var onCompose: ((String) -> Void)? = nil
+    var onShare: ((String) -> Void)? = nil
     var onSent: () -> Void = {}
 
-    @State private var draft: JamMessageDraft?
+    @State private var draft: JamComposerDraft?
     @State private var didSendDraft = false
 
     var body: some View {
@@ -79,17 +99,17 @@ struct JamSendLinkButton: View {
                             onCompose(text)
                         } else {
                             didSendDraft = false
-                            draft = JamMessageDraft(text: text)
+                            draft = JamComposerDraft(mode: .message, text: text)
                         }
                     }
                 } label: {
                     JamBigButton(title: title, systemImage: "message.fill")
                 }
                 .buttonStyle(.plain)
-                shareLink { Text("Send another way").font(.subheadline.weight(.semibold)) }
+                shareButton { Text("Send another way").font(.subheadline.weight(.semibold)) }
                     .tint(.green)
             } else {
-                shareLink { JamBigButton(title: title, systemImage: "square.and.arrow.up") }
+                shareButton { JamBigButton(title: title, systemImage: "square.and.arrow.up") }
                     .buttonStyle(.plain)
             }
         }
@@ -101,17 +121,44 @@ struct JamSendLinkButton: View {
                 onSent()
             }
         }) { draft in
-            JamMessageComposer(text: draft.text) { sent in
-                didSendDraft = sent
-                self.draft = nil
+            switch draft.mode {
+            case .message:
+                JamMessageComposer(text: draft.text) { sent in
+                    didSendDraft = sent
+                    self.draft = nil
+                }
+                .ignoresSafeArea()
+            case .share:
+                JamShareSheet(text: draft.text) { completed in
+                    if completed {
+                        didSendDraft = true
+                    }
+                    if self.draft == nil {
+                        if didSendDraft {
+                            didSendDraft = false
+                            onSent()
+                        }
+                    } else {
+                        self.draft = nil
+                    }
+                }
+                .ignoresSafeArea()
             }
-            .ignoresSafeArea()
         }
     }
 
-    private func shareLink<Label: View>(@ViewBuilder label: () -> Label) -> some View {
-        ShareLink(item: text ?? "", label: label)
-            .simultaneousGesture(TapGesture().onEnded { if text != nil { onSent() } })
+    private func shareButton<Label: View>(@ViewBuilder label: () -> Label) -> some View {
+        Button {
+            guard let text else { return }
+            if let onShare {
+                onShare(text)
+            } else {
+                didSendDraft = false
+                draft = JamComposerDraft(mode: .share, text: text)
+            }
+        } label: {
+            label()
+        }
     }
 }
 
@@ -178,6 +225,7 @@ struct JamInviteSheet: View {
                                         .accessibilityLabel("Invite code to scan")
                                 } else {
                                     ProgressView()
+                                        .tint(.black)
                                 }
                             }
                             .frame(width: 210, height: 210)
@@ -221,7 +269,7 @@ struct JamInviteSheet: View {
                                 }
                             }
                             .labelStyle(.titleOnly)
-                            .tint(.green)
+                            .tint(JamStyle.onGreen)
                         }
                     }
 
@@ -264,7 +312,7 @@ struct JamConnectView: View {
     @State private var step: Step
     @State private var sentAt: Date?
     @State private var replyLink: String?
-    @State private var activeDraft: JamMessageDraft?
+    @State private var activeDraft: JamComposerDraft?
     @State private var didSendDraft = false
 
     init(
@@ -289,7 +337,13 @@ struct JamConnectView: View {
     private func presentMessageComposer(with text: String) {
         didSendDraft = false
         isComposerPresented = true
-        activeDraft = JamMessageDraft(text: text)
+        activeDraft = JamComposerDraft(mode: .message, text: text)
+    }
+
+    private func presentShareSheet(with text: String) {
+        didSendDraft = false
+        isComposerPresented = true
+        activeDraft = JamComposerDraft(mode: .share, text: text)
     }
 
     private func markReplySent() {
@@ -315,8 +369,15 @@ struct JamConnectView: View {
                                 title: "Send reply to \(host)",
                                 text: reply,
                                 onCompose: presentMessageComposer,
+                                onShare: presentShareSheet,
                                 onSent: markReplySent
                             )
+                            if reply == nil {
+                                Text("Stay close with Bluetooth on — your phones can link directly without internet.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.center)
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -334,9 +395,16 @@ struct JamConnectView: View {
                             title: "Send a new link",
                             text: reply,
                             onCompose: presentMessageComposer,
+                            onShare: presentShareSheet,
                             onSent: markReplySent
                         )
                         .padding(.top, 6)
+                        if reply == nil {
+                            Text("Stay close with Bluetooth on — your phones can link directly without internet.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
                     }
                 } else {
                     JamCard {
@@ -368,16 +436,43 @@ struct JamConnectView: View {
             }
             isComposerPresented = false
         }) { draft in
-            JamMessageComposer(text: draft.text) { sent in
-                didSendDraft = sent
-                activeDraft = nil
+            switch draft.mode {
+            case .message:
+                JamMessageComposer(text: draft.text) { sent in
+                    didSendDraft = sent
+                    activeDraft = nil
+                }
+                .ignoresSafeArea()
+            case .share:
+                JamShareSheet(text: draft.text) { completed in
+                    if completed {
+                        didSendDraft = true
+                    }
+                    if activeDraft == nil {
+                        if didSendDraft {
+                            didSendDraft = false
+                            markReplySent()
+                        }
+                        isComposerPresented = false
+                    } else {
+                        activeDraft = nil
+                    }
+                }
+                .ignoresSafeArea()
             }
-            .ignoresSafeArea()
         }
         .task(id: party.id) {
             let started = Date()
+            var lastSnapshotAskAt: Date = .distantPast
             while !Task.isCancelled {
                 replyLink = partyService.inviteLink(for: party.id, isReply: true)
+                let liveParty = partyService.parties.first(where: { $0.id == party.id }) ?? party
+                if partyService.reachedFriends(in: party.id) > 0,
+                   partyService.isStillJoining(liveParty),
+                   Date().timeIntervalSince(lastSnapshotAskAt) >= 3.5 {
+                    lastSnapshotAskAt = Date()
+                    partyService.askForSnapshot(party.id)
+                }
                 // Phones that can already reach each other link within a second or two and never see the reply step.
                 if step == .trying, Date().timeIntervalSince(started) > 5 { step = .reply }
                 if step == .waiting, let sentAt, Date().timeIntervalSince(sentAt) > 120 { step = .stuck }
@@ -438,10 +533,13 @@ struct JamQRScannerSheet: View {
                     } description: {
                         Text("Allow camera access in Settings to scan a friend's Jam QR code.")
                     } actions: {
-                        Button("Open Settings") {
+                        Button {
                             if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
                                 UIApplication.shared.open(settingsURL)
                             }
+                        } label: {
+                            Text("Open Settings")
+                                .foregroundStyle(JamStyle.onGreen)
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.green)
@@ -492,12 +590,14 @@ struct JamQRScannerSheet: View {
             }
             .navigationTitle("Scan Jam QR")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
                 }
             }
         }
+        .preferredColorScheme(.dark)
         .task {
             let status = AVCaptureDevice.authorizationStatus(for: .video)
             authStatus = status
@@ -580,6 +680,21 @@ private final class JamQRCameraViewController: UIViewController, AVCaptureMetada
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+        updatePreviewOrientation()
+    }
+
+    private func updatePreviewOrientation() {
+        guard let connection = previewLayer?.connection else { return }
+        let angle: CGFloat
+        switch view.window?.windowScene?.interfaceOrientation {
+        case .landscapeLeft: angle = 180
+        case .landscapeRight: angle = 0
+        case .portraitUpsideDown: angle = 270
+        default: angle = 90
+        }
+        if connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {

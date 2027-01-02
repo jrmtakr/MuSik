@@ -50,38 +50,48 @@ struct NowPlayingView: View {
             Group {
                 if let item = mediaManager.currentItem {
                     if displayMode == .player {
-                        ScrollView {
-                            VStack(spacing: 24) {
-                                if item.isVideo {
-                                    videoPlayerSection
-                                } else {
-                                    audioArtworkSection(item: item)
+                        GeometryReader { proxy in
+                            let availableHeight = proxy.size.height
+                            let isCompactHeight = availableHeight < 700
+                            let artworkSize = min(
+                                max(210, min(260, availableHeight * 0.34)),
+                                max(210, proxy.size.width - 72)
+                            )
+                            let videoHeight: CGFloat = isCompactHeight ? 210 : 240
+
+                            ScrollView {
+                                VStack(spacing: isCompactHeight ? 14 : 20) {
+                                    if item.isVideo {
+                                        videoPlayerSection(height: videoHeight)
+                                    } else {
+                                        audioArtworkSection(item: item, size: artworkSize, isCompactHeight: isCompactHeight)
+                                    }
+
+                                    titleAndMetadata(item: item)
+
+                                    if sleepTimer.isActive {
+                                        activeSleepTimerBadge
+                                    }
+
+                                    if mediaManager.convertingItemID == item.id {
+                                        conversionBanner
+                                    }
+
+                                    if !item.isVideo || mediaManager.isUsingFFmpegBackend {
+                                        scrubberSection
+                                    }
+
+                                    transportControls(item: item, isCompactHeight: isCompactHeight)
+
+                                    appleMusicBottomDock(item: item, darkGlass: false)
+
+                                    secondaryActions(item: item)
                                 }
-
-                                titleAndMetadata(item: item)
-
-                                if sleepTimer.isActive {
-                                    activeSleepTimerBadge
-                                }
-
-                                if mediaManager.convertingItemID == item.id {
-                                    conversionBanner
-                                }
-
-                                if !item.isVideo || mediaManager.isUsingFFmpegBackend {
-                                    scrubberSection
-                                }
-
-                                transportControls(item: item)
-
-                                appleMusicBottomDock(item: item, darkGlass: false)
-
-                                secondaryActions(item: item)
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, isCompactHeight ? 8 : 14)
                             }
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 16)
+                            .applyAppTheme()
                         }
-                        .applyAppTheme()
                     } else if displayMode == .driving {
                         drivingModeView(item: item)
                     } else {
@@ -102,9 +112,14 @@ struct NowPlayingView: View {
                 }
             }
             .onChange(of: songIDService.completedRevision) { _, _ in
-                if let current = mediaManager.currentItem,
-                   songIDService.lastCompletedRelativePath == current.relativePath || lyricsService.currentLyrics == nil {
-                    lyricsService.loadLyricsIfNeeded(for: current, forceReload: lyricsService.currentLyrics == nil)
+                guard let current = mediaManager.currentItem,
+                      songIDService.lastCompletedRelativePath == current.relativePath else {
+                    return
+                }
+                let expectedKey = lyricsService.cacheKey(for: current)
+                if lyricsService.currentLyrics?.cacheKey != expectedKey,
+                   lyricsService.currentLoadingKey != expectedKey {
+                    lyricsService.loadLyricsIfNeeded(for: current, forceReload: false)
                 }
             }
             .onChange(of: displayMode) { _, newMode in
@@ -117,7 +132,7 @@ struct NowPlayingView: View {
                     queueEditMode = .inactive
                 }
             }
-            .onChange(of: mediaManager.upNextItems.isEmpty) { _, isEmpty in
+            .onChange(of: mediaManager.upNextPaths.isEmpty) { _, isEmpty in
                 if isEmpty && queueEditMode != .inactive {
                     queueEditMode = .inactive
                 }
@@ -156,7 +171,10 @@ struct NowPlayingView: View {
                         Image(systemName: "chevron.down.circle.fill")
                             .font(.title3)
                             .symbolRenderingMode(.hierarchical)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityLabel("Dismiss Player")
                 }
 
                 ToolbarItem(placement: .principal) {
@@ -165,42 +183,7 @@ struct NowPlayingView: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if let item = mediaManager.currentItem {
-                        Button {
-                            AppHaptics.selection()
-                            lyricsService.loadLyricsIfNeeded(for: item)
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                displayMode = .lyrics
-                            }
-                        } label: {
-                            Image(systemName: displayMode == .lyrics ? "quote.bubble.fill" : "quote.bubble")
-                        }
-                        .accessibilityLabel("Synced Lyrics")
-                    }
-
                     if mediaManager.currentItem != nil {
-                        Button {
-                            AppHaptics.selection()
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                displayMode = .messages
-                            }
-                        } label: {
-                            Image(systemName: displayMode == .messages ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
-                                .foregroundStyle(groupService.totalMessagesCount > 0 ? Color.accentColor : .primary)
-                        }
-                        .accessibilityLabel("Collab Playlist Messages")
-
-                        Button {
-                            AppHaptics.selection()
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                displayMode = .queue
-                            }
-                        } label: {
-                            Image(systemName: "list.bullet")
-                                .foregroundStyle(mediaManager.upNextItems.isEmpty ? .primary : Color.accentColor)
-                        }
-                        .accessibilityLabel("Playing Next Queue")
-
                         Button {
                             AppHaptics.selection()
                             withAnimation(.easeOut(duration: 0.18)) {
@@ -209,25 +192,13 @@ struct NowPlayingView: View {
                         } label: {
                             Image(systemName: "car.fill")
                                 .foregroundStyle(.primary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Driving & Gym Mode")
                     }
 
-                    Button {
-                        AppHaptics.selection()
-                        showJamSheet = true
-                    } label: {
-                        Image(systemName: "dot.radiowaves.left.and.right")
-                            .foregroundStyle(partyService.activeJamSession != nil ? Color.green : .primary)
-                    }
-                    .accessibilityLabel("Live Jam")
-
                     sleepTimerMenu
-
-                    if let item = mediaManager.currentItem {
-                        AirPlayRoutePickerView(prioritizesVideoDevices: item.isVideo)
-                            .frame(width: 28, height: 28)
-                    }
                 }
             }
             .sheet(isPresented: $showEqualizerSheet) {
@@ -240,7 +211,9 @@ struct NowPlayingView: View {
                 ))
             }
             .sheet(isPresented: $showQueueSheet) {
-                UserQueueSheetView()
+                UserQueueSheetView(onOpenPlayer: {
+                    showQueueSheet = false
+                })
             }
             .sheet(isPresented: $showAddToQueuePicker) {
                 QueueSongPickerSheet()
@@ -336,6 +309,7 @@ struct NowPlayingView: View {
             }
         }
         .actionFeedbackHUD()
+        .presentationDragIndicator(.visible)
     }
 
     private var sleepTimerMenu: some View {
@@ -366,7 +340,10 @@ struct NowPlayingView: View {
         } label: {
             Image(systemName: sleepTimer.isActive ? "moon.zzz.fill" : "moon.zzz")
                 .foregroundStyle(sleepTimer.isActive ? Color.accentColor : .primary)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel("Sleep Timer")
     }
 
     private var activeSleepTimerBadge: some View {
@@ -398,11 +375,11 @@ struct NowPlayingView: View {
     }
 
     @ViewBuilder
-    private var videoPlayerSection: some View {
+    private func videoPlayerSection(height: CGFloat) -> some View {
         if mediaManager.isUsingFFmpegBackend {
             ZStack(alignment: .bottomTrailing) {
                 FFmpegVideoPlayerView(renderView: showFullscreenFFmpegVideo ? nil : mediaManager.ffmpegPlayer?.view)
-                    .frame(height: 240)
+                    .frame(height: height)
                     .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .shadow(color: .black.opacity(0.2), radius: 14, y: 6)
 
@@ -438,33 +415,32 @@ struct NowPlayingView: View {
             }
         } else if let player = mediaManager.player {
             PiPVideoPlayer(player: player)
-                .frame(height: 240)
+                .frame(height: height)
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .shadow(color: .black.opacity(0.2), radius: 14, y: 6)
         } else {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color(.secondarySystemBackground))
-                .frame(height: 240)
+                .frame(height: height)
         }
     }
 
-    private func audioArtworkSection(item: MediaItem) -> some View {
+    private func audioArtworkSection(item: MediaItem, size: CGFloat, isCompactHeight: Bool) -> some View {
         MediaArtworkView(
             item: item,
-            image: mediaManager.thumbnails[item.relativePath],
             cornerRadius: 24,
-            iconSize: 72
+            iconSize: isCompactHeight ? 60 : 72
         )
-        .frame(width: 260, height: 260)
+        .frame(width: size, height: size)
         .scaleEffect(mediaManager.isPlaying ? 1.0 : 0.94)
         .shadow(color: .black.opacity(mediaManager.isPlaying ? 0.25 : 0.12), radius: 20, y: 10)
         .animation(.spring(response: 0.35, dampingFraction: 0.75), value: mediaManager.isPlaying)
-        .padding(.top, 8)
+        .padding(.top, isCompactHeight ? 2 : 6)
     }
 
     private func titleAndMetadata(item: MediaItem) -> some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 10) {
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
                 Text(item.displayTitle)
                     .font(.title2.weight(.bold))
                     .multilineTextAlignment(.center)
@@ -476,8 +452,11 @@ struct NowPlayingView: View {
                     Image(systemName: mediaManager.isFavorite(item) ? "heart.fill" : "heart")
                         .font(.title3)
                         .foregroundStyle(mediaManager.isFavorite(item) ? .pink : .secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(mediaManager.isFavorite(item) ? "Remove Favorite" : "Favorite")
             }
 
             if let tags = item.releaseTags, !tags.isEmpty {
@@ -497,7 +476,7 @@ struct NowPlayingView: View {
             if !item.relativePath.hasPrefix("__remote__/") {
                 let verified = mediaManager.isArtistVerified(for: item)
                 let artistLabel = item.displayArtist
-                HStack(spacing: 6) {
+                HStack(spacing: 2) {
                     Button {
                         if artistLabel.lowercased() != "unknown artist" && !artistLabel.isEmpty {
                             selectedArtistProfileName = artistLabel
@@ -509,6 +488,8 @@ struct NowPlayingView: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .frame(minHeight: 36)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
 
@@ -516,10 +497,13 @@ struct NowPlayingView: View {
                         verifyArtistItem = item
                     } label: {
                         Image(systemName: verified ? "checkmark.seal.fill" : "checkmark.seal")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(verified ? .green : .orange)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(verified ? "Verified Artist" : "Verify Artist")
                 }
             } else {
                 let artistLabel = item.displayArtist
@@ -532,6 +516,8 @@ struct NowPlayingView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .frame(minHeight: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -598,38 +584,62 @@ struct NowPlayingView: View {
         )
     }
 
-    private func transportControls(item: MediaItem) -> some View {
-        VStack(spacing: 20) {
-            HStack(spacing: 26) {
+    private func transportControls(item: MediaItem, isCompactHeight: Bool) -> some View {
+        VStack(spacing: isCompactHeight ? 12 : 18) {
+            HStack(spacing: 0) {
                 Button {
                     mediaManager.isShuffleEnabled.toggle()
                 } label: {
                     Image(systemName: "shuffle")
                         .font(.title3)
                         .foregroundStyle(mediaManager.isShuffleEnabled ? Color.accentColor : .secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(mediaManager.isShuffleEnabled ? "Shuffle On" : "Shuffle Off")
+
+                Spacer(minLength: 4)
 
                 Button {
                     mediaManager.playPrevious()
                 } label: {
                     Image(systemName: "backward.end.fill")
                         .font(.title2)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Previous Track")
+
+                Spacer(minLength: 4)
 
                 Button {
                     mediaManager.togglePlayPause()
                 } label: {
                     Image(systemName: mediaManager.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 68))
+                        .font(.system(size: isCompactHeight ? 62 : 68))
                         .foregroundStyle(Color.accentColor)
+                        .frame(minWidth: 64, minHeight: 64)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(mediaManager.isPlaying ? "Pause" : "Play")
+
+                Spacer(minLength: 4)
 
                 Button {
                     mediaManager.playNext()
                 } label: {
                     Image(systemName: "forward.end.fill")
                         .font(.title2)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Next Track")
+
+                Spacer(minLength: 4)
 
                 Button {
                     mediaManager.cycleRepeatMode()
@@ -637,18 +647,27 @@ struct NowPlayingView: View {
                     Image(systemName: mediaManager.repeatMode.systemImage)
                         .font(.title3)
                         .foregroundStyle(mediaManager.repeatMode == .off ? .secondary : Color.accentColor)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel(mediaManager.repeatMode.label)
             }
             .foregroundStyle(.primary)
 
-            HStack(spacing: 18) {
+            HStack(spacing: 12) {
                 Button {
                     mediaManager.skip(by: -30)
                 } label: {
                     Label("30s", systemImage: "gobackward.30")
                         .font(.subheadline.weight(.medium))
+                        .frame(minHeight: 40)
+                        .padding(.horizontal, 6)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 2)
 
                 Menu {
                     ForEach(speedOptions, id: \.self) { rate in
@@ -667,9 +686,13 @@ struct NowPlayingView: View {
                     Text("\(mediaManager.playbackRate.formatted())x")
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 8)
                         .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                        .frame(minHeight: 40)
+                        .contentShape(Capsule())
                 }
+
+                Spacer(minLength: 2)
 
                 Button {
                     showEqualizerSheet = true
@@ -677,7 +700,7 @@ struct NowPlayingView: View {
                     Label("EQ", systemImage: "slider.vertical.3")
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 8)
                         .background(
                             Capsule()
                                 .fill(mediaManager.equalizerPlayer.isEnabled && mediaManager.equalizerPlayer.selectedPreset != .flat
@@ -687,14 +710,23 @@ struct NowPlayingView: View {
                         .foregroundStyle(mediaManager.equalizerPlayer.isEnabled && mediaManager.equalizerPlayer.selectedPreset != .flat
                                          ? Color.accentColor
                                          : .primary)
+                        .frame(minHeight: 40)
+                        .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 2)
 
                 Button {
                     mediaManager.skip(by: 30)
                 } label: {
                     Label("30s", systemImage: "goforward.30")
                         .font(.subheadline.weight(.medium))
+                        .frame(minHeight: 40)
+                        .padding(.horizontal, 6)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
             .foregroundStyle(.primary)
         }
@@ -703,31 +735,14 @@ struct NowPlayingView: View {
     private func secondaryActions(item: MediaItem) -> some View {
         let isRemote = item.relativePath.hasPrefix("__remote__/")
         return VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                Button {
-                    AppHaptics.selection()
-                    lyricsService.loadLyricsIfNeeded(for: item)
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        displayMode = .lyrics
-                    }
-                } label: {
-                    Label("Apple-Style Lyrics", systemImage: "quote.bubble.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .foregroundStyle(Color.accentColor)
-                }
-
-                Button {
-                    showAddToQueuePicker = true
-                } label: {
-                    Label("Add to Queue", systemImage: "text.badge.plus")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
+            Button {
+                showAddToQueuePicker = true
+            } label: {
+                Label("Add to Queue", systemImage: "text.badge.plus")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
             if isRemote {
@@ -887,9 +902,8 @@ struct NowPlayingView: View {
     private func drivingModeView(item: MediaItem) -> some View {
         let isFavorite = mediaManager.isFavorite(item)
         return ZStack {
-            AppleMusicLivingBackground(
-                artwork: mediaManager.thumbnails[item.relativePath],
-                artworkKey: item.relativePath,
+            TrackLivingBackground(
+                relativePath: item.relativePath,
                 isPlaying: mediaManager.isPlaying
             )
             Color.black.opacity(0.42).ignoresSafeArea()
@@ -916,7 +930,9 @@ struct NowPlayingView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
+                            .frame(minHeight: 44)
                             .background(.white.opacity(0.22), in: Capsule())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -1019,19 +1035,19 @@ struct NowPlayingView: View {
             .padding(.top, 16)
             .padding(.bottom, 26)
         }
+        .preferredColorScheme(.dark)
     }
 
     private func appleMusicFocusedModeView(item: MediaItem) -> some View {
         ZStack {
-            AppleMusicLivingBackground(
-                artwork: mediaManager.thumbnails[item.relativePath],
-                artworkKey: item.relativePath,
+            TrackLivingBackground(
+                relativePath: item.relativePath,
                 isPlaying: mediaManager.isPlaying
             )
 
             VStack(spacing: 0) {
                 compactAppleMusicHeader(item: item)
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, 16)
                     .padding(.top, 10)
                     .padding(.bottom, 8)
 
@@ -1060,7 +1076,12 @@ struct NowPlayingView: View {
                 case .queue:
                     UserQueueContentView(
                         isEmbeddedDarkGlass: true,
-                        onAddSongs: { showAddToQueuePicker = true }
+                        onAddSongs: { showAddToQueuePicker = true },
+                        onOpenPlayer: {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                displayMode = .player
+                            }
+                        }
                     )
                     .environment(\.editMode, $queueEditMode)
                     .songMenuHost(openArtistPage: { selectedArtistProfileName = $0 })
@@ -1070,7 +1091,7 @@ struct NowPlayingView: View {
                 }
 
                 compactAppleMusicFooter(item: item)
-                    .padding(.horizontal, 22)
+                    .padding(.horizontal, 20)
                     .padding(.top, 8)
                     .padding(.bottom, 16)
             }
@@ -1088,7 +1109,6 @@ struct NowPlayingView: View {
         } else {
             MediaArtworkView(
                 item: item,
-                image: mediaManager.thumbnails[item.relativePath],
                 cornerRadius: 10,
                 iconSize: 20
             )
@@ -1114,111 +1134,128 @@ struct NowPlayingView: View {
     }
 
     private func compactAppleMusicHeader(item: MediaItem) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 6) {
             Button {
                 withAnimation(.easeOut(duration: 0.15)) {
                     displayMode = .player
                 }
             } label: {
-                compactHeaderPicture(item: item)
-                    .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
-            }
-            .buttonStyle(.plain)
+                HStack(spacing: 12) {
+                    compactHeaderPicture(item: item)
+                        .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(item.displayTitle)
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    if let tags = item.releaseTags, !tags.isEmpty {
-                        ForEach(tags, id: \.self) { tag in
-                            Text(tag)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.8))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(.white.opacity(0.16)))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.displayTitle)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+
+                        let subtitle = [Optional(item.displayArtist), item.album]
+                            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " • ")
+                        Text(subtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.72))
+                            .lineLimit(1)
+
+                        if let tags = item.releaseTags, !tags.isEmpty {
+                            HStack(spacing: 4) {
+                                ForEach(tags.prefix(3), id: \.self) { tag in
+                                    Text(tag)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white.opacity(0.84))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(.white.opacity(0.16)))
+                                        .lineLimit(1)
+                                }
+                            }
+                        } else if let uploader = item.uploaderName, !uploader.isEmpty {
+                            Text(uploader)
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.6))
                                 .lineLimit(1)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                let subtitle = [Optional(item.displayArtist), item.album]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                    .joined(separator: " • ")
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.72))
-                    .lineLimit(1)
-                if let uploader = item.uploaderName, !uploader.isEmpty {
-                    Text(uploader)
-                        .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.6))
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer()
-
-            Button {
-                mediaManager.toggleFavorite(item)
-            } label: {
-                Image(systemName: mediaManager.isFavorite(item) ? "heart.circle.fill" : "heart.circle")
-                    .font(.title2)
-                    .foregroundStyle(mediaManager.isFavorite(item) ? .pink : .white.opacity(0.75))
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Back to Now Playing")
 
-            if displayMode == .queue {
-                if !mediaManager.upNextItems.isEmpty && !discoverQueue.isPlayingFromDiscoverQueue {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            queueEditMode = (queueEditMode == .active) ? .inactive : .active
-                        }
-                    } label: {
-                        Text(queueEditMode == .active ? "Done" : "Edit")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(.white.opacity(0.16), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            } else {
-                Menu {
-                    Button {
-                        lyricsTarget = GeniusLyricsTarget(
-                            rawTitle: item.displayTitle,
-                            rawArtist: item.artist ?? ""
-                        )
-                    } label: {
-                        Label("Open on Genius Web", systemImage: "safari")
-                    }
-
-                    Button {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            displayMode = .player
-                        }
-                    } label: {
-                        Label("Back to Artwork", systemImage: "photo")
-                    }
+            HStack(spacing: 0) {
+                Button {
+                    mediaManager.toggleFavorite(item)
                 } label: {
-                    Image(systemName: "ellipsis.circle.fill")
+                    Image(systemName: mediaManager.isFavorite(item) ? "heart.circle.fill" : "heart.circle")
                         .font(.title2)
-                        .foregroundStyle(.white.opacity(0.78))
+                        .foregroundStyle(mediaManager.isFavorite(item) ? .pink : .white.opacity(0.75))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-            }
+                .buttonStyle(.plain)
+                .accessibilityLabel(mediaManager.isFavorite(item) ? "Remove Favorite" : "Favorite")
 
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "chevron.down.circle.fill")
-                    .font(.title2)
-                    .foregroundStyle(.white.opacity(0.65))
+                if displayMode == .queue {
+                    if !mediaManager.upNextPaths.isEmpty && !discoverQueue.isPlayingFromDiscoverQueue {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                queueEditMode = (queueEditMode == .active) ? .inactive : .active
+                            }
+                        } label: {
+                            Text(queueEditMode == .active ? "Done" : "Edit")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(.white.opacity(0.16), in: Capsule())
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    Menu {
+                        Button {
+                            lyricsTarget = GeniusLyricsTarget(
+                                rawTitle: item.displayTitle,
+                                rawArtist: item.artist ?? ""
+                            )
+                        } label: {
+                            Label("Open on Genius Web", systemImage: "safari")
+                        }
+
+                        Button {
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                displayMode = .player
+                            }
+                        } label: {
+                            Label("Back to Artwork", systemImage: "photo")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.white.opacity(0.78))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("More Options")
+                }
+
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.down.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.white.opacity(0.65))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Player")
             }
-            .buttonStyle(.plain)
         }
     }
 
@@ -1231,27 +1268,39 @@ struct NowPlayingView: View {
                 spacing: 4
             )
 
-            HStack(spacing: 42) {
+            HStack(spacing: 32) {
                 Button {
                     mediaManager.playPrevious()
                 } label: {
                     Image(systemName: "backward.fill")
                         .font(.title2)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Previous Track")
 
                 Button {
                     mediaManager.togglePlayPause()
                 } label: {
                     Image(systemName: mediaManager.isPlaying ? "pause.circle.fill" : "play.circle.fill")
                         .font(.system(size: 56))
+                        .frame(minWidth: 56, minHeight: 56)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(mediaManager.isPlaying ? "Pause" : "Play")
 
                 Button {
                     mediaManager.playNext()
                 } label: {
                     Image(systemName: "forward.fill")
                         .font(.title2)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Next Track")
             }
             .foregroundStyle(.white)
 
@@ -1262,11 +1311,13 @@ struct NowPlayingView: View {
     private func appleMusicBottomDock(item: MediaItem, darkGlass: Bool) -> some View {
         let inactiveFill = darkGlass ? Color.white.opacity(0.12) : Color.secondary.opacity(0.14)
         let activeFill = darkGlass ? Color.white : Color.accentColor
-        let inactiveText = darkGlass ? Color.white.opacity(0.84) : Color.primary
+        let inactiveText = darkGlass ? Color.white.opacity(0.86) : Color.primary
         let activeText = darkGlass ? Color.black : Color.white
         let messageCount = groupService.defaultMessageGroup?.messages.count ?? groupService.totalMessagesCount
+        let upNextCount = mediaManager.upNextPaths.count
+        let pillShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
 
-        return HStack {
+        return HStack(spacing: 6) {
             Button {
                 AppHaptics.selection()
                 lyricsService.loadLyricsIfNeeded(for: item)
@@ -1275,17 +1326,23 @@ struct NowPlayingView: View {
                 }
             } label: {
                 let active = displayMode == .lyrics
-                Image(systemName: active ? "quote.bubble.fill" : "quote.bubble")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(active ? activeText : inactiveText)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(active ? activeFill : inactiveFill))
+                VStack(spacing: 2) {
+                    Image(systemName: active ? "quote.bubble.fill" : "quote.bubble")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Lyrics")
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .foregroundStyle(active ? activeText : inactiveText)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, minHeight: 42)
+                .background(pillShape.fill(active ? activeFill : inactiveFill))
+                .contentShape(pillShape)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Synced Lyrics")
-
-            Spacer()
 
             Button {
                 AppHaptics.selection()
@@ -1293,30 +1350,35 @@ struct NowPlayingView: View {
             } label: {
                 let jamActive = partyService.activeJamSession != nil
                 let listenerCount = partyService.activeJamSession?.activeParticipantsList.count ?? 0
-                HStack(spacing: 4) {
+                VStack(spacing: 2) {
                     Image(systemName: "dot.radiowaves.left.and.right")
                         .font(.subheadline.weight(.semibold))
-                    Text(jamActive ? (listenerCount > 1 ? "\(listenerCount)" : "Jam") : "Jam")
-                        .font(.caption.weight(.bold))
+                    Text(jamActive && listenerCount > 1 ? "Jam \(listenerCount)" : "Jam")
+                        .font(.caption2.weight(.semibold))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
                 .foregroundStyle(jamActive ? .white : inactiveText)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Capsule().fill(jamActive ? Color.green : inactiveFill))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, minHeight: 42)
+                .background(pillShape.fill(jamActive ? Color.green : inactiveFill))
+                .contentShape(pillShape)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Start or Open Jam")
 
-            Spacer()
-
-            AirPlayRoutePickerView(prioritizesVideoDevices: item.isVideo)
-                .frame(width: 24, height: 24)
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(inactiveFill))
-
-            Spacer()
+            ZStack {
+                pillShape.fill(inactiveFill)
+                AirPlayRoutePickerView(
+                    prioritizesVideoDevices: item.isVideo,
+                    tintColor: darkGlass ? .white : .label
+                )
+                .frame(width: 44, height: 42)
+            }
+            .frame(maxWidth: .infinity, minHeight: 42)
+            .accessibilityLabel("AirPlay")
 
             Button {
                 AppHaptics.selection()
@@ -1325,24 +1387,30 @@ struct NowPlayingView: View {
                 }
             } label: {
                 let active = displayMode == .messages
-                HStack(spacing: 5) {
-                    Image(systemName: active ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
-                        .font(.subheadline.weight(.semibold))
-                    if messageCount > 0 {
-                        Text("\(messageCount)")
-                            .font(.caption.weight(.bold))
-                            .monospacedDigit()
+                VStack(spacing: 2) {
+                    HStack(spacing: 3) {
+                        Image(systemName: active ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
+                            .font(.subheadline.weight(.semibold))
+                        if messageCount > 0 {
+                            Text("\(min(messageCount, 99))")
+                                .font(.caption2.weight(.bold))
+                                .monospacedDigit()
+                        }
                     }
+                    Text("Messages")
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
                 .foregroundStyle(active ? activeText : inactiveText)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Capsule().fill(active ? activeFill : inactiveFill))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, minHeight: 42)
+                .background(pillShape.fill(active ? activeFill : inactiveFill))
+                .contentShape(pillShape)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Collab Playlist Messages")
-
-            Spacer()
 
             Button {
                 AppHaptics.selection()
@@ -1351,24 +1419,45 @@ struct NowPlayingView: View {
                 }
             } label: {
                 let active = displayMode == .queue
-                let upNextCount = mediaManager.upNextItems.count
-                HStack(spacing: 5) {
-                    Image(systemName: "list.bullet")
-                        .font(.subheadline.weight(.semibold))
-                    if upNextCount > 0 {
-                        Text("\(upNextCount)")
-                            .font(.caption.weight(.bold))
-                            .monospacedDigit()
+                VStack(spacing: 2) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "list.bullet")
+                            .font(.subheadline.weight(.semibold))
+                        if upNextCount > 0 {
+                            Text("\(min(upNextCount, 99))")
+                                .font(.caption2.weight(.bold))
+                                .monospacedDigit()
+                        }
                     }
+                    Text("Queue")
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
                 .foregroundStyle(active ? activeText : inactiveText)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Capsule().fill(active ? activeFill : inactiveFill))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, minHeight: 42)
+                .background(pillShape.fill(active ? activeFill : inactiveFill))
+                .contentShape(pillShape)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Playing Next Queue")
         }
+    }
+}
+
+private struct TrackLivingBackground: View {
+    @Environment(MediaManager.self) private var mediaManager
+    let relativePath: String
+    let isPlaying: Bool
+
+    var body: some View {
+        AppleMusicLivingBackground(
+            artwork: mediaManager.thumbnailSlot(for: relativePath).image,
+            artworkKey: relativePath,
+            isPlaying: isPlaying
+        )
     }
 }
 
@@ -1382,31 +1471,47 @@ private struct TrackProgressSliderView: View {
 
     @State private var scrubPosition: Double = 0
     @State private var isEditingScrubber = false
+    @State private var hasPendingScrubValue = false
 
     var body: some View {
         let hasValidDuration = mediaManager.duration > 0
         let total = max(mediaManager.duration, 1)
-        let displayedTime = isEditingScrubber ? scrubPosition : mediaManager.currentTime
+        let clampedLiveTime = min(max(mediaManager.currentTime, 0), total)
+        let displayedTime = isEditingScrubber ? min(max(scrubPosition, 0), total) : clampedLiveTime
         let remaining = max(mediaManager.duration - displayedTime, 0)
+
+        let sliderBinding = Binding<Double>(
+            get: { displayedTime },
+            set: { newValue in
+                scrubPosition = min(max(newValue, 0), total)
+                hasPendingScrubValue = true
+            }
+        )
 
         VStack(spacing: spacing) {
             Slider(
-                value: $scrubPosition,
+                value: sliderBinding,
                 in: 0...total
             ) { editing in
                 guard hasValidDuration else {
                     if isEditingScrubber {
                         isEditingScrubber = false
+                        hasPendingScrubValue = false
                         mediaManager.cancelScrubbing()
                     }
                     return
                 }
                 if editing {
+                    if !hasPendingScrubValue {
+                        scrubPosition = clampedLiveTime
+                    }
                     isEditingScrubber = true
                     mediaManager.beginScrubbing()
                 } else if isEditingScrubber {
+                    let target = min(max(scrubPosition, 0), total)
                     isEditingScrubber = false
-                    mediaManager.endScrubbing(at: scrubPosition)
+                    hasPendingScrubValue = false
+                    mediaManager.endScrubbing(at: target)
                 }
             }
             .tint(tintColor)
@@ -1420,14 +1525,14 @@ private struct TrackProgressSliderView: View {
             .font(labelFont)
             .foregroundStyle(labelColor)
         }
-        .onAppear {
-            scrubPosition = min(max(mediaManager.currentTime, 0), max(mediaManager.duration, 1))
-        }
         .onDisappear {
             if isEditingScrubber {
+                let target = min(max(scrubPosition, 0), max(mediaManager.duration, 1))
                 isEditingScrubber = false
-                mediaManager.endScrubbing(at: scrubPosition)
+                hasPendingScrubValue = false
+                mediaManager.endScrubbing(at: target)
             } else {
+                hasPendingScrubValue = false
                 mediaManager.cancelScrubbing()
             }
         }
@@ -1437,12 +1542,8 @@ private struct TrackProgressSliderView: View {
                 isEditingScrubber = false
                 mediaManager.cancelScrubbing()
             }
+            hasPendingScrubValue = false
             scrubPosition = min(max(mediaManager.currentTime, 0), max(mediaManager.duration, 1))
-        }
-        .onChange(of: mediaManager.currentTime) { _, newTime in
-            if !isEditingScrubber {
-                scrubPosition = min(max(newTime, 0), max(mediaManager.duration, 1))
-            }
         }
     }
 }

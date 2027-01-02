@@ -166,6 +166,9 @@ actor VocalSeparator {
     static var generatedPerChunk: Int { chunkSize - 2 * trim }
 
     private static let logger = Logger(subsystem: "com.personal.musicplayer.offline", category: "VocalSeparator")
+    private static let excludedBackupLock = OSAllocatedUnfairLock(initialState: false)
+    private static let backgroundStateLock = OSAllocatedUnfairLock(initialState: false)
+    private static let verifiedReadyKey = "musejrm.vocal.verifiedReady.v1"
     private static let repoBase = "https://huggingface.co/gyoom/UVR-MDX-CoreML/resolve/main/UVR-MDX-NET-Voc_FT.mlpackage/"
     private static let packageFiles = [
         "Manifest.json",
@@ -179,6 +182,9 @@ actor VocalSeparator {
     private var activeSeparations = 0
     private var hasVerifiedReady = false
     private var memoryWarningObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
 
     private init() {
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -188,6 +194,51 @@ actor VocalSeparator {
         ) { _ in
             Task { await VocalSeparator.shared.handleMemoryWarning() }
         }
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            VocalSeparator.setAppInBackground(true)
+            guard !BGProcessingMLAllowance.isActive else { return }
+            Task { await VocalSeparator.shared.handleDidEnterBackground() }
+        }
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            VocalSeparator.setAppInBackground(false)
+        }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            VocalSeparator.setAppInBackground(false)
+        }
+    }
+
+    nonisolated private static func setAppInBackground(_ isBackground: Bool) {
+        backgroundStateLock.withLock { $0 = isBackground }
+    }
+
+    nonisolated private static func shouldAbortForBackgroundOrThermal() -> Bool {
+        if ProcessInfo.processInfo.thermalState == .critical {
+            return true
+        }
+        let isBackground = backgroundStateLock.withLock { $0 }
+        return isBackground && !BGProcessingMLAllowance.isActive
+    }
+
+    private func handleDidEnterBackground() {
+        guard !BGProcessingMLAllowance.isActive else { return }
+        loadTask?.cancel()
+        for (_, running) in inFlight {
+            running.task.cancel()
+        }
+        inFlight.removeAll()
+        releaseModelIfIdle()
     }
 
     private func handleMemoryWarning() {
@@ -215,14 +266,50 @@ actor VocalSeparator {
     }
 
     static var modelsFolder: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        var dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("VocalModels", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let existed = FileManager.default.fileExists(atPath: dir.path)
+        if !existed {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let needsExclusion = !existed || excludedBackupLock.withLock { marked -> Bool in
+            if marked { return false }
+            marked = true
+            return true
+        }
+        if needsExclusion {
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? dir.setResourceValues(values)
+        }
         return dir
     }
 
     private static var packageURL: URL { modelsFolder.appendingPathComponent("UVR-MDX-NET-Voc_FT.mlpackage", isDirectory: true) }
     private static var compiledURL: URL { modelsFolder.appendingPathComponent("UVR-MDX-NET-Voc_FT.mlmodelc", isDirectory: true) }
+
+    nonisolated private static var isCompiledModelPresent: Bool {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: compiledURL.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        let hasCoreMLData = ((try? fm.attributesOfItem(atPath: compiledURL.appendingPathComponent("coremldata.bin").path)[.size] as? NSNumber)?.int64Value ?? 0) > 0
+        let hasModelMIL = ((try? fm.attributesOfItem(atPath: compiledURL.appendingPathComponent("model.mil").path)[.size] as? NSNumber)?.int64Value ?? 0) > 0
+        return hasCoreMLData || hasModelMIL
+    }
+
+    nonisolated private static var arePackageFilesPresent: Bool {
+        let fm = FileManager.default
+        return packageFiles.allSatisfy { file in
+            let dest = packageURL.appendingPathComponent(file)
+            return ((try? fm.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value ?? 0) > 0
+        }
+    }
+
+    nonisolated static var isVerifiedReadyOnDisk: Bool {
+        isCompiledModelPresent && UserDefaults.standard.bool(forKey: verifiedReadyKey)
+    }
 
     /// Shows the separator's state in Settings under the speech model, and logs changes.
     nonisolated static func publish(_ phase: SpeechModelStatus.Phase, fraction: Double? = nil) {
@@ -250,11 +337,14 @@ actor VocalSeparator {
 
     /// Updates Settings without loading anything.
     func refreshStatus() {
-        if model != nil || (hasVerifiedReady && FileManager.default.fileExists(atPath: Self.compiledURL.path)) {
+        let onDisk = Self.isCompiledModelPresent
+        let verifiedOnDisk = Self.isVerifiedReadyOnDisk
+        if model != nil || ((hasVerifiedReady || verifiedOnDisk) && onDisk) {
+            if verifiedOnDisk { hasVerifiedReady = true }
             Self.publish(.ready, fraction: 1)
         } else if loadTask != nil {
             return
-        } else if FileManager.default.fileExists(atPath: Self.compiledURL.path) {
+        } else if onDisk || Self.arePackageFilesPresent {
             Self.publish(.downloaded, fraction: 1)
         } else if lastFailure != nil {
             Self.publish(.failed)
@@ -269,23 +359,47 @@ actor VocalSeparator {
         if let model { return model }
         if let loadTask { return await loadTask.value }
         if !retryNow, let lastFailure, Date().timeIntervalSince(lastFailure) < 300 { return nil }
+        let alreadyVerifiedInMem = hasVerifiedReady
         let task = Task<MLModel?, Never> {
             let fm = FileManager.default
-            if !fm.fileExists(atPath: Self.compiledURL.path) {
+            let neededCompile = !Self.isCompiledModelPresent
+            if neededCompile {
                 guard allowDownload else { return nil }
-                Self.publish(.downloading, fraction: 0)
-                guard await Self.downloadPackage() else { return nil }
+                if !Self.arePackageFilesPresent {
+                    Self.publish(.downloading, fraction: 0)
+                    guard await Self.downloadPackage() else { return nil }
+                }
                 Self.publish(.preparing, fraction: 1)
-                guard let compiled = try? await MLModel.compileModel(at: Self.packageURL) else { return nil }
-                try? fm.removeItem(at: Self.compiledURL)
+                let compiled: URL
                 do {
-                    try fm.moveItem(at: compiled, to: Self.compiledURL)
+                    compiled = try await MLModel.compileModel(at: Self.packageURL)
                 } catch {
+                    let msg = "MJRM vocalModel compileModel failed error=\(String(describing: error).prefix(200))"
+                    Self.logger.notice("\(msg, privacy: .public)")
+                    DebugLogBuffer.shared.append(msg)
+                    return nil
+                }
+                let stagingURL = Self.modelsFolder.appendingPathComponent(".UVR-MDX-NET-Voc_FT.\(UUID().uuidString).mlmodelc.tmp", isDirectory: true)
+                defer { try? fm.removeItem(at: stagingURL) }
+                do {
+                    try fm.moveItem(at: compiled, to: stagingURL)
+                    if fm.fileExists(atPath: Self.compiledURL.path) {
+                        _ = try fm.replaceItemAt(Self.compiledURL, withItemAt: stagingURL)
+                    } else {
+                        try fm.moveItem(at: stagingURL, to: Self.compiledURL)
+                    }
+                } catch {
+                    let msg = "MJRM vocalModel moveItem failed error=\(String(describing: error).prefix(200))"
+                    Self.logger.notice("\(msg, privacy: .public)")
+                    DebugLogBuffer.shared.append(msg)
+                    try? fm.removeItem(at: compiled)
                     return nil
                 }
                 try? fm.removeItem(at: Self.packageURL)
             }
-            Self.publish(.preparing, fraction: 1)
+            if !neededCompile && !alreadyVerifiedInMem && !Self.isVerifiedReadyOnDisk {
+                Self.publish(.preparing, fraction: 1)
+            }
             let config = MLModelConfiguration()
             // Not the graphics chip: iOS blocks it in the background, and songs are separated on the home screen too.
             config.computeUnits = .cpuAndNeuralEngine
@@ -298,6 +412,7 @@ actor VocalSeparator {
             model = loaded
             hasVerifiedReady = true
             lastFailure = nil
+            UserDefaults.standard.set(true, forKey: Self.verifiedReadyKey)
             Self.publish(.ready, fraction: 1)
         } else {
             lastFailure = Date()
@@ -397,8 +512,14 @@ actor VocalSeparator {
     ) async -> [Float]? {
         guard AppSettings.isLyricAnalysisEnabled else { return nil }
         guard !Task.isCancelled else { return nil }
+        let isBackground = await MainActor.run { UIApplication.shared.applicationState == .background }
+        Self.setAppInBackground(isBackground)
+        guard !(isBackground && !BGProcessingMLAllowance.isActive),
+              ProcessInfo.processInfo.thermalState != .critical else {
+            return nil
+        }
         guard let model = await loadedModel() else { return nil }
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled, !Self.shouldAbortForBackgroundOrThermal() else { return nil }
         let duration = await Self.songSeconds(of: fileURL)
         guard duration > 0 else { return nil }
         let wanted = max(0, Int(maxSeconds * 16_000))
@@ -478,7 +599,10 @@ actor VocalSeparator {
 
     private func separateNow(fileURL: URL, maxSeconds: Double, model: MLModel) async -> [Float]? {
         activeSeparations += 1
-        defer { activeSeparations = max(0, activeSeparations - 1) }
+        defer {
+            activeSeparations = max(0, activeSeparations - 1)
+            releaseModelIfIdle()
+        }
         let started = Date()
         let sampleCount: Int
         let vocals: [Float]?
@@ -703,7 +827,7 @@ actor VocalSeparator {
         var failed = false
         for c in 0..<chunks {
             stftGroup.wait()
-            if Task.isCancelled {
+            if Task.isCancelled || shouldAbortForBackgroundOrThermal() {
                 failed = true
                 break
             }

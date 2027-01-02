@@ -858,9 +858,11 @@ struct MangaLibrarySheetView: View {
             selectedOnlineSeries = manga
         } label: {
             HStack(spacing: 12) {
-                AsyncImage(url: manga.thumbnailURL) { img in
-                    img.resizable().scaledToFill()
-                } placeholder: {
+                RemoteArtworkImage(
+                    url: manga.thumbnailURL,
+                    targetSize: CGSize(width: 104, height: 148),
+                    contentMode: .fill
+                ) {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.orange.opacity(0.16))
                         .overlay {
@@ -939,9 +941,11 @@ struct OnlineMangaDetailView: View {
             List {
                 Section {
                     HStack(alignment: .top, spacing: 14) {
-                        AsyncImage(url: manga.coverURL ?? manga.thumbnailURL) { img in
-                            img.resizable().scaledToFill()
-                        } placeholder: {
+                        RemoteArtworkImage(
+                            url: manga.coverURL ?? manga.thumbnailURL,
+                            targetSize: CGSize(width: 188, height: 272),
+                            contentMode: .fill
+                        ) {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(Color.orange.opacity(0.18))
                         }

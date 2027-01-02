@@ -16,6 +16,23 @@ struct CollabMessagesView: View {
     var initialGroupID: UUID? = nil
     var onAddSongRequested: ((UUID) -> Void)? = nil
     var onDismissParentForVideo: (() -> Void)? = nil
+    var onTrackPlayed: (() -> Void)? = nil
+
+    private enum ActiveSheet: Identifiable {
+        case createGroup
+        case joinGroup
+        case messageComposer(GroupOutgoingSyncPayload)
+        case shareFile(GroupOutgoingSyncPayload)
+
+        var id: String {
+            switch self {
+            case .createGroup: return "create-group"
+            case .joinGroup: return "join-group"
+            case .messageComposer(let payload): return "composer-\(payload.id.uuidString)"
+            case .shareFile(let payload): return "share-\(payload.id.uuidString)"
+            }
+        }
+    }
 
     @State private var selectedGroupID: UUID?
     @State private var draftNote: String = ""
@@ -24,13 +41,65 @@ struct CollabMessagesView: View {
     @State private var mediaTab: CollabComposerMediaTab = .stickers
     @State private var showTikTokSearch: Bool = false
     @State private var tiktokSearchQuery: String = ""
+    @State private var scopedStickers: [TikTokMediaAsset]? = nil
+    @State private var scopedGifs: [TikTokMediaAsset]? = nil
+    @State private var scopedStatusText: String? = nil
+    @State private var isSearchingScoped: Bool = false
+    @State private var scopedSearchTask: Task<Void, Never>? = nil
     @State private var attachCurrentTrack: Bool = false
-    @State private var showCreateSheet = false
-    @State private var showJoinSheet = false
-    @State private var pendingOutgoingPayload: GroupOutgoingSyncPayload?
-    @State private var shareFileItem: GroupOutgoingSyncPayload?
+    @State private var activeSheet: ActiveSheet?
     @State private var copiedSyncFeedback: String?
     @FocusState private var isComposerFocused: Bool
+
+    private var displayedStickers: [TikTokMediaAsset] {
+        scopedStickers ?? tiktokMedia.defaultCatalogStickers
+    }
+
+    private var displayedGifs: [TikTokMediaAsset] {
+        scopedGifs ?? tiktokMedia.defaultCatalogGifs
+    }
+
+    private var displayedMediaStatus: String? {
+        scopedStatusText ?? tiktokMedia.statusText
+    }
+
+    private var isMediaLoading: Bool {
+        isSearchingScoped || tiktokMedia.isRefreshing
+    }
+
+    private func runScopedMediaSearch() {
+        UIApplication.shared.dismissKeyboard()
+        isComposerFocused = false
+        let trimmed = tiktokSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        scopedSearchTask?.cancel()
+        if trimmed.isEmpty {
+            scopedStickers = nil
+            scopedGifs = nil
+            scopedStatusText = nil
+            isSearchingScoped = false
+            tiktokMedia.refreshCatalog(query: "", force: true)
+            return
+        }
+        isSearchingScoped = true
+        scopedSearchTask = Task {
+            let result = await tiktokMedia.searchCatalog(query: trimmed)
+            guard !Task.isCancelled else { return }
+            scopedStickers = result.stickers
+            scopedGifs = result.gifs
+            scopedStatusText = result.statusText
+            isSearchingScoped = false
+        }
+    }
+
+    private func clearScopedMediaSearch() {
+        scopedSearchTask?.cancel()
+        scopedSearchTask = nil
+        tiktokSearchQuery = ""
+        scopedStickers = nil
+        scopedGifs = nil
+        scopedStatusText = nil
+        isSearchingScoped = false
+    }
 
     private var activeGroup: GroupPlaylist? {
         if let selectedGroupID, let match = groupService.groups.first(where: { $0.id == selectedGroupID }) {
@@ -75,43 +144,48 @@ struct CollabMessagesView: View {
             _ = groupService.drainPendingSyncTokens()
             tiktokMedia.refreshIfDue()
         }
+        .onDisappear {
+            scopedSearchTask?.cancel()
+            scopedSearchTask = nil
+            tiktokMedia.clearSearch()
+        }
         .onChange(of: selectedGroupID) { _, _ in
             _ = groupService.drainPendingSyncTokens()
         }
-        .sheet(isPresented: $showCreateSheet) {
-            CreateGroupPlaylistSheet { newID in
-                selectedGroupID = newID
-            }
-        }
-        .sheet(isPresented: $showJoinSheet) {
-            JoinGroupPlaylistSheet { joinedID in
-                selectedGroupID = joinedID
-            }
-        }
-        .sheet(item: $pendingOutgoingPayload) { payload in
-            GroupMessageComposer(text: payload.text) { sent in
-                pendingOutgoingPayload = nil
-                if sent {
-                    groupService.markOutgoingEventsSent(
-                        payload.eventIDs,
-                        for: payload.groupID,
-                        clearOutOfSync: payload.includesFullSnapshot
-                    )
-                    copiedSyncFeedback = nil
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .createGroup:
+                CreateGroupPlaylistSheet { newID in
+                    selectedGroupID = newID
                 }
-            }
-            .ignoresSafeArea()
-        }
-        .sheet(item: $shareFileItem) { payload in
-            GroupShareActivitySheet(items: payload.fileURL.map { [$0 as Any] } ?? [payload.text as Any]) { completed in
-                shareFileItem = nil
-                if completed {
-                    groupService.markOutgoingEventsSent(
-                        payload.eventIDs,
-                        for: payload.groupID,
-                        clearOutOfSync: payload.includesFullSnapshot
-                    )
-                    copiedSyncFeedback = nil
+            case .joinGroup:
+                JoinGroupPlaylistSheet { joinedID in
+                    selectedGroupID = joinedID
+                }
+            case .messageComposer(let payload):
+                GroupMessageComposer(text: payload.text) { sent in
+                    activeSheet = nil
+                    if sent {
+                        groupService.markOutgoingEventsSent(
+                            payload.eventIDs,
+                            for: payload.groupID,
+                            clearOutOfSync: payload.includesFullSnapshot
+                        )
+                        copiedSyncFeedback = nil
+                    }
+                }
+                .ignoresSafeArea()
+            case .shareFile(let payload):
+                GroupShareActivitySheet(items: payload.fileURL.map { [$0 as Any] } ?? [payload.text as Any]) { completed in
+                    activeSheet = nil
+                    if completed {
+                        groupService.markOutgoingEventsSent(
+                            payload.eventIDs,
+                            for: payload.groupID,
+                            clearOutOfSync: payload.includesFullSnapshot
+                        )
+                        copiedSyncFeedback = nil
+                    }
                 }
             }
         }
@@ -175,9 +249,9 @@ struct CollabMessagesView: View {
         let fullSnapshot = group.isOutOfSync || group.pendingOutbox.isEmpty
         guard let payload = groupService.prepareOutgoingSync(for: group.id, includeFullSnapshot: fullSnapshot) else { return }
         if payload.isLarge, payload.fileURL != nil {
-            shareFileItem = payload
+            activeSheet = .shareFile(payload)
         } else if MFMessageComposeViewController.canSendText() {
-            pendingOutgoingPayload = payload
+            activeSheet = .messageComposer(payload)
         } else {
             UIPasteboard.general.string = payload.text
             groupService.markOutgoingEventsSent(
@@ -208,7 +282,7 @@ struct CollabMessagesView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    showCreateSheet = true
+                    activeSheet = .createGroup
                 } label: {
                     Label("Create Collab", systemImage: "plus.circle.fill")
                         .font(.subheadline.weight(.semibold))
@@ -223,7 +297,7 @@ struct CollabMessagesView: View {
                 .buttonStyle(.plain)
 
                 Button {
-                    showJoinSheet = true
+                    activeSheet = .joinGroup
                 } label: {
                     Label("Join with Code", systemImage: "person.badge.plus")
                         .font(.subheadline.weight(.semibold))
@@ -312,19 +386,28 @@ struct CollabMessagesView: View {
         let msgs = group.sortedMessages
         return Group {
             if msgs.isEmpty {
-                VStack(spacing: 10) {
-                    Spacer()
-                    Text("No Notes or Stickers Yet")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(isEmbeddedDarkGlass ? .white : .primary)
-                    Text("When you add a song to \"\(group.name)\", you can attach an optional note, message, or sticker—or drop one below.")
-                        .font(.caption)
-                        .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.66) : .secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 32)
-                    Spacer()
+                ScrollView {
+                    VStack(spacing: 10) {
+                        Spacer(minLength: 48)
+                        Text("No Notes or Stickers Yet")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(isEmbeddedDarkGlass ? .white : .primary)
+                        Text("When you add a song to \"\(group.name)\", you can attach an optional note, message, or sticker—or drop one below.")
+                            .font(.caption)
+                            .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.66) : .secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                        Spacer(minLength: 48)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .containerRelativeFrame(.vertical, alignment: .center)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        isComposerFocused = false
+                        UIApplication.shared.dismissKeyboard()
+                    }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .scrollDismissesKeyboard(.interactively)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -405,8 +488,12 @@ struct CollabMessagesView: View {
                                 downloader: downloader,
                                 saveOfflineOnly: false
                             )
-                            if ok && mediaManager.currentItem?.isVideo == true {
-                                onDismissParentForVideo?()
+                            if ok {
+                                if let onTrackPlayed {
+                                    onTrackPlayed()
+                                } else if mediaManager.currentItem?.isVideo == true {
+                                    onDismissParentForVideo?()
+                                }
                             }
                         }
                     }
@@ -513,7 +600,7 @@ struct CollabMessagesView: View {
 
                 Spacer()
 
-                if let status = tiktokMedia.statusText, !tiktokMedia.isRefreshing {
+                if let status = displayedMediaStatus, !isMediaLoading {
                     Text(status)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.55) : .secondary)
@@ -539,10 +626,10 @@ struct CollabMessagesView: View {
 
                 Button {
                     AppHaptics.selection()
-                    tiktokMedia.refreshCatalog(query: tiktokSearchQuery, force: true)
+                    runScopedMediaSearch()
                 } label: {
                     Group {
-                        if tiktokMedia.isRefreshing {
+                        if isMediaLoading {
                             ProgressView()
                                 .controlSize(.mini)
                                 .tint(isEmbeddedDarkGlass ? .white : Color.accentColor)
@@ -558,38 +645,52 @@ struct CollabMessagesView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(tiktokMedia.isRefreshing)
+                .disabled(isMediaLoading)
                 .accessibilityLabel("Refresh Stickers and GIFs")
             }
 
             if showTikTokSearch {
                 HStack(spacing: 6) {
-                    TextField("Search GIFs or Stickers (e.g. dance, vibe, hype)...", text: $tiktokSearchQuery)
-                        .font(.caption)
-                        .foregroundStyle(isEmbeddedDarkGlass ? .white : .primary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(
-                            Capsule().fill(isEmbeddedDarkGlass ? Color.white.opacity(0.12) : Color.secondary.opacity(0.12))
-                        )
-                        .submitLabel(.search)
-                        .onSubmit {
-                            tiktokMedia.refreshCatalog(query: tiktokSearchQuery, force: true)
+                    HStack(spacing: 6) {
+                        TextField("Search GIFs or Stickers (e.g. dance, vibe, hype)...", text: $tiktokSearchQuery)
+                            .font(.caption)
+                            .foregroundStyle(isEmbeddedDarkGlass ? .white : .primary)
+                            .submitLabel(.search)
+                            .onSubmit {
+                                runScopedMediaSearch()
+                            }
+                        if !tiktokSearchQuery.isEmpty || scopedStickers != nil || scopedGifs != nil {
+                            Button {
+                                clearScopedMediaSearch()
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(isEmbeddedDarkGlass ? .white.opacity(0.65) : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear search")
                         }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule().fill(isEmbeddedDarkGlass ? Color.white.opacity(0.12) : Color.secondary.opacity(0.12))
+                    )
 
                     Button("Fetch") {
-                        tiktokMedia.refreshCatalog(query: tiktokSearchQuery, force: true)
+                        runScopedMediaSearch()
                     }
                     .font(.caption.weight(.bold))
                     .buttonStyle(.borderedProminent)
                     .controlSize(.mini)
+                    .disabled(isMediaLoading)
                 }
             }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 7) {
                     if mediaTab == .stickers {
-                        ForEach(tiktokMedia.stickers) { asset in
+                        ForEach(displayedStickers) { asset in
                             let isSelected = selectedSticker == asset.urlString
                             Button {
                                 AppHaptics.selection()
@@ -651,7 +752,7 @@ struct CollabMessagesView: View {
                             .buttonStyle(.plain)
                         }
                     } else {
-                        ForEach(tiktokMedia.gifs) { asset in
+                        ForEach(displayedGifs) { asset in
                             let isSelected = selectedGifURL == asset.urlString
                             Button {
                                 AppHaptics.selection()
@@ -670,7 +771,7 @@ struct CollabMessagesView: View {
                                     RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(
                                         isSelected
                                             ? (isEmbeddedDarkGlass ? Color.white : Color.accentColor)
-                                            : Color.white.opacity(0.14),
+                                            : (isEmbeddedDarkGlass ? Color.white.opacity(0.14) : Color.secondary.opacity(0.18)),
                                         lineWidth: isSelected ? 2.2 : 0.8
                                     )
                                 )
@@ -794,6 +895,7 @@ struct CollabMessagesSheet: View {
     @Environment(\.dismiss) private var dismiss
     let groupID: UUID
     var onAddSongRequested: ((UUID) -> Void)? = nil
+    @State private var showLocalPlayerSheet = false
 
     var body: some View {
         NavigationStack {
@@ -803,6 +905,9 @@ struct CollabMessagesSheet: View {
                 onAddSongRequested: { gid in
                     dismiss()
                     onAddSongRequested?(gid)
+                },
+                onTrackPlayed: {
+                    showLocalPlayerSheet = true
                 }
             )
             .applyAppTheme()
@@ -813,6 +918,9 @@ struct CollabMessagesSheet: View {
                     Button("Done") { dismiss() }
                 }
             }
+        }
+        .sheet(isPresented: $showLocalPlayerSheet) {
+            NowPlayingView()
         }
         .actionFeedbackHUD()
     }
@@ -841,10 +949,40 @@ struct CollabSongNoteComposerSheet: View {
     @State private var noteText: String = ""
     @State private var selectedGifURL: String? = nil
     @State private var gifSearchQuery: String = ""
+    @State private var scopedGifs: [TikTokMediaAsset]? = nil
+    @State private var isSearchingGifs: Bool = false
+    @State private var gifSearchTask: Task<Void, Never>? = nil
     @State private var isSubmitting = false
 
     private var effectiveGroupID: UUID? {
         chosenGroupID ?? target.groupID ?? groupService.defaultMessageGroup?.id
+    }
+
+    private var displayedGifs: [TikTokMediaAsset] {
+        scopedGifs ?? tiktokMedia.defaultCatalogGifs
+    }
+
+    private var isGifLoading: Bool {
+        isSearchingGifs || tiktokMedia.isRefreshing
+    }
+
+    private func runGifSearch() {
+        UIApplication.shared.dismissKeyboard()
+        let trimmed = gifSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        gifSearchTask?.cancel()
+        if trimmed.isEmpty {
+            scopedGifs = nil
+            isSearchingGifs = false
+            tiktokMedia.refreshCatalog(query: "", force: true)
+            return
+        }
+        isSearchingGifs = true
+        gifSearchTask = Task {
+            let result = await tiktokMedia.searchCatalog(query: trimmed)
+            guard !Task.isCancelled else { return }
+            scopedGifs = result.gifs
+            isSearchingGifs = false
+        }
     }
 
     var body: some View {
@@ -853,19 +991,13 @@ struct CollabSongNoteComposerSheet: View {
                 Section("Song") {
                     HStack(spacing: 12) {
                         if let artStr = target.artworkURLString, let artURL = URL(string: artStr) {
-                            AsyncImage(url: artURL) { phase in
-                                if let image = phase.image {
-                                    image
-                                        .resizable()
-                                        .scaledToFill()
-                                } else {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(Color.secondary.opacity(0.16))
-                                        .overlay {
-                                            Image(systemName: "music.note")
-                                                .foregroundStyle(.secondary)
-                                        }
-                                }
+                            RemoteArtworkImage(url: artURL, targetSize: CGSize(width: 88, height: 88)) {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.secondary.opacity(0.16))
+                                    .overlay {
+                                        Image(systemName: "music.note")
+                                            .foregroundStyle(.secondary)
+                                    }
                             }
                             .frame(width: 44, height: 44)
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -908,12 +1040,15 @@ struct CollabSongNoteComposerSheet: View {
                                 .autocorrectionDisabled()
                                 .submitLabel(.search)
                                 .onSubmit {
-                                    tiktokMedia.refreshCatalog(query: gifSearchQuery, force: true)
+                                    runGifSearch()
                                 }
-                            if !gifSearchQuery.isEmpty {
+                            if !gifSearchQuery.isEmpty || scopedGifs != nil {
                                 Button {
+                                    gifSearchTask?.cancel()
+                                    gifSearchTask = nil
                                     gifSearchQuery = ""
-                                    tiktokMedia.refreshCatalog(query: "", force: true)
+                                    scopedGifs = nil
+                                    isSearchingGifs = false
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.caption)
@@ -927,17 +1062,17 @@ struct CollabSongNoteComposerSheet: View {
                         .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                         Button("Search") {
-                            tiktokMedia.refreshCatalog(query: gifSearchQuery, force: true)
+                            runGifSearch()
                         }
                         .font(.caption.weight(.semibold))
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(tiktokMedia.isRefreshing)
+                        .disabled(isGifLoading)
                     }
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(spacing: 10) {
-                            ForEach(tiktokMedia.gifs.prefix(18)) { gifAsset in
+                            ForEach(displayedGifs.prefix(18)) { gifAsset in
                                 let selected = selectedGifURL == gifAsset.urlString
                                 Button {
                                     AppHaptics.selection()
@@ -965,12 +1100,12 @@ struct CollabSongNoteComposerSheet: View {
                         Text("Optional GIF")
                         Spacer()
                         Button {
-                            tiktokMedia.refreshCatalog(query: gifSearchQuery, force: true)
+                            runGifSearch()
                         } label: {
-                            Label(tiktokMedia.isRefreshing ? "Searching..." : "Refresh", systemImage: "arrow.clockwise")
+                            Label(isGifLoading ? "Searching..." : "Refresh", systemImage: "arrow.clockwise")
                                 .font(.caption2.weight(.semibold))
                         }
-                        .disabled(tiktokMedia.isRefreshing)
+                        .disabled(isGifLoading)
                     }
                 }
 
@@ -995,6 +1130,7 @@ struct CollabSongNoteComposerSheet: View {
                     .disabled(effectiveGroupID == nil || isSubmitting)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .applyAppTheme()
             .navigationTitle("Add to Collab Playlist")
             .navigationBarTitleDisplayMode(.inline)
@@ -1010,6 +1146,11 @@ struct CollabSongNoteComposerSheet: View {
             .onAppear {
                 chosenGroupID = target.groupID ?? groupService.defaultMessageGroup?.id
                 tiktokMedia.refreshIfDue()
+            }
+            .onDisappear {
+                gifSearchTask?.cancel()
+                gifSearchTask = nil
+                tiktokMedia.clearSearch()
             }
         }
         .presentationDetents([.medium, .large])

@@ -15,6 +15,7 @@ struct PlaylistTimeMachineSheet: View {
     @State private var showCreateSnapshotAlert = false
     @State private var manualSnapshotLabel = ""
     @State private var showClearOldConfirm = false
+    @State private var showLocalPlayerSheet = false
 
     init(
         initialPlaylistID: UUID? = nil,
@@ -114,6 +115,7 @@ struct PlaylistTimeMachineSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .scrollDismissesKeyboard(.interactively)
             .applyAppTheme()
             .navigationTitle(focusedActivePlaylist?.name ?? "Playlist Time-Machine")
             .navigationBarTitleDisplayMode(.inline)
@@ -162,7 +164,7 @@ struct PlaylistTimeMachineSheet: View {
             .navigationDestination(item: $selectedSnapshotID) { snapID in
                 PlaylistSnapshotDetailView(
                     snapshotID: snapID,
-                    showPlayerSheet: $showPlayerSheet,
+                    showPlayerSheet: $showLocalPlayerSheet,
                     onRestoredPlaylist: { pid in
                         dismiss()
                         onOpenPlaylist?(pid)
@@ -203,6 +205,9 @@ struct PlaylistTimeMachineSheet: View {
             } message: {
                 Text("Pinned checkpoints and deleted-playlist backups will not be removed.")
             }
+        }
+        .sheet(isPresented: $showLocalPlayerSheet) {
+            NowPlayingView()
         }
         .actionFeedbackHUD()
     }
@@ -583,7 +588,7 @@ struct PlaylistSnapshotDetailView: View {
                 ContentUnavailableView("Snapshot Deleted", systemImage: "trash")
             }
         }
-        .songMenuHost()
+        .songMenuHost(showPlayerSheet: $showPlayerSheet)
     }
 
     private func headerCard(snapshot: PlaylistSnapshot, diff: PlaylistSnapshotDiff) -> some View {

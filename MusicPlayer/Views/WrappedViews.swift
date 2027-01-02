@@ -1,4 +1,27 @@
 import SwiftUI
+import UIKit
+
+private enum WrappedDashboardModal: Identifiable {
+    case player
+    case verifySong(MediaItem)
+    case sharePoster(URL)
+
+    var id: String {
+        switch self {
+        case .player:
+            return "wrapped-player"
+        case .verifySong(let item):
+            return "wrapped-verify-\(item.relativePath)"
+        case .sharePoster(let url):
+            return "wrapped-share-\(url.absoluteString)"
+        }
+    }
+}
+
+private struct WrappedShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
 
 struct WrappedDashboardSheet: View {
     @Environment(MediaManager.self) private var mediaManager
@@ -8,15 +31,21 @@ struct WrappedDashboardSheet: View {
 
     var initialStartStory: Bool = false
 
-    @State private var selectedYear: Int? = Calendar.current.component(.year, from: .now)
+    @State private var selectedYear: Int? = ListeningWrappedService.shared.defaultSelectedYear
+    @State private var didApplyInitialYear = false
     @State private var searchText = ""
     @State private var showStoryPresentation = false
     @State private var isPremiereMode = false
     @State private var didAutoLaunchStory = false
     @State private var editingArtist: WrappedArtistRanking?
-    @State private var verifySongItem: MediaItem?
     @State private var renameArtistInput = ""
-    @State private var sharePosterURL: URL?
+    @State private var activeModal: WrappedDashboardModal?
+    @State private var cachedArtistImages: [String: UIImage] = [:]
+    @State private var isPreparingSharePoster = false
+
+    private var currentGregorianYear: Int {
+        Calendar(identifier: .gregorian).component(.year, from: .now)
+    }
 
     private var verifiedFilePaths: Set<String> {
         Set(
@@ -38,6 +67,22 @@ struct WrappedDashboardSheet: View {
             $0.canonicalName.localizedCaseInsensitiveContains(trimmed) ||
                 ($0.genre?.localizedCaseInsensitiveContains(trimmed) ?? false)
         }
+    }
+
+    private var showLocalPlayerSheetBinding: Binding<Bool> {
+        Binding(
+            get: {
+                if case .player = activeModal { return true }
+                return false
+            },
+            set: { isPresented in
+                if isPresented {
+                    activeModal = .player
+                } else if case .player = activeModal {
+                    activeModal = nil
+                }
+            }
+        )
     }
 
     var body: some View {
@@ -72,53 +117,110 @@ struct WrappedDashboardSheet: View {
                     Button("Done") { dismiss() }
                 }
 
-                if let sharePosterURL {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        ShareLink(item: sharePosterURL) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        prepareAndSharePoster()
+                    } label: {
+                        if isPreparingSharePoster {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
                             Image(systemName: "square.and.arrow.up")
                         }
                     }
+                    .disabled(isPreparingSharePoster)
+                    .accessibilityLabel("Share Wrapped Poster")
                 }
             }
             .modifier(
                 WrappedDashboardPresentationModifier(
                     selectedYear: $selectedYear,
+                    didApplyInitialYear: $didApplyInitialYear,
                     showStoryPresentation: $showStoryPresentation,
                     isPremiereMode: $isPremiereMode,
                     didAutoLaunchStory: $didAutoLaunchStory,
                     editingArtist: $editingArtist,
                     renameArtistInput: $renameArtistInput,
-                    sharePosterURL: $sharePosterURL,
+                    cachedArtistImages: $cachedArtistImages,
                     initialStartStory: initialStartStory,
                     report: report
                 )
             )
-            .sheet(item: $verifySongItem) { target in
+            .songMenuHost(showPlayerSheet: showLocalPlayerSheetBinding)
+        }
+        .sheet(item: $activeModal) { modal in
+            switch modal {
+            case .player:
+                NowPlayingView()
+            case .verifySong(let target):
                 VerifyTrackArtistSheet(item: target)
+            case .sharePoster(let url):
+                WrappedShareActivitySheet(url: url)
             }
-            .songMenuHost()
         }
         .actionFeedbackHUD()
+    }
+
+    private func prepareAndSharePoster() {
+        guard !isPreparingSharePoster else { return }
+        isPreparingSharePoster = true
+        let snapshotReport = report
+        Task { @MainActor in
+            defer { isPreparingSharePoster = false }
+            await trendingService.ensureArtistPhotos(for: snapshotReport.allArtists.prefix(12).map(\.canonicalName))
+            let images = await WrappedPosterExporter.loadArtistImages(
+                for: snapshotReport,
+                existingImages: cachedArtistImages
+            )
+            cachedArtistImages.merge(images) { _, new in new }
+            if let url = WrappedPosterExporter.renderPosterURL(for: snapshotReport, artistImages: cachedArtistImages) {
+                activeModal = .sharePoster(url)
+            }
+        }
     }
 
     // MARK: - Sections
 
     private var yearPickerAndHeroSection: some View {
         Section {
-            Picker("Scope", selection: $selectedYear) {
-                ForEach(wrapped.availableYears, id: \.self) { yr in
-                    Text("\(String(yr)) Wrapped").tag(Int?.some(yr))
+            if wrapped.availableYears.count <= 2 {
+                Picker("Scope", selection: $selectedYear) {
+                    ForEach(wrapped.availableYears, id: \.self) { yr in
+                        Text("\(String(yr)) Wrapped").tag(Int?.some(yr))
+                    }
+                    Text("All Time").tag(Int?.none)
                 }
-                Text("All Time").tag(Int?.none)
+                .pickerStyle(.segmented)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(wrapped.availableYears, id: \.self) { yr in
+                            WrappedScopePillButton(
+                                title: "\(String(yr))",
+                                isSelected: selectedYear == yr
+                            ) {
+                                selectedYear = yr
+                            }
+                        }
+                        WrappedScopePillButton(
+                            title: "All Time",
+                            isSelected: selectedYear == nil
+                        ) {
+                            selectedYear = nil
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
             }
-            .pickerStyle(.segmented)
 
             WrappedHeroCardView(
                 report: report,
+                currentYear: currentGregorianYear,
                 daysUntilDec1: ListeningWrappedService.daysUntilDecemberFirst(),
                 isDecRevealActive: ListeningWrappedService.isDecemberRevealActive(),
                 onPlayStory: {
-                    isPremiereMode = ListeningWrappedService.isDecemberRevealActive()
+                    isPremiereMode = (selectedYear == currentGregorianYear) && ListeningWrappedService.isDecemberRevealActive()
                     showStoryPresentation = true
                 },
                 onPreviewPremiere: {
@@ -136,8 +238,9 @@ struct WrappedDashboardSheet: View {
             libraryItems: mediaManager.items,
             metadataByPath: mediaManager.customMetadataByPath
         ).count
+        let overviewTitle = selectedYear.map { "\($0) Overview" } ?? "All-Time Overview"
 
-        return Section("Year Overview") {
+        return Section(overviewTitle) {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                 WrappedStatTile(
                     title: "Time Listened",
@@ -229,7 +332,13 @@ struct WrappedDashboardSheet: View {
             ForEach(Array(filteredArtists.enumerated()), id: \.element.id) { index, artist in
                 let actualRank = (report.allArtists.firstIndex(where: { $0.id == artist.id }) ?? index) + 1
                 NavigationLink {
-                    WrappedArtistDetailView(artist: artist, yearLabel: report.scopeLabel)
+                    WrappedArtistDetailView(
+                        artistKey: artist.normalizedKey,
+                        initialArtist: artist,
+                        selectedYear: selectedYear,
+                        yearLabel: report.scopeLabel,
+                        showPlayerSheet: showLocalPlayerSheetBinding
+                    )
                 } label: {
                     WrappedArtistRowView(
                         rank: actualRank,
@@ -271,7 +380,7 @@ struct WrappedDashboardSheet: View {
                     mediaManager.items.first(where: { $0.relativePath == rel })
                 }
                 HStack(spacing: 12) {
-                    WrappedSongTapArea(item: localItem) {
+                    WrappedSongTapArea(item: localItem, showPlayerSheet: showLocalPlayerSheetBinding) {
                         Text("#\(idx + 1)")
                             .font(.subheadline.weight(.bold).monospacedDigit())
                             .foregroundStyle(idx < 3 ? Color.orange : Color.secondary)
@@ -291,7 +400,7 @@ struct WrappedDashboardSheet: View {
                     if let localItem {
                         let verified = mediaManager.isArtistVerified(for: localItem)
                         Button {
-                            verifySongItem = localItem
+                            activeModal = .verifySong(localItem)
                         } label: {
                             Image(systemName: verified ? "checkmark.seal.fill" : "checkmark.seal")
                                 .font(.body)
@@ -301,7 +410,9 @@ struct WrappedDashboardSheet: View {
                         .accessibilityLabel(verified ? "Confirmed Artist" : "Confirm Artist")
 
                         LocalSongMenuButton(item: localItem, onPlay: {
-                            mediaManager.playFromRow(localItem) { mediaManager.play(localItem) }
+                            mediaManager.playFromRow(localItem, showPlayerSheet: showLocalPlayerSheetBinding) {
+                                mediaManager.play(localItem)
+                            }
                         })
                     }
                 }
@@ -318,6 +429,7 @@ struct WrappedDashboardSheet: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.secondary)
                     ForEach(report.topGenres.prefix(5), id: \.genre) { item in
+                        let fraction = item.percentage.isFinite ? min(1.0, max(0, item.percentage / 100.0)) : 0
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Text(item.genre)
@@ -327,7 +439,7 @@ struct WrappedDashboardSheet: View {
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
-                            ProgressView(value: min(1.0, max(0, item.percentage / 100.0)))
+                            ProgressView(value: fraction)
                                 .tint(.purple)
                         }
                     }
@@ -357,7 +469,7 @@ struct WrappedDashboardSheet: View {
             }
 
             NavigationLink {
-                ArtistCatalogBrowserView()
+                ArtistCatalogBrowserView(showPlayerSheet: showLocalPlayerSheetBinding)
             } label: {
                 HStack {
                     Label("Major Artists Database", systemImage: "music.note.house.fill")
@@ -385,12 +497,64 @@ struct WrappedDashboardSheet: View {
 
 // MARK: - Dashboard Subviews
 
+private struct WrappedScopePillButton: View {
+    let title: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.bold))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(
+                    isSelected ? Color.accentColor : Color(.tertiarySystemFill),
+                    in: Capsule()
+                )
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
 private struct WrappedHeroCardView: View {
     let report: WrappedSummaryReport
+    let currentYear: Int
     let daysUntilDec1: Int
     let isDecRevealActive: Bool
     let onPlayStory: () -> Void
     let onPreviewPremiere: () -> Void
+
+    private var isAllTime: Bool { report.year == nil }
+    private var isCurrentYear: Bool { report.year == currentYear }
+    private var isPastYear: Bool {
+        if let yr = report.year { return yr < currentYear }
+        return false
+    }
+
+    private var topRightBadgeText: String {
+        if isAllTime { return "ALL-TIME ARCHIVE" }
+        if let yr = report.year, yr < currentYear { return "\(yr) REPLAY" }
+        return isDecRevealActive ? "DEC 1 REVEAL UNLOCKED" : "DEC 1 IN \(daysUntilDec1)D"
+    }
+
+    private var heroArtistKicker: String {
+        if isAllTime { return "Your #1 Artist of All Time" }
+        if let yr = report.year, yr < currentYear { return "Your #1 Artist of \(yr)" }
+        return isDecRevealActive ? "Your #1 Most Listened Artist" : "Currently #1 This Year"
+    }
+
+    private var emptySubtitle: String {
+        if isAllTime {
+            return "Play songs or music videos in the app to build your all-time listening archive."
+        }
+        if let yr = report.year, yr < currentYear {
+            return "No listening history was recorded for \(yr)."
+        }
+        return "Play songs or music videos in the app to track your favorite artists live toward the December 1st reveal."
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -404,7 +568,7 @@ private struct WrappedHeroCardView: View {
 
                 Spacer()
 
-                Text(isDecRevealActive ? "DEC 1 REVEAL UNLOCKED" : "DEC 1 IN \(daysUntilDec1)D")
+                Text(topRightBadgeText)
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
@@ -422,7 +586,7 @@ private struct WrappedHeroCardView: View {
                     )
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(isDecRevealActive ? "Your #1 Most Listened Artist" : "Currently #1 This Year")
+                        Text(heroArtistKicker)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.white.opacity(0.85))
                         Text(hero.canonicalName)
@@ -437,10 +601,10 @@ private struct WrappedHeroCardView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Your Music Story Starts Here")
+                    Text(isPastYear ? "No Plays Logged" : "Your Music Story Starts Here")
                         .font(.title3.weight(.heavy))
                         .foregroundStyle(.white)
-                    Text("Play songs or music videos in the app to track your favorite artists live toward the December 1st reveal.")
+                    Text(emptySubtitle)
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.9))
                 }
@@ -457,7 +621,7 @@ private struct WrappedHeroCardView: View {
                 }
                 .buttonStyle(.plain)
 
-                if !isDecRevealActive {
+                if isCurrentYear && !isDecRevealActive {
                     Button(action: onPreviewPremiere) {
                         Label("Preview Dec 1", systemImage: "calendar.badge.clock")
                             .font(.caption.weight(.bold))
@@ -546,13 +710,12 @@ private struct WrappedArtistAvatarView: View {
                     .resizable()
                     .scaledToFill()
             } else if let remoteURL {
-                AsyncImage(url: remoteURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image.resizable().scaledToFill()
-                    default:
-                        fallbackContent
-                    }
+                RemoteArtworkImage(
+                    url: remoteURL,
+                    targetSize: CGSize(width: size, height: size),
+                    contentMode: .fill
+                ) {
+                    fallbackContent
                 }
             } else {
                 fallbackContent
@@ -596,6 +759,7 @@ private struct WrappedArtistRowView: View {
     let progress: Double
 
     var body: some View {
+        let safeProgress = progress.isFinite ? min(1.0, max(0.02, progress)) : 0.02
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 10) {
                 Text("#\(rank)")
@@ -634,7 +798,7 @@ private struct WrappedArtistRowView: View {
                 Spacer()
             }
 
-            ProgressView(value: min(1.0, max(0.02, progress)))
+            ProgressView(value: safeProgress)
                 .tint(rankColor)
         }
         .padding(.vertical, 3)
@@ -670,7 +834,7 @@ private struct WrappedMonthlyBarChart: View {
 
             HStack(alignment: .bottom, spacing: 4) {
                 ForEach(monthlyBreakdown, id: \.month) { entry in
-                    let heightFrac = entry.seconds > 0 ? max(0.1, entry.seconds / peakVal) : 0.04
+                    let heightFrac = entry.seconds > 0 ? max(0.1, min(1.0, entry.seconds / peakVal)) : 0.04
                     VStack(spacing: 4) {
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
                             .fill(entry.seconds > 0 ? Color.pink : Color.secondary.opacity(0.2))
@@ -700,6 +864,7 @@ private struct WrappedSongTapArea<Content: View>: View {
     @Environment(MediaManager.self) private var mediaManager
 
     let item: MediaItem?
+    let showPlayerSheet: Binding<Bool>
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -709,7 +874,9 @@ private struct WrappedSongTapArea<Content: View>: View {
         }
         if let item {
             Button {
-                mediaManager.playFromRow(item) { mediaManager.play(item) }
+                mediaManager.playFromRow(item, showPlayerSheet: showPlayerSheet) {
+                    mediaManager.play(item)
+                }
             } label: {
                 label.contentShape(Rectangle())
             }
@@ -720,20 +887,68 @@ private struct WrappedSongTapArea<Content: View>: View {
     }
 }
 
+private struct WrappedArtistTrackRowModel: Identifiable {
+    let id: String
+    let rank: Int
+    let title: String
+    let seconds: Double
+    let plays: Int
+    let relativePath: String?
+}
+
 private struct WrappedArtistDetailView: View {
     @Environment(MediaManager.self) private var mediaManager
     @Environment(ListeningWrappedService.self) private var wrapped
     @Environment(TrendingArtistsService.self) private var trendingService
     @Environment(\.dismiss) private var dismiss
 
-    let artist: WrappedArtistRanking
+    let artistKey: String
+    let initialArtist: WrappedArtistRanking
+    let selectedYear: Int?
     let yearLabel: String
+    let showPlayerSheet: Binding<Bool>
 
     @State private var showMergeAlert = false
     @State private var mergedName = ""
     @State private var verifyTargetItem: MediaItem?
 
+    private var verifiedFilePaths: Set<String> {
+        Set(
+            mediaManager.customMetadataByPath.compactMap { path, meta in
+                (meta.isArtistVerified == true && !(meta.artist?.isEmpty ?? true)) ? path : nil
+            }
+        )
+    }
+
+    private var liveArtist: WrappedArtistRanking {
+        _ = wrapped.lastUpdatedTick
+        let liveReport = wrapped.report(forYear: selectedYear, verifiedPaths: verifiedFilePaths)
+        return liveReport.allArtists.first(where: { $0.normalizedKey == artistKey }) ?? initialArtist
+    }
+
+    private var trackRows: [WrappedArtistTrackRowModel] {
+        var seenIDs = Set<String>()
+        return liveArtist.trackEntries.enumerated().map { idx, entry in
+            let baseID = entry.relativePath.map { "\($0)::\(entry.title)" } ?? entry.title
+            let stableID = seenIDs.insert(baseID).inserted ? baseID : "\(baseID)#\(idx)"
+            return WrappedArtistTrackRowModel(
+                id: stableID,
+                rank: idx + 1,
+                title: entry.title,
+                seconds: entry.seconds,
+                plays: entry.plays,
+                relativePath: entry.relativePath
+            )
+        }
+    }
+
+    private var canSaveMergedName: Bool {
+        !mergedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
+        let artist = liveArtist
+
         List {
             Section {
                 HStack(spacing: 14) {
@@ -767,7 +982,7 @@ private struct WrappedArtistDetailView: View {
 
                 if artist.normalizedKey != "unknown artist" {
                     NavigationLink {
-                        ArtistProfileView(artistName: artist.canonicalName)
+                        ArtistProfileView(artistName: artist.canonicalName, showPlayerSheet: showPlayerSheet)
                     } label: {
                         Label("Open Artist Profile & All Releases", systemImage: "music.mic")
                             .fontWeight(.semibold)
@@ -796,13 +1011,13 @@ private struct WrappedArtistDetailView: View {
             }
 
             Section("Songs Listened By \(artist.canonicalName)") {
-                ForEach(Array(artist.trackEntries.enumerated()), id: \.offset) { idx, entry in
+                ForEach(trackRows) { entry in
                     let localItem = entry.relativePath.flatMap { rel in
                         mediaManager.items.first(where: { $0.relativePath == rel })
                     }
                     HStack(spacing: 12) {
-                        WrappedSongTapArea(item: localItem) {
-                            Text("#\(idx + 1)")
+                        WrappedSongTapArea(item: localItem, showPlayerSheet: showPlayerSheet) {
+                            Text("#\(entry.rank)")
                                 .font(.caption.weight(.bold).monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .frame(width: 24)
@@ -826,7 +1041,9 @@ private struct WrappedArtistDetailView: View {
                             .buttonStyle(.plain)
 
                             LocalSongMenuButton(item: localItem, onPlay: {
-                                mediaManager.playFromRow(localItem) { mediaManager.play(localItem) }
+                                mediaManager.playFromRow(localItem, showPlayerSheet: showPlayerSheet) {
+                                    mediaManager.play(localItem)
+                                }
                             })
                         }
                     }
@@ -840,14 +1057,16 @@ private struct WrappedArtistDetailView: View {
         .sheet(item: $verifyTargetItem) { target in
             VerifyTrackArtistSheet(item: target)
         }
-        .songMenuHost()
         .alert("Assign or Merge Artist", isPresented: $showMergeAlert) {
             TextField("Artist name (e.g. Drake)", text: $mergedName)
             Button("Cancel", role: .cancel) {}
             Button("Save") {
-                wrapped.renameOrMergeArtist(oldKey: artist.normalizedKey, to: mergedName)
+                let trimmed = mergedName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                wrapped.renameOrMergeArtist(oldKey: artist.normalizedKey, to: trimmed)
                 dismiss()
             }
+            .disabled(!canSaveMergedName)
         } message: {
             Text("Moves all listening time from \"\(artist.canonicalName)\" to the specified artist.")
         }
@@ -858,6 +1077,7 @@ private struct WrappedArtistDetailView: View {
 
 private struct ArtistCatalogBrowserView: View {
     @Environment(TrendingArtistsService.self) private var trendingService
+    var showPlayerSheet: Binding<Bool>? = nil
     @State private var query = ""
 
     private var entries: [ArtistCatalogEntry] {
@@ -872,7 +1092,8 @@ private struct ArtistCatalogBrowserView: View {
                     artistName: entry.canonicalName,
                     seedITunesID: dynRec?.iTunesArtistID,
                     seedDeezerID: dynRec?.deezerArtistID,
-                    seedImageURL: dynRec?.imageURL
+                    seedImageURL: dynRec?.imageURL,
+                    showPlayerSheet: showPlayerSheet
                 )
             } label: {
                 HStack(spacing: 12) {
@@ -926,6 +1147,7 @@ private struct ArtistCatalogBrowserView: View {
 // MARK: - Full-Screen Story Wrapped Experience
 
 struct WrappedStoryView: View {
+    @Environment(MediaManager.self) private var mediaManager
     @Environment(ListeningWrappedService.self) private var wrapped
     @Environment(TrendingArtistsService.self) private var trendingService
 
@@ -934,14 +1156,62 @@ struct WrappedStoryView: View {
     @Binding var isPresented: Bool
 
     @State private var currentSlide = 0
-    @State private var sharePosterURL: URL?
     @State private var posterArtistImages: [String: UIImage] = [:]
+    @State private var shareItem: WrappedShareItem?
+    @State private var isPreparingSharePoster = false
 
     private let slideCount = 6
 
+    private var currentGregorianYear: Int {
+        Calendar(identifier: .gregorian).component(.year, from: .now)
+    }
+
+    private var isAllTime: Bool { year == nil }
+
+    private var verifiedFilePaths: Set<String> {
+        Set(
+            mediaManager.customMetadataByPath.compactMap { path, meta in
+                (meta.isArtistVerified == true && !(meta.artist?.isEmpty ?? true)) ? path : nil
+            }
+        )
+    }
+
     private var report: WrappedSummaryReport {
         _ = wrapped.lastUpdatedTick
-        return wrapped.report(forYear: year)
+        return wrapped.report(forYear: year, verifiedPaths: verifiedFilePaths)
+    }
+
+    private var introHeadline: String {
+        if isDecemberPremiere {
+            return "December 1st\nHas Arrived."
+        }
+        if isAllTime {
+            return "Your All-Time\nSoundtrack."
+        }
+        if let yr = year, yr < currentGregorianYear {
+            return "Your \(yr)\nin Sound."
+        }
+        return "Your Year\nin Sound."
+    }
+
+    private var topArtistKicker: String {
+        if isAllTime {
+            return "YOUR #1 ARTIST OF ALL TIME"
+        }
+        if let yr = year, yr < currentGregorianYear {
+            return "YOUR #1 ARTIST OF \(yr)"
+        }
+        return "YOUR #1 ARTIST OF THE YEAR"
+    }
+
+    private var topArtistEmptySubtitle: String {
+        if isAllTime {
+            return "Play songs or videos offline to crown your #1 Artist of All Time."
+        }
+        if let yr = year, yr < currentGregorianYear {
+            return "No tracks were recorded for \(yr)."
+        }
+        return "Play songs or videos offline to crown your #1 Artist on December 1st."
     }
 
     var body: some View {
@@ -1024,19 +1294,32 @@ struct WrappedStoryView: View {
                 .padding(.bottom, 16)
             }
         }
-        .onAppear {
-            sharePosterURL = WrappedPosterExporter.renderPosterURL(for: report, artistImages: posterArtistImages)
+        .task(id: year.map(String.init) ?? "all") {
+            await trendingService.ensureArtistPhotos(for: report.allArtists.prefix(12).map(\.canonicalName))
+            let imgs = await WrappedPosterExporter.loadArtistImages(for: report, existingImages: posterArtistImages)
+            posterArtistImages.merge(imgs) { _, new in new }
         }
-        .task {
-            await trendingService.ensureArtistPhotos(for: report.allArtists.map(\.canonicalName))
-            let imgs = await WrappedPosterExporter.loadArtistImages(for: report)
-            posterArtistImages = imgs
-            sharePosterURL = WrappedPosterExporter.renderPosterURL(for: report, artistImages: imgs)
+        .sheet(item: $shareItem) { item in
+            WrappedShareActivitySheet(url: item.url)
+        }
+    }
+
+    private func shareStoryPoster() {
+        guard !isPreparingSharePoster else { return }
+        isPreparingSharePoster = true
+        let snapshotReport = report
+        Task { @MainActor in
+            defer { isPreparingSharePoster = false }
+            let imgs = await WrappedPosterExporter.loadArtistImages(for: snapshotReport, existingImages: posterArtistImages)
+            posterArtistImages.merge(imgs) { _, new in new }
+            if let url = WrappedPosterExporter.renderPosterURL(for: snapshotReport, artistImages: posterArtistImages) {
+                shareItem = WrappedShareItem(url: url)
+            }
         }
     }
 
     private func finishStory() {
-        let yr = year ?? Calendar.current.component(.year, from: .now)
+        let yr = year ?? currentGregorianYear
         if isDecemberPremiere {
             wrapped.markPremiereViewed(for: yr)
         }
@@ -1046,7 +1329,7 @@ struct WrappedStoryView: View {
     private var introSlide: some View {
         VStack(alignment: .leading, spacing: 18) {
             Spacer()
-            Text(isDecemberPremiere ? "December 1st\nHas Arrived." : "Your Year\nin Sound.")
+            Text(introHeadline)
                 .font(.system(size: 40, weight: .black))
                 .foregroundStyle(.white)
 
@@ -1088,7 +1371,7 @@ struct WrappedStoryView: View {
                         .offset(x: 6, y: -12)
                 }
 
-                Text("YOUR #1 ARTIST OF THE YEAR")
+                Text(topArtistKicker)
                     .font(.caption.weight(.black))
                     .tracking(1.6)
                     .foregroundStyle(.white.opacity(0.85))
@@ -1126,7 +1409,7 @@ struct WrappedStoryView: View {
                 Text("No Tracks Played Yet")
                     .font(.title.weight(.black))
                     .foregroundStyle(.white)
-                Text("Play songs or videos offline to crown your #1 Artist on December 1st.")
+                Text(topArtistEmptySubtitle)
                     .font(.subheadline)
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.white.opacity(0.85))
@@ -1174,7 +1457,7 @@ struct WrappedStoryView: View {
                                 .overlay(alignment: .leading) {
                                     Capsule()
                                         .fill(.white)
-                                        .frame(width: max(12, geo.size.width * CGFloat(artist.totalSeconds / maxSec)))
+                                        .frame(width: max(12, geo.size.width * CGFloat(min(1.0, max(0, artist.totalSeconds / maxSec)))))
                                 }
                         }
                         .frame(height: 8)
@@ -1269,22 +1552,46 @@ struct WrappedStoryView: View {
     }
 
     private var finalPosterSlide: some View {
-        VStack(spacing: 16) {
-            WrappedPosterRenderCard(report: report, artistImages: posterArtistImages)
-                .scaleEffect(0.76)
-                .frame(height: 410)
+        VStack(spacing: 14) {
+            GeometryReader { geo in
+                let cardWidth: CGFloat = 360
+                let cardHeight: CGFloat = 490
+                let scale = min(
+                    1.0,
+                    min(
+                        max(140, geo.size.width - 8) / cardWidth,
+                        max(180, geo.size.height - 8) / cardHeight
+                    )
+                )
+                WrappedPosterRenderCard(report: report, artistImages: posterArtistImages)
+                    .scaleEffect(scale)
+                    .frame(width: cardWidth * scale, height: cardHeight * scale)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             HStack(spacing: 12) {
-                if let sharePosterURL {
-                    ShareLink(item: sharePosterURL) {
-                        Label("Share Wrapped Card", systemImage: "square.and.arrow.up")
-                            .font(.subheadline.weight(.bold))
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(.white, in: Capsule())
-                            .foregroundStyle(.purple)
+                Button {
+                    shareStoryPoster()
+                } label: {
+                    HStack(spacing: 6) {
+                        if isPreparingSharePoster {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.purple)
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                        Text("Share Wrapped Card")
                     }
+                    .font(.subheadline.weight(.bold))
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(.white, in: Capsule())
+                    .foregroundStyle(.purple)
                 }
+                .buttonStyle(.plain)
+                .disabled(isPreparingSharePoster)
 
                 Button("Finish") {
                     finishStory()
@@ -1295,6 +1602,7 @@ struct WrappedStoryView: View {
                 .background(.white.opacity(0.22), in: Capsule())
                 .foregroundStyle(.white)
             }
+            .padding(.bottom, 4)
         }
         .padding(.horizontal, 16)
     }
@@ -1314,6 +1622,20 @@ struct WrappedStoryView: View {
 }
 
 // MARK: - Shareable Poster Card & Renderer
+
+private struct WrappedShareActivitySheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let popover = controller.popoverPresentationController {
+            popover.permittedArrowDirections = []
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
 
 private struct WrappedPosterRenderCard: View {
     let report: WrappedSummaryReport
@@ -1459,7 +1781,10 @@ private struct WrappedPosterRenderCard: View {
 
 private enum WrappedPosterExporter {
     @MainActor
-    static func loadArtistImages(for report: WrappedSummaryReport) async -> [String: UIImage] {
+    static func loadArtistImages(
+        for report: WrappedSummaryReport,
+        existingImages: [String: UIImage] = [:]
+    ) async -> [String: UIImage] {
         var targets: [WrappedArtistRanking] = []
         if let hero = report.heroTopArtist { targets.append(hero) }
         for a in report.namedArtists.prefix(5) {
@@ -1468,10 +1793,10 @@ private enum WrappedPosterExporter {
             }
         }
 
-        var result: [String: UIImage] = [:]
+        var result = existingImages
         var remotePairs: [(key: String, url: URL)] = []
 
-        for artist in targets {
+        for artist in targets where result[artist.normalizedKey] == nil {
             if let url = TrendingArtistsService.shared.cachedArtistImageURL(for: artist.canonicalName) {
                 remotePairs.append((artist.normalizedKey, url))
             } else {
@@ -1533,36 +1858,42 @@ private struct WrappedDashboardPresentationModifier: ViewModifier {
     @Environment(TrendingArtistsService.self) private var trendingService
 
     @Binding var selectedYear: Int?
+    @Binding var didApplyInitialYear: Bool
     @Binding var showStoryPresentation: Bool
     @Binding var isPremiereMode: Bool
     @Binding var didAutoLaunchStory: Bool
     @Binding var editingArtist: WrappedArtistRanking?
     @Binding var renameArtistInput: String
-    @Binding var sharePosterURL: URL?
+    @Binding var cachedArtistImages: [String: UIImage]
 
     let initialStartStory: Bool
     let report: WrappedSummaryReport
 
+    private var canApplyRename: Bool {
+        !renameArtistInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func body(content: Content) -> some View {
         content
             .onAppear {
-                sharePosterURL = WrappedPosterExporter.renderPosterURL(for: report)
+                if !didApplyInitialYear {
+                    didApplyInitialYear = true
+                    selectedYear = wrapped.defaultSelectedYear
+                }
                 if initialStartStory && !didAutoLaunchStory {
                     didAutoLaunchStory = true
-                    isPremiereMode = ListeningWrappedService.isDecemberRevealActive()
+                    let currentYear = Calendar(identifier: .gregorian).component(.year, from: .now)
+                    isPremiereMode = (selectedYear == currentYear) && ListeningWrappedService.isDecemberRevealActive()
                     showStoryPresentation = true
                 }
             }
             .task(id: "\(selectedYear.map(String.init) ?? "all")-\(report.allArtists.count)") {
-                await trendingService.ensureArtistPhotos(for: report.allArtists.map(\.canonicalName))
-                let imgs = await WrappedPosterExporter.loadArtistImages(for: report)
-                sharePosterURL = WrappedPosterExporter.renderPosterURL(for: report, artistImages: imgs)
-            }
-            .onChange(of: selectedYear) { _, _ in
-                sharePosterURL = WrappedPosterExporter.renderPosterURL(for: report)
-            }
-            .onChange(of: wrapped.lastUpdatedTick) { _, _ in
-                sharePosterURL = WrappedPosterExporter.renderPosterURL(for: report)
+                await trendingService.ensureArtistPhotos(for: report.allArtists.prefix(20).map(\.canonicalName))
+                let imgs = await WrappedPosterExporter.loadArtistImages(
+                    for: report,
+                    existingImages: cachedArtistImages
+                )
+                cachedArtistImages.merge(imgs) { _, new in new }
             }
             .fullScreenCover(isPresented: $showStoryPresentation) {
                 WrappedStoryView(
@@ -1578,11 +1909,12 @@ private struct WrappedDashboardPresentationModifier: ViewModifier {
                 TextField("Correct artist name", text: $renameArtistInput)
                 Button("Cancel", role: .cancel) { editingArtist = nil }
                 Button("Apply") {
-                    if let target = editingArtist {
-                        wrapped.renameOrMergeArtist(oldKey: target.normalizedKey, to: renameArtistInput)
-                    }
+                    let trimmed = renameArtistInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty, let target = editingArtist else { return }
+                    wrapped.renameOrMergeArtist(oldKey: target.normalizedKey, to: trimmed)
                     editingArtist = nil
                 }
+                .disabled(!canApplyRename)
             } message: {
                 Text("Standardizes past plays and merges future plays under this artist name across Wrapped.")
             }

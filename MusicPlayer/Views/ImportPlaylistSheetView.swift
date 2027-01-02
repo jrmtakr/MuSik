@@ -29,6 +29,9 @@ struct ImportPlaylistSheetView: View {
     @State private var inputError: String?
     @State private var activeSheet: ActiveSheet?
     @State private var showFileImporter = false
+    @State private var isParsingFile = false
+    @State private var fileParseTask: Task<Void, Never>?
+    @State private var pendingImportedPlaylistID: UUID?
 
     init(initialURL: String? = nil, onPlaylistImported: ((UUID) -> Void)? = nil) {
         self.initialURL = initialURL
@@ -49,6 +52,7 @@ struct ImportPlaylistSheetView: View {
                 urlImportSection
                 moreWaysSection
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Import Playlist")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -58,7 +62,11 @@ struct ImportPlaylistSheetView: View {
                     }
                 }
             }
-            .sheet(item: $activeSheet) { sheet in
+            .sheet(item: $activeSheet, onDismiss: {
+                if pendingImportedPlaylistID != nil {
+                    dismiss()
+                }
+            }) { sheet in
                 switch sheet {
                 case .issues(let jobID):
                     ImportIssuesView(jobID: jobID)
@@ -83,6 +91,15 @@ struct ImportPlaylistSheetView: View {
             .task {
                 if let initialURL, !initialURL.isEmpty, playlistURL.isEmpty {
                     playlistURL = initialURL
+                }
+            }
+            .onDisappear {
+                fileParseTask?.cancel()
+                fileParseTask = nil
+                isParsingFile = false
+                if let importedID = pendingImportedPlaylistID {
+                    pendingImportedPlaylistID = nil
+                    onPlaylistImported?(importedID)
                 }
             }
         }
@@ -196,19 +213,27 @@ struct ImportPlaylistSheetView: View {
                 inputError = nil
                 showFileImporter = true
             } label: {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("From Playlist File (.csv, .m3u, .txt)")
-                            .foregroundStyle(.primary)
-                        Text("Works with Exportify, Soundiiz, TuneMyMusic & text files")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                HStack {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("From Playlist File (.csv, .m3u, .txt)")
+                                .foregroundStyle(.primary)
+                            Text("Works with Exportify, Soundiiz, TuneMyMusic & text files")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "doc.text.fill")
+                            .foregroundStyle(.blue)
                     }
-                } icon: {
-                    Image(systemName: "doc.text.fill")
-                        .foregroundStyle(.blue)
+                    if isParsingFile {
+                        Spacer()
+                        ProgressView()
+                            .controlSize(.small)
+                    }
                 }
             }
+            .disabled(isParsingFile)
 
             Button {
                 inputError = nil
@@ -272,7 +297,11 @@ struct ImportPlaylistSheetView: View {
                             .buttonStyle(.plain)
                         } else {
                             if job.canRetry {
-                                Button(job.failedCount > 0 ? "Retry (\(job.failedCount))" : "Restart") {
+                                Button(
+                                    job.failedCount > 0
+                                        ? "Retry (\(job.failedCount))"
+                                        : (job.discoveryError != nil ? "Retry" : "Restart")
+                                ) {
                                     playlistImportManager.retryFailedTracks(inJobID: job.id)
                                 }
                                 .font(.caption.weight(.semibold))
@@ -287,9 +316,15 @@ struct ImportPlaylistSheetView: View {
                         }
                     }
 
-                    ProgressView(value: job.progressFraction)
-                        .progressViewStyle(.linear)
-                        .tint(job.isFinished && job.failedCount == 0 ? .green : .accentColor)
+                    if job.isDiscoveringPages && job.totalCount == 0 {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                            .tint(.accentColor)
+                    } else {
+                        ProgressView(value: job.progressFraction)
+                            .progressViewStyle(.linear)
+                            .tint(jobProgressTint(job))
+                    }
 
                     if let discoveryError = job.discoveryError, !discoveryError.isEmpty {
                         Text(discoveryError)
@@ -350,7 +385,7 @@ struct ImportPlaylistSheetView: View {
             skipDiscoveryIfComplete: false
         )
 
-        onPlaylistImported?(created.id)
+        completeImportAndDismiss(playlistID: created.id)
     }
 
     private func startPreloadedImport(name: String, sourceID: String, tracks: [ExternalPlaylistTrack]) {
@@ -373,7 +408,20 @@ struct ImportPlaylistSheetView: View {
             skipDiscoveryIfComplete: true,
             allowsRediscovery: false
         )
-        onPlaylistImported?(created.id)
+        completeImportAndDismiss(playlistID: created.id)
+    }
+
+    private func completeImportAndDismiss(playlistID: UUID) {
+        let hadChildSheet = activeSheet != nil
+        playlistURL = ""
+        inputError = nil
+        pendingImportedPlaylistID = playlistID
+        UIApplication.shared.dismissKeyboard()
+        if hadChildSheet {
+            activeSheet = nil
+        } else {
+            dismiss()
+        }
     }
 
     private func handlePlaylistFileImport(_ result: Result<[URL], Error>) {
@@ -382,24 +430,50 @@ struct ImportPlaylistSheetView: View {
             inputError = error.localizedDescription
         case .success(let urls):
             guard let url = urls.first else { return }
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            guard let parsed = PlaylistFileParser.parseFile(at: url) else {
-                inputError = "Could not find any songs in that file. Supported formats: .csv, .m3u, .m3u8, and .txt."
-                return
+            inputError = nil
+            isParsingFile = true
+            fileParseTask?.cancel()
+            fileParseTask = Task {
+                let parsed = await Task.detached(priority: .userInitiated) { () -> (playlistName: String, tracks: [ExternalPlaylistTrack])? in
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    return PlaylistFileParser.parseFile(at: url)
+                }.value
+                guard !Task.isCancelled else { return }
+                isParsingFile = false
+                fileParseTask = nil
+                guard let parsed else {
+                    inputError = "Could not find any songs in that file. Supported formats: .csv, .m3u, .m3u8, and .txt."
+                    return
+                }
+                startPreloadedImport(
+                    name: parsed.playlistName,
+                    sourceID: "file-import://\(url.lastPathComponent)",
+                    tracks: parsed.tracks
+                )
             }
-            startPreloadedImport(
-                name: parsed.playlistName,
-                sourceID: "file-import://\(url.lastPathComponent)",
-                tracks: parsed.tracks
-            )
         }
     }
 
+    private func jobProgressTint(_ job: PlaylistImportJob) -> Color {
+        if let err = job.discoveryError, !err.isEmpty {
+            return job.totalCount == 0 ? .red : .orange
+        }
+        if job.isCancelled { return .orange }
+        if job.isFinished && job.failedCount == 0 { return .green }
+        return .accentColor
+    }
+
     private func jobStatusSubtitle(_ job: PlaylistImportJob) -> String {
-        if job.isCancelled { return "Stopped • \(job.cancelledCount) not downloaded" }
+        if job.isCancelled { return "Cancelled • \(job.cancelledCount) not downloaded" }
+        if let err = job.discoveryError, !err.isEmpty {
+            return job.totalCount == 0
+                ? "Discovery failed"
+                : "Discovery failed • \(job.completedCount + job.skippedCount) saved"
+        }
         if job.isFinished { return "Completed • \(job.preferredFormat == .audioOnly ? "Audio" : "Video")" }
         if job.isPaused { return "Paused • \(job.remainingCount) remaining" }
+        if job.isDiscoveringPages && job.totalCount == 0 { return "Discovering playlist tracks..." }
         return "Downloading \(job.preferredFormat == .audioOnly ? "Audio" : "Video")"
     }
 }
@@ -453,6 +527,7 @@ private struct PastePlaylistTextSheet: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Paste Song List")
             .navigationBarTitleDisplayMode(.inline)
             .onDisappear {

@@ -205,6 +205,8 @@ final class ModelKeeper {
     }
 
     /// Copies every file under `from/<folder>` to `to/<folder>` that is missing there or has a different size.
+    /// Compiled `.mlmodelc` bundles are staged in a sibling temp directory and moved/replaced atomically so an
+    /// interrupted restore can never leave a broken partial `.mlmodelc` directory.
     /// Files already in place are left alone, so this is quick when little changed and safe to run any time.
     /// Returns how many files were copied, or nil if writing failed.
     nonisolated static func mergeCopy(folders: [String], from: URL, to: URL) -> Int? {
@@ -218,18 +220,40 @@ final class ModelKeeper {
             }
             let destRoot = to.appendingPathComponent(name, isDirectory: true)
             for case let relative as String in walker {
-                let file = sourceRoot.appendingPathComponent(relative)
+                guard !relative.isEmpty,
+                      !relative.hasSuffix(".partial"),
+                      !relative.contains(".staging.") else { continue }
+                let sourceItem = sourceRoot.appendingPathComponent(relative)
                 var isDirectory: ObjCBool = false
-                guard fm.fileExists(atPath: file.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
-                guard !relative.isEmpty, !relative.hasSuffix(".partial") else { continue }
+                guard fm.fileExists(atPath: sourceItem.path, isDirectory: &isDirectory) else { continue }
+
+                if isDirectory.boolValue {
+                    if sourceItem.pathExtension.lowercased() == "mlmodelc" {
+                        walker.skipDescendants()
+                        let destBundle = destRoot.appendingPathComponent(relative, isDirectory: true)
+                        guard let bundleCopied = atomicMergeCopyBundle(from: sourceItem, to: destBundle, fm: fm) else {
+                            return nil
+                        }
+                        copied += bundleCopied
+                    }
+                    continue
+                }
+
                 let dest = destRoot.appendingPathComponent(relative)
-                let sourceSize = (try? fm.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value
+                let sourceSize = (try? fm.attributesOfItem(atPath: sourceItem.path)[.size] as? NSNumber)?.int64Value
                 let destSize = (try? fm.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value
                 if let destSize, destSize == sourceSize { continue }
                 do {
-                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    if destSize != nil { try fm.removeItem(at: dest) }
-                    try fm.copyItem(at: file, to: dest)
+                    let parent = dest.deletingLastPathComponent()
+                    try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                    let staged = parent.appendingPathComponent(".\(dest.lastPathComponent).staging.\(UUID().uuidString)")
+                    defer { try? fm.removeItem(at: staged) }
+                    try fm.copyItem(at: sourceItem, to: staged)
+                    if fm.fileExists(atPath: dest.path) {
+                        _ = try fm.replaceItemAt(dest, withItemAt: staged)
+                    } else {
+                        try fm.moveItem(at: staged, to: dest)
+                    }
                     copied += 1
                 } catch {
                     return nil
@@ -237,6 +261,56 @@ final class ModelKeeper {
             }
         }
         return copied
+    }
+
+    /// Copies a compiled `.mlmodelc` directory atomically using a sibling staging temp directory beside `destBundle`.
+    /// Returns the number of changed/new files copied (0 if already identical), or nil on error.
+    nonisolated private static func atomicMergeCopyBundle(from srcBundle: URL, to destBundle: URL, fm: FileManager) -> Int? {
+        guard let enumerator = fm.enumerator(atPath: srcBundle.path) else { return 0 }
+        var sourceFiles: [(relative: String, url: URL, size: Int64?)] = []
+        var changedCount = 0
+        for case let sub as String in enumerator {
+            guard !sub.isEmpty, !sub.hasSuffix(".partial"), !sub.contains(".staging.") else { continue }
+            let srcFile = srcBundle.appendingPathComponent(sub)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: srcFile.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+            let srcSize = (try? fm.attributesOfItem(atPath: srcFile.path)[.size] as? NSNumber)?.int64Value
+            let dstFile = destBundle.appendingPathComponent(sub)
+            let dstSize = (try? fm.attributesOfItem(atPath: dstFile.path)[.size] as? NSNumber)?.int64Value
+            sourceFiles.append((relative: sub, url: srcFile, size: srcSize))
+            if dstSize == nil || dstSize != srcSize {
+                changedCount += 1
+            }
+        }
+        guard !sourceFiles.isEmpty else { return 0 }
+        guard changedCount > 0 else { return 0 }
+
+        let parent = destBundle.deletingLastPathComponent()
+        do {
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            // Sweep any abandoned staging folders from an earlier interrupted restore.
+            let stalePrefix = ".\(destBundle.lastPathComponent).staging."
+            for entry in (try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)) ?? []
+            where entry.lastPathComponent.hasPrefix(stalePrefix) {
+                try? fm.removeItem(at: entry)
+            }
+            let staging = parent.appendingPathComponent("\(stalePrefix)\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: staging) }
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            for item in sourceFiles {
+                let stagedFile = staging.appendingPathComponent(item.relative)
+                try fm.createDirectory(at: stagedFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: item.url, to: stagedFile)
+            }
+            if fm.fileExists(atPath: destBundle.path) {
+                _ = try fm.replaceItemAt(destBundle, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: destBundle)
+            }
+            return changedCount
+        } catch {
+            return nil
+        }
     }
 
     nonisolated private static func log(_ line: String) {

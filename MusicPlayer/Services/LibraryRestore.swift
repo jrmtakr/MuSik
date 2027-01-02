@@ -45,7 +45,8 @@ struct LibraryRestore {
 
     /// Records the app can combine with what's there now. Other files are only added when they're missing.
     static let mergeableRecords: Set<String> = [
-        "playlists.json", "library_state.json", "group_playlists.json", "playlist_snapshots.json"
+        "playlists.json", "library_state.json", "group_playlists.json", "playlist_snapshots.json",
+        "listening_wrapped.json"
     ]
     static let recordFiles = [
         "playlists.json", "library_state.json", "group_playlists.json", "playlist_snapshots.json",

@@ -26,13 +26,56 @@ struct SettingsView: View {
     @Environment(WiFiTransferServer.self) private var wifiServer
     @Binding var showPlayerSheet: Bool
 
-    @State private var showWiFiSheet = false
-    @State private var showBackupSheet = false
-    @State private var showEqualizerSheet = false
-    @State private var showMangaReaderSheet = false
-    @State private var showWrappedSheet = false
+    private enum SettingsSheet: Identifiable {
+        case wifi
+        case backup
+        case equalizer
+        case mangaReader
+        case wrapped
+
+        var id: Int { hashValue }
+    }
+
+    private enum DestructiveClearAction: Identifiable {
+        case streamCache
+        case browsingHistory
+        case diagnosticsLog
+
+        var id: Int { hashValue }
+
+        var title: String {
+            switch self {
+            case .streamCache: return "Clear Stream Cache?"
+            case .browsingHistory: return "Clear Browsing History?"
+            case .diagnosticsLog: return "Clear Diagnostics Log?"
+            }
+        }
+
+        var confirmTitle: String {
+            switch self {
+            case .streamCache: return "Clear Stream Cache"
+            case .browsingHistory: return "Clear History & Cookies"
+            case .diagnosticsLog: return "Clear Diagnostics Log"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .streamCache:
+                return "Removes temporary cached stream data. Your offline songs, videos, and playlists are not affected."
+            case .browsingHistory:
+                return "Removes browsing history, cookies, and cached website data from the in-app browser."
+            case .diagnosticsLog:
+                return "Deletes all saved sync and song identification diagnostic entries from this device."
+            }
+        }
+    }
+
+    @State private var activeSheet: SettingsSheet?
+    @State private var pendingDestructiveClear: DestructiveClearAction?
     @State private var showClearedAlert = false
-    @State private var iconErrorMessage: String?
+    @State private var diagnosticsCount = 0
+    @State private var cachedStreamBytes: Int64 = 0
 
     @State private var selectedBackgroundPhoto: PhotosPickerItem?
     @State private var showBackgroundFileImporter = false
@@ -53,7 +96,7 @@ struct SettingsView: View {
                     .pickerStyle(.segmented)
 
                     NavigationLink {
-                        AppIconsPickerView(iconErrorMessage: $iconErrorMessage)
+                        AppIconsPickerView(showPlayerSheet: $showPlayerSheet)
                     } label: {
                         HStack(spacing: 12) {
                             if settings.useCustomAppIcon, let customIcon = settings.customAppIconImage {
@@ -288,19 +331,19 @@ struct SettingsView: View {
                     }
 
                     Button {
-                        showEqualizerSheet = true
+                        activeSheet = .equalizer
                     } label: {
                         Label("5-Band Audio Equalizer", systemImage: "slider.vertical.3")
                     }
 
                     Button {
-                        showWrappedSheet = true
+                        activeSheet = .wrapped
                     } label: {
                         Label("Listening Wrapped & Dec 1st Reveal", systemImage: "sparkles")
                     }
 
                     Button {
-                        showWiFiSheet = true
+                        activeSheet = .wifi
                     } label: {
                         HStack {
                             Label("Wi-Fi Transfer", systemImage: "antenna.radiowaves.left.and.right")
@@ -314,7 +357,7 @@ struct SettingsView: View {
                     }
 
                     Button {
-                        showBackupSheet = true
+                        activeSheet = .backup
                     } label: {
                         HStack {
                             Label("Backup & Restore All Songs/Videos", systemImage: "externaldrive.badge.icloud")
@@ -423,7 +466,7 @@ struct SettingsView: View {
 
                 Section("Browser & Reader") {
                     Button {
-                        showMangaReaderSheet = true
+                        activeSheet = .mangaReader
                     } label: {
                         Label("Open Manga & Story Reader", systemImage: "book.pages")
                     }
@@ -451,27 +494,19 @@ struct SettingsView: View {
                     }
 
                     Button(role: .destructive) {
-                        LocalMediaCacheProxy.shared.clearCache()
-                        URLCache.shared.removeAllCachedResponses()
-                        MediaInterceptURLProtocol.sharedCache.removeAllCachedResponses()
-                        mediaManager.statusMessage = "Cleared media stream cache"
+                        pendingDestructiveClear = .streamCache
                     } label: {
                         HStack {
                             Label("Clear Stream Cache", systemImage: "internaldrive")
                             Spacer()
-                            Text(ByteCountFormatter.string(fromByteCount: LocalMediaCacheProxy.shared.cachedBytes, countStyle: .file))
+                            Text(ByteCountFormatter.string(fromByteCount: cachedStreamBytes, countStyle: .file))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
 
                     Button(role: .destructive) {
-                        browserStore.clearHistory()
-                        let dataStore = WKWebsiteDataStore.default()
-                        dataStore.fetchDataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes()) { records in
-                            dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: records) {}
-                        }
-                        showClearedAlert = true
+                        pendingDestructiveClear = .browsingHistory
                     } label: {
                         Label("Clear History", systemImage: "trash")
                     }
@@ -499,23 +534,24 @@ struct SettingsView: View {
                         HStack {
                             Label("Export Sync & Song ID Diagnostics", systemImage: "square.and.arrow.up")
                             Spacer()
-                            Text("\(SyncDiagnosticsService.shared.recordCount()) tracks")
+                            Text("\(diagnosticsCount) \(diagnosticsCount == 1 ? "track" : "tracks")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
 
                     Button(role: .destructive) {
-                        SyncDiagnosticsService.shared.clearAll()
-                        mediaManager.statusMessage = "Cleared sync diagnostics log"
+                        pendingDestructiveClear = .diagnosticsLog
                     } label: {
                         Label("Clear Diagnostics Log", systemImage: "trash")
                     }
                 }
             }
-            .navigationTitle("Setting")
+            .navigationTitle("Settings")
             .onAppear {
                 syncTargetDownloadPlaylist()
+                diagnosticsCount = SyncDiagnosticsService.shared.recordCount()
+                cachedStreamBytes = LocalMediaCacheProxy.shared.cachedBytes
             }
             .onChange(of: mediaManager.playlists) { _, _ in
                 syncTargetDownloadPlaylist()
@@ -553,37 +589,69 @@ struct SettingsView: View {
                 }
             }
             .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
-            .sheet(isPresented: $showWiFiSheet) {
-                WiFiTransferView()
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .wifi:
+                    WiFiTransferView()
+                case .backup:
+                    LibraryBackupSheet()
+                case .equalizer:
+                    EqualizerView()
+                case .mangaReader:
+                    MangaLibrarySheetView()
+                case .wrapped:
+                    WrappedDashboardSheet()
+                }
             }
-            .sheet(isPresented: $showBackupSheet) {
-                LibraryBackupSheet()
-            }
-            .sheet(isPresented: $showEqualizerSheet) {
-                EqualizerView()
-            }
-            .sheet(isPresented: $showMangaReaderSheet) {
-                MangaLibrarySheetView()
-            }
-            .sheet(isPresented: $showWrappedSheet) {
-                WrappedDashboardSheet()
+            .confirmationDialog(
+                pendingDestructiveClear?.title ?? "",
+                isPresented: Binding(
+                    get: { pendingDestructiveClear != nil },
+                    set: { if !$0 { pendingDestructiveClear = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: pendingDestructiveClear
+            ) { action in
+                Button(action.confirmTitle, role: .destructive) {
+                    performDestructiveClear(action)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { action in
+                Text(action.message)
             }
             .alert("History Cleared", isPresented: $showClearedAlert) {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text("Browsing history, cookies, and website caches have been removed.")
             }
-            .alert(
-                "App Icon Notice",
-                isPresented: Binding(
-                    get: { iconErrorMessage != nil },
-                    set: { if !$0 { iconErrorMessage = nil } }
-                )
-            ) {
-                Button("OK", role: .cancel) { iconErrorMessage = nil }
-            } message: {
-                Text(iconErrorMessage ?? "")
+        }
+    }
+
+    private func performDestructiveClear(_ action: DestructiveClearAction) {
+        switch action {
+        case .streamCache:
+            LocalMediaCacheProxy.shared.clearCache()
+            URLCache.shared.removeAllCachedResponses()
+            MediaInterceptURLProtocol.sharedCache.removeAllCachedResponses()
+            cachedStreamBytes = LocalMediaCacheProxy.shared.cachedBytes
+            mediaManager.statusMessage = "Cleared media stream cache"
+        case .browsingHistory:
+            let startedAt = Date()
+            browserStore.clearHistory()
+            let dataStore = WKWebsiteDataStore.default()
+            let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
+            dataStore.fetchDataRecords(ofTypes: allTypes) { records in
+                dataStore.removeData(ofTypes: allTypes, for: records) {
+                    let remainingDelay = max(0, 0.35 - Date().timeIntervalSince(startedAt))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + remainingDelay) {
+                        showClearedAlert = true
+                    }
+                }
             }
+        case .diagnosticsLog:
+            SyncDiagnosticsService.shared.clearAll()
+            diagnosticsCount = 0
+            mediaManager.statusMessage = "Cleared sync diagnostics log"
         }
     }
 
@@ -644,8 +712,9 @@ struct SettingsView: View {
 private struct AppIconsPickerView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(MediaManager.self) private var mediaManager
-    @Binding var iconErrorMessage: String?
+    @Binding var showPlayerSheet: Bool
 
+    @State private var iconErrorMessage: String?
     @State private var selectedIconPhoto: PhotosPickerItem?
     @State private var showIconFileImporter = false
 
@@ -771,7 +840,7 @@ private struct AppIconsPickerView: View {
                 }
             }
         }
-        .applyAppTheme()
+        .miniPlayerInset(showPlayerSheet: $showPlayerSheet)
         .navigationTitle("App Icons")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: selectedIconPhoto) { _, newItem in
@@ -820,7 +889,6 @@ private struct AppIconsPickerView: View {
     }
 
     private func applyIcon(_ choice: AppIconChoice) {
-        settings.useCustomAppIcon = false
         guard UIApplication.shared.supportsAlternateIcons else {
             iconErrorMessage = "Alternate app icons are not supported on this device."
             return
@@ -831,6 +899,7 @@ private struct AppIconsPickerView: View {
                 if let error {
                     iconErrorMessage = "Could not switch app icon: \(error.localizedDescription)"
                 } else {
+                    settings.useCustomAppIcon = false
                     settings.selectedAppIconName = choice.iconName
                 }
             }
@@ -1029,8 +1098,7 @@ private struct SpeechModelSettingsRow: View {
             if status.alignerPhase == .failed || ((status.alignerPhase == .notDownloaded || status.alignerPhase == .downloaded) && status.phase == .ready) {
                 Button("Try Again") {
                     Task {
-                        await ForcedAligner.shared.downloadOnly()
-                        _ = await ForcedAligner.shared.loadedModel(retryNow: true)
+                        await ForcedAligner.shared.retryDownloadAndSetup()
                     }
                 }
                 .buttonStyle(.borderless)

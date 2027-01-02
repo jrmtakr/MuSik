@@ -145,9 +145,13 @@ final class JamBluetoothHost: NSObject, CBPeripheralManagerDelegate, @unchecked 
 
     func peripheralManager(_ manager: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
         for request in requests {
-            guard let piece = request.value, let side = guests[request.central.identifier]?.side,
-                  let packet = guests[request.central.identifier]!.inbox.add(piece) else { continue }
-            driver.sideReceived(packet, from: side)
+            let id = request.central.identifier
+            guard let piece = request.value, var guest = guests[id] else { continue }
+            let packet = guest.inbox.add(piece)
+            guests[id] = guest
+            if let packet {
+                driver.sideReceived(packet, from: guest.side)
+            }
         }
     }
 
@@ -310,11 +314,12 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi: NSNumber) {
         let id = peripheral.identifier
-        if phones[id] != nil {
-            phones[id]!.lastSeen = .now
-            let isMine = joined != nil && phones[id]!.card?.code == joined?.code
-            let staleWhileBrowsing = isBrowsing && Date().timeIntervalSince(phones[id]!.cardReadAt) > 15
-            if phones[id]!.card != nil, !staleWhileBrowsing, !isMine || isLinked { return }
+        if var phone = phones[id] {
+            phone.lastSeen = .now
+            let isMine = joined != nil && phone.card?.code == joined?.code
+            let staleWhileBrowsing = isBrowsing && Date().timeIntervalSince(phone.cardReadAt) > 15
+            phones[id] = phone
+            if phone.card != nil, !staleWhileBrowsing, !isMine || isLinked { return }
         } else {
             phones[id] = Phone(peripheral: peripheral, lastSeen: .now)
         }
@@ -371,9 +376,12 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         let id = peripheral.identifier
         if characteristic.uuid == JamGATT.toGuest {
-            guard error == nil, let value = characteristic.value,
-                  let side = phones[id]?.side, let packet = phones[id]!.inbox.add(value) else { return }
-            joined?.driver.sideReceived(packet, from: side)
+            guard error == nil, let value = characteristic.value, var phone = phones[id], let side = phone.side else { return }
+            let packet = phone.inbox.add(value)
+            phones[id] = phone
+            if let packet {
+                joined?.driver.sideReceived(packet, from: side)
+            }
             return
         }
         guard characteristic.uuid == JamGATT.card else { return }
@@ -405,14 +413,16 @@ final class JamBluetoothGuest: NSObject, CBCentralManagerDelegate, CBPeripheralD
             }
             return
         }
-        phones[id]!.toHost = toHost
-        phones[id]!.side = joined.driver.openSide(port: JamLinkCore.bluetoothPort, peer: invite.peerID) { [weak self] packet in
+        guard var phone = phones[id] else { return }
+        phone.toHost = toHost
+        phone.side = joined.driver.openSide(port: JamLinkCore.bluetoothPort, peer: invite.peerID) { [weak self] packet in
             guard let self else { return }
             queue.async {
                 self.phones[id]?.outbox.add(packet)
                 self.pump(id)
             }
         }
+        phones[id] = phone
         // Also learn the host's internet address, so the Jam carries on when the phones move apart.
         joined.driver.add(invite)
         scan()

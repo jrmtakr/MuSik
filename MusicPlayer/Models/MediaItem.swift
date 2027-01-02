@@ -5,7 +5,13 @@ struct MediaItem: Identifiable, Hashable, Codable {
     let name: String
     let fileName: String
     let relativePath: String
-    var fileSize: Int64 = 0
+    var fileSize: Int64 = 0 {
+        didSet {
+            if fileSize != oldValue {
+                formattedFileSize = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+            }
+        }
+    }
     var dateAdded: Date = .now
     var durationSeconds: Double?
     var metadataTitle: String?
@@ -13,6 +19,74 @@ struct MediaItem: Identifiable, Hashable, Codable {
     var album: String? = nil
     var uploaderName: String? = nil
     var releaseTags: [String]? = nil
+    private(set) var formattedFileSize: String
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, fileName, relativePath, fileSize, dateAdded, durationSeconds
+        case metadataTitle, artist, album, uploaderName, releaseTags
+    }
+
+    init(
+        id: UUID,
+        name: String,
+        fileName: String,
+        relativePath: String,
+        fileSize: Int64 = 0,
+        dateAdded: Date = .now,
+        durationSeconds: Double? = nil,
+        metadataTitle: String? = nil,
+        artist: String? = nil,
+        album: String? = nil,
+        uploaderName: String? = nil,
+        releaseTags: [String]? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.fileName = fileName
+        self.relativePath = relativePath
+        self.fileSize = fileSize
+        self.dateAdded = dateAdded
+        self.durationSeconds = durationSeconds
+        self.metadataTitle = metadataTitle
+        self.artist = artist
+        self.album = album
+        self.uploaderName = uploaderName
+        self.releaseTags = releaseTags
+        self.formattedFileSize = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        fileName = try container.decode(String.self, forKey: .fileName)
+        relativePath = try container.decode(String.self, forKey: .relativePath)
+        fileSize = try container.decodeIfPresent(Int64.self, forKey: .fileSize) ?? 0
+        dateAdded = try container.decodeIfPresent(Date.self, forKey: .dateAdded) ?? .now
+        durationSeconds = try container.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        metadataTitle = try container.decodeIfPresent(String.self, forKey: .metadataTitle)
+        artist = try container.decodeIfPresent(String.self, forKey: .artist)
+        album = try container.decodeIfPresent(String.self, forKey: .album)
+        uploaderName = try container.decodeIfPresent(String.self, forKey: .uploaderName)
+        releaseTags = try container.decodeIfPresent([String].self, forKey: .releaseTags)
+        formattedFileSize = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(fileName, forKey: .fileName)
+        try container.encode(relativePath, forKey: .relativePath)
+        try container.encode(fileSize, forKey: .fileSize)
+        try container.encode(dateAdded, forKey: .dateAdded)
+        try container.encodeIfPresent(durationSeconds, forKey: .durationSeconds)
+        try container.encodeIfPresent(metadataTitle, forKey: .metadataTitle)
+        try container.encodeIfPresent(artist, forKey: .artist)
+        try container.encodeIfPresent(album, forKey: .album)
+        try container.encodeIfPresent(uploaderName, forKey: .uploaderName)
+        try container.encodeIfPresent(releaseTags, forKey: .releaseTags)
+    }
 
     var displayTitle: String {
         if let metadataTitle, !metadataTitle.isEmpty {
@@ -83,18 +157,12 @@ struct MediaItem: Identifiable, Hashable, Codable {
         Self.documentsDirectory.appendingPathComponent(relativePath)
     }
 
-    var formattedFileSize: String {
-        ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
-    }
-
     var formattedDuration: String? {
         guard let durationSeconds, durationSeconds.isFinite, durationSeconds > 0 else { return nil }
         return MediaTimeFormatter.format(durationSeconds)
     }
 
-    static var documentsDirectory: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    }
+    static let documentsDirectory: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 }
 
 struct LocalFile: Identifiable, Hashable, Codable {
@@ -102,8 +170,57 @@ struct LocalFile: Identifiable, Hashable, Codable {
     let name: String
     let fileName: String
     let relativePath: String
-    var fileSize: Int64 = 0
+    var fileSize: Int64 = 0 {
+        didSet {
+            if fileSize != oldValue {
+                formattedFileSize = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+            }
+        }
+    }
     var dateAdded: Date = .now
+    private(set) var formattedFileSize: String
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, fileName, relativePath, fileSize, dateAdded
+    }
+
+    init(
+        id: UUID,
+        name: String,
+        fileName: String,
+        relativePath: String,
+        fileSize: Int64 = 0,
+        dateAdded: Date = .now
+    ) {
+        self.id = id
+        self.name = name
+        self.fileName = fileName
+        self.relativePath = relativePath
+        self.fileSize = fileSize
+        self.dateAdded = dateAdded
+        self.formattedFileSize = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        fileName = try container.decode(String.self, forKey: .fileName)
+        relativePath = try container.decode(String.self, forKey: .relativePath)
+        fileSize = try container.decodeIfPresent(Int64.self, forKey: .fileSize) ?? 0
+        dateAdded = try container.decodeIfPresent(Date.self, forKey: .dateAdded) ?? .now
+        formattedFileSize = ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(fileName, forKey: .fileName)
+        try container.encode(relativePath, forKey: .relativePath)
+        try container.encode(fileSize, forKey: .fileSize)
+        try container.encode(dateAdded, forKey: .dateAdded)
+    }
 
     var fileExtension: String {
         (fileName as NSString).pathExtension.lowercased()
@@ -116,10 +233,6 @@ struct LocalFile: Identifiable, Hashable, Codable {
 
     var fileURL: URL {
         MediaItem.documentsDirectory.appendingPathComponent(relativePath)
-    }
-
-    var formattedFileSize: String {
-        ByteCountFormatter.string(fromByteCount: fileSize, countStyle: .file)
     }
 
     var isImage: Bool {

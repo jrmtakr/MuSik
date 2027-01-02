@@ -10,6 +10,7 @@ struct MediaRowView: View {
     var onEditInfo: (() -> Void)? = nil
     var onMove: (() -> Void)? = nil
     var onRemoveFromPlaylist: (() -> Void)? = nil
+    var showMenu: Bool = true
 
     @State private var songIDService = SongIdentificationService.shared
 
@@ -41,14 +42,11 @@ struct MediaRowView: View {
                     ZStack {
                         MediaArtworkView(
                             item: item,
-                            image: mediaManager.thumbnails[item.relativePath],
+                            image: nil,
                             cornerRadius: 10,
                             iconSize: 20
                         )
                         .frame(width: 54, height: 54)
-                        .onAppear {
-                            mediaManager.ensureThumbnailLoaded(for: item)
-                        }
 
                         if isPendingAIAnalysis {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -178,27 +176,31 @@ struct MediaRowView: View {
             }
             .buttonStyle(.plain)
 
-            LocalSongMenuButton(
-                item: item,
-                onPlay: onPlay,
-                onQuickLook: onQuickLook,
-                onRename: onRename,
-                onEditInfo: onEditInfo,
-                onMove: onMove,
-                onRemoveFromPlaylist: onRemoveFromPlaylist
-            )
+            if showMenu {
+                LocalSongMenuButton(
+                    item: item,
+                    onPlay: onPlay,
+                    onQuickLook: onQuickLook,
+                    onRename: onRename,
+                    onEditInfo: onEditInfo,
+                    onMove: onMove,
+                    onRemoveFromPlaylist: onRemoveFromPlaylist
+                )
+            }
         }
         .padding(.vertical, 4)
     }
 }
 
 struct LocalFileRowView: View {
-    @Environment(MediaManager.self) private var mediaManager
+    @Environment(SongMenuRouter.self) private var router: SongMenuRouter?
 
     let file: LocalFile
     let onPreview: () -> Void
     let onRename: () -> Void
     var onMove: (() -> Void)? = nil
+    var onDelete: (() -> Void)? = nil
+    var showMenu: Bool = true
 
     var body: some View {
         HStack(spacing: 14) {
@@ -239,42 +241,48 @@ struct LocalFileRowView: View {
             }
             .buttonStyle(.plain)
 
-            Menu {
-                Button {
-                    onPreview()
-                } label: {
-                    Label("Quick Look", systemImage: "eye")
-                }
-
-                if let onMove {
-                    Button(action: onMove) {
-                        Label("Move to Folder", systemImage: "folder")
+            if showMenu {
+                Menu {
+                    Button {
+                        onPreview()
+                    } label: {
+                        Label("Quick Look", systemImage: "eye")
                     }
-                }
 
-                Button {
-                    onRename()
+                    if let onMove {
+                        Button(action: onMove) {
+                            Label("Move to Folder", systemImage: "folder")
+                        }
+                    }
+
+                    Button {
+                        onRename()
+                    } label: {
+                        Label("Rename", systemImage: "pencil")
+                    }
+
+                    ShareLink(item: file.fileURL) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        if let onDelete {
+                            onDelete()
+                        } else {
+                            router?.deleteFileTarget = file
+                        }
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
                 } label: {
-                    Label("Rename", systemImage: "pencil")
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
                 }
-
-                ShareLink(item: file.fileURL) {
-                    Label("Share", systemImage: "square.and.arrow.up")
-                }
-
-                Divider()
-
-                Button(role: .destructive) {
-                    mediaManager.deleteOtherFile(file)
-                } label: {
-                    Label("Delete", systemImage: "trash")
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 34, height: 34)
-                    .contentShape(Rectangle())
             }
         }
         .padding(.vertical, 4)

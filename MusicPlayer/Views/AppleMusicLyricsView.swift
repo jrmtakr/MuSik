@@ -5,13 +5,69 @@ import Translation
 #endif
 import UIKit
 
-// MARK: - Artwork Dominant Palette Extractor & Apple Music Living Backdrop
+// MARK: - Artwork Dominant Palette Extractor & Cached Apple Music Living Backdrop
+
+private final class CachedPaletteEntry: NSObject {
+    let uiColors: [UIColor]
+    let swiftUIColors: [Color]
+
+    init(uiColors: [UIColor]) {
+        self.uiColors = uiColors
+        self.swiftUIColors = uiColors.map { Color(uiColor: $0) }
+    }
+}
 
 enum AppleMusicPaletteExtractor {
+    private static let paletteCache: NSCache<NSString, CachedPaletteEntry> = {
+        let cache = NSCache<NSString, CachedPaletteEntry>()
+        cache.countLimit = 32
+        return cache
+    }()
+
+    static let defaultUIColors: [UIColor] = [
+        UIColor(red: 0.45, green: 0.14, blue: 0.28, alpha: 1),
+        UIColor(red: 0.15, green: 0.22, blue: 0.50, alpha: 1),
+        UIColor(red: 0.30, green: 0.12, blue: 0.42, alpha: 1),
+        UIColor(red: 0.10, green: 0.32, blue: 0.38, alpha: 1)
+    ]
+
+    static let defaultPalette: [Color] = defaultUIColors.map { Color(uiColor: $0) }
+
+    static func cacheIdentity(for image: UIImage?, artworkKey: String = "") -> String {
+        guard let image else {
+            return artworkKey.isEmpty ? "default" : "default#\(artworkKey)"
+        }
+        let cgToken = image.cgImage.map { "\(ObjectIdentifier($0).hashValue)" } ?? "nocg"
+        return "\(artworkKey)#\(ObjectIdentifier(image).hashValue)#\(cgToken)"
+    }
+
     static func colors(from image: UIImage?) -> [Color] {
-        guard let cgImage = image?.cgImage else {
+        guard let image, let cgImage = image.cgImage else {
             return defaultPalette
         }
+        let key = cacheIdentity(for: image) as NSString
+        if let hit = paletteCache.object(forKey: key) {
+            return hit.swiftUIColors
+        }
+        let extracted = extractUIColors(from: cgImage)
+        let entry = CachedPaletteEntry(uiColors: extracted)
+        paletteCache.setObject(entry, forKey: key)
+        return entry.swiftUIColors
+    }
+
+    static func uiColors(from cgImage: CGImage?, cacheKey: String) -> [UIColor] {
+        guard let cgImage else { return defaultUIColors }
+        let key = cacheKey as NSString
+        if let hit = paletteCache.object(forKey: key) {
+            return hit.uiColors
+        }
+        let extracted = extractUIColors(from: cgImage)
+        let entry = CachedPaletteEntry(uiColors: extracted)
+        paletteCache.setObject(entry, forKey: key)
+        return extracted
+    }
+
+    private static func extractUIColors(from cgImage: CGImage) -> [UIColor] {
         let width = 4
         let height = 4
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
@@ -25,14 +81,14 @@ enum AppleMusicPaletteExtractor {
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return defaultPalette
+            return defaultUIColors
         }
         ctx.interpolationQuality = .medium
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-        // Sample distinct quadrants for vibrant living orbs
         let indices = [0, 3, 10, 15]
-        var extracted: [Color] = []
+        var extracted: [UIColor] = []
+        extracted.reserveCapacity(4)
         for idx in indices {
             let off = idx * 4
             let r = CGFloat(pixels[off]) / 255.0
@@ -47,20 +103,145 @@ enum AppleMusicPaletteExtractor {
             if uiColor.getHue(&h, saturation: &s, brightness: &br, alpha: &a) {
                 let boostedSat = min(0.92, max(0.32, s * 1.35))
                 let balancedBr = min(0.68, max(0.22, br * 0.92))
-                extracted.append(Color(hue: h, saturation: boostedSat, brightness: balancedBr))
+                extracted.append(UIColor(hue: h, saturation: boostedSat, brightness: balancedBr, alpha: 1))
             } else {
-                extracted.append(Color(red: r * 0.65, green: g * 0.65, blue: b * 0.65))
+                extracted.append(UIColor(red: r * 0.65, green: g * 0.65, blue: b * 0.65, alpha: 1))
             }
         }
-        return extracted.count >= 3 ? extracted : defaultPalette
+        return extracted.count >= 3 ? extracted : defaultUIColors
+    }
+}
+
+private final class AppleMusicLivingBackdropCache: @unchecked Sendable {
+    static let shared = AppleMusicLivingBackdropCache()
+
+    private let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 20
+        c.totalCostLimit = 4 * 1024 * 1024
+        return c
+    }()
+
+    private init() {}
+
+    func cachedBackdrop(forKey key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
     }
 
-    static let defaultPalette: [Color] = [
-        Color(red: 0.45, green: 0.14, blue: 0.28),
-        Color(red: 0.15, green: 0.22, blue: 0.50),
-        Color(red: 0.30, green: 0.12, blue: 0.42),
-        Color(red: 0.10, green: 0.32, blue: 0.38)
-    ]
+    func storeBackdrop(_ image: UIImage, forKey key: String) {
+        let cost = (image.cgImage.map { $0.bytesPerRow * $0.height }) ?? (96 * 192 * 4)
+        cache.setObject(image, forKey: key as NSString, cost: max(1, cost))
+    }
+
+    /// Renders a soft 96x192 living ambient mesh off-main-thread; GPU bilinear upscaling stretches it smoothly
+    /// across the viewport with zero live full-screen blur passes.
+    static func renderBackdropImage(cgImage: CGImage?, cacheKey: String) -> UIImage? {
+        let width = 96
+        let height = 192
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        let w = CGFloat(width)
+        let h = CGFloat(height)
+        ctx.translateBy(x: 0, y: h)
+        ctx.scaleBy(x: 1, y: -1)
+
+        // Base charcoal fill
+        ctx.setFillColor(UIColor(red: 0.05, green: 0.05, blue: 0.07, alpha: 1).cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+
+        let colors = AppleMusicPaletteExtractor.uiColors(from: cgImage, cacheKey: cacheKey)
+        let c0 = colors.indices.contains(0) ? colors[0] : AppleMusicPaletteExtractor.defaultUIColors[0]
+        let c1 = colors.indices.contains(1) ? colors[1] : AppleMusicPaletteExtractor.defaultUIColors[1]
+        let c2 = colors.indices.contains(2) ? colors[2] : c0
+
+        func drawSoftOrb(color: UIColor, center: CGPoint, radius: CGFloat, peakAlpha: CGFloat) {
+            let gradColors = [
+                color.withAlphaComponent(peakAlpha).cgColor,
+                color.withAlphaComponent(peakAlpha * 0.45).cgColor,
+                color.withAlphaComponent(0.0).cgColor
+            ] as CFArray
+            let locations: [CGFloat] = [0.0, 0.55, 1.0]
+            guard let gradient = CGGradient(colorsSpace: colorSpace, colors: gradColors, locations: locations) else { return }
+            ctx.drawRadialGradient(
+                gradient,
+                startCenter: center,
+                startRadius: 0,
+                endCenter: center,
+                endRadius: radius,
+                options: [.drawsAfterEndLocation]
+            )
+        }
+
+        drawSoftOrb(color: c0, center: CGPoint(x: w * 0.64, y: h * 0.36), radius: w * 0.95, peakAlpha: 0.85)
+        drawSoftOrb(color: c1, center: CGPoint(x: w * 0.32, y: h * 0.54), radius: w * 0.90, peakAlpha: 0.80)
+        drawSoftOrb(color: c2, center: CGPoint(x: w * 0.72, y: h * 0.74), radius: w * 0.82, peakAlpha: 0.75)
+
+        if let cgImage {
+            // Prefilter artwork to a tiny 16x32 buffer for a silky blur wash without CoreImage overhead.
+            let tinyW = 16
+            let tinyH = 32
+            if let tinyCtx = CGContext(
+                data: nil,
+                width: tinyW,
+                height: tinyH,
+                bitsPerComponent: 8,
+                bytesPerRow: tinyW * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                tinyCtx.interpolationQuality = .low
+                let srcW = CGFloat(max(1, cgImage.width))
+                let srcH = CGFloat(max(1, cgImage.height))
+                let scale = max(CGFloat(tinyW) / srcW, CGFloat(tinyH) / srcH)
+                let drawW = srcW * scale
+                let drawH = srcH * scale
+                let drawRect = CGRect(
+                    x: (CGFloat(tinyW) - drawW) * 0.5,
+                    y: (CGFloat(tinyH) - drawH) * 0.5,
+                    width: drawW,
+                    height: drawH
+                )
+                tinyCtx.draw(cgImage, in: drawRect)
+                if let blurredWash = tinyCtx.makeImage() {
+                    ctx.saveGState()
+                    ctx.setAlpha(0.28)
+                    ctx.interpolationQuality = .high
+                    ctx.draw(blurredWash, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    ctx.restoreGState()
+                }
+            }
+        }
+
+        // Vertical contrast scrim for lyric legibility
+        let scrimColors = [
+            UIColor.black.withAlphaComponent(0.25).cgColor,
+            UIColor.black.withAlphaComponent(0.32).cgColor,
+            UIColor.black.withAlphaComponent(0.55).cgColor
+        ] as CFArray
+        let scrimLocations: [CGFloat] = [0.0, 0.5, 1.0]
+        if let scrim = CGGradient(colorsSpace: colorSpace, colors: scrimColors, locations: scrimLocations) {
+            ctx.drawLinearGradient(
+                scrim,
+                start: CGPoint(x: 0, y: 0),
+                end: CGPoint(x: 0, y: h),
+                options: []
+            )
+        }
+
+        guard let outCG = ctx.makeImage() else { return nil }
+        return UIImage(cgImage: outCG)
+    }
 }
 
 struct AppleMusicLivingBackground: View {
@@ -68,75 +249,62 @@ struct AppleMusicLivingBackground: View {
     var artworkKey: String = ""
     var isPlaying: Bool = true
 
-    @State private var drift = false
-
-    private var palette: [Color] {
-        AppleMusicPaletteExtractor.colors(from: artwork)
-    }
+    @State private var renderedBackdrop: UIImage?
+    @State private var renderedKey: String = ""
 
     var body: some View {
-        let colors = palette
-        ZStack {
-            Color(red: 0.05, green: 0.05, blue: 0.07)
-
-            GeometryReader { geo in
-                let w = max(geo.size.width, 320)
-                let h = max(geo.size.height, 480)
-                ZStack {
-                    Circle()
-                        .fill(colors[0].opacity(0.85))
-                        .frame(width: w * 1.15, height: w * 1.15)
-                        .blur(radius: 85)
-                        .offset(
-                            x: drift ? -w * 0.22 : w * 0.14,
-                            y: drift ? -h * 0.28 : -h * 0.08
-                        )
-
-                    Circle()
-                        .fill(colors[1].opacity(0.80))
-                        .frame(width: w * 1.05, height: w * 1.05)
-                        .blur(radius: 90)
-                        .offset(
-                            x: drift ? w * 0.28 : -w * 0.16,
-                            y: drift ? h * 0.18 : h * 0.04
-                        )
-
-                    Circle()
-                        .fill((colors.count > 2 ? colors[2] : colors[0]).opacity(0.75))
-                        .frame(width: w * 0.95, height: w * 0.95)
-                        .blur(radius: 80)
-                        .offset(
-                            x: drift ? -w * 0.12 : w * 0.22,
-                            y: drift ? h * 0.34 : h * 0.22
-                        )
-
-                    if let artwork {
-                        Image(uiImage: artwork)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: w, height: h)
-                            .blur(radius: 65)
-                            .opacity(0.28)
-                            .clipped()
-                    }
-                }
-                .frame(width: w, height: h)
+        let renderKey = AppleMusicPaletteExtractor.cacheIdentity(for: artwork, artworkKey: artworkKey)
+        let activeBackdrop: UIImage? = {
+            if let hit = AppleMusicLivingBackdropCache.shared.cachedBackdrop(forKey: renderKey) {
+                return hit
             }
+            if renderedKey == renderKey {
+                return renderedBackdrop
+            }
+            return renderedBackdrop
+        }()
 
-            LinearGradient(
-                colors: [
-                    Color.black.opacity(0.25),
-                    Color.black.opacity(0.32),
-                    Color.black.opacity(0.55)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
-        .ignoresSafeArea()
-        // Still instead of drifting forever: re-blurring three screen-sized layers every frame kept the graphics
-        // chip busy and the phone warm while lyrics were open.
-        .animation(.easeInOut(duration: 0.7), value: artworkKey)
+        Color(red: 0.05, green: 0.05, blue: 0.07)
+            .overlay {
+                if let activeBackdrop {
+                    Image(uiImage: activeBackdrop)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    LinearGradient(
+                        colors: [
+                            AppleMusicPaletteExtractor.defaultPalette[0].opacity(0.65),
+                            AppleMusicPaletteExtractor.defaultPalette[1].opacity(0.55),
+                            Color(red: 0.05, green: 0.05, blue: 0.07)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+            }
+            .clipped()
+            .ignoresSafeArea()
+            .animation(.easeInOut(duration: 0.5), value: renderKey)
+            .task(id: renderKey) {
+                if let hit = AppleMusicLivingBackdropCache.shared.cachedBackdrop(forKey: renderKey) {
+                    if renderedKey != renderKey || renderedBackdrop !== hit {
+                        renderedBackdrop = hit
+                        renderedKey = renderKey
+                    }
+                    return
+                }
+                let sourceCG = artwork?.cgImage
+                let keyCopy = renderKey
+                let rendered = await Task.detached(priority: .userInitiated) {
+                    AppleMusicLivingBackdropCache.renderBackdropImage(cgImage: sourceCG, cacheKey: keyCopy)
+                }.value
+                guard !Task.isCancelled else { return }
+                if let rendered {
+                    AppleMusicLivingBackdropCache.shared.storeBackdrop(rendered, forKey: keyCopy)
+                    renderedBackdrop = rendered
+                    renderedKey = keyCopy
+                }
+            }
     }
 }
 
@@ -146,6 +314,7 @@ struct AppleMusicLyricsView: View {
     @Environment(MediaManager.self) private var mediaManager
     @Environment(SyncedLyricsService.self) private var lyricsService
     @Environment(AppSettings.self) private var settings
+    @Environment(\.scenePhase) private var scenePhase
 
     let item: MediaItem
     let onOpenGeniusWeb: (String, String) -> Void
@@ -159,6 +328,7 @@ struct AppleMusicLyricsView: View {
     @State private var currentActiveIndex: Int?
     @State private var isUserScrolling = false
     @State private var resumeAutoScrollTask: Task<Void, Never>?
+    @State private var lastScrollMarkUptime: TimeInterval = 0
     @State private var copiedBannerText: String?
     @State private var randomGifURL: URL?
     @AppStorage("showLyricsPronunciation") private var showPronunciation = true
@@ -180,7 +350,8 @@ struct AppleMusicLyricsView: View {
                   !lyrics.lines.isEmpty else { return nil }
             return lyrics
         }()
-        let activeTrackingKey = "\(displayedLyrics?.cacheKey ?? "")|\(displayedLyrics?.lines.count ?? 0)|\(displayedLyrics?.isTimeSynced == true)|\(displayedLyrics?.syncedOffsetSeconds ?? 0)|\(displayedLyrics?.tempoScale ?? 1)|\(mediaManager.isPlaying)"
+        let isLiveAnimating = mediaManager.isPlaying && scenePhase == .active
+        let activeTrackingKey = "\(displayedLyrics?.cacheKey ?? "")|\(displayedLyrics?.lines.count ?? 0)|\(displayedLyrics?.isTimeSynced == true)|\(displayedLyrics?.syncedOffsetSeconds ?? 0)|\(displayedLyrics?.tempoScale ?? 1)|\(isLiveAnimating)"
         let pausedTimeTick: Double = mediaManager.isPlaying ? 0 : mediaManager.currentTime
 
         return VStack(spacing: 0) {
@@ -190,7 +361,9 @@ struct AppleMusicLyricsView: View {
                 if let lyrics = displayedLyrics {
                     lyricsScrollContent(
                         lyrics: lyrics,
-                        activeIndex: lyrics.isTimeSynced ? currentActiveIndex : nil
+                        activeIndex: lyrics.isTimeSynced ? currentActiveIndex : nil,
+                        isLiveAnimating: isLiveAnimating,
+                        pausedTimeTick: pausedTimeTick
                     )
                 } else if isFinalizing {
                     VStack(spacing: 14) {
@@ -351,7 +524,7 @@ struct AppleMusicLyricsView: View {
                 }
             }
             syncActiveLine()
-            guard mediaManager.isPlaying else { return }
+            guard isLiveAnimating else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 80_000_000)
                 guard !Task.isCancelled else { break }
@@ -468,12 +641,20 @@ struct AppleMusicLyricsView: View {
                 return
             }
             let latest = mediaManager.currentItem?.relativePath == item.relativePath ? (mediaManager.currentItem ?? item) : item
-            lyricsService.loadLyricsIfNeeded(for: latest, forceReload: lyricsService.currentLyrics == nil)
+            let latestKey = lyricsService.cacheKey(for: latest)
+            if lyricsService.currentLyrics?.cacheKey != latestKey,
+               lyricsService.currentLoadingKey != latestKey {
+                lyricsService.loadLyricsIfNeeded(for: latest, forceReload: false)
+            }
         }
         .onChange(of: wholeSongAI.activeTrackPath) { oldPath, newPath in
             if oldPath == item.relativePath, newPath != item.relativePath {
                 let latest = mediaManager.currentItem?.relativePath == item.relativePath ? (mediaManager.currentItem ?? item) : item
-                lyricsService.loadLyricsIfNeeded(for: latest, forceReload: lyricsService.currentLyrics == nil)
+                let latestKey = lyricsService.cacheKey(for: latest)
+                if lyricsService.currentLyrics?.cacheKey != latestKey,
+                   lyricsService.currentLoadingKey != latestKey {
+                    lyricsService.loadLyricsIfNeeded(for: latest, forceReload: false)
+                }
             }
         }
     }
@@ -531,7 +712,9 @@ struct AppleMusicLyricsView: View {
 
     private func lyricsScrollContent(
         lyrics: ResolvedTrackLyrics,
-        activeIndex: Int?
+        activeIndex: Int?,
+        isLiveAnimating: Bool,
+        pausedTimeTick: Double
     ) -> some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
@@ -540,7 +723,8 @@ struct AppleMusicLyricsView: View {
                         .frame(height: 28)
                         .id("lyrics-top")
 
-                    ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { idx, line in
+                    ForEach(lyrics.lines.indices, id: \.self) { idx in
+                        let line = lyrics.lines[idx]
                         let isActive = (activeIndex == idx)
                         let distance = activeIndex.map { abs(idx - $0) } ?? 0
                         let isPast = activeIndex.map { idx < $0 } ?? false
@@ -551,7 +735,8 @@ struct AppleMusicLyricsView: View {
                                     line: line,
                                     lyrics: lyrics,
                                     isActive: isActive,
-                                    isPast: isPast
+                                    isPast: isPast,
+                                    isLiveAnimating: isLiveAnimating
                                 )
                                 .contentShape(Rectangle())
                                 .onTapGesture {
@@ -564,14 +749,56 @@ struct AppleMusicLyricsView: View {
                                     )
                                 }
                             } else {
-                                lyricLineButton(
+                                LyricLineRow(
                                     line: line,
-                                    index: idx,
-                                    lyrics: lyrics,
+                                    isTimeSynced: lyrics.isTimeSynced,
                                     isActive: isActive,
                                     isPast: isPast,
-                                    distance: distance
+                                    distance: distance,
+                                    isUserScrolling: isUserScrolling,
+                                    isPlaying: isLiveAnimating,
+                                    pausedTimeTick: isActive ? pausedTimeTick : 0,
+                                    cachedPieces: adLibPiecesByLineID[line.id] ?? [PrecomputedLyricPiece(text: line.text, isAdLib: false)],
+                                    adLibWordFlags: isActive ? (adLibWordFlagsByLineID[line.id] ?? []) : [],
+                                    phoneticText: showPronunciation ? pronunciationByLineID[line.id] : nil,
+                                    translatedText: showTranslation ? translationByLineID[line.id] : nil,
+                                    liveEffectiveTime: { date in
+                                        liveEffectivePlaybackTime(
+                                            at: date,
+                                            offset: lyrics.syncedOffsetSeconds,
+                                            tempoScale: lyrics.tempoScale
+                                        )
+                                    },
+                                    onTapSeek: {
+                                        if lyrics.isTimeSynced {
+                                            seekToLine(
+                                                line,
+                                                index: idx,
+                                                in: lyrics.lines,
+                                                offset: lyrics.syncedOffsetSeconds,
+                                                tempoScale: lyrics.tempoScale
+                                            )
+                                        }
+                                    },
+                                    onCopyLine: {
+                                        UIPasteboard.general.string = line.text
+                                        showCopiedToast("Copied lyric line")
+                                    },
+                                    onCopyFullLyrics: {
+                                        let fullText = lyrics.lines
+                                            .filter { !$0.isInstrumentalBreak && !$0.text.isEmpty }
+                                            .map(\.text)
+                                            .joined(separator: "\n")
+                                        UIPasteboard.general.string = fullText
+                                        showCopiedToast("Copied full lyrics")
+                                    },
+                                    onReportWrong: {
+                                        AppHaptics.light()
+                                        lyricsService.reportLyricsOrTimingWrong(for: item)
+                                        showCopiedToast("Re-checking lyrics & timing…")
+                                    }
                                 )
+                                .equatable()
                             }
                         }
                         .id(line.id)
@@ -595,7 +822,10 @@ struct AppleMusicLyricsView: View {
             .simultaneousGesture(
                 DragGesture(minimumDistance: 2)
                     .onChanged { _ in
-                        markUserScrolling()
+                        markUserScrolling(fromEnded: false)
+                    }
+                    .onEnded { _ in
+                        markUserScrolling(fromEnded: true)
                     }
             )
             .onChange(of: activeIndex) { _, newIdx in
@@ -625,166 +855,17 @@ struct AppleMusicLyricsView: View {
     }
 
     @ViewBuilder
-    private func lyricLineButton(
-        line: SyncedLyricLine,
-        index lineIndex: Int,
-        lyrics: ResolvedTrackLyrics,
-        isActive: Bool,
-        isPast: Bool,
-        distance: Int
-    ) -> some View {
-        let baseOpacity: Double = {
-            if !lyrics.isTimeSynced { return 0.90 }
-            if isActive { return 1.0 }
-            if isUserScrolling { return 0.72 }
-            if isPast { return 0.30 }
-            return distance == 1 ? 0.50 : 0.36
-        }()
-
-        let blurRadius: CGFloat = {
-            guard lyrics.isTimeSynced, !isUserScrolling, !isActive, distance >= 2 else { return 0 }
-            return 1.6
-        }()
-
-        let scale: CGFloat = (!lyrics.isTimeSynced || isActive) ? 1.0 : 0.94
-        let fontSize: CGFloat = line.isSpokenDialogue ? (lyrics.isTimeSynced ? 22 : 19) : (lyrics.isTimeSynced ? 29 : 23)
-        let adLibFont = Font.system(size: fontSize * AdLibs.sizeScale, weight: .semibold)
-        let cachedPieces = adLibPiecesByLineID[line.id] ?? [PrecomputedLyricPiece(text: line.text, isAdLib: false)]
-
-        Button {
-            if lyrics.isTimeSynced {
-                seekToLine(
-                    line,
-                    index: lineIndex,
-                    in: lyrics.lines,
-                    offset: lyrics.syncedOffsetSeconds,
-                    tempoScale: lyrics.tempoScale
-                )
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                Group {
-                    if lyrics.isTimeSynced && isActive && !line.words.isEmpty {
-                        ActiveWordHighlightLineView(
-                            words: line.words,
-                            adLibFlags: adLibWordFlagsByLineID[line.id] ?? Array(repeating: false, count: line.words.count),
-                            adLibFont: adLibFont,
-                            isPlaying: mediaManager.isPlaying,
-                            pausedTimeTick: mediaManager.isPlaying ? 0 : mediaManager.currentTime,
-                            liveEffectiveTime: { date in
-                                liveEffectivePlaybackTime(
-                                    at: date,
-                                    offset: lyrics.syncedOffsetSeconds,
-                                    tempoScale: lyrics.tempoScale
-                                )
-                            }
-                        )
-                    } else {
-                        cachedPieces.reduce(Text("")) { partial, piece in
-                            let text = Text(piece.text)
-                                .foregroundColor(.white.opacity(piece.isAdLib ? baseOpacity * AdLibs.opacityScale : baseOpacity))
-                            return partial + (piece.isAdLib ? text.font(adLibFont) : text)
-                        }
-                    }
-                }
-                .font(.system(
-                    size: fontSize,
-                    weight: line.isSpokenDialogue ? .semibold : .bold,
-                    design: .default
-                ))
-                .italic(line.isSpokenDialogue)
-                .lineSpacing(4)
-                .multilineTextAlignment(.leading)
-                .shadow(color: isActive ? .white.opacity(0.24) : .clear, radius: isActive ? 10 : 0)
-
-                if showPronunciation, let phonetic = pronunciationByLineID[line.id], !phonetic.isEmpty {
-                    Text(phonetic)
-                        .font(.system(
-                            size: lyrics.isTimeSynced ? 15 : 13.5,
-                            weight: isActive ? .medium : .regular,
-                            design: .default
-                        ))
-                        .foregroundColor(.white.opacity(isActive ? 0.78 : max(0.22, baseOpacity * 0.72)))
-                        .lineSpacing(2)
-                        .multilineTextAlignment(.leading)
-                        .padding(.top, 1)
-                }
-
-                if showTranslation, let translated = translationByLineID[line.id], !translated.isEmpty {
-                    Text(translated)
-                        .font(.system(
-                            size: lyrics.isTimeSynced ? 15 : 13.5,
-                            weight: isActive ? .semibold : .regular,
-                            design: .default
-                        ))
-                        .italic()
-                        .foregroundColor(.white.opacity(isActive ? 0.88 : max(0.24, baseOpacity * 0.74)))
-                        .lineSpacing(2)
-                        .multilineTextAlignment(.leading)
-                        .padding(.top, 1)
-                }
-            }
-            .scaleEffect(scale, anchor: .leading)
-            .blur(radius: blurRadius)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .animation(.spring(response: 0.24, dampingFraction: 0.86), value: isActive)
-            .animation(.easeOut(duration: 0.2), value: isUserScrolling)
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            if lyrics.isTimeSynced {
-                Button {
-                    seekToLine(
-                        line,
-                        index: lineIndex,
-                        in: lyrics.lines,
-                        offset: lyrics.syncedOffsetSeconds,
-                        tempoScale: lyrics.tempoScale
-                    )
-                } label: {
-                    Label("Play from Here", systemImage: "play.fill")
-                }
-            }
-            Button {
-                UIPasteboard.general.string = line.text
-                showCopiedToast("Copied lyric line")
-            } label: {
-                Label("Copy Line", systemImage: "doc.on.doc")
-            }
-            Button {
-                let fullText = lyrics.lines
-                    .filter { !$0.isInstrumentalBreak && !$0.text.isEmpty }
-                    .map(\.text)
-                    .joined(separator: "\n")
-                UIPasteboard.general.string = fullText
-                showCopiedToast("Copied full lyrics")
-            } label: {
-                Label("Copy Full Lyrics", systemImage: "text.alignleft")
-            }
-            Divider()
-            Button {
-                AppHaptics.light()
-                lyricsService.reportLyricsOrTimingWrong(for: item)
-                showCopiedToast("Re-checking lyrics & timing…")
-            } label: {
-                Label("Lyrics or timing wrong", systemImage: "arrow.triangle.2.circlepath")
-            }
-        }
-    }
-
-    @ViewBuilder
     private func instrumentalDotsRow(
         line: SyncedLyricLine,
         lyrics: ResolvedTrackLyrics,
         isActive: Bool,
-        isPast: Bool
+        isPast: Bool,
+        isLiveAnimating: Bool
     ) -> some View {
         if isActive {
             ActiveInstrumentalDotsView(
                 line: line,
-                isPlaying: mediaManager.isPlaying,
+                isPlaying: isLiveAnimating,
                 isUserScrolling: isUserScrolling,
                 liveEffectiveTime: { date in
                     liveEffectivePlaybackTime(
@@ -1060,10 +1141,15 @@ struct AppleMusicLyricsView: View {
         }
     }
 
-    private func markUserScrolling() {
+    private func markUserScrolling(fromEnded: Bool = false) {
         if !isUserScrolling {
             isUserScrolling = true
         }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !fromEnded && (now - lastScrollMarkUptime) < 0.5 {
+            return
+        }
+        lastScrollMarkUptime = now
         resumeAutoScrollTask?.cancel()
         resumeAutoScrollTask = Task {
             try? await Task.sleep(nanoseconds: 4_500_000_000)
@@ -1083,8 +1169,152 @@ struct AppleMusicLyricsView: View {
     }
 }
 
+private struct LyricLineRow: View, Equatable {
+    let line: SyncedLyricLine
+    let isTimeSynced: Bool
+    let isActive: Bool
+    let isPast: Bool
+    let distance: Int
+    let isUserScrolling: Bool
+    let isPlaying: Bool
+    let pausedTimeTick: Double
+    let cachedPieces: [PrecomputedLyricPiece]
+    let adLibWordFlags: [Bool]
+    let phoneticText: String?
+    let translatedText: String?
+    let liveEffectiveTime: (Date) -> Double
+    let onTapSeek: () -> Void
+    let onCopyLine: () -> Void
+    let onCopyFullLyrics: () -> Void
+    let onReportWrong: () -> Void
 
-private struct PrecomputedLyricPiece: Sendable {
+    static func == (lhs: LyricLineRow, rhs: LyricLineRow) -> Bool {
+        guard lhs.line.id == rhs.line.id,
+              lhs.line.text == rhs.line.text,
+              lhs.line.isSpokenDialogue == rhs.line.isSpokenDialogue,
+              lhs.isTimeSynced == rhs.isTimeSynced,
+              lhs.isActive == rhs.isActive,
+              lhs.isPast == rhs.isPast,
+              lhs.isUserScrolling == rhs.isUserScrolling,
+              lhs.phoneticText == rhs.phoneticText,
+              lhs.translatedText == rhs.translatedText,
+              lhs.cachedPieces == rhs.cachedPieces else {
+            return false
+        }
+        // Only future lines distinguish distance == 1 vs >= 2 for opacity.
+        if !lhs.isActive && !lhs.isPast {
+            let lhsNext = lhs.distance == 1
+            let rhsNext = rhs.distance == 1
+            if lhsNext != rhsNext { return false }
+        }
+        if lhs.isActive {
+            return lhs.isPlaying == rhs.isPlaying
+                && lhs.pausedTimeTick == rhs.pausedTimeTick
+                && lhs.line.words == rhs.line.words
+                && lhs.adLibWordFlags == rhs.adLibWordFlags
+        }
+        return true
+    }
+
+    var body: some View {
+        let baseOpacity: Double = {
+            if !isTimeSynced { return 0.90 }
+            if isActive { return 1.0 }
+            if isUserScrolling { return 0.72 }
+            if isPast { return 0.30 }
+            return distance == 1 ? 0.50 : 0.34
+        }()
+
+        let scale: CGFloat = (!isTimeSynced || isActive) ? 1.0 : 0.94
+        let fontSize: CGFloat = line.isSpokenDialogue ? (isTimeSynced ? 22 : 19) : (isTimeSynced ? 29 : 23)
+        let adLibFont = Font.system(size: fontSize * AdLibs.sizeScale, weight: .semibold)
+
+        Button(action: onTapSeek) {
+            VStack(alignment: .leading, spacing: 3) {
+                Group {
+                    if isTimeSynced && isActive && !line.words.isEmpty {
+                        ActiveWordHighlightLineView(
+                            words: line.words,
+                            adLibFlags: adLibWordFlags,
+                            adLibFont: adLibFont,
+                            isPlaying: isPlaying,
+                            pausedTimeTick: pausedTimeTick,
+                            liveEffectiveTime: liveEffectiveTime
+                        )
+                    } else {
+                        cachedPieces.reduce(Text("")) { partial, piece in
+                            let text = Text(piece.text)
+                                .foregroundColor(.white.opacity(piece.isAdLib ? baseOpacity * AdLibs.opacityScale : baseOpacity))
+                            return partial + (piece.isAdLib ? text.font(adLibFont) : text)
+                        }
+                    }
+                }
+                .font(.system(
+                    size: fontSize,
+                    weight: line.isSpokenDialogue ? .semibold : .bold,
+                    design: .default
+                ))
+                .italic(line.isSpokenDialogue)
+                .lineSpacing(4)
+                .multilineTextAlignment(.leading)
+
+                if let phonetic = phoneticText, !phonetic.isEmpty {
+                    Text(phonetic)
+                        .font(.system(
+                            size: isTimeSynced ? 15 : 13.5,
+                            weight: isActive ? .medium : .regular,
+                            design: .default
+                        ))
+                        .foregroundColor(.white.opacity(isActive ? 0.78 : max(0.22, baseOpacity * 0.72)))
+                        .lineSpacing(2)
+                        .multilineTextAlignment(.leading)
+                        .padding(.top, 1)
+                }
+
+                if let translated = translatedText, !translated.isEmpty {
+                    Text(translated)
+                        .font(.system(
+                            size: isTimeSynced ? 15 : 13.5,
+                            weight: isActive ? .semibold : .regular,
+                            design: .default
+                        ))
+                        .italic()
+                        .foregroundColor(.white.opacity(isActive ? 0.88 : max(0.24, baseOpacity * 0.74)))
+                        .lineSpacing(2)
+                        .multilineTextAlignment(.leading)
+                        .padding(.top, 1)
+                }
+            }
+            .scaleEffect(scale, anchor: .leading)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .animation(.spring(response: 0.24, dampingFraction: 0.86), value: isActive)
+            .animation(.easeOut(duration: 0.2), value: isUserScrolling)
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if isTimeSynced {
+                Button(action: onTapSeek) {
+                    Label("Play from Here", systemImage: "play.fill")
+                }
+            }
+            Button(action: onCopyLine) {
+                Label("Copy Line", systemImage: "doc.on.doc")
+            }
+            Button(action: onCopyFullLyrics) {
+                Label("Copy Full Lyrics", systemImage: "text.alignleft")
+            }
+            Divider()
+            Button(action: onReportWrong) {
+                Label("Lyrics or timing wrong", systemImage: "arrow.triangle.2.circlepath")
+            }
+        }
+    }
+}
+
+
+private struct PrecomputedLyricPiece: Equatable, Sendable {
     let text: String
     let isAdLib: Bool
 }
@@ -1136,7 +1366,7 @@ private struct ActiveWordHighlightLineView: View {
 
     var body: some View {
         let _ = pausedTimeTick
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isPlaying)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying)) { timeline in
             wordHighlightedText(effectiveTime: liveEffectiveTime(timeline.date))
         }
     }

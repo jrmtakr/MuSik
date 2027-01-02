@@ -306,8 +306,13 @@ struct PlaylistImportJob: Identifiable, Codable, Sendable {
     var totalCount: Int { tracks.count }
     var failedTracks: [PlaylistImportTrackJob] { tracks.filter { $0.status == .failed } }
     var skippedTracks: [PlaylistImportTrackJob] { tracks.filter { $0.status == .skippedAlreadyCached } }
-    /// Stopped jobs (or jobs with failures/cancelled tracks) can be retried/restarted.
-    var canRetry: Bool { failedCount > 0 || cancelledCount > 0 || (isCancelled && discoveryCompleted != true) }
+    /// Stopped jobs, failed/cancelled tracks, or failed/incomplete discovery can be retried/restarted.
+    var canRetry: Bool {
+        failedCount > 0
+            || cancelledCount > 0
+            || (isCancelled && discoveryCompleted != true)
+            || (discoveryError != nil && discoveryCompleted != true)
+    }
     var processedCount: Int { completedCount + skippedCount + failedCount }
     var isFinished: Bool { !isDiscoveringPages && (isCancelled || remainingCount == 0) }
     var progressFraction: Double {
@@ -825,6 +830,9 @@ final class PlaylistImportManager {
     func markDiscoveryFailed(jobID: UUID, message: String) {
         guard let idx = jobs.firstIndex(where: { $0.id == jobID }) else { return }
         jobs[idx].isDiscoveringPages = false
+        if jobs[idx].discoveryCompleted != true {
+            jobs[idx].discoveryCompleted = false
+        }
         jobs[idx].discoveryError = message
         jobs[idx].updatedAt = .now
         scheduleDebouncedSave()
@@ -922,15 +930,18 @@ final class PlaylistImportManager {
         jobs[idx].isPaused = false
         jobs[idx].isCancelled = false
         jobs[idx].updatedAt = .now
-        if jobs[idx].discoveryCompleted == false {
+        if jobs[idx].discoveryCompleted != true {
+            jobs[idx].discoveryError = nil
             restartDiscoveryIfInterrupted(jobIndex: idx)
         }
         // Refresh cookies (a stale sign-in is a common reason for the first failure).
         Task { _ = await BrowserYouTubeResolver.youtubeCookieHeader(forceRefresh: true) }
         refreshCachedVideoMap()
-        currentStatusMessage = resetFailed + resetCancelled > 0
-            ? "Retrying \(resetFailed + resetCancelled) tracks in \"\(jobs[idx].playlistName)\"..."
-            : currentStatusMessage
+        if resetFailed + resetCancelled > 0 {
+            currentStatusMessage = "Retrying \(resetFailed + resetCancelled) tracks in \"\(jobs[idx].playlistName)\"..."
+        } else if jobs[idx].isDiscoveringPages {
+            currentStatusMessage = "Retrying playlist load for \"\(jobs[idx].playlistName)\"..."
+        }
         persistJobsNow()
         ensurePumping()
     }
@@ -971,7 +982,7 @@ final class PlaylistImportManager {
 
     private func restartDiscoveryIfInterrupted(jobIndex idx: Int) {
         let job = jobs[idx]
-        guard job.discoveryCompleted == false,
+        guard job.discoveryCompleted != true,
               job.allowsRediscovery != false,
               discoveryTasksByJobID[job.id] == nil,
               !job.sourceURLString.isEmpty else { return }

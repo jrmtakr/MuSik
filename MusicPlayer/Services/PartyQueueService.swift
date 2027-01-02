@@ -226,7 +226,9 @@ final class PartyQueueService {
                       let party = parties.first(where: { $0.id == activePartyID }),
                       let state = party.livePlayback {
                 lastGuestSyncedSignature = nil
-                guestLoadRetryCountByEntry[state.entryID ?? UUID()] = 0
+                if let entryID = state.entryID {
+                    guestLoadRetryCountByEntry[entryID] = 0
+                }
                 Task { await applyRemotePlaybackToGuestDevice(state, in: party) }
             }
         }
@@ -250,7 +252,7 @@ final class PartyQueueService {
     @ObservationIgnored private var lastFIFOAdvanceAt: Date = .distantPast
     @ObservationIgnored private var networkPathObserver: NSObjectProtocol?
     @ObservationIgnored private var networkQueueRefreshTask: Task<Void, Never>?
-    @ObservationIgnored private var lastSnapshotBroadcastByParty: [UUID: Date] = [:]
+    @ObservationIgnored private var lastSnapshotBroadcastByParty: [UUID: [String: Date]] = [:]
     @ObservationIgnored private var lastGuestSyncedSignature: String?
     @ObservationIgnored private var lastGuestSyncedTrackID: UUID?
     @ObservationIgnored private var lastGuestHostWasPlaying: Bool?
@@ -520,7 +522,8 @@ final class PartyQueueService {
     }
 
     func leaveParty(id: UUID) {
-        if let party = parties.first(where: { $0.id == id }) {
+        let wasHost = isHost(of: id)
+        if parties.contains(where: { $0.id == id }) {
             let evt = PartyQueueEventPayload(
                 id: UUID(),
                 senderID: deviceSenderID,
@@ -531,24 +534,64 @@ final class PartyQueueService {
             )
             publishEvent(evt, in: id)
         }
+        teardownJamSession(for: id, pauseJamAudio: !wasHost)
+        finishParty(id)
+    }
+
+    private func teardownJamSession(for partyID: UUID, pauseJamAudio: Bool) {
+        lastSnapshotBroadcastByParty[partyID] = nil
+        let isActiveOrObserved = (activePartyID == partyID) || (link?.partyID == partyID) || (activePartyID == nil && link == nil)
+        guard isActiveOrObserved else { return }
+
+        let hadFriendSong = (friendSongID != nil)
+        let shouldPause = (pauseJamAudio || (!isHost(of: partyID) && hadFriendSong))
+            && MediaManager.shared.isPlayingJam
+            && MediaManager.shared.isPlaying
+
         partyPlayGeneration &+= 1
+        resolvingEntryID = nil
+        dropFriendSong()
         guestSyncTask?.cancel()
         guestSyncTask = nil
-        stopObservingParty()
-        MediaManager.shared.songEndedHandler = nil
-        if isHost(of: id) {
+        if isHost(of: partyID) {
             stopBonjourAdvertising()
         }
-        finishParty(id)
-        if activePartyID == id {
-            activePartyID = nil
-            hostSyncLoopTask?.cancel()
-            hostSyncLoopTask = nil
-            networkQueueRefreshTask?.cancel()
-            networkQueueRefreshTask = nil
-            MediaManager.shared.externalQueueNextHandler = nil
-            MediaManager.shared.externalQueuePreviousHandler = nil
+        stopObservingParty()
+        hostSyncLoopTask?.cancel()
+        hostSyncLoopTask = nil
+        networkQueueRefreshTask?.cancel()
+        networkQueueRefreshTask = nil
+        MediaManager.shared.songEndedHandler = nil
+        MediaManager.shared.externalQueueNextHandler = nil
+        MediaManager.shared.externalQueuePreviousHandler = nil
+        if shouldPause {
+            MediaManager.shared.pause()
         }
+        MediaManager.shared.isPlayingJam = false
+        if activePartyID == partyID {
+            activePartyID = nil
+        }
+        lastGuestSyncedSignature = nil
+        lastGuestSyncedTrackID = nil
+        lastGuestHostWasPlaying = nil
+        jamCopyPath = nil
+    }
+
+    /// Switches the active Jam connection cleanly to another open Jam.
+    func switchActiveParty(to partyID: UUID) {
+        guard let party = parties.first(where: { $0.id == partyID }), party.isEnded != true else { return }
+        guard activePartyID != partyID else {
+            startObservingParty(id: partyID)
+            return
+        }
+        if let previousID = activePartyID {
+            teardownJamSession(for: previousID, pauseJamAudio: !isHost(of: previousID))
+        }
+        activePartyID = partyID
+        if isHost(of: partyID) {
+            installJamExternalQueueHandlers(for: partyID)
+        }
+        startObservingParty(id: partyID)
     }
 
     /// Jams that are over and had music, newest first. Their songs are only names here, never audio.
@@ -584,7 +627,7 @@ final class PartyQueueService {
     }
 
     func endJamForEveryone(id: UUID) {
-        guard isHost(of: id), let party = parties.first(where: { $0.id == id }) else {
+        guard isHost(of: id), parties.contains(where: { $0.id == id }) else {
             leaveParty(id: id)
             return
         }
@@ -596,7 +639,8 @@ final class PartyQueueService {
             kind: .endJam
         )
         publishEvent(evt, in: id)
-        leaveParty(id: id)
+        teardownJamSession(for: id, pauseJamAudio: false)
+        finishParty(id)
     }
 
     func kickParticipant(_ participantID: String, from partyID: UUID) {
@@ -640,8 +684,8 @@ final class PartyQueueService {
 
     func renameParty(id: UUID, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let party = parties.first(where: { $0.id == id }) else { return }
+        guard isHost(of: id), !trimmed.isEmpty,
+              parties.contains(where: { $0.id == id }) else { return }
 
         let evt = PartyQueueEventPayload(
             id: UUID(),
@@ -2256,7 +2300,7 @@ final class PartyQueueService {
         applyEvent(event, serverTime: nil, toPartyID: partyID, isLiveDelivery: true)
 
         if event.kind == .joinPresence, event.needsSnapshot == true, answersSnapshot(for: event.senderID, partyID: partyID) {
-            sendSnapshot(partyID)
+            sendSnapshot(partyID, forRequester: event.senderID)
         }
     }
 
@@ -2272,11 +2316,20 @@ final class PartyQueueService {
         return own < reached.min() ?? .max
     }
 
-    private func sendSnapshot(_ partyID: UUID) {
+    private func sendSnapshot(_ partyID: UUID, forRequester requesterID: String? = nil) {
         guard let party = parties.first(where: { $0.id == partyID }),
-              !party.upNext.isEmpty || party.nowPlayingEntry != nil || party.livePlayback != nil || isHost(of: partyID),
-              Date().timeIntervalSince(lastSnapshotBroadcastByParty[partyID] ?? .distantPast) > 4 else { return }
-        lastSnapshotBroadcastByParty[partyID] = .now
+              !party.upNext.isEmpty || party.nowPlayingEntry != nil || party.livePlayback != nil || isHost(of: partyID) else { return }
+        let requesterKey = requesterID ?? "__broadcast__"
+        let cooldown: TimeInterval = requesterID == nil ? 4.0 : 2.5
+        let now = Date()
+        let lastSent = lastSnapshotBroadcastByParty[partyID]?[requesterKey] ?? .distantPast
+        guard now.timeIntervalSince(lastSent) > cooldown else { return }
+        var perRequester = lastSnapshotBroadcastByParty[partyID] ?? [:]
+        if perRequester.count > 32 {
+            perRequester = perRequester.filter { now.timeIntervalSince($0.value) < 60 }
+        }
+        perRequester[requesterKey] = now
+        lastSnapshotBroadcastByParty[partyID] = perRequester
         publishEvent(
             PartyQueueEventPayload(
                 id: UUID(),
@@ -2301,7 +2354,7 @@ final class PartyQueueService {
         )
     }
 
-    private func askForSnapshot(_ partyID: UUID) {
+    func askForSnapshot(_ partyID: UUID) {
         publishEvent(
             PartyQueueEventPayload(
                 id: UUID(),
@@ -2515,6 +2568,7 @@ final class PartyQueueService {
             }
 
         case .renameParty:
+            guard senderIsHost else { break }
             if let newName = event.partyName?.trimmingCharacters(in: .whitespacesAndNewlines), !newName.isEmpty {
                 parties[idx].name = newName
             }
@@ -2542,18 +2596,7 @@ final class PartyQueueService {
                 parties[idx].participants?.removeAll { $0.id == victim }
                 if victim == deviceSenderID {
                     parties[idx].isEnded = true
-                    partyPlayGeneration &+= 1
-                    if activePartyID == partyID {
-                        activePartyID = nil
-                        hostSyncLoopTask?.cancel()
-                        hostSyncLoopTask = nil
-                        MediaManager.shared.externalQueueNextHandler = nil
-                        MediaManager.shared.externalQueuePreviousHandler = nil
-                    }
-                    guestSyncTask?.cancel()
-                    guestSyncTask = nil
-                    stopObservingParty()
-                    MediaManager.shared.songEndedHandler = nil
+                    teardownJamSession(for: partyID, pauseJamAudio: true)
                     lastSyncError = "Removed from \"\(parties[idx].name)\" by the host."
                 }
             }
@@ -2561,18 +2604,7 @@ final class PartyQueueService {
         case .endJam:
             guard senderIsHost else { break }
             parties[idx].isEnded = true
-            partyPlayGeneration &+= 1
-            if activePartyID == partyID {
-                activePartyID = nil
-                hostSyncLoopTask?.cancel()
-                hostSyncLoopTask = nil
-                MediaManager.shared.externalQueueNextHandler = nil
-                MediaManager.shared.externalQueuePreviousHandler = nil
-            }
-            guestSyncTask?.cancel()
-            guestSyncTask = nil
-            stopObservingParty()
-            MediaManager.shared.songEndedHandler = nil
+            teardownJamSession(for: partyID, pauseJamAudio: true)
 
         case .enqueueTrack:
             guard var entry = event.entry else { break }
@@ -2652,6 +2684,19 @@ final class PartyQueueService {
 
         case .playbackSync:
             guard senderIsHost else { break }
+            if (parties[idx].hostSenderID ?? "").isEmpty, !event.senderID.isEmpty {
+                parties[idx].hostSenderID = event.senderID
+                let cleanHostName = event.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanHostName.isEmpty && (parties[idx].hostName ?? "").isEmpty {
+                    parties[idx].hostName = cleanHostName
+                }
+                if var plist = parties[idx].participants,
+                   let pIdx = plist.firstIndex(where: { $0.id == event.senderID }) {
+                    plist[pIdx].isHost = true
+                    parties[idx].participants = plist
+                }
+                saveParties()
+            }
             if let nowEntry = event.nowPlayingEntry {
                 parties[idx].nowPlayingEntry = nowEntry
             }
@@ -2677,8 +2722,12 @@ final class PartyQueueService {
             Task {
                 switch action {
                 case .play:
-                    MediaManager.shared.resume()
-                    await self.broadcastHostPlaybackState(for: partyID, force: true)
+                    if MediaManager.shared.currentItem != nil {
+                        MediaManager.shared.resume()
+                        await self.broadcastHostPlaybackState(for: partyID, force: true)
+                    } else {
+                        _ = await self.startOrAdvanceFIFOPlayback(in: partyID, downloader: WebMediaDownloader.shared)
+                    }
                 case .pause:
                     MediaManager.shared.pause()
                     await self.broadcastHostPlaybackState(for: partyID, force: true)
@@ -2725,18 +2774,7 @@ final class PartyQueueService {
                 parties[idx].kickedSenderIDs = kicked
                 if kicked.contains(deviceSenderID) {
                     parties[idx].isEnded = true
-                    partyPlayGeneration &+= 1
-                    if activePartyID == partyID {
-                        activePartyID = nil
-                        hostSyncLoopTask?.cancel()
-                        hostSyncLoopTask = nil
-                        MediaManager.shared.externalQueueNextHandler = nil
-                        MediaManager.shared.externalQueuePreviousHandler = nil
-                    }
-                    guestSyncTask?.cancel()
-                    guestSyncTask = nil
-                    stopObservingParty()
-                    MediaManager.shared.songEndedHandler = nil
+                    teardownJamSession(for: partyID, pauseJamAudio: true)
                     lastSyncError = "Removed from \"\(parties[idx].name)\" by the host."
                 }
             }

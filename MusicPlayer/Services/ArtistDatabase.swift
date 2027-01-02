@@ -157,7 +157,7 @@ enum ArtistDatabase {
 
     static func looksLikeFanOrGenericUploader(_ raw: String, customIgnoredChannels: Set<String> = []) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.range(of: #"(?i)^prod\.?\s+"#, options: .regularExpression) != nil {
+        if hasMatch(trimmed, regex: CompiledRegex.leadingProdPrefix) {
             return true
         }
         let norm = normalizeLookupKey(raw)
@@ -294,9 +294,8 @@ enum ArtistDatabase {
             }
             return true
         })
-        working = working
-            .replacingOccurrences(of: #"(?i)(?:^|\s)#[^\s]+"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        working = replaceMatches(working, regex: CompiledRegex.hashtagToken, with: " ")
+        working = replaceMatches(working, regex: CompiledRegex.whitespaceRun, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         working = stripBrowserPageTitleSuffix(working)
@@ -304,8 +303,7 @@ enum ArtistDatabase {
         // 1) Extract & remove small labels `(unreleased)`, `(leak)`, `[V1]`, `[v2]`, etc. anywhere in title.
         var extractedLabels: [String] = []
         var seenLabelKeys = Set<String>()
-        let smallLabelPattern = #"[\(\[]\s*(?:unreleased|leak(?:ed)?|og|snippet|rough(?:\s+(?:mix|draft))?|ref(?:erence)?(?:\s+track)?|v\d+(?:\.\d+)?|ver(?:sion)?\.?\s*\d+)(?:\s+(?:unreleased|leak(?:ed)?|v\d+(?:\.\d+)?|demo|mix|edit|master))?\s*[\)\]]"#
-        if let regex = try? NSRegularExpression(pattern: smallLabelPattern, options: [.caseInsensitive]) {
+        if let regex = CompiledRegex.smallLabel {
             let ns = working as NSString
             let matches = regex.matches(in: working, range: NSRange(location: 0, length: ns.length))
             for m in matches {
@@ -320,64 +318,38 @@ enum ArtistDatabase {
 
         // 2) Drop leading prefix noise (`Full Audio:`, `[MV]`, `『MV』`, `【English Lyric Video】`, `[드라마 OST Part 4]`, etc.)
         //    while keeping artist brackets like `【Ado】` or `【imase】` untouched.
-        let leadingPrefixPatterns = [
-            #"(?i)^(?:full\s+(?:audio|video|song|mv)|official\s+(?:music\s+)?(?:video|audio|mv)|lyrical(?:\s+video)?|lyric\s+video)\s*:\s*"#,
-            #"(?i)^(?:[\[\(【『]\s*(?:mv|m/v|official(?:\s+(?:music\s+)?video|\s+audio|\s+mv)?|(?:english\s+|color\s+coded\s+)?lyric(?:s)?(?:\s+video)?|audio|visuali[sz]er|[^\]\)】』]*\bost(?:\s+part\.?\s*\d+)?[^\]\)】』]*|[^\]\)】』]*(?:紅白歌合戦|歌唱曲)[^\]\)】』]*)\s*[\]\)】』]\s*)+"#
-        ]
-        for pat in leadingPrefixPatterns {
-            working = working.replacingOccurrences(of: pat, with: "", options: .regularExpression)
+        for regex in CompiledRegex.leadingPrefixPatterns {
+            working = replaceMatches(working, regex: regex, with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         // 3) Drop uploader credits after " - by ..." (or " — by ..." / " | by ...").
-        working = working.replacingOccurrences(
-            of: #"(?i)\s+[-–—|]\s+(?:uploaded\s+|reuploaded\s+|posted\s+)?by\s+.+$"#,
-            with: "",
-            options: .regularExpression
-        )
+        working = replaceMatches(working, regex: CompiledRegex.uploaderBySuffix, with: "")
 
         // 3b) Drop collaboration / TV Anime promotional suffixes ("× TV Anime ... Music Video").
-        working = working.replacingOccurrences(
-            of: #"(?i)\s*[×xX]\s*TV\s+Anime.+$"#,
-            with: "",
-            options: .regularExpression
-        )
+        working = replaceMatches(working, regex: CompiledRegex.tvAnimeSuffix, with: "")
 
         // 4) Drop trailing noise segments after a separator (`" - Lyrics"`, `"-Official Music Video"`, `": MUSIC VIDEO"`, `" - MUSiC CLiP-"`, `"-ディレクターズカットver.-"`).
-        let segmentNoisePattern = #"(?i)\s*[-–—|:]\s*(?:official\s+(?:music\s+|lyric\s+)?video|official\s+(?:audio|mv|visualizer)|music\s*clip|lyric\s+video|music\s+video|clipe\s+oficial|videoclipe\s+oficial|video\s+clipe|v[íi]deo\s+oficial|offizielles\s+(?:musik)?video|not\s+a\s+mv|lyrics?|audio(?:\s+only)?|visuali[sz]er|m/?v|hd|hq|4k|8k|1080p|720p|ディレクターズカットver\.?|prod\.?\s+.+)[-–—\s]*$"#
         while true {
-            let next = working.replacingOccurrences(of: segmentNoisePattern, with: "", options: .regularExpression)
+            let next = replaceMatches(working, regex: CompiledRegex.segmentNoise, with: "")
             if next == working { break }
             working = next.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         // 5) Strip bracketed noise anywhere (`(Official Video)`, `[4K]`, `(Lyric Video)`, `(prod. ...)`, `[가사/Lyrics]`, `(華納official 官方完整版MV)`, `(電影《...》...)`),
         //    preserving parenthesized title parts with no noise keyword like `Luv(sic)`.
-        working = working.replacingOccurrences(
-            of: #"(?i)[\(\[]\s*(?:(?:[^()\[\]]|\([^()]*\))*(?:official|clipe?\s+oficial|videoclipe|v[íi]deo\s+oficial|audio\s+oficial|offizielles\s+(?:musik)?video|not\s+a\s+mv|color\s+coded|eng\s+sub|가사|官方|music\s*video|ao\s+vivo|電影《[^》]+》)(?:[^()\[\]]|\([^()]*\))*|dvd\s+[^)\]]+|audio\s+preview|microfonado|re-recorded|explicit|clean|topic|full\s*ver\.?|original\s*ver\.?|video\s+clipe|from\s+"[^"]+"|aespa\s+Company\s+ver\.|G\.E\.M\.\s+Version|Willkommen[^)\]]*Version)\s*[\)\]]"#,
-            with: " ",
-            options: .regularExpression
-        )
-        working = working.replacingOccurrences(
-            of: #"(?i)\s*\bCGMV\b(?:\s*\([^\)]*\))?"#,
-            with: "",
-            options: .regularExpression
-        )
+        working = replaceMatches(working, regex: CompiledRegex.bracketedNoise, with: " ")
+        working = replaceMatches(working, regex: CompiledRegex.cgmvTag, with: "")
         let (withoutBracketNoise, _) = extractFeaturesAndStripNoise(from: working)
         working = withoutBracketNoise
 
         // 6) Strip unbracketed noise labels (`Lyrics`, `Lyric Video`, `HD`, `HQ`, `4K`, `Official Video`, `prod. ...`, `官方完整版 MV`, `ENG Sub`, `Cute Video`, `Dance Practice Video`)
         //    whether at the end of the title OR at the end of either side before `" - "` / `" — "` / `" – "` / `" | "`.
-        let edgeNoisePatterns = [
-            #"(?i)(?<=\S)\s+(?:official(?:\s+(?:music\s+|lyric\s+|hd\s+)?(?:video|audio|mv|m/?v|visualizer))?|official\s+hd\s+mv|(?:eng\s+)?lyric\s+video|lyrical|lyrcial|music\s+video|performance\s+video|dance\s+practice(?:\s+video)?|cute\s+video|color\s+coded\s+lyrics|not\s+a\s+mv|clipe\s+oficial|videoclipe\s+oficial|video\s+clipe|clip\s+officiel|v[íi]deo\s+oficial|offizielles\s+(?:musik)?video|eng\s+sub|lyrics?|audio\s+only|audio|visuali[sz]er|m/?v|hd|hq|4k|8k|1080p|720p|안무연습영상|官方完整版(?:\s*mv)?|官方高畫質)(?=\s*$|\s+[-–—|]\s+)"#,
-            #"(?i)(?<=\S)\s+[-–—]\s+(?:official\s+(?:music\s+|lyric\s+|hd\s+)?(?:video|audio|mv)|lyric\s+video)(?=\s*$|\s+\|\s+)"#,
-            #"(?i)(?<=\S)(?:\s+|[\(\[])prod(?:\.|uced)?(?:\s+by)?\s+[^\)\]\–\—\-|]+[\)\]]?(?=\s*$|\s+[-–—|]\s+)"#
-        ]
         var changed = true
         while changed {
             changed = false
-            for pat in edgeNoisePatterns {
-                let next = working.replacingOccurrences(of: pat, with: "", options: .regularExpression)
+            for regex in CompiledRegex.edgeNoisePatterns {
+                let next = replaceMatches(working, regex: regex, with: "")
                 if next != working {
                     working = next
                     changed = true
@@ -386,9 +358,8 @@ enum ArtistDatabase {
         }
 
         // 7) Clean trailing empty/dangling separator left by hash/noise removal (`Song -` / `Song - -` -> `Song`).
-        working = working
-            .replacingOccurrences(of: #"(?:\s+[-–—|])+\s*$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        working = replaceMatches(working, regex: CompiledRegex.danglingTrailingSep, with: "")
+        working = replaceMatches(working, regex: CompiledRegex.whitespaceRun, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         return (working, extractedLabels)
@@ -398,13 +369,7 @@ enum ArtistDatabase {
         let trimmed = side.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, lookup(trimmed) == nil else { return false }
         let lower = trimmed.lowercased()
-        let patterns = [
-            #"\b(?:op|ed)\s*\d*\b"#,
-            #"\b(?:opening|ending)\s*\d*\b"#,
-            #"(?:^\s*ost\b|\bost\s*\d*\s*$|\bsoundtrack\b|\btheme\s+song\b|\bseason\s+\d+\b|\bepisode\s+\d+\b)"#,
-            #"^[^\-\/]+\s*/\s*(?:op|ed|opening|ending)\b"#
-        ]
-        return patterns.contains { lower.range(of: $0, options: .regularExpression) != nil }
+        return CompiledRegex.contextShowPatterns.contains { hasMatch(lower, regex: $0) }
     }
 
     private static func isLikelyAlbumOrReleaseSegment(_ side: String) -> Bool {
@@ -412,18 +377,12 @@ enum ArtistDatabase {
         guard !trimmed.isEmpty, lookup(trimmed) == nil else { return false }
         if isLikelyContextOrShowPrefix(trimmed) { return true }
         let lower = trimmed.lowercased()
-        let patterns = [
-            #"\b(?:volume|vol\.?)\s+(?:alpha|beta|gamma|delta|one|two|three|four|five|\d+|[ivx]+)\b"#,
-            #"\b(?:original\s+(?:motion\s+picture\s+)?soundtrack|game\s+soundtrack|official\s+soundtrack|film\s+score|full\s+album|deluxe\s+edition|expanded\s+edition|anniversary\s+edition|disc\s*\d+|cd\s*\d+)\b"#,
-            #"(?:^|\s)(?:soundtrack|album|mixtape)\s*$"#,
-            #"^from\s+(?:[\"\'\u201C]|the\s+(?:album|soundtrack|motion\s+picture|original|game|movie|film|series)\b)"#
-        ]
-        return patterns.contains { lower.range(of: $0, options: .regularExpression) != nil }
+        return CompiledRegex.albumReleasePatterns.contains { hasMatch(lower, regex: $0) }
     }
 
     private static func isTrackNumberSegment(_ side: String) -> Bool {
         let trimmed = side.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.range(of: #"^#?\d{1,3}\.?$"#, options: .regularExpression) != nil
+        return hasMatch(trimmed, regex: CompiledRegex.trackNumberSegment)
     }
 
     private static func isLikelyTitleByArtistPrepositionFalsePositive(lhs: String, rhs: String) -> Bool {
@@ -464,7 +423,7 @@ enum ArtistDatabase {
         }
 
         // Handle "Primary (Alias)" e.g. "YE (KANYE WEST)", "아이유(IU)", "(여자)아이들((G)I-DLE)", "크러쉬 (Crush)"
-        if let regex = try? NSRegularExpression(pattern: #"^(.+?)\s*\(([^()]{1,40})\)\s*$"#),
+        if let regex = CompiledRegex.primaryAliasParens,
            let m = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)),
            let r1 = Range(m.range(at: 1), in: trimmed),
            let r2 = Range(m.range(at: 2), in: trimmed) {
@@ -507,7 +466,7 @@ enum ArtistDatabase {
                     if let hit = lookup(prefix) { return hit.canonicalName }
                 }
             }
-            if let m = trimmed.range(of: #"[A-Za-z][A-Za-z0-9\s.&'-]{1,}$"#, options: .regularExpression) {
+            if let m = firstMatchRange(trimmed, regex: CompiledRegex.trailingLatinTail) {
                 let latin = String(trimmed[m]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let head = String(trimmed[..<m.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if let hit = lookup(latin) { return hit.canonicalName }
@@ -529,8 +488,7 @@ enum ArtistDatabase {
     }
 
     private static func cleanDualScriptTitle(_ raw: String) -> String {
-        var title = raw
-            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        var title = replaceMatches(raw, regex: CompiledRegex.whitespaceRun, with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Strip matching outer single/double quotes when wrapping the whole title ('TOMBOY')
@@ -543,7 +501,7 @@ enum ArtistDatabase {
         // - Tight "Blueming(블루밍)" -> "Blueming"
         // - Spaced "Through the Night (밤편지)" / "Gangnam Style (강남스타일)" -> "밤편지" / "강남스타일"
         // - "봄날 (Spring Day)", "新時代 (ウタ from ONE PIECE FILM RED)" -> outer
-        if let regex = try? NSRegularExpression(pattern: #"^(.+?)\s*\(([^()]{1,75})\)\s*$"#),
+        if let regex = CompiledRegex.trailingParens75,
            let m = regex.firstMatch(in: title, range: NSRange(location: 0, length: (title as NSString).length)),
            let r0 = Range(m.range, in: title),
            let r1 = Range(m.range(at: 1), in: title),
@@ -573,7 +531,7 @@ enum ArtistDatabase {
                     || lowerInner.contains("remix")
                     || lowerInner.contains("nightcore")
                     || lowerInner.contains("8d")
-                    || lowerInner.range(of: #"(?:^|\b)(?:part|pt\.?)\s*(?:[2-9]|ii|iii|iv|v)\b"#, options: .regularExpression) != nil
+                    || hasMatch(lowerInner, regex: CompiledRegex.partNumberSuffix)
                 if !isDistinguishingVersion && (
                     lowerInner == "explicit" || lowerInner == "clean"
                         || lowerInner == "re-recorded" || lowerInner.hasPrefix("cap.")
@@ -589,7 +547,7 @@ enum ArtistDatabase {
 
         // Drop trailing English translation after CJK title: "稻香 Rice Field" -> "稻香", "神메뉴 God's Menu" -> "神메뉴"
         if containsCJKOrHangul(title),
-           let regex = try? NSRegularExpression(pattern: #"^([^\x00-\x7F].*?)\s+([A-Za-z][A-Za-z0-9\s'!?.&,-]{2,})$"#),
+           let regex = CompiledRegex.cjkWithEnglishTail,
            let m = regex.firstMatch(in: title, range: NSRange(location: 0, length: (title as NSString).length)),
            let r1 = Range(m.range(at: 1), in: title) {
             let cjkPart = String(title[r1]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -608,7 +566,7 @@ enum ArtistDatabase {
         guard !trimmed.isEmpty else { return nil }
 
         // 1) Prefer explicit "Feat. Artist" / "Ft. Artist" first
-        if let regex = try? NSRegularExpression(pattern: #"(?i)\b(?:feat\.?|ft\.?|featuring)\s+([^,|()\[\]]+)"#),
+        if let regex = CompiledRegex.blurbFeatArtist,
            let m = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length)),
            let r = Range(m.range(at: 1), in: trimmed) {
             let featName = String(trimmed[r]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -665,7 +623,7 @@ enum ArtistDatabase {
 
         // 1) "<Artist> - Topic"
         if isTopicChannel || raw.lowercased().hasSuffix("- topic") {
-            let body = raw.replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
+            let body = replaceMatches(raw, regex: CompiledRegex.topicSuffix, with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !body.isEmpty && !isUnknownArtistPlaceholder(body) && !isJunkArtistString(body) && !looksLikeFanOrGenericUploader(body) {
                 return (canonicalizeDualScriptArtist(body), nil)
@@ -676,12 +634,11 @@ enum ArtistDatabase {
         // 2) VEVO channel (e.g. "FrankOceanVEVO", "HikaruUtadaVEVO", "Artist - VEVO")
         let lowerRaw = raw.lowercased()
         if lowerRaw.hasSuffix("vevo") && lowerRaw != "vevo" {
-            let stripped = raw
-                .replacingOccurrences(of: #"(?i)\s*[-–—]?\s*vevo$"#, with: "", options: .regularExpression)
+            let stripped = replaceMatches(raw, regex: CompiledRegex.vevoSuffix, with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let spaced = stripped.contains(" ")
                 ? stripped
-                : stripped.replacingOccurrences(of: #"(?<=[a-z0-9])(?=[A-Z])"#, with: " ", options: .regularExpression)
+                : replaceMatches(stripped, regex: CompiledRegex.camelCaseSplit, with: " ")
             if !spaced.isEmpty && !isJunkArtistString(spaced) && !looksLikeFanOrGenericUploader(spaced) {
                 return (canonicalizeDualScriptArtist(spaced), nil)
             }
@@ -691,10 +648,7 @@ enum ArtistDatabase {
         // 3) Explicit Official artist channel suffix or YouTube Official Artist badge (checked before channelKeywordTokens
         //    so "<Artist> Official Channel" is recognized, while labels/fan channels remain blocked).
         if !builtInKnownChannels.contains(normalizeLookupKey(raw)),
-           let officialRegex = try? NSRegularExpression(
-            pattern: #"^(.+?)(?:\s*[-–—|]\s*|\s+)(?:official(?:\s+(?:artist|music|channel|youtube))+|official|ofici[ae]l)$"#,
-            options: [.caseInsensitive]
-        ),
+           let officialRegex = CompiledRegex.officialChannelSuffix,
            let match = officialRegex.firstMatch(in: raw, range: NSRange(location: 0, length: (raw as NSString).length)),
            let bodyRange = Range(match.range(at: 1), in: raw) {
             let body = String(raw[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -722,11 +676,8 @@ enum ArtistDatabase {
         if !directCanon.isEmpty && (lookup(raw) != nil || lookup(directCanon) != nil) {
             return (directCanon, nil)
         }
-        let cleanedNoMusicSuffix = raw.replacingOccurrences(
-            of: #"(?i)(?:\s+|(?<=[a-z0-9]))(?:music|official|ofici[ae]l)$"#,
-            with: "",
-            options: .regularExpression
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedNoMusicSuffix = replaceMatches(raw, regex: CompiledRegex.musicOrOfficialSuffix, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanedNoMusicSuffix.isEmpty, cleanedNoMusicSuffix != raw,
            let catalog = lookup(cleanedNoMusicSuffix),
            !looksLikeFanOrGenericUploader(cleanedNoMusicSuffix) {
@@ -838,9 +789,9 @@ enum ArtistDatabase {
     }
 
     private static func stripTrailingArtistCreditsFromSongTitle(_ raw: String) -> String {
-        extractFeaturesAndStripNoise(from: raw).cleaned
-            .replacingOccurrences(of: #"(?i)\s+(?:feat\.?|ft\.?|featuring|part\.?|with)\s+[^\-\|\(\)\[\]]+$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)\s+[-–—]\s+(?:ao\s+vivo|from\s+"[^"]+")\s*$"#, with: "", options: .regularExpression)
+        let step1 = extractFeaturesAndStripNoise(from: raw).cleaned
+        let step2 = replaceMatches(step1, regex: CompiledRegex.trailingFeatOrPart, with: "")
+        return replaceMatches(step2, regex: CompiledRegex.trailingAoVivoOrFrom, with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -859,7 +810,7 @@ enum ArtistDatabase {
             let first = String(trimmed[..<eRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             if let hit = lookup(first) { return hit.canonicalName }
         }
-        if let fRange = trimmed.range(of: #"\s+(?:feat\.?|ft\.?|featuring)\s+"#, options: [.regularExpression, .caseInsensitive]) {
+        if let fRange = firstMatchRange(trimmed, regex: CompiledRegex.inlineFeatSeparator) {
             let first = String(trimmed[..<fRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
             if let hit = lookup(first) { return hit.canonicalName }
             return canonicalizeDualScriptArtist(first)
@@ -928,7 +879,7 @@ enum ArtistDatabase {
         // - "周杰倫 Jay Chou【稻香 Rice Field】", "G.E.M.【光年之外 LIGHT YEARS AWAY 】..."
         // - "YOASOBI「群青」", "LiSA 『炎』", "Mrs. GREEN APPLE – 「青と夏」"
         let lenticHandled: Bool = {
-            if let regex = try? NSRegularExpression(pattern: #"^【([^】]{1,40})】\s*(.+)$"#),
+            if let regex = CompiledRegex.lenticLeft,
                let m = regex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
                let r1 = Range(m.range(at: 1), in: working),
                let r2 = Range(m.range(at: 2), in: working) {
@@ -947,11 +898,11 @@ enum ArtistDatabase {
                     return true
                 }
             }
-            if let regex = try? NSRegularExpression(pattern: #"^([^【】]{1,60})【([^】]{1,80})】"#),
+            if let regex = CompiledRegex.lenticRight,
                let m = regex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
                let r1 = Range(m.range(at: 1), in: working),
                let r2 = Range(m.range(at: 2), in: working) {
-                let left = String(working[r1]).replacingOccurrences(of: #"\s*[-–—]\s*$"#, with: "", options: .regularExpression)
+                let left = replaceMatches(String(working[r1]), regex: CompiledRegex.trailingDashRun, with: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 let inside = String(working[r2]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let lowInside = inside.lowercased()
@@ -965,7 +916,7 @@ enum ArtistDatabase {
                     return true
                 }
             }
-            if let regex = try? NSRegularExpression(pattern: #"^([^「『]{1,60}?)[\s\-–—]*[「『]([^」』]{1,80})[」』]"#),
+            if let regex = CompiledRegex.cjkCornerBracketsYT,
                let m = regex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
                let r1 = Range(m.range(at: 1), in: working),
                let r2 = Range(m.range(at: 2), in: working) {
@@ -986,13 +937,8 @@ enum ArtistDatabase {
         // Check quoted pattern: Artist 'Title' / NewJeans (뉴진스) 'Super Shy' / Red Velvet 레드벨벳 'Feel My Rhythm' / aespa 에스파 'Next Level' aespa Company ver.
         let quoteHandled: Bool = {
             guard !lenticHandled, !working.contains(" - ") else { return false }
-            let tail = #"(?:\s+(?:aespa\s+Company\s+ver\.|ver\.|Dance\s+Practice).*)?$"#
-            let patterns = [
-                #"^([^\s'\u2018"\u201C\(\[][^'\u2018"\u201C\(\[]{0,54}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+['\u2018](.+?)['\u2019]"# + tail,
-                #"^([^\s'\u2018"\u201C\(\[][^'\u2018"\u201C\(\[]{0,54}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+["\u201C](.+?)["\u201D]"# + tail
-            ]
-            for pattern in patterns {
-                if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+            for regex in CompiledRegex.quotedYTTitlePatterns {
+                if let regex,
                    let m = regex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
                    let r1 = Range(m.range(at: 1), in: working),
                    let r2 = Range(m.range(at: 2), in: working) {
@@ -1015,7 +961,7 @@ enum ArtistDatabase {
                 }
             }
             // Also handle `"Title" Artist` (e.g. `"Ainda Bem" Marisa Monte`) when trailing part is known or matches channel.
-            if let trailRegex = try? NSRegularExpression(pattern: #"^["\u201C]([^"\u201D]{1,80})["\u201D]\s+(.+)$"#),
+            if let trailRegex = CompiledRegex.quotedTitleThenArtist,
                let m = trailRegex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
                let r1 = Range(m.range(at: 1), in: working),
                let r2 = Range(m.range(at: 2), in: working) {
@@ -1045,8 +991,7 @@ enum ArtistDatabase {
         //      "Maan Meri Jaan | Official Music Video | Champagne Talk | King"
         //      "Raataan Lambiyan – Official Video | Shershaah | Sidharth – Kiara | Tanishk B| Jubin Nautiyal |Asees"
         if !lenticHandled && !quoteHandled && working.contains("|") {
-            let pipeSegs = working
-                .replacingOccurrences(of: #"\s*\|\s*"#, with: "\u{001F}", options: .regularExpression)
+            let pipeSegs = replaceMatches(working, regex: CompiledRegex.pipeSeparator, with: "\u{001F}")
                 .components(separatedBy: "\u{001F}")
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
@@ -1097,7 +1042,7 @@ enum ArtistDatabase {
         if !lenticHandled && !quoteHandled && !pipeHandled {
             var overridePair: (String, String)?
             // Dual-script repeated pair: "米津玄師 - 感電   Kenshi Yonezu - KANDEN"
-            if let dupRegex = try? NSRegularExpression(pattern: #"^(.+?)\s+[-–—]\s+(\S+)\s+(.+?)\s+[-–—]\s+(.+?)$"#),
+            if let dupRegex = CompiledRegex.dualScriptRepeatedPair,
                let m = dupRegex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
                let r1 = Range(m.range(at: 1), in: working),
                let r2 = Range(m.range(at: 2), in: working),
@@ -1160,7 +1105,7 @@ enum ArtistDatabase {
                     }
                 }
                 if matchedRange == nil,
-                   let tightRegex = try? NSRegularExpression(pattern: #"(?<=[^\s\-])[-–—]\s+|(?<=\S)\s+[-–—](?=[^\s\-])"#),
+                   let tightRegex = CompiledRegex.tightDashSeparator,
                    let lastMatch = tightRegex.matches(in: working, range: NSRange(location: 0, length: (working as NSString).length))
                     .last(where: { m in
                         Range(m.range, in: working).map { !isIndexInsideParensOrBrackets(working, index: $0.lowerBound) } ?? false
@@ -1271,7 +1216,7 @@ enum ArtistDatabase {
         // Check "Title by Artist" when no dash/CJK/quote/pipe split matched.
         var byHandled = false
         if !lenticHandled && !quoteHandled && !pipeHandled && !dashHandled,
-           let byRegex = try? NSRegularExpression(pattern: #"^(.+?)\s+by\s+(.+?)$"#, options: [.caseInsensitive]),
+           let byRegex = CompiledRegex.titleByArtist,
            let match = byRegex.matches(in: working, range: NSRange(location: 0, length: (working as NSString).length)).last,
            let r1 = Range(match.range(at: 1), in: working),
            let r2 = Range(match.range(at: 2), in: working) {
@@ -1292,13 +1237,12 @@ enum ArtistDatabase {
         // (e.g. "Red Velvet Red Flavor Lyrics (레드벨벳 빨간 맛 가사)", "Stray Kids Thunderous Lyrics (스트레이키즈 소리꾼 가사)").
         var parenCJKAlternateTitle: String?
         if !lenticHandled && !quoteHandled && !pipeHandled && !dashHandled && !byHandled {
-            if let parenRegex = try? NSRegularExpression(pattern: #"\(([^()]{2,55})\)"#),
+            if let parenRegex = CompiledRegex.parenContent2To55,
                let pm = parenRegex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
                let pr = Range(pm.range(at: 1), in: working) {
                 let inner = String(working[pr]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if containsCJKOrHangul(inner) {
-                    var strippedInner = inner
-                        .replacingOccurrences(of: #"(?i)\s*(?:가사|lyrics?|와역|歌詞)$"#, with: "", options: .regularExpression)
+                    var strippedInner = replaceMatches(inner, regex: CompiledRegex.cjkLyricsSuffix, with: "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let iWords = strippedInner.split(separator: " ").map(String.init)
                     if iWords.count >= 2 && lookup(iWords[0]) != nil {
@@ -1310,9 +1254,11 @@ enum ArtistDatabase {
                 }
             }
 
-            let strippedWhole = extractBracketedProjectTag(from: working).cleaned
-                .replacingOccurrences(of: #"^\d{1,2}\.\s+"#, with: "", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let strippedWhole = replaceMatches(
+                extractBracketedProjectTag(from: working).cleaned,
+                regex: CompiledRegex.leadingTwoDigitDot,
+                with: ""
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
             if !strippedWhole.isEmpty {
                 resolvedTitle = cleanDualScriptTitle(stripTrailingArtistCreditsFromSongTitle(strippedWhole))
             }
@@ -1416,12 +1362,10 @@ enum ArtistDatabase {
                   !isJunkArtistString(rawA) else {
                 return nil
             }
-            var stripped = rawA
-                .replacingOccurrences(of: #"(?i)\s*-\s*topic$"#, with: "", options: .regularExpression)
+            var stripped = replaceMatches(rawA, regex: CompiledRegex.topicSuffix, with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if lookup(stripped) == nil {
-                let withoutLeakSuffix = stripped
-                    .replacingOccurrences(of: #"(?i)\s+(unreleased|leaks?|vault|archive)$"#, with: "", options: .regularExpression)
+                let withoutLeakSuffix = replaceMatches(stripped, regex: CompiledRegex.leakVaultArchiveSuffix, with: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !withoutLeakSuffix.isEmpty {
                     stripped = withoutLeakSuffix
@@ -1442,21 +1386,20 @@ enum ArtistDatabase {
             if cleanedTag != nil {
                 return stripLeadingTrackNumber(trimmed)
             }
-            if let regex = try? NSRegularExpression(pattern: #"^(?:\d{1,2}\s*[\.\)]\s+|\d{1,2}\s*[-–—]\s*(?=.*\s[-–—]\s))"#) {
+            if let regex = CompiledRegex.fileLeadingTrackPrefix {
                 let ns = NSRange(trimmed.startIndex..., in: trimmed)
                 let cleaned = regex.stringByReplacingMatches(in: trimmed, range: ns, withTemplate: "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty { return cleaned }
             }
-            if let dashNumRegex = try? NSRegularExpression(pattern: #"^(\d{1,2})\s*[-–—]\s+(.+)$"#) {
+            if let dashNumRegex = CompiledRegex.fileLeadingDashNumber {
                 let ns = NSRange(trimmed.startIndex..., in: trimmed)
                 if let match = dashNumRegex.firstMatch(in: trimmed, range: ns),
                    let numRange = Range(match.range(at: 1), in: trimmed),
                    let rightRange = Range(match.range(at: 2), in: trimmed) {
                     let numStr = String(trimmed[numRange])
                     let right = String(trimmed[rightRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let rightBase = right
-                        .replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]\s*$"#, with: "", options: .regularExpression)
+                    let rightBase = replaceMatches(right, regex: CompiledRegex.trailingBrackets, with: "")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     let isLeadingZeroTrackNum = numStr.count == 2 && numStr.hasPrefix("0")
                     if !right.isEmpty && (isLeadingZeroTrackNum || (lookup(right) == nil && lookup(rightBase) == nil)) {
@@ -1570,7 +1513,7 @@ enum ArtistDatabase {
             }
         }
         if matchedSplitRange == nil,
-           let tightRegex = try? NSRegularExpression(pattern: #"(?<=[^\s\-])[-–—]\s+|(?<=\S)\s+[-–—](?=[^\s\-])"#),
+           let tightRegex = CompiledRegex.tightDashSeparator,
            let lastMatch = tightRegex.matches(
                in: withoutNoise,
                range: NSRange(location: 0, length: (withoutNoise as NSString).length)
@@ -1583,7 +1526,7 @@ enum ArtistDatabase {
 
         // CJK lenticular-bracket artist (`【Ado】うっせぇわ` OR `周杰倫 Jay Chou【稻香】`).
         if matchedSplitRange == nil,
-           let lenticRegex = try? NSRegularExpression(pattern: #"^【([^】]{1,40})】\s*(.+)$"#),
+           let lenticRegex = CompiledRegex.lenticLeft,
            let m = lenticRegex.firstMatch(in: withoutNoise, range: NSRange(location: 0, length: (withoutNoise as NSString).length)),
            let r1 = Range(m.range(at: 1), in: withoutNoise),
            let r2 = Range(m.range(at: 2), in: withoutNoise) {
@@ -1606,7 +1549,7 @@ enum ArtistDatabase {
             }
         }
         if matchedSplitRange == nil,
-           let lenticRight = try? NSRegularExpression(pattern: #"^([^【】]{1,60})【([^】]{1,80})】"#),
+           let lenticRight = CompiledRegex.lenticRight,
            let m = lenticRight.firstMatch(in: withoutNoise, range: NSRange(location: 0, length: (withoutNoise as NSString).length)),
            let r1 = Range(m.range(at: 1), in: withoutNoise),
            let r2 = Range(m.range(at: 2), in: withoutNoise) {
@@ -1630,7 +1573,7 @@ enum ArtistDatabase {
 
         // CJK corner-bracket split when no dash separator exists (e.g. `YOASOBI「アイドル」` or `米津玄師『Lemon』`).
         if matchedSplitRange == nil,
-           let cjkRegex = try? NSRegularExpression(pattern: #"^([^\「\『]{2,40})[\「\『]([^\」\』]{1,80})[\」\』]"#),
+           let cjkRegex = CompiledRegex.cjkCornerBracketsHints,
            let m = cjkRegex.firstMatch(in: withoutNoise, range: NSRange(location: 0, length: (withoutNoise as NSString).length)),
            let r1 = Range(m.range(at: 1), in: withoutNoise),
            let r2 = Range(m.range(at: 2), in: withoutNoise) {
@@ -1650,7 +1593,7 @@ enum ArtistDatabase {
 
         // K-Pop / quoted MV title format without dash (e.g. `NewJeans (뉴진스) 'Super Shy' Official MV` or `Ye 'Showtime'`).
         if matchedSplitRange == nil,
-           let quoteRegex = try? NSRegularExpression(pattern: #"^([^\s'\u2018"\u201C\(\[][^'\u2018"\u201C\(\[]{0,54}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+['\u2018"\u201C](.+?)['\u2019"\u201D](?:\s|$)"#),
+           let quoteRegex = CompiledRegex.quotedHintsTitle,
            let m = quoteRegex.firstMatch(in: withoutNoise, range: NSRange(location: 0, length: (withoutNoise as NSString).length)),
            let r1 = Range(m.range(at: 1), in: withoutNoise),
            let r2 = Range(m.range(at: 2), in: withoutNoise) {
@@ -1830,10 +1773,7 @@ enum ArtistDatabase {
                         alt = (leftArtists.count <= 1 && featuredFromBrackets.isEmpty) ? (song: left, artist: right) : nil
                     }
                 } else {
-                    let rightHasVersionTag = right.range(
-                        of: #"(?i)(?:\(|\b)(?:remaster|live|remix|acoustic|edit|version|feat\.?|ft\.?|demo|instrumental)\b"#,
-                        options: .regularExpression
-                    ) != nil
+                    let rightHasVersionTag = hasMatch(right, regex: CompiledRegex.rightSideVersionTag)
                     if Self.looksReversedSongBeforeArtist(left: left, right: right) && !rightHasVersionTag {
                         resolvedSong = left
                         resolvedArtist = right.contains("&") || right.contains(",")
@@ -1868,7 +1808,7 @@ enum ArtistDatabase {
         }
 
         // Check "Title by Artist" when no dash/CJK/quote split matched.
-        if let byRegex = try? NSRegularExpression(pattern: #"^(.+?)\s+by\s+(.+?)$"#, options: [.caseInsensitive]),
+        if let byRegex = CompiledRegex.titleByArtist,
            let match = byRegex.matches(in: withoutNoise, range: NSRange(location: 0, length: (withoutNoise as NSString).length)).last,
            let r1 = Range(match.range(at: 1), in: withoutNoise),
            let r2 = Range(match.range(at: 2), in: withoutNoise) {
@@ -1923,7 +1863,7 @@ enum ArtistDatabase {
         guard !lTrim.isEmpty, !rTrim.isEmpty else { return false }
 
         // Collaboration markers on the left ("A & B - Song", "A, B - Song", "A x B - Song") mean left is Artist.
-        if lTrim.contains("&") || lTrim.contains(",") || lTrim.range(of: #"\b(?:feat\.?|ft\.?|x)\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+        if lTrim.contains("&") || lTrim.contains(",") || hasMatch(lTrim, regex: CompiledRegex.collabMarkerWord) {
             return false
         }
         // Collaboration markers on the right ("Song - A & B") strongly indicate right is Artist.
@@ -1987,7 +1927,6 @@ enum ArtistDatabase {
         var isSingle = false
         var artistCandidate: String?
 
-        let pattern = #"(?<=\s)[\(\[]([^\)\]]{2,48})[\)\]]\s*$"#
         let versionKeywords: [String] = [
             "remix", "live", "acoustic", "instrumental", "karaoke", "cover",
             "slowed", "reverb", "sped", "nightcore", "demo", "unplugged", "8d",
@@ -1999,7 +1938,7 @@ enum ArtistDatabase {
             "official", "music video", "official video", "official audio", "visualizer",
             "lyric video", "lyrics", "cdq", "hq", "hd", "4k", "1080p", "720p", "snippet", "leaked"
         ]
-        if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+        if let regex = CompiledRegex.trailingProjectBracket {
             while let match = regex.firstMatch(in: working, range: NSRange(location: 0, length: (working as NSString).length)),
                   match.numberOfRanges > 1 {
                 let ns = working as NSString
@@ -2145,13 +2084,16 @@ enum ArtistDatabase {
                     }
 
                     // If tag itself was missing or looks like a channel, allow clean "Artist - Title" left side
+                    // (rejecting demo/leak/version/unreleased tokens on the right side so "Song - Demo" never credits "Song").
                     if tagBlocked && !leftIsBlocked && !rightIsBlocked &&
+                        !isVersionOrLeakRightSide(rightClean) &&
                         !leftClean.isEmpty && leftClean.count <= 48 && !isGenericTrackPrefix(leftClean) {
                         let baseArtists = leftArtists.isEmpty ? [leftClean] : leftArtists
-                        let combined = mergeUniqueArtists(baseArtists, featuredFromBrackets, customAliases: customAliases)
-                        if let primary = combined.first,
+                        let validBase = mergeUniqueArtists(baseArtists, [], customAliases: customAliases)
+                        if let primary = validBase.first,
                            !isJunkArtistString(primary),
                            !looksLikeUploaderChannel(primary, customIgnoredChannels: ignoredChannels) {
+                            let combined = mergeUniqueArtists(validBase, featuredFromBrackets, customAliases: customAliases)
                             return ArtistExtractionResult(
                                 primaryArtist: primary,
                                 allArtists: combined,
@@ -2163,8 +2105,76 @@ enum ArtistDatabase {
                 }
             }
 
+            // Fallback: unspaced "-" splitting (e.g. "kanye_west-can_u_be"), protecting hyphenated catalog names
+            // (like "Jay-Z", "Ne-Yo") and rejecting demo/leak/version/unreleased suffixes on the right side.
+            if withoutNoise.contains("-"), lookup(withoutNoise) == nil {
+                var searchIndex = withoutNoise.startIndex
+                while let dashRange = withoutNoise[searchIndex...].range(of: "-") {
+                    searchIndex = dashRange.upperBound
+                    guard !isIndexInsideParensOrBrackets(withoutNoise, index: dashRange.lowerBound) else { continue }
+                    let leftClean = stripLeadingTrackNumber(String(withoutNoise[..<dashRange.lowerBound]))
+                    let rightClean = String(withoutNoise[dashRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !leftClean.isEmpty, !rightClean.isEmpty else { continue }
+
+                    let leftIsBlocked = looksLikeUploaderChannel(leftClean, customIgnoredChannels: ignoredChannels)
+                    let rightIsBlocked = looksLikeUploaderChannel(rightClean, customIgnoredChannels: ignoredChannels)
+                    let leftArtists = leftIsBlocked ? [] : splitAndCanonicalize(leftClean, customAliases: customAliases)
+                    let rightArtists = rightIsBlocked ? [] : splitAndCanonicalize(rightClean, customAliases: customAliases)
+                    let leftKnown = !leftArtists.isEmpty && leftArtists.contains { lookup($0) != nil }
+                    let rightKnown = !rightArtists.isEmpty && rightArtists.contains { lookup($0) != nil }
+
+                    if rightKnown && !leftKnown && !isVersionOrLeakRightSide(rightClean) {
+                        let validRight = mergeUniqueArtists(rightArtists, [], customAliases: customAliases)
+                        if let primary = validRight.first, !isJunkArtistString(primary) {
+                            let combined = mergeUniqueArtists(validRight, featuredFromBrackets, customAliases: customAliases)
+                            return ArtistExtractionResult(
+                                primaryArtist: primary,
+                                allArtists: combined,
+                                genre: combined.compactMap { lookup($0)?.genre }.first,
+                                matchedFromCatalog: true
+                            )
+                        }
+                    }
+
+                    if leftKnown {
+                        let validLeft = mergeUniqueArtists(leftArtists, [], customAliases: customAliases)
+                        if let primary = validLeft.first, !isJunkArtistString(primary) {
+                            let combined = mergeUniqueArtists(validLeft, featuredFromBrackets, customAliases: customAliases)
+                            return ArtistExtractionResult(
+                                primaryArtist: primary,
+                                allArtists: combined,
+                                genre: combined.compactMap { lookup($0)?.genre }.first,
+                                matchedFromCatalog: true
+                            )
+                        }
+                    }
+
+                    // For uncatalogued snake_case filenames (e.g. "indie_artist-song_title"), allow unspaced "-"
+                    // while avoiding false splits on ordinary English hyphenated titles like "Anti-Hero".
+                    if tagBlocked && source.contains("_") && !leftIsBlocked && !rightIsBlocked &&
+                        !isVersionOrLeakRightSide(rightClean) &&
+                        leftClean.count <= 48 && !isGenericTrackPrefix(leftClean) {
+                        let baseArtists = leftArtists.isEmpty ? [leftClean] : leftArtists
+                        let validBase = mergeUniqueArtists(baseArtists, [], customAliases: customAliases)
+                        if let primary = validBase.first,
+                           !isJunkArtistString(primary),
+                           !looksLikeUploaderChannel(primary, customIgnoredChannels: ignoredChannels) {
+                            let combined = mergeUniqueArtists(validBase, featuredFromBrackets, customAliases: customAliases)
+                            return ArtistExtractionResult(
+                                primaryArtist: primary,
+                                allArtists: combined,
+                                genre: combined.compactMap { lookup($0)?.genre }.first,
+                                matchedFromCatalog: combined.contains { lookup($0) != nil }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Never promote featuredFromBrackets.first to primaryArtist when no primary artist was found
+            // (so "Sicko Mode (feat. Drake)" falls back to tag / "Unknown Artist" for Audit instead of crediting Drake 100%).
             let directScanMatches = scanUnseparatedTitleForKnownArtists(withoutNoise)
-            if !directScanMatches.isEmpty || !featuredFromBrackets.isEmpty {
+            if !directScanMatches.isEmpty {
                 let combined = mergeUniqueArtists(directScanMatches, featuredFromBrackets, customAliases: customAliases)
                 if let primary = combined.first, !isJunkArtistString(primary) {
                     return ArtistExtractionResult(
@@ -2272,26 +2282,8 @@ enum ArtistDatabase {
 
     static func inferGenreFromText(_ text: String) -> String? {
         let lower = " " + text.lowercased() + " "
-        let rules: [(pattern: String, label: String)] = [
-            (#"\b(hip[- ]?hop|rap|trap|drill|boom[- ]?bap|phonk|cypher)\b"#, "Hip-Hop"),
-            (#"\b(r&b|rnb|neo[- ]?soul|slow jams)\b"#, "R&B"),
-            (#"\b(lo[- ]?fi|lofi|chillhop)\b"#, "Lo-Fi"),
-            (#"\b(k[- ]?pop|kpop)\b"#, "K-Pop"),
-            (#"\b(city\s+pop|j[- ]?pop|jpop|japanese|anime)\b"#, "J-Pop"),
-            (#"\b(soundtrack|minecraft|c418|ost|bgm)\b"#, "Soundtrack"),
-            (#"\b(afrobeats?|afropop|amapiano)\b"#, "Afrobeats"),
-            (#"\b(edm|house|techno|dubstep|trance|dnb|drum\s*&?\s*bass|electronic|synthwave)\b"#, "Electronic"),
-            (#"\b(rock|metal|punk|grunge|indie\s+rock|alt\s+rock)\b"#, "Rock"),
-            (#"\b(country|americana|bluegrass)\b"#, "Country"),
-            (#"\b(latin|reggaeton|corridos|bachata|salsa|cumbia)\b"#, "Latin"),
-            (#"\b(jazz|bebop|swing)\b"#, "Jazz"),
-            (#"\b(reggae|dancehall)\b"#, "Reggae"),
-            (#"\b(gospel|worship|christian)\b"#, "Gospel"),
-            (#"\b(classical|orchestral|symphony)\b"#, "Classical"),
-            (#"\b(pop|synthpop)\b"#, "Pop")
-        ]
-        for (pattern, label) in rules {
-            if lower.range(of: pattern, options: .regularExpression) != nil {
+        for (regex, label) in CompiledRegex.genreInferenceRules {
+            if hasMatch(lower, regex: regex) {
                 return label
             }
         }
@@ -2311,34 +2303,18 @@ enum ArtistDatabase {
         let titleAndFileLower = titleAndFile.lowercased()
         let combined = [rawTitle, fileName ?? "", embeddedAlbum ?? ""].joined(separator: " ")
 
-        let singleSongMixGuard = titleAndFileLower.range(
-            of: #"\b(remix|club\s+mix|extended\s+mix|radio\s+mix|acoustic\s+mix|clean\s+mix|instrumental\s+mix|vocal\s+mix|dub\s+mix|vip\s+mix|slowed|reverb|sped\s+up)\b"#,
-            options: .regularExpression
-        ) != nil
-
-        let strongExplicitComp = titleAndFileLower.range(
-            of: #"\b(full\s+album|megamix|non[- ]?stop|\d+\s*(?:hr|hrs|hour|hours)\s*(?:of\s+)?(?:mix|music|songs|hits|beats)?)\b"#,
-            options: .regularExpression
-        ) != nil
-
-        let broadExplicitComp = titleAndFileLower.range(
-            of: #"\b(compilation|comp|medley|mashup|mixtape|full\s+ep|special\s+collection|collection|soundtrack\s+playlist|playlist|all\s+songs|best\s+of|greatest\s+hits|top\s+\d+|dj\s+set|live\s+set|jukebox|\d+\s*(?:min|mins|minute|minutes)\s*(?:of\s+)?(?:mix|music|songs|hits|beats)?)\b"#,
-            options: .regularExpression
-        ) != nil
-
+        let singleSongMixGuard = hasMatch(titleAndFileLower, regex: CompiledRegex.singleSongMixGuard)
+        let strongExplicitComp = hasMatch(titleAndFileLower, regex: CompiledRegex.strongExplicitComp)
+        let broadExplicitComp = hasMatch(titleAndFileLower, regex: CompiledRegex.broadExplicitComp)
         let explicitComp = strongExplicitComp || (broadExplicitComp && (durationSeconds ?? 0) >= 480)
-
-        let genreOrEraMix = !singleSongMixGuard && titleAndFileLower.range(
-            of: #"\b(?:hip[- ]?hop|rap|trap|r&b|rnb|pop|rock|country|jazz|lofi|lo[- ]?fi|chill|study|workout|gym|summer|party|80s|90s|2000s|2010s|2020s|hits|throwback|unreleased|leaks?|songs|beats)\s+mix\b"#,
-            options: .regularExpression
-        ) != nil
+        let genreOrEraMix = !singleSongMixGuard && hasMatch(titleAndFileLower, regex: CompiledRegex.genreOrEraMix)
 
         let distinctYTSongs = Set(youtubeSongs.map { normalizeLookupKey($0.title) }.filter { !$0.isEmpty })
         let multiSongYT = !singleSongMixGuard && (
             distinctYTSongs.count >= 4 || (distinctYTSongs.count >= 3 && (durationSeconds ?? 0) >= 480)
         )
         let genericMixWithLongDuration = !singleSongMixGuard && (durationSeconds ?? 0) >= 540
-            && titleAndFileLower.range(of: #"\bmix\b"#, options: .regularExpression) != nil
+            && hasMatch(titleAndFileLower, regex: CompiledRegex.wordMix)
         let longUnknownFallback = allowLongDurationFallback && (durationSeconds ?? 0) >= 1500 && !singleSongMixGuard
 
         guard explicitComp || genreOrEraMix || multiSongYT || genericMixWithLongDuration || longUnknownFallback else {
@@ -2403,8 +2379,7 @@ enum ArtistDatabase {
             return "Various Artists"
         }()
 
-        let cleanTitle = rawTitle
-            .replacingOccurrences(of: #"\.(?:mp3|m4a|wav|flac|aac|ogg|opus|mp4|mov|mkv|webm)$"#, with: "", options: [.regularExpression, .caseInsensitive])
+        let cleanTitle = replaceMatches(rawTitle, regex: CompiledRegex.mediaExtensionSuffix, with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         return CompilationDetection(
@@ -2468,11 +2443,9 @@ enum ArtistDatabase {
     /// Removes browser / search-engine page-title suffixes that end up in saved or screen-recorded file names,
     /// e.g. `"crazy my beat - Google Search"` -> `"crazy my beat"` (otherwise "Google Search" is parsed as the artist).
     static func stripBrowserPageTitleSuffix(_ raw: String) -> String {
-        let pattern = #"(?i)(?:\s*[-–—|·:]\s*|\s+at\s+)(?:google(?:\s+search)?|bing|duckduckgo|yahoo(?:\s+search)?|search\s+results?|youtube(?:\s+music)?|google\s+chrome|microsoft\s*edge|mozilla\s+firefox)\s*$"#
         var current = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         for _ in 0..<3 {
-            let next = current
-                .replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+            let next = replaceMatches(current, regex: CompiledRegex.browserPageTitleSuffix, with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if next == current || next.isEmpty { break }
             current = next
@@ -2493,7 +2466,7 @@ enum ArtistDatabase {
         }
         // Require explicit track-number punctuation (`01. `, `02) `, `03 - `) so numbered song titles
         // like "7 Rings", "99 Problems", "21 Guns", and "24K Magic" are never stripped.
-        guard let regex = try? NSRegularExpression(pattern: #"^(?:\d{1,3}\s*[\.\)]\s+|\d{1,2}\s*[-–—]\s+)"#) else {
+        guard let regex = CompiledRegex.leadingTrackNumber else {
             return trimmed
         }
         let range = NSRange(trimmed.startIndex..., in: trimmed)
@@ -2507,15 +2480,31 @@ enum ArtistDatabase {
         return low.hasPrefix("track ") || low.hasPrefix("audio ") || low.hasPrefix("video ")
     }
 
+    private static func isVersionOrLeakRightSide(_ right: String) -> Bool {
+        let norm = normalizeLookupKey(right)
+        guard !norm.isEmpty else { return true }
+        let exactMarkers: Set<String> = [
+            "demo", "leak", "leaked", "leaks", "unreleased", "version", "ver",
+            "og", "snippet", "rough", "rough mix", "draft", "ref", "reference",
+            "remix", "edit", "mix", "master", "remaster", "remastered",
+            "instrumental", "acapella", "live", "acoustic", "slowed", "reverb",
+            "sped up", "nightcore", "clean", "explicit", "radio edit",
+            "extended", "extended mix", "bonus", "bonus track", "deluxe",
+            "intro", "outro", "interlude", "skit", "hq", "hd", "cdq", "lq", "final"
+        ]
+        if exactMarkers.contains(norm) { return true }
+        return hasMatch(norm, regex: CompiledRegex.versionOrLeakRightSide)
+    }
+
     private static func extractFeaturesAndStripNoise(from raw: String) -> (cleaned: String, featured: [String]) {
-        var text = raw.replacingOccurrences(of: #"(?<!\s)_(?!\s)"#, with: " ", options: .regularExpression)
+        var text = replaceMatches(raw, regex: CompiledRegex.innerUnderscore, with: " ")
         var featured: [String] = []
 
+        // Strip producer credits ("(prod. by ...)", "[prod. ...]", "(produced by ...)") as noise, NOT featured artists!
+        text = replaceMatches(text, regex: CompiledRegex.bracketedProdCredit, with: " ")
+
         // Extract "(feat. Artist)" / "[ft. Artist]" / "(with Artist)"
-        if let featRegex = try? NSRegularExpression(
-            pattern: #"[\(\[]\s*(?:feat\.?|ft\.?|featuring|with|prod\.?\s*by)\s+([^\)\]]+)[\)\]]"#,
-            options: [.caseInsensitive]
-        ) {
+        if let featRegex = CompiledRegex.bracketedFeat {
             let nsText = text as NSString
             let matches = featRegex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
             for match in matches where match.numberOfRanges > 1 {
@@ -2526,8 +2515,7 @@ enum ArtistDatabase {
         }
 
         // Strip bracketed/CJK/multilingual release noise FIRST so trailing `feat. Artist` isn't blocked by `[Official Audio]`.
-        let noisePattern = #"(?:[\(\[]\s*(?:(?:[^()\[\]]|\([^()]*\))*(?:official|lyric|visuali[sz]er|clipe?\s+oficial|videoclipe|v[íi]deo\s+oficial|audio\s+oficial|offizielles\s+musikvideo|not\s+a\s+mv|color\s+coded|eng\s+sub|가사|官方|music\s*video)(?:[^()\[\]]|\([^()]*\))*|audio|video|mv|m/v|letra|paroles|hd|4k|hq|explicit|clean|remaster(?:ed)?(?:\s*\d{4})?|live|acoustic|sped up|slowed(?:\s*\+\s*reverb)?|topic|full\s*ver\.?|original\s*ver\.?)\s*[\)\]]|【[^】]*(?:lyric|official|mv|sub|audio|full|hd|4k|和訳|歌詞)[^】]*】|\s+(?:official\s+(?:music\s+)?video|official\s+(?:audio|mv)|v[íi]deo\s+oficial|clipe\s+oficial|clip\s+officiel|m/v|mv)\s*$)"#
-        if let noiseRegex = try? NSRegularExpression(pattern: noisePattern, options: [.caseInsensitive]) {
+        if let noiseRegex = CompiledRegex.featureBracketNoise {
             text = noiseRegex.stringByReplacingMatches(
                 in: text,
                 range: NSRange(location: 0, length: (text as NSString).length),
@@ -2535,11 +2523,11 @@ enum ArtistDatabase {
             ).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
+        // Strip trailing unbracketed "prod. by ..." / "produced by ..." as noise, NOT featured artists.
+        text = replaceMatches(text, regex: CompiledRegex.inlineProdCredit, with: "")
+
         // Strip trailing "feat. Artist" or tight "feat.Artist" when unbracketed
-        if let inlineFeatRegex = try? NSRegularExpression(
-            pattern: #"\s+(?:feat|ft|featuring)(?:\.?\s+|\.)([^-\|\(\)\[\]]+)$"#,
-            options: [.caseInsensitive]
-        ) {
+        if let inlineFeatRegex = CompiledRegex.inlineFeat {
             let nsText = text as NSString
             let matches = inlineFeatRegex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
             for match in matches where match.numberOfRanges > 1 {
@@ -2584,17 +2572,7 @@ enum ArtistDatabase {
         }
 
         // Normalize feature keywords & collaborator delimiters before splitting
-        var delimiterNormalized = working
-        if let featSep = try? NSRegularExpression(
-            pattern: #"\s+(?:feat\.?|ft\.?|featuring|with|vs\.?|x)\s+"#,
-            options: [.caseInsensitive]
-        ) {
-            delimiterNormalized = featSep.stringByReplacingMatches(
-                in: delimiterNormalized,
-                range: NSRange(location: 0, length: (delimiterNormalized as NSString).length),
-                withTemplate: " ||| "
-            )
-        }
+        var delimiterNormalized = replaceMatches(working, regex: CompiledRegex.collabDelimiter, with: " ||| ")
         for sep in [", ", ",", " & ", " / ", "; "] {
             delimiterNormalized = delimiterNormalized.replacingOccurrences(of: sep, with: " ||| ")
         }
@@ -2705,13 +2683,194 @@ enum ArtistDatabase {
     /// Normalizes a song title for strict offline matching while preserving sequel numbers (`2`, `II`, `Pt. 2`)
     /// and distinguishing version tags (`remix`, `live`, `acoustic`, `sped up`, `slowed`, `instrumental`, `karaoke`).
     static func normalizedMatchCoreTitle(_ raw: String) -> String {
-        var s = raw
-            .replacingOccurrences(of: #"(?i)[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s+[^\)\]]+[\)\]]"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)\s+(?:feat\.?|ft\.?|featuring)\s+[^-\|\(\)\[\]]+$"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)[\(\[]\s*(?:official(?:\s+(?:music|lyric|audio|hd|4k))?(?:\s+(?:video|audio|mv|visualizer))?|audio|music\s+video|lyric\s+video|lyrics|visualizer|hd|4k|hq|explicit|clean|remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s+remaster(?:ed)?|album\s+version|single\s+version|radio\s+edit)\s*[\)\]]"#, with: " ", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)\s*[-–—]\s*(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?\s*$"#, with: "", options: .regularExpression)
-        s = normalizeLookupKey(s)
-        return s
+        var s = replaceMatches(raw, regex: CompiledRegex.matchCoreBracketedFeat, with: " ")
+        s = replaceMatches(s, regex: CompiledRegex.matchCoreTrailingFeat, with: "")
+        s = replaceMatches(s, regex: CompiledRegex.matchCoreBracketedNoise, with: " ")
+        s = replaceMatches(s, regex: CompiledRegex.matchCoreRemasterSuffix, with: "")
+        return normalizeLookupKey(s)
+    }
+
+    // MARK: - Precompiled Regular Expressions
+
+    private static func replaceMatches(_ text: String, regex: NSRegularExpression?, with template: String) -> String {
+        guard let regex else { return text }
+        return regex.stringByReplacingMatches(
+            in: text,
+            range: NSRange(location: 0, length: (text as NSString).length),
+            withTemplate: template
+        )
+    }
+
+    private static func hasMatch(_ text: String, regex: NSRegularExpression?) -> Bool {
+        guard let regex else { return false }
+        return regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil
+    }
+
+    private static func firstMatchRange(_ text: String, regex: NSRegularExpression?) -> Range<String.Index>? {
+        guard let regex,
+              let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) else {
+            return nil
+        }
+        return Range(match.range, in: text)
+    }
+
+    private enum CompiledRegex {
+        static let leadingProdPrefix = try? NSRegularExpression(pattern: #"(?i)^prod\.?\s+"#)
+        static let hashtagToken = try? NSRegularExpression(pattern: #"(?i)(?:^|\s)#[^\s]+"#)
+        static let whitespaceRun = try? NSRegularExpression(pattern: #"\s+"#)
+        static let smallLabel = try? NSRegularExpression(
+            pattern: #"[\(\[]\s*(?:unreleased|leak(?:ed)?|og|snippet|rough(?:\s+(?:mix|draft))?|ref(?:erence)?(?:\s+track)?|v\d+(?:\.\d+)?|ver(?:sion)?\.?\s*\d+)(?:\s+(?:unreleased|leak(?:ed)?|v\d+(?:\.\d+)?|demo|mix|edit|master))?\s*[\)\]]"#,
+            options: [.caseInsensitive]
+        )
+        static let leadingPrefixPatterns: [NSRegularExpression?] = [
+            try? NSRegularExpression(pattern: #"(?i)^(?:full\s+(?:audio|video|song|mv)|official\s+(?:music\s+)?(?:video|audio|mv)|lyrical(?:\s+video)?|lyric\s+video)\s*:\s*"#),
+            try? NSRegularExpression(pattern: #"(?i)^(?:[\[\(【『]\s*(?:mv|m/v|official(?:\s+(?:music\s+)?video|\s+audio|\s+mv)?|(?:english\s+|color\s+coded\s+)?lyric(?:s)?(?:\s+video)?|audio|visuali[sz]er|[^\]\)】』]*\bost(?:\s+part\.?\s*\d+)?[^\]\)】』]*|[^\]\)】』]*(?:紅白歌合戦|歌唱曲)[^\]\)】』]*)\s*[\]\)】』]\s*)+"#)
+        ]
+        static let uploaderBySuffix = try? NSRegularExpression(pattern: #"(?i)\s+[-–—|]\s+(?:uploaded\s+|reuploaded\s+|posted\s+)?by\s+.+$"#)
+        static let tvAnimeSuffix = try? NSRegularExpression(pattern: #"(?i)\s*[×xX]\s*TV\s+Anime.+$"#)
+        static let segmentNoise = try? NSRegularExpression(
+            pattern: #"(?i)\s*[-–—|:]\s*(?:official\s+(?:music\s+|lyric\s+)?video|official\s+(?:audio|mv|visualizer)|music\s*clip|lyric\s+video|music\s+video|clipe\s+oficial|videoclipe\s+oficial|video\s+clipe|v[íi]deo\s+oficial|offizielles\s+(?:musik)?video|not\s+a\s+mv|lyrics?|audio(?:\s+only)?|visuali[sz]er|m/?v|hd|hq|4k|8k|1080p|720p|ディレクターズカットver\.?|prod\.?\s+.+)[-–—\s]*$"#
+        )
+        static let bracketedNoise = try? NSRegularExpression(
+            pattern: #"(?i)[\(\[]\s*(?:(?:[^()\[\]]|\([^()]*\))*(?:official|clipe?\s+oficial|videoclipe|v[íi]deo\s+oficial|audio\s+oficial|offizielles\s+(?:musik)?video|not\s+a\s+mv|color\s+coded|eng\s+sub|가사|官方|music\s*video|ao\s+vivo|電影《[^》]+》)(?:[^()\[\]]|\([^()]*\))*|dvd\s+[^)\]]+|audio\s+preview|microfonado|re-recorded|explicit|clean|topic|full\s*ver\.?|original\s*ver\.?|video\s+clipe|from\s+"[^"]+"|aespa\s+Company\s+ver\.|G\.E\.M\.\s+Version|Willkommen[^)\]]*Version)\s*[\)\]]"#
+        )
+        static let cgmvTag = try? NSRegularExpression(pattern: #"(?i)\s*\bCGMV\b(?:\s*\([^\)]*\))?"#)
+        static let edgeNoisePatterns: [NSRegularExpression?] = [
+            try? NSRegularExpression(pattern: #"(?i)(?<=\S)\s+(?:official(?:\s+(?:music\s+|lyric\s+|hd\s+)?(?:video|audio|mv|m/?v|visualizer))?|official\s+hd\s+mv|(?:eng\s+)?lyric\s+video|lyrical|lyrcial|music\s+video|performance\s+video|dance\s+practice(?:\s+video)?|cute\s+video|color\s+coded\s+lyrics|not\s+a\s+mv|clipe\s+oficial|videoclipe\s+oficial|video\s+clipe|clip\s+officiel|v[íi]deo\s+oficial|offizielles\s+(?:musik)?video|eng\s+sub|lyrics?|audio\s+only|audio|visuali[sz]er|m/?v|hd|hq|4k|8k|1080p|720p|안무연습영상|官方完整版(?:\s*mv)?|官方高畫質)(?=\s*$|\s+[-–—|]\s+)"#),
+            try? NSRegularExpression(pattern: #"(?i)(?<=\S)\s+[-–—]\s+(?:official\s+(?:music\s+|lyric\s+|hd\s+)?(?:video|audio|mv)|lyric\s+video)(?=\s*$|\s+\|\s+)"#),
+            try? NSRegularExpression(pattern: #"(?i)(?<=\S)(?:\s+|[\(\[])prod(?:\.|uced)?(?:\s+by)?\s+[^\)\]\–\—\-|]+[\)\]]?(?=\s*$|\s+[-–—|]\s+)"#)
+        ]
+        static let danglingTrailingSep = try? NSRegularExpression(pattern: #"(?:\s+[-–—|])+\s*$"#)
+        static let contextShowPatterns: [NSRegularExpression?] = [
+            try? NSRegularExpression(pattern: #"\b(?:op|ed)\s*\d*\b"#),
+            try? NSRegularExpression(pattern: #"\b(?:opening|ending)\s*\d*\b"#),
+            try? NSRegularExpression(pattern: #"(?:^\s*ost\b|\bost\s*\d*\s*$|\bsoundtrack\b|\btheme\s+song\b|\bseason\s+\d+\b|\bepisode\s+\d+\b)"#),
+            try? NSRegularExpression(pattern: #"^[^\-\/]+\s*/\s*(?:op|ed|opening|ending)\b"#)
+        ]
+        static let albumReleasePatterns: [NSRegularExpression?] = [
+            try? NSRegularExpression(pattern: #"\b(?:volume|vol\.?)\s+(?:alpha|beta|gamma|delta|one|two|three|four|five|\d+|[ivx]+)\b"#),
+            try? NSRegularExpression(pattern: #"\b(?:original\s+(?:motion\s+picture\s+)?soundtrack|game\s+soundtrack|official\s+soundtrack|film\s+score|full\s+album|deluxe\s+edition|expanded\s+edition|anniversary\s+edition|disc\s*\d+|cd\s*\d+)\b"#),
+            try? NSRegularExpression(pattern: #"(?:^|\s)(?:soundtrack|album|mixtape)\s*$"#),
+            try? NSRegularExpression(pattern: #"^from\s+(?:[\"\'\u201C]|the\s+(?:album|soundtrack|motion\s+picture|original|game|movie|film|series)\b)"#)
+        ]
+        static let trackNumberSegment = try? NSRegularExpression(pattern: #"^#?\d{1,3}\.?$"#)
+        static let primaryAliasParens = try? NSRegularExpression(pattern: #"^(.+?)\s*\(([^()]{1,40})\)\s*$"#)
+        static let trailingLatinTail = try? NSRegularExpression(pattern: #"[A-Za-z][A-Za-z0-9\s.&'-]{1,}$"#)
+        static let trailingParens75 = try? NSRegularExpression(pattern: #"^(.+?)\s*\(([^()]{1,75})\)\s*$"#)
+        static let partNumberSuffix = try? NSRegularExpression(pattern: #"(?:^|\b)(?:part|pt\.?)\s*(?:[2-9]|ii|iii|iv|v)\b"#)
+        static let cjkWithEnglishTail = try? NSRegularExpression(pattern: #"^([^\x00-\x7F].*?)\s+([A-Za-z][A-Za-z0-9\s'!?.&,-]{2,})$"#)
+        static let blurbFeatArtist = try? NSRegularExpression(pattern: #"(?i)\b(?:feat\.?|ft\.?|featuring)\s+([^,|()\[\]]+)"#)
+        static let topicSuffix = try? NSRegularExpression(pattern: #"(?i)\s*-\s*topic$"#)
+        static let vevoSuffix = try? NSRegularExpression(pattern: #"(?i)\s*[-–—]?\s*vevo$"#)
+        static let camelCaseSplit = try? NSRegularExpression(pattern: #"(?<=[a-z0-9])(?=[A-Z])"#)
+        static let officialChannelSuffix = try? NSRegularExpression(
+            pattern: #"^(.+?)(?:\s*[-–—|]\s*|\s+)(?:official(?:\s+(?:artist|music|channel|youtube))+|official|ofici[ae]l)$"#,
+            options: [.caseInsensitive]
+        )
+        static let musicOrOfficialSuffix = try? NSRegularExpression(pattern: #"(?i)(?:\s+|(?<=[a-z0-9]))(?:music|official|ofici[ae]l)$"#)
+        static let trailingFeatOrPart = try? NSRegularExpression(pattern: #"(?i)\s+(?:feat\.?|ft\.?|featuring|part\.?|with)\s+[^\-\|\(\)\[\]]+$"#)
+        static let trailingAoVivoOrFrom = try? NSRegularExpression(pattern: #"(?i)\s+[-–—]\s+(?:ao\s+vivo|from\s+"[^"]+")\s*$"#)
+        static let inlineFeatSeparator = try? NSRegularExpression(pattern: #"\s+(?:feat\.?|ft\.?|featuring)\s+"#, options: [.caseInsensitive])
+        static let lenticLeft = try? NSRegularExpression(pattern: #"^【([^】]{1,40})】\s*(.+)$"#)
+        static let lenticRight = try? NSRegularExpression(pattern: #"^([^【】]{1,60})【([^】]{1,80})】"#)
+        static let trailingDashRun = try? NSRegularExpression(pattern: #"\s*[-–—]\s*$"#)
+        static let cjkCornerBracketsYT = try? NSRegularExpression(pattern: #"^([^「『]{1,60}?)[\s\-–—]*[「『]([^」』]{1,80})[」』]"#)
+        static let quotedYTTitlePatterns: [NSRegularExpression?] = {
+            let tail = #"(?:\s+(?:aespa\s+Company\s+ver\.|ver\.|Dance\s+Practice).*)?$"#
+            return [
+                try? NSRegularExpression(
+                    pattern: #"^([^\s'\u2018"\u201C\(\[][^'\u2018"\u201C\(\[]{0,54}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+['\u2018](.+?)['\u2019]"# + tail,
+                    options: [.caseInsensitive]
+                ),
+                try? NSRegularExpression(
+                    pattern: #"^([^\s'\u2018"\u201C\(\[][^'\u2018"\u201C\(\[]{0,54}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+["\u201C](.+?)["\u201D]"# + tail,
+                    options: [.caseInsensitive]
+                )
+            ]
+        }()
+        static let quotedTitleThenArtist = try? NSRegularExpression(pattern: #"^["\u201C]([^"\u201D]{1,80})["\u201D]\s+(.+)$"#)
+        static let pipeSeparator = try? NSRegularExpression(pattern: #"\s*\|\s*"#)
+        static let dualScriptRepeatedPair = try? NSRegularExpression(pattern: #"^(.+?)\s+[-–—]\s+(\S+)\s+(.+?)\s+[-–—]\s+(.+?)$"#)
+        static let tightDashSeparator = try? NSRegularExpression(pattern: #"(?<=[^\s\-])[-–—]\s+|(?<=\S)\s+[-–—](?=[^\s\-])"#)
+        static let titleByArtist = try? NSRegularExpression(pattern: #"^(.+?)\s+by\s+(.+?)$"#, options: [.caseInsensitive])
+        static let parenContent2To55 = try? NSRegularExpression(pattern: #"\(([^()]{2,55})\)"#)
+        static let cjkLyricsSuffix = try? NSRegularExpression(pattern: #"(?i)\s*(?:가사|lyrics?|와역|歌詞)$"#)
+        static let leadingTwoDigitDot = try? NSRegularExpression(pattern: #"^\d{1,2}\.\s+"#)
+        static let leakVaultArchiveSuffix = try? NSRegularExpression(pattern: #"(?i)\s+(unreleased|leaks?|vault|archive)$"#)
+        static let fileLeadingTrackPrefix = try? NSRegularExpression(pattern: #"^(?:\d{1,2}\s*[\.\)]\s+|\d{1,2}\s*[-–—]\s*(?=.*\s[-–—]\s))"#)
+        static let fileLeadingDashNumber = try? NSRegularExpression(pattern: #"^(\d{1,2})\s*[-–—]\s+(.+)$"#)
+        static let trailingBrackets = try? NSRegularExpression(pattern: #"\s*[\(\[][^\)\]]*[\)\]]\s*$"#)
+        static let cjkCornerBracketsHints = try? NSRegularExpression(pattern: #"^([^\「\『]{2,40})[\「\『]([^\」\』]{1,80})[\」\』]"#)
+        static let quotedHintsTitle = try? NSRegularExpression(pattern: #"^([^\s'\u2018"\u201C\(\[][^'\u2018"\u201C\(\[]{0,54}?)(?:\s*[\(\[][^\)\]]{1,30}[\)\]])?\s+['\u2018"\u201C](.+?)['\u2019"\u201D](?:\s|$)"#)
+        static let rightSideVersionTag = try? NSRegularExpression(pattern: #"(?i)(?:\(|\b)(?:remaster|live|remix|acoustic|edit|version|feat\.?|ft\.?|demo|instrumental)\b"#)
+        static let collabMarkerWord = try? NSRegularExpression(pattern: #"\b(?:feat\.?|ft\.?|x)\b"#, options: [.caseInsensitive])
+        static let trailingProjectBracket = try? NSRegularExpression(pattern: #"(?<=\s)[\(\[]([^\)\]]{2,48})[\)\]]\s*$"#)
+        static let genreInferenceRules: [(NSRegularExpression?, String)] = [
+            (try? NSRegularExpression(pattern: #"\b(hip[- ]?hop|rap|trap|drill|boom[- ]?bap|phonk|cypher)\b"#), "Hip-Hop"),
+            (try? NSRegularExpression(pattern: #"\b(r&b|rnb|neo[- ]?soul|slow jams)\b"#), "R&B"),
+            (try? NSRegularExpression(pattern: #"\b(lo[- ]?fi|lofi|chillhop)\b"#), "Lo-Fi"),
+            (try? NSRegularExpression(pattern: #"\b(k[- ]?pop|kpop)\b"#), "K-Pop"),
+            (try? NSRegularExpression(pattern: #"\b(city\s+pop|j[- ]?pop|jpop|japanese|anime)\b"#), "J-Pop"),
+            (try? NSRegularExpression(pattern: #"\b(soundtrack|minecraft|c418|ost|bgm)\b"#), "Soundtrack"),
+            (try? NSRegularExpression(pattern: #"\b(afrobeats?|afropop|amapiano)\b"#), "Afrobeats"),
+            (try? NSRegularExpression(pattern: #"\b(edm|house|techno|dubstep|trance|dnb|drum\s*&?\s*bass|electronic|synthwave)\b"#), "Electronic"),
+            (try? NSRegularExpression(pattern: #"\b(rock|metal|punk|grunge|indie\s+rock|alt\s+rock)\b"#), "Rock"),
+            (try? NSRegularExpression(pattern: #"\b(country|americana|bluegrass)\b"#), "Country"),
+            (try? NSRegularExpression(pattern: #"\b(latin|reggaeton|corridos|bachata|salsa|cumbia)\b"#), "Latin"),
+            (try? NSRegularExpression(pattern: #"\b(jazz|bebop|swing)\b"#), "Jazz"),
+            (try? NSRegularExpression(pattern: #"\b(reggae|dancehall)\b"#), "Reggae"),
+            (try? NSRegularExpression(pattern: #"\b(gospel|worship|christian)\b"#), "Gospel"),
+            (try? NSRegularExpression(pattern: #"\b(classical|orchestral|symphony)\b"#), "Classical"),
+            (try? NSRegularExpression(pattern: #"\b(pop|synthpop)\b"#), "Pop")
+        ]
+        static let singleSongMixGuard = try? NSRegularExpression(pattern: #"\b(remix|club\s+mix|extended\s+mix|radio\s+mix|acoustic\s+mix|clean\s+mix|instrumental\s+mix|vocal\s+mix|dub\s+mix|vip\s+mix|slowed|reverb|sped\s+up)\b"#)
+        static let strongExplicitComp = try? NSRegularExpression(pattern: #"\b(full\s+album|megamix|non[- ]?stop|\d+\s*(?:hr|hrs|hour|hours)\s*(?:of\s+)?(?:mix|music|songs|hits|beats)?)\b"#)
+        static let broadExplicitComp = try? NSRegularExpression(pattern: #"\b(compilation|comp|medley|mashup|mixtape|full\s+ep|special\s+collection|collection|soundtrack\s+playlist|playlist|all\s+songs|best\s+of|greatest\s+hits|top\s+\d+|dj\s+set|live\s+set|jukebox|\d+\s*(?:min|mins|minute|minutes)\s*(?:of\s+)?(?:mix|music|songs|hits|beats)?)\b"#)
+        static let genreOrEraMix = try? NSRegularExpression(pattern: #"\b(?:hip[- ]?hop|rap|trap|r&b|rnb|pop|rock|country|jazz|lofi|lo[- ]?fi|chill|study|workout|gym|summer|party|80s|90s|2000s|2010s|2020s|hits|throwback|unreleased|leaks?|songs|beats)\s+mix\b"#)
+        static let wordMix = try? NSRegularExpression(pattern: #"\bmix\b"#)
+        static let mediaExtensionSuffix = try? NSRegularExpression(pattern: #"\.(?:mp3|m4a|wav|flac|aac|ogg|opus|mp4|mov|mkv|webm)$"#, options: [.caseInsensitive])
+        static let browserPageTitleSuffix = try? NSRegularExpression(pattern: #"(?i)(?:\s*[-–—|·:]\s*|\s+at\s+)(?:google(?:\s+search)?|bing|duckduckgo|yahoo(?:\s+search)?|search\s+results?|youtube(?:\s+music)?|google\s+chrome|microsoft\s*edge|mozilla\s+firefox)\s*$"#)
+        static let leadingTrackNumber = try? NSRegularExpression(pattern: #"^(?:\d{1,3}\s*[\.\)]\s+|\d{1,2}\s*[-–—]\s+)"#)
+        static let versionOrLeakRightSide = try? NSRegularExpression(
+            pattern: #"^(?:v\d+(?:\.\d+)?|ver(?:sion)?\s*\d+(?:\.\d+)?|demo\s*\d*|leak(?:ed|s)?(?:\s+.*)?|unreleased(?:\s+.*)?|(?:rough|alt(?:ernate)?|final|early|og)\s+(?:mix|demo|ver(?:sion)?|draft|edit|master|take)|part\s*\d+|pt\s*\d+|\d{4}\s+remaster(?:ed)?)$"#
+        )
+        static let innerUnderscore = try? NSRegularExpression(pattern: #"(?<!\s)_(?!\s)"#)
+        static let bracketedProdCredit = try? NSRegularExpression(
+            pattern: #"[\(\[]\s*(?:prod\.?(?:\s+by)?|produced\s+by)\s+[^\)\]]+[\)\]]"#,
+            options: [.caseInsensitive]
+        )
+        static let inlineProdCredit = try? NSRegularExpression(
+            pattern: #"\s+(?:prod\.?(?:\s+by)?|produced\s+by)\s+[^-\|\(\)\[\]]+$"#,
+            options: [.caseInsensitive]
+        )
+        static let bracketedFeat = try? NSRegularExpression(
+            pattern: #"[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s+([^\)\]]+)[\)\]]"#,
+            options: [.caseInsensitive]
+        )
+        static let featureBracketNoise = try? NSRegularExpression(
+            pattern: #"(?:[\(\[]\s*(?:(?:[^()\[\]]|\([^()]*\))*(?:official|lyric|visuali[sz]er|clipe?\s+oficial|videoclipe|v[íi]deo\s+oficial|audio\s+oficial|offizielles\s+musikvideo|not\s+a\s+mv|color\s+coded|eng\s+sub|가사|官方|music\s*video)(?:[^()\[\]]|\([^()]*\))*|audio|video|mv|m/v|letra|paroles|hd|4k|hq|explicit|clean|remaster(?:ed)?(?:\s*\d{4})?|live|acoustic|sped up|slowed(?:\s*\+\s*reverb)?|topic|full\s*ver\.?|original\s*ver\.?)\s*[\)\]]|【[^】]*(?:lyric|official|mv|sub|audio|full|hd|4k|和訳|歌詞)[^】]*】|\s+(?:official\s+(?:music\s+)?video|official\s+(?:audio|mv)|v[íi]deo\s+oficial|clipe\s+oficial|clip\s+officiel|m/v|mv)\s*$)"#,
+            options: [.caseInsensitive]
+        )
+        static let inlineFeat = try? NSRegularExpression(
+            pattern: #"\s+(?:feat|ft|featuring)(?:\.?\s+|\.)([^-\|\(\)\[\]]+)$"#,
+            options: [.caseInsensitive]
+        )
+        static let collabDelimiter = try? NSRegularExpression(
+            pattern: #"\s+(?:feat\.?|ft\.?|featuring|with|vs\.?|x)\s+"#,
+            options: [.caseInsensitive]
+        )
+        static let matchCoreBracketedFeat = try? NSRegularExpression(
+            pattern: #"(?i)[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s+[^\)\]]+[\)\]]"#
+        )
+        static let matchCoreTrailingFeat = try? NSRegularExpression(
+            pattern: #"(?i)\s+(?:feat\.?|ft\.?|featuring)\s+[^-\|\(\)\[\]]+$"#
+        )
+        static let matchCoreBracketedNoise = try? NSRegularExpression(
+            pattern: #"(?i)[\(\[]\s*(?:official(?:\s+(?:music|lyric|audio|hd|4k))?(?:\s+(?:video|audio|mv|visualizer))?|audio|music\s+video|lyric\s+video|lyrics|visualizer|hd|4k|hq|explicit|clean|remaster(?:ed)?(?:\s*\d{4})?|\d{4}\s+remaster(?:ed)?|album\s+version|single\s+version|radio\s+edit)\s*[\)\]]"#
+        )
+        static let matchCoreRemasterSuffix = try? NSRegularExpression(
+            pattern: #"(?i)\s*[-–—]\s*(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?\s*$"#
+        )
     }
 
     /// Strictly checks whether a local library item matches a catalog track (`targetTitle`, `targetArtist`),

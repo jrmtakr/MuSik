@@ -84,7 +84,7 @@ struct TrendingSongItem: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
-private struct TrendingArtistsPersistedState: Codable {
+private struct TrendingArtistsPersistedState: Codable, Sendable {
     var artists: [DiscoveredArtistRecord] = []
     var lastRefreshedAt: Date?
     var autoMonthlyRefresh: Bool = true
@@ -107,14 +107,31 @@ struct ArtistReleaseItem: Identifiable, Hashable, Sendable {
     let isSingleOrEP: Bool
 }
 
-struct ArtistTopSongItem: Identifiable, Hashable {
-    var id: String { "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artistName))" }
+struct ArtistTopSongItem: Identifiable, Hashable, Sendable {
+    let id: String
     let title: String
     let artistName: String
     let albumTitle: String?
     let durationSeconds: Double?
     let artworkURL: URL?
     let previewURL: URL?
+
+    init(
+        title: String,
+        artistName: String,
+        albumTitle: String?,
+        durationSeconds: Double?,
+        artworkURL: URL?,
+        previewURL: URL?
+    ) {
+        self.id = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artistName))"
+        self.title = title
+        self.artistName = artistName
+        self.albumTitle = albumTitle
+        self.durationSeconds = durationSeconds
+        self.artworkURL = artworkURL
+        self.previewURL = previewURL
+    }
 }
 
 struct ArtistMusicVideoItem: Identifiable, Hashable {
@@ -158,11 +175,24 @@ struct SimilarArtistItem: Identifiable, Hashable {
 }
 
 struct LookupArtistMatch: Identifiable, Hashable, Sendable {
-    var id: String { "\(iTunesArtistID ?? 0)-\(ArtistDatabase.normalizeLookupKey(name))" }
+    let id: String
     let name: String
     let genre: String?
     let iTunesArtistID: Int?
     let artworkURL: URL?
+
+    init(
+        name: String,
+        genre: String?,
+        iTunesArtistID: Int?,
+        artworkURL: URL?
+    ) {
+        self.id = "\(iTunesArtistID ?? 0)-\(ArtistDatabase.normalizeLookupKey(name))"
+        self.name = name
+        self.genre = genre
+        self.iTunesArtistID = iTunesArtistID
+        self.artworkURL = artworkURL
+    }
 }
 
 struct LookupSongMatch: Identifiable, Hashable, Sendable {
@@ -421,6 +451,12 @@ struct ArtistProfileBundle {
     let similarArtists: [SimilarArtistItem]
 }
 
+struct ReleaseOfflineSaveState: Equatable, Sendable {
+    var progressText: String
+    var completedCount: Int
+    var totalCount: Int
+}
+
 @Observable
 final class TrendingArtistsService {
     static let shared = TrendingArtistsService()
@@ -429,16 +465,29 @@ final class TrendingArtistsService {
     private static let safariUA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
 
-    private var state = TrendingArtistsPersistedState()
+    // Split observable properties so background photo fetches and unrelated feed updates
+    // never broadcast redraw storms across Lookup & Discovery.
+    var artists: [DiscoveredArtistRecord] = []
+    var trendingSongs: [TrendingSongItem] = []
+    var buzzingAlbums: [ArtistReleaseItem] = []
+    var lastRefreshedAt: Date? = nil
+    private var _autoDailyRefresh: Bool = true
+
     var isRefreshing = false
     var isLoadingSongs = false
     var isLoadingBuzzingAlbums = false
-    var buzzingAlbums: [ArtistReleaseItem] = []
     var recentLookupArtists: [String] = UserDefaults.standard.stringArray(forKey: "musicplayer.lookup.recentArtists") ?? []
     var resolvingSongID: String?
     var lastStatusMessage: String?
     var artistPhotoVersion: Int = 0
+    var activeReleaseSaves: [Int: ReleaseOfflineSaveState] = [:]
+
+    @ObservationIgnored private var artistImageURLByKey: [String: String] = [:]
+    @ObservationIgnored private let artistImageLock = NSLock()
+    @ObservationIgnored private var lastSongsRefreshedAt: Date? = nil
     @ObservationIgnored private var lastBuzzingAlbumsRefreshedAt: Date?
+    @ObservationIgnored private var releaseSaveTasks: [Int: Task<Void, Never>] = [:]
+    @ObservationIgnored private let diskQueue = DispatchQueue(label: "com.personal.musicplayer.trending.disk", qos: .utility)
 
     @ObservationIgnored private var midnightRefreshTimer: Timer?
     @ObservationIgnored private var didRegisterBGTask = false
@@ -446,35 +495,22 @@ final class TrendingArtistsService {
     @ObservationIgnored private var activePlayRequestGeneration: UInt64 = 0
     @ObservationIgnored private var activePlayRequestKey: String?
 
-    var trendingSongs: [TrendingSongItem] {
-        state.trendingSongs ?? []
-    }
-
     private var storageFileURL: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("trending_artists.json")
     }
 
-    var artists: [DiscoveredArtistRecord] {
-        state.artists
-    }
-
     var newlyAddedArtists: [DiscoveredArtistRecord] {
-        state.artists.filter(\.isNewSinceStaticCatalog)
-    }
-
-    var lastRefreshedAt: Date? {
-        state.lastRefreshedAt
+        artists.filter(\.isNewSinceStaticCatalog)
     }
 
     var autoDailyRefresh: Bool {
-        get { state.autoDailyRefresh ?? state.autoMonthlyRefresh }
+        get { _autoDailyRefresh }
         set {
             let apply: @MainActor () -> Void = { [weak self] in
                 guard let self else { return }
-                self.state.autoDailyRefresh = newValue
-                self.state.autoMonthlyRefresh = newValue
+                self._autoDailyRefresh = newValue
                 self.saveToDisk()
                 if newValue {
                     self.scheduleDailyMidnightRefresh()
@@ -499,7 +535,7 @@ final class TrendingArtistsService {
     /// True once each calendar day has passed 12:00 AM local time since the previous catalog refresh.
     var needsDailyRefresh: Bool {
         guard autoDailyRefresh else { return false }
-        guard let last = state.lastRefreshedAt else { return true }
+        guard let last = lastRefreshedAt else { return true }
         let todayMidnight = Calendar.current.startOfDay(for: .now)
         return last < todayMidnight
     }
@@ -606,18 +642,44 @@ final class TrendingArtistsService {
     func record(forArtistName name: String) -> DiscoveredArtistRecord? {
         let key = ArtistDatabase.normalizeLookupKey(name)
         guard !key.isEmpty else { return nil }
-        return state.artists.first(where: { $0.normalizedKey == key })
+        return artists.first(where: { $0.normalizedKey == key })
     }
 
     // MARK: - Wrapped & Catalog Artist Artwork Cache
 
+    private func cachedImageURLString(forNormalizedKey key: String) -> String? {
+        artistImageLock.lock()
+        defer { artistImageLock.unlock() }
+        return artistImageURLByKey[key]
+    }
+
+    private func snapshotArtistImageURLs() -> [String: String] {
+        artistImageLock.lock()
+        defer { artistImageLock.unlock() }
+        return artistImageURLByKey
+    }
+
+    private func mergeArtistImageURLs(_ additions: [String: String], overwriteExisting: Bool = true) {
+        guard !additions.isEmpty else { return }
+        artistImageLock.lock()
+        for (key, value) in additions where !value.isEmpty {
+            if overwriteExisting || artistImageURLByKey[key] == nil {
+                artistImageURLByKey[key] = value
+            }
+        }
+        artistImageLock.unlock()
+    }
+
     func cachedArtistImageURL(for artistName: String) -> URL? {
         let key = ArtistDatabase.normalizeLookupKey(artistName)
         guard !key.isEmpty, key != "unknown artist" else { return nil }
-        if let str = state.artistImageURLByKey?[key], let url = URL(string: str) {
+        if let str = cachedImageURLString(forNormalizedKey: key), let url = URL(string: str) {
             return url
         }
-        return record(forArtistName: artistName)?.imageURL
+        if Thread.isMainThread {
+            return record(forArtistName: artistName)?.imageURL
+        }
+        return nil
     }
 
     @MainActor
@@ -640,8 +702,7 @@ final class TrendingArtistsService {
         }
         guard !pending.isEmpty else { return }
 
-        var resolvedAny = false
-        var map = state.artistImageURLByKey ?? [:]
+        var resolvedMap: [String: String] = [:]
 
         // Process in batches of up to 4 concurrent lookups so Wrapped cards fill quickly.
         for batchStart in stride(from: 0, to: pending.count, by: 4) {
@@ -665,15 +726,14 @@ final class TrendingArtistsService {
                 for await res in group {
                     inFlightPhotoKeys.remove(res.key)
                     if let urlStr = res.urlStr, !urlStr.isEmpty {
-                        map[res.key] = urlStr
-                        resolvedAny = true
+                        resolvedMap[res.key] = urlStr
                     }
                 }
             }
         }
 
-        if resolvedAny {
-            state.artistImageURLByKey = map
+        if !resolvedMap.isEmpty {
+            mergeArtistImageURLs(resolvedMap, overwriteExisting: true)
             artistPhotoVersion &+= 1
             saveToDisk()
         }
@@ -696,7 +756,7 @@ final class TrendingArtistsService {
             }
             self.isRefreshing = true
             self.lastStatusMessage = "Scanning viral hits, charts & emerging indie artists..."
-            return self.state.artists
+            return self.artists
         }
         guard let existingSnapshot else { return 0 }
 
@@ -859,16 +919,16 @@ final class TrendingArtistsService {
         }
 
         await MainActor.run {
-            self.state.artists = Array(sortedFinal.prefix(2500))
-            var imgMap = self.state.artistImageURLByKey ?? [:]
-            for rec in self.state.artists {
-                if let img = rec.imageURLString, !img.isEmpty, imgMap[rec.normalizedKey] == nil {
-                    imgMap[rec.normalizedKey] = img
+            self.artists = Array(sortedFinal.prefix(2500))
+            var imgAdditions: [String: String] = [:]
+            for rec in self.artists {
+                if let img = rec.imageURLString, !img.isEmpty {
+                    imgAdditions[rec.normalizedKey] = img
                 }
             }
-            self.state.artistImageURLByKey = imgMap
+            self.mergeArtistImageURLs(imgAdditions, overwriteExisting: false)
             self.artistPhotoVersion &+= 1
-            self.state.lastRefreshedAt = .now
+            self.lastRefreshedAt = .now
             self.isRefreshing = false
             self.lastStatusMessage = newDiscoveryCount > 0
                 ? "Added \(newDiscoveryCount) new \(newDiscoveryCount == 1 ? "artist" : "artists") (big charts & indie/rising)"
@@ -882,7 +942,7 @@ final class TrendingArtistsService {
     }
 
     private func registerDiscoveredIntoDatabase() {
-        let entries = state.artists.map { rec in
+        let entries = artists.map { rec in
             ArtistCatalogEntry(
                 canonicalName: rec.canonicalName,
                 genre: rec.genre,
@@ -900,7 +960,7 @@ final class TrendingArtistsService {
         seedITunesID: Int? = nil,
         seedDeezerID: Int? = nil,
         seedImageURL: URL? = nil
-    ) async -> ArtistProfileBundle {
+    ) async -> ArtistProfileBundle? {
         let cachedRec: DiscoveredArtistRecord? = await MainActor.run {
             self.record(forArtistName: artistName)
         }
@@ -937,6 +997,32 @@ final class TrendingArtistsService {
         let singlesAndEPs = allReleases.filter { $0.isSingleOrEP }
         let latestRelease = allReleases.first
 
+        let hasRemoteCatalogData = itArtist.name != nil
+            || dzArtist.name != nil
+            || dzArtist.imageURL != nil
+            || !allReleases.isEmpty
+            || !topSongs.isEmpty
+            || !musicVideos.isEmpty
+            || !similarArtists.isEmpty
+
+        if !hasRemoteCatalogData {
+            let hasLocalOfflineTracks: Bool = await MainActor.run {
+                let targetCanonical = ArtistDatabase.canonicalizeSingle(canonical)
+                let targetKey = ArtistDatabase.normalizeLookupKey(targetCanonical)
+                guard !targetKey.isEmpty else { return false }
+                let mm = MediaManager.shared
+                let wrapped = ListeningWrappedService.shared
+                return mm.items.contains { item in
+                    let assessment = wrapped.assessItem(item, metadataByPath: mm.customMetadataByPath)
+                    let itemKey = ArtistDatabase.normalizeLookupKey(ArtistDatabase.canonicalizeSingle(assessment.artist))
+                    return itemKey == targetKey
+                }
+            }
+            guard hasLocalOfflineTracks else {
+                return nil
+            }
+        }
+
         // Cache enriched IDs & artwork locally if this artist is in our trending catalog
         if var rec = cachedRec {
             if rec.iTunesArtistID == nil { rec.iTunesArtistID = resolvedITunesID }
@@ -945,8 +1031,11 @@ final class TrendingArtistsService {
             if let g = genre, !g.isEmpty { rec.genre = g }
             let updatedRec = rec
             await MainActor.run {
-                if let idx = self.state.artists.firstIndex(where: { $0.normalizedKey == updatedRec.normalizedKey }) {
-                    self.state.artists[idx] = updatedRec
+                if let idx = self.artists.firstIndex(where: { $0.normalizedKey == updatedRec.normalizedKey }) {
+                    self.artists[idx] = updatedRec
+                    if let img = updatedRec.imageURLString, !img.isEmpty {
+                        self.mergeArtistImageURLs([updatedRec.normalizedKey: img], overwriteExisting: false)
+                    }
                     self.saveToDisk()
                 }
             }
@@ -1682,6 +1771,35 @@ final class TrendingArtistsService {
         exactUpload: LookupOtherUpload? = nil
     ) async -> Bool {
         let mm = MediaManager.shared
+        let safeDuration = Self.trustworthyExpectedTrackDuration(durationSeconds)
+        let localMatch: MediaItem?
+        if let exactUpload {
+            localMatch = LookupOtherResultsService.savedCopy(of: exactUpload)
+        } else {
+            localMatch = mm.findVerifiedLocalMatch(
+                title: title,
+                artist: artist,
+                expectedDuration: safeDuration
+            )
+        }
+        if let localMatch {
+            let started: Bool
+            if mm.currentItem?.relativePath == localMatch.relativePath {
+                if Date().timeIntervalSince(mm.lastPlaybackStartAt) >= 0.6, !mm.isPlaying {
+                    mm.resume()
+                }
+                started = true
+            } else {
+                started = mm.play(localMatch)
+            }
+            if started {
+                DiscoverQueueService.shared.switchToDiscoverQueue(playNextNow: false)
+                DiscoverQueueService.shared.refreshIfNeeded(for: localMatch, force: true)
+                mm.statusMessage = "Started Radio: \(title)"
+            }
+            return started
+        }
+
         let requestKey = "\(ArtistDatabase.normalizeLookupKey(title))|\(ArtistDatabase.normalizeLookupKey(artist))|false|\(exactUpload?.id ?? "")"
         if activePlayRequestKey != requestKey {
             mm.preparePendingRemoteTrack(
@@ -1714,6 +1832,150 @@ final class TrendingArtistsService {
             mm.statusMessage = "Started Radio: \(title)"
         }
         return started
+    }
+
+    // MARK: - Tracked Album / Release Offline Save
+
+    func releaseSaveState(for collectionId: Int) -> ReleaseOfflineSaveState? {
+        activeReleaseSaves[collectionId]
+    }
+
+    @MainActor
+    func cancelReleaseOfflineSave(collectionId: Int) {
+        releaseSaveTasks[collectionId]?.cancel()
+        releaseSaveTasks.removeValue(forKey: collectionId)
+        activeReleaseSaves.removeValue(forKey: collectionId)
+    }
+
+    @MainActor
+    func startReleaseOfflineSave(
+        release: ArtistReleaseItem,
+        tracks: [ArtistReleaseTrackItem],
+        downloader: WebMediaDownloader
+    ) {
+        guard !tracks.isEmpty else { return }
+        let collectionId = release.collectionId
+        guard activeReleaseSaves[collectionId] == nil else { return }
+
+        let mm = MediaManager.shared
+        let playlistName = "\(release.artistName) - \(release.title)"
+
+        let existingMatches: [MediaItem?] = tracks.map { tr in
+            let trackArtist = tr.artistName.isEmpty ? release.artistName : tr.artistName
+            return mm.findVerifiedLocalMatch(
+                title: tr.title,
+                artist: trackArtist,
+                expectedDuration: Self.trustworthyExpectedTrackDuration(tr.durationSeconds)
+            )
+        }
+        let missingCount = existingMatches.filter { $0 == nil }.count
+
+        // Fast path when every track is already downloaded locally — works completely offline.
+        if missingCount == 0 {
+            let localPaths = existingMatches.compactMap { $0?.relativePath }
+            if !localPaths.isEmpty {
+                _ = mm.createPlaylist(name: playlistName, initialPaths: localPaths)
+                mm.statusMessage = "Saved \(localPaths.count)/\(tracks.count) tracks to \"\(playlistName)\""
+            }
+            return
+        }
+
+        // Prevent creating orphaned empty playlists when offline.
+        guard NetworkStatus.shared.isConnected else {
+            mm.errorMessage = "You're offline. Connect to the internet to save \"\(release.title)\"."
+            return
+        }
+
+        activeReleaseSaves[collectionId] = ReleaseOfflineSaveState(
+            progressText: "Preparing \(tracks.count) tracks...",
+            completedCount: 0,
+            totalCount: tracks.count
+        )
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var targetPlaylistID: UUID?
+            var saved = 0
+            var wasCancelled = false
+
+            defer {
+                self.activeReleaseSaves.removeValue(forKey: collectionId)
+                self.releaseSaveTasks.removeValue(forKey: collectionId)
+            }
+
+            for (idx, tr) in tracks.enumerated() {
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
+                let trackArtist = tr.artistName.isEmpty ? release.artistName : tr.artistName
+                // Re-check local library so already-downloaded tracks are reused directly instead of re-downloaded.
+                if let local = mm.findVerifiedLocalMatch(
+                    title: tr.title,
+                    artist: trackArtist,
+                    expectedDuration: Self.trustworthyExpectedTrackDuration(tr.durationSeconds)
+                ) {
+                    self.activeReleaseSaves[collectionId] = ReleaseOfflineSaveState(
+                        progressText: "Adding \(idx + 1)/\(tracks.count): \(tr.title)",
+                        completedCount: saved,
+                        totalCount: tracks.count
+                    )
+                    if let pid = targetPlaylistID,
+                       let livePlaylist = mm.playlists.first(where: { $0.id == pid }) {
+                        if !mm.playlistContains(local, in: livePlaylist) {
+                            mm.add(local, to: livePlaylist)
+                        }
+                    } else {
+                        targetPlaylistID = mm.createPlaylist(name: playlistName, initialPaths: [local.relativePath])?.id
+                    }
+                    saved += 1
+                    continue
+                }
+
+                guard NetworkStatus.shared.isConnected else { break }
+
+                self.activeReleaseSaves[collectionId] = ReleaseOfflineSaveState(
+                    progressText: "Downloading \(idx + 1)/\(tracks.count): \(tr.title)",
+                    completedCount: saved,
+                    totalCount: tracks.count
+                )
+
+                let downloaded = await self.downloadArtistTrackOffline(
+                    title: tr.title,
+                    artist: trackArtist,
+                    downloader: downloader,
+                    targetPlaylistID: targetPlaylistID,
+                    expectedDurationSeconds: tr.durationSeconds
+                )
+                if Task.isCancelled {
+                    wasCancelled = true
+                    if let downloaded {
+                        if targetPlaylistID == nil {
+                            targetPlaylistID = mm.createPlaylist(name: playlistName, initialPaths: [downloaded.relativePath])?.id
+                        }
+                        saved += 1
+                    }
+                    break
+                }
+                if let downloaded {
+                    if targetPlaylistID == nil {
+                        targetPlaylistID = mm.createPlaylist(name: playlistName, initialPaths: [downloaded.relativePath])?.id
+                    }
+                    saved += 1
+                }
+            }
+
+            if wasCancelled {
+                mm.statusMessage = saved > 0
+                    ? "Cancelled — saved \(saved)/\(tracks.count) tracks to \"\(playlistName)\""
+                    : "Cancelled saving \"\(release.title)\""
+            } else if saved > 0 {
+                mm.statusMessage = "Saved \(saved)/\(tracks.count) tracks to \"\(playlistName)\""
+            } else {
+                mm.errorMessage = "Could not save \"\(release.title)\" offline. Check your connection and try again."
+            }
+        }
+        releaseSaveTasks[collectionId] = task
     }
 
     @MainActor
@@ -2385,9 +2647,9 @@ final class TrendingArtistsService {
     func refreshTrendingSongsIfNeeded(force: Bool = false) async {
         // A list still holding songs from the old playlist source ("tt:") is replaced right away.
         let shouldLoad: Bool = await MainActor.run {
-            if !force, let songs = self.state.trendingSongs, !songs.isEmpty,
-               !songs.contains(where: { $0.id.hasPrefix("tt:") }),
-               let refreshed = self.state.lastSongsRefreshedAt,
+            if !force, !self.trendingSongs.isEmpty,
+               !self.trendingSongs.contains(where: { $0.id.hasPrefix("tt:") }),
+               let refreshed = self.lastSongsRefreshedAt,
                Date().timeIntervalSince(refreshed) < 4 * 3600 {
                 return false
             }
@@ -2419,8 +2681,8 @@ final class TrendingArtistsService {
 
         await MainActor.run {
             if !combined.isEmpty {
-                self.state.trendingSongs = combined
-                self.state.lastSongsRefreshedAt = .now
+                self.trendingSongs = combined
+                self.lastSongsRefreshedAt = .now
                 self.saveToDisk()
             }
             self.isLoadingSongs = false
@@ -2438,8 +2700,13 @@ final class TrendingArtistsService {
             expectedDuration: safeSongDuration,
             videoID: song.videoID
         ) {
-            _ = mm.play(localMatch)
-            return true
+            if mm.currentItem?.relativePath == localMatch.relativePath {
+                if Date().timeIntervalSince(mm.lastPlaybackStartAt) >= 0.6, !mm.isPlaying {
+                    mm.resume()
+                }
+                return true
+            }
+            return mm.play(localMatch)
         }
 
         let requestKey = "trending|\(song.id)|\(isVideo)"
@@ -3112,7 +3379,7 @@ final class TrendingArtistsService {
     }
 
     nonisolated private static func fetchBuzzingAlbumsFeed() async -> [ArtistReleaseItem] {
-        guard let url = URL(string: "https://rss.applemarketingtools.com/api/v2/us/music/most-played/20/albums.json") else {
+        guard let url = URL(string: "https://rss.marketingtools.apple.com/api/v2/us/music/most-played/20/albums.json") else {
             return []
         }
         var req = URLRequest(url: url)
@@ -3218,7 +3485,7 @@ final class TrendingArtistsService {
         }
 
         let (cachedArtistsSnapshot, cachedImageURLByKey) = await MainActor.run {
-            (self.state.artists, self.state.artistImageURLByKey ?? [:])
+            (self.artists, self.snapshotArtistImageURLs())
         }
 
         var mergedArtists: [LookupArtistMatch] = []
@@ -4326,10 +4593,22 @@ final class TrendingArtistsService {
     // MARK: - Persistence
 
     private func saveToDisk() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(state) else { return }
-        try? data.write(to: storageFileURL, options: [.atomic])
+        let snapshot = TrendingArtistsPersistedState(
+            artists: artists,
+            lastRefreshedAt: lastRefreshedAt,
+            autoMonthlyRefresh: _autoDailyRefresh,
+            autoDailyRefresh: _autoDailyRefresh,
+            artistImageURLByKey: snapshotArtistImageURLs(),
+            trendingSongs: trendingSongs,
+            lastSongsRefreshedAt: lastSongsRefreshedAt
+        )
+        let targetURL = storageFileURL
+        diskQueue.async {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            guard let data = try? encoder.encode(snapshot) else { return }
+            try? data.write(to: targetURL, options: [.atomic])
+        }
     }
 
     private func loadFromDisk() {
@@ -4339,7 +4618,18 @@ final class TrendingArtistsService {
         if var decoded = try? decoder.decode(TrendingArtistsPersistedState.self, from: data) {
             let originalCount = decoded.artists.count
             decoded.artists.removeAll { Self.shouldPrunePersistedArtist($0) }
-            state = decoded
+            artists = decoded.artists
+            lastRefreshedAt = decoded.lastRefreshedAt
+            _autoDailyRefresh = decoded.autoDailyRefresh ?? decoded.autoMonthlyRefresh
+            trendingSongs = decoded.trendingSongs ?? []
+            lastSongsRefreshedAt = decoded.lastSongsRefreshedAt
+            var loadedImages = decoded.artistImageURLByKey ?? [:]
+            for rec in decoded.artists {
+                if let img = rec.imageURLString, !img.isEmpty, loadedImages[rec.normalizedKey] == nil {
+                    loadedImages[rec.normalizedKey] = img
+                }
+            }
+            mergeArtistImageURLs(loadedImages, overwriteExisting: true)
             if decoded.artists.count != originalCount {
                 saveToDisk()
             }

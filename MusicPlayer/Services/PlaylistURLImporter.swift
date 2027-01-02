@@ -3212,6 +3212,70 @@ enum PlaylistFileParser {
                 durationText: durText
             ))
         }
+
+        if tracks.isEmpty {
+            let mediaExtensions: Set<String> = [
+                "mp3", "m4a", "m4b", "aac", "flac", "wav", "aiff", "aif", "alac",
+                "ogg", "oga", "opus", "wma", "mp4", "m4v", "mov", "webm", "mkv", "avi"
+            ]
+            let genericStreamNames: Set<String> = ["stream", "play", "index", "playlist", "master", "live"]
+
+            for rawLine in lines {
+                var trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("\u{FEFF}") {
+                    trimmed = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
+
+                var candidate = trimmed
+                if let queryIdx = candidate.firstIndex(of: "?") {
+                    candidate = String(candidate[..<queryIdx])
+                }
+                if let fragmentIdx = candidate.firstIndex(of: "#") {
+                    candidate = String(candidate[..<fragmentIdx])
+                }
+
+                let normalizedPath = candidate.replacingOccurrences(of: "\\", with: "/")
+                let lastComponent = normalizedPath
+                    .split(separator: "/", omittingEmptySubsequences: true)
+                    .last
+                    .map(String.init) ?? candidate
+                var decoded = (lastComponent.removingPercentEncoding ?? lastComponent)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !decoded.isEmpty else { continue }
+
+                let ext = (decoded as NSString).pathExtension.lowercased()
+                if mediaExtensions.contains(ext) {
+                    decoded = (decoded as NSString).deletingPathExtension
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if ext == "m3u" || ext == "m3u8" || ext == "pls" {
+                    continue
+                }
+                guard !decoded.isEmpty, !genericStreamNames.contains(decoded.lowercased()) else { continue }
+
+                if !decoded.contains(" ") && decoded.contains("_") {
+                    decoded = decoded.replacingOccurrences(of: "_", with: " ")
+                }
+                decoded = decoded.replacingOccurrences(
+                    of: #"^(?:\d{1,5}[\.\)\-\:]\s+|[-•*]\s+)"#,
+                    with: "",
+                    options: .regularExpression
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !decoded.isEmpty else { continue }
+
+                let parsed = splitTrackLine(decoded)
+                guard !parsed.title.isEmpty else { continue }
+                let key = PlaylistWebScraper.dedupKey(title: parsed.title, artist: parsed.artist)
+                guard seen.insert(key).inserted else { continue }
+                tracks.append(ExternalPlaylistTrack(
+                    title: parsed.title,
+                    artist: parsed.artist,
+                    youtubeVideoID: nil,
+                    durationText: nil
+                ))
+            }
+        }
+
         return tracks
     }
 
