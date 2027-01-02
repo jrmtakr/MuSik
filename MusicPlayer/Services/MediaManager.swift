@@ -635,7 +635,7 @@ final class MediaManager {
     @ObservationIgnored private var videoIDIndexValid = false
     @ObservationIgnored private var playlistMembershipByID: [UUID: (count: Int, first: String?, last: String?, resolvedPaths: Set<String>, bareKeys: Set<String>)] = [:]
     @ObservationIgnored private var playlistMembershipCacheValid = false
-    @ObservationIgnored private var playabilityCache: [String: (fileSize: Int64, mtimeSec: Int, mtimeNsec: Int, isPlayable: Bool)] = [:]
+    @ObservationIgnored private var playabilityCache: [String: (fileSize: Int64, mtime: TimeInterval, isPlayable: Bool)] = [:]
     @ObservationIgnored private let playabilityCacheLock = NSLock()
     @ObservationIgnored private(set) var folderHasImages: Set<String> = []
     @ObservationIgnored private var pendingPlaylistsSaveTask: Task<Void, Never>?
@@ -8026,28 +8026,25 @@ final class MediaManager {
         let ext = match.fileExtension.lowercased()
         let url = match.fileURL
         let path = url.path
-        var st = stat()
-        guard Darwin.stat(path, &st) == 0 else {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else {
             invalidatePlayabilityCache(forPath: match.relativePath)
             return false
         }
         if ext == "movpkg" {
             return true
         }
-        let diskSize = Int64(st.st_size)
-        let mtimeSec = st.st_mtimespec.tv_sec
-        let mtimeNsec = st.st_mtimespec.tv_nsec
+        let diskSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
         guard diskSize > 0 else {
             playabilityCacheLock.lock()
-            playabilityCache[match.relativePath] = (fileSize: 0, mtimeSec: mtimeSec, mtimeNsec: mtimeNsec, isPlayable: false)
+            playabilityCache[match.relativePath] = (fileSize: 0, mtime: mtime, isPlayable: false)
             playabilityCacheLock.unlock()
             return false
         }
         playabilityCacheLock.lock()
         if let cached = playabilityCache[match.relativePath],
            cached.fileSize == diskSize,
-           cached.mtimeSec == mtimeSec,
-           cached.mtimeNsec == mtimeNsec {
+           cached.mtime == mtime {
             playabilityCacheLock.unlock()
             return cached.isPlayable
         }
@@ -8075,7 +8072,7 @@ final class MediaManager {
         }()
 
         playabilityCacheLock.lock()
-        playabilityCache[match.relativePath] = (fileSize: diskSize, mtimeSec: mtimeSec, mtimeNsec: mtimeNsec, isPlayable: playable)
+        playabilityCache[match.relativePath] = (fileSize: diskSize, mtime: mtime, isPlayable: playable)
         playabilityCacheLock.unlock()
         return playable
     }

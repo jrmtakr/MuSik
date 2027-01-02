@@ -310,8 +310,11 @@ final class LyricsBackgroundPreprocessor {
             }
 
             await self.releaseModelsAndCleanup()
-            if !Task.isCancelled && (await self.hasEligibleUncachedTrackAsync()) {
-                self.scheduleIfNeeded()
+            if !Task.isCancelled {
+                let hasMore = await self.hasEligibleUncachedTrackAsync()
+                if hasMore {
+                    self.scheduleIfNeeded()
+                }
             }
             Self.logger.notice("MJRM lyricsBG finished processed=\(processedCount) tierB=\(tierBQueue.count) cancelled=\(Task.isCancelled)")
             taskHandle.complete(task, success: !Task.isCancelled)
